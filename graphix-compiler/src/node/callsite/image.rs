@@ -1,5 +1,6 @@
 use super::{
-    Arg, ArgKey, ArgMap, ArgStage, CallNode, CallSite, Callee, SiteKind, StaticCallTarget,
+    Arg, ArgKey, ArgMap, ArgStage, CallNode, CallSite, Callee, Capped, SiteKind,
+    StaticCallTarget,
 };
 use crate::{
     Apply, ApplyView, BindId, ExecCtx, LambdaInstanceId, Node, Refs,
@@ -364,6 +365,7 @@ impl CallSite {
         let static_target = Option::<StaticCallTarget>::decode(buf)?;
         let recursive_edge = bool::decode(buf)?;
         let kind = SiteKind::of_image(u8::decode(buf)?)?;
+        let capped = Capped::of_image(u8::decode(buf)?)?;
         let flags = image::flags_decode(buf)?;
         let scope = image::scope_decode(buf)?;
         let top_id = ExprId::decode(buf)?;
@@ -380,7 +382,7 @@ impl CallSite {
         site.kind = kind;
         held.into_iter().for_each(|id| site.record_resolved_callee(id));
         site.arg_refs = arg_refs;
-        // CR gemini for claude: [bug/low] `CallSite::image_encode` /
+        // XCR gemini for claude: [bug/low] `CallSite::image_encode` /
         // `image_decode` omit `self.capped` (`site.capped` is always decoded as
         // `None`). On a warm start, a capped `Callee::DynamicUnbound` site
         // loses its cap-specific `#[native]` diagnostic, and a decoded
@@ -388,6 +390,10 @@ impl CallSite {
         // `materialize_deferred_collections` would not see `Capped::Recursion`.
         // Encode and decode `self.capped` (bumping `REGISTRATION_FORMAT`, see
         // (rev1228g-53)). (rev1228g-54)
+        // 2026-12-29 gemini: Pinned by
+        // callsite_capped_round_trips_through_image and
+        // a_restored_capped_recursion_matches_cold_and_keeps_cap_state.
+        site.capped = capped;
         site.callee = match imaged {
             None => callee,
             Some((instance, first_update, refs)) => {
@@ -471,6 +477,7 @@ impl CallSite {
         self.static_target.encode(buf)?;
         self.recursive_edge.load(Relaxed).encode(buf)?;
         buf.put_u8(self.kind.image());
+        buf.put_u8(Capped::image(self.capped));
         image::flags_encode(self.flags, buf)?;
         image::scope_encode(&self.scope, buf)?;
         self.top_id.encode(buf)?;

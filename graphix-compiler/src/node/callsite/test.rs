@@ -1,4 +1,4 @@
-use super::{ArgMap, CallSite, Callee, ImagedRefs};
+use super::{ArgMap, CallNode, CallSite, Callee, Capped, ImagedRefs};
 use crate::{
     ApplyView, CFlag, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Scope,
     TagValue, TypArc, TypSlice, View,
@@ -388,5 +388,47 @@ fn is_seq_pc_and_lambda_literal_recognize_entry_sampled_lambda() -> Result<()> {
         lambda_literal(&other_node).is_none(),
         "lambda_literal must not see through non-seqpc sample"
     );
+    Ok(())
+}
+
+#[test]
+fn callsite_capped_round_trips_through_image() -> Result<()> {
+    use crate::node::Nop;
+
+    for want in [None, Some(Capped::Recursion), Some(Capped::Nest)] {
+        let state = crate::rt::GXRt::new_state()?;
+        let scope = Scope::root();
+        let top_id = ExprId::new();
+        let spec = TArc::new(Expr::new(
+            crate::expr::ExprKind::Constant(Value::Null),
+            Default::default(),
+        ));
+        let mut site = CallSite::unbound(
+            spec,
+            None,
+            Type::Bottom,
+            Nop::new(Type::Bottom),
+            ArgMap::default(),
+            scope.clone(),
+            BitFlags::empty(),
+            top_id,
+        );
+        site.capped = want;
+        let node = Node::new(CallNode::Call(site));
+        let image = state
+            .write_registration(&[(top_id, &node)], &scope, None)
+            .expect("write_registration");
+        let mut target = crate::rt::GXRt::new_state()?;
+        let reg = target.view().read_registration(image).expect("read_registration");
+        assert_eq!(reg.nodes.len(), 1);
+        let NodeView::CallSite(restored) = reg.nodes[0].1.view() else {
+            panic!("expected CallSite");
+        };
+        assert_eq!(
+            restored.capped, want,
+            "CallSite::capped did not round-trip through image"
+        );
+    }
+    assert!(matches!(Capped::of_image(3), Err(PackError::UnknownTag)));
     Ok(())
 }

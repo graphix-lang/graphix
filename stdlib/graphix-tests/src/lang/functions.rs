@@ -1934,6 +1934,88 @@ run!(
     FuseExpect::Jit
 );
 
+run!(
+    reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native,
+    r#"{
+        trait Sz { val sz: fn(self) -> i64 };
+        impl Sz for i64 { let sz = |x| x };
+        impl<'a: Sz, 'b: Sz> Sz for { a: 'a, b: 'b } {
+            let sz = |x| Sz::sz(x.a) + Sz::sz(x.b)
+        };
+        impl<'a: Sz, 'b: Sz> Sz for `Pair('a, 'b) {
+            let sz = |x| select x { `Pair(a, b) => Sz::sz(a) + Sz::sz(b) }
+        };
+        let p = |a, b| `Pair(a, b);
+        let s = p(
+            { a: p({ a: 1, b: 2 }, { a: 3, b: 4 }), b: p(5, { a: 6, b: 7 }) },
+            { a: p(8, 9), b: { a: p(10, 11), b: 12 } }
+        );
+        #[native] Sz::sz(s)
+    }"#,
+    is(Value::I64(78));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_cap_stops_non_disjoint_seven_tuple_walk,
+    r#"{
+        trait M { val m: fn(self, n: i64) -> i64 };
+        impl M for i64 { let m = |x, n| x + n };
+        impl<'a: M, 'b: M, 'c: M, 'd: M, 'e: M, 'f: M, 'g: M> M for ('a, 'b, 'c, 'd, 'e, 'f, 'g) {
+            let m = |x, n| select n {
+                0 => M::m(x.0, 0),
+                1 => M::m(x.0, 1),
+                2 => M::m(x.0, 2),
+                3 => M::m(x.0, 3),
+                4 => M::m(x.0, 4),
+                5 => M::m(x.0, 5),
+                _ => M::m(x.0, 6)
+            }
+        };
+        let t0 = 1;
+        let t1 = (t0, t0, t0, t0, t0, t0, t0);
+        let t2 = (t1, t1, t1, t1, t1, t1, t1);
+        let t3 = (t2, t2, t2, t2, t2, t2, t2);
+        let t4 = (t3, t3, t3, t3, t3, t3, t3);
+        let t5 = (t4, t4, t4, t4, t4, t4, t4);
+        let t6 = (t5, t5, t5, t5, t5, t5, t5);
+        M::m(t6, 3)
+    }"#,
+    is(Value::I64(4));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_cap_stops_branching_hof_nest,
+    {
+        let nest = (0..8).rev().fold(String::from("1"), |s, i| format!("h(|x{i}| {s})"));
+        format!(
+            r#"{{
+                let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) + cb(1);
+                {nest}
+            }}"#
+        )
+    },
+    is(Value::I64(256));
+    FuseExpect::None
+);
+
+run!(
+    native_reports_static_reentry_cap_on_branching_hof_nest,
+    {
+        let nest = (0..8).rev().fold(String::from("x7"), |s, i| format!("h(|x{i}| {s})"));
+        format!(
+            r#"{{
+                let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) + cb(1);
+                #[native] {nest}
+            }}"#
+        )
+    },
+    refused("hit the static re-entry cap");
+    FuseExpect::None;
+    jit_only
+);
+
 // A callback for each arm of a recursion is no nest: its levels count, or the
 // build would make every order the arms can follow one another in.
 run!(
@@ -2286,6 +2368,297 @@ async fn rec_or_handed_is_judged_again_when_a_value_changes(mode: Mode) -> Resul
 }
 
 modes!(rec_or_handed_is_judged_again_when_a_value_changes);
+
+async fn escaped_hof_from_deleted_slot_pauses_not_deletes(mode: Mode) -> Result<()> {
+    let code = r#"{
+        type F = fn(x: i64) -> i64;
+        type H = fn(show: bool, body: F, x: i64) -> i64;
+        let leaf: F = |x| count(x);
+        let mut xs = [0];
+        let hs = array::map(xs, |_| {
+            let h: H = |show, body, x| select show { true => body(x), false => -1 };
+            h
+        });
+        let saved = once(hs);
+        xs <- saved ~ [];
+        let gone = select array::len(xs) { 0 => xs ~ saved, _ => never() };
+        let mut h: H = never();
+        h <- gone[0]$;
+        let step = array::iter(once(h) ~ [0, 1, 2, 3, 4, 5, 6, 7]);
+        let open = select step { 2 | 3 => false, _ => true };
+        h(open, |x| h(true, leaf, x), step)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [1, 2, -1, -1, 3, 4, 5, 6], "{mode:?}");
+    Ok(())
+}
+
+modes!(escaped_hof_from_deleted_slot_pauses_not_deletes);
+
+async fn nested_hof_via_connect_deref_seq_step_and_catch_pauses_not_deletes(
+    mode: Mode,
+) -> Result<()> {
+    let deref_cases = [
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let leaf: F = |x| count(x);
+            let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+            h0 <- |show, body, x| select show {
+                true => {
+                    let mut f: [F, null] = null;
+                    let r = &mut f;
+                    *r <- once(x) ~ body;
+                    f$(x)
+                },
+                false => -1
+            };
+            let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            let open = select step { 5 | 6 => false, _ => true };
+            h0(open, |x| h0(true, leaf, x), step)
+        }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let leaf: F = |x| count(x);
+            let set = |p: &mut [F, null], v: F| *p <- v;
+            let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+            h0 <- |show, body, x| select show {
+                true => {
+                    let mut f: [F, null] = null;
+                    set(&mut f, once(x) ~ body);
+                    f$(x)
+                },
+                false => -1
+            };
+            let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            let open = select step { 5 | 6 => false, _ => true };
+            h0(open, |x| h0(true, leaf, x), step)
+        }"#,
+    ];
+    for (idx, code) in deref_cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, 3, -1, -1, 4, 5, 6, 7],
+            "deref case {idx} failed in {mode:?}"
+        );
+    }
+
+    let step_and_catch_cases: [(&str, &[i64]); 5] = [
+        (
+            r#"{
+                type F = fn(x: i64) -> i64;
+                let leaf: F = |x| count(x);
+                let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+                h0 <- |show, body, x| {
+                    let mut f: [F, null] = null;
+                    seq once(x) {
+                        let g = body;
+                        f <- g;
+                        null
+                    };
+                    select show { true => f$(x), false => -1 }
+                };
+                let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+                let open = select step { 6 | 7 => false, _ => true };
+                h0(open, |x| h0(true, leaf, x), step)
+            }"#,
+            &[1, 2, -1, -1, 3, 4, 5, 6],
+        ),
+        (
+            r#"{
+                type F = fn(x: i64) -> i64;
+                let leaf: F = |x| count(x);
+                let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+                h0 <- |show, body, x| {
+                    let mut f: [F, null] = null;
+                    seq once(x) {
+                        select body {
+                            g => { f <- g; null }
+                        }
+                    };
+                    select show { true => f$(x), false => -1 }
+                };
+                let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+                let open = select step { 6 | 7 => false, _ => true };
+                h0(open, |x| h0(true, leaf, x), step)
+            }"#,
+            &[1, 2, -1, -1, 3, 4, 5, 6],
+        ),
+        (
+            r#"{
+                type F = fn(x: i64) -> i64;
+                let leaf: F = |x| count(x);
+                let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+                h0 <- |show, body, x| {
+                    let mut f: [F, null] = null;
+                    seqq once(x) {
+                        let g = body;
+                        f <- g;
+                        null
+                    };
+                    select show { true => f$(x), false => -1 }
+                };
+                let step = array::iter(
+                    once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+                );
+                let open = select step { 8 | 9 => false, _ => true };
+                h0(open, |x| h0(true, leaf, x), step)
+            }"#,
+            &[1, 2, -1, -1, 3, 4, 5, 6, 7],
+        ),
+        (
+            r#"{
+                type F = fn(x: i64) -> i64;
+                let leaf: F = |x| count(x);
+                let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+                h0 <- |show, body, x| {
+                    let mut f: [F, null] = null;
+                    catch(e) f <- e.0.error;
+                    error(once(x) ~ body)?;
+                    select show { true => f$(x), false => -1 }
+                };
+                let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+                let open = select step { 5 | 6 => false, _ => true };
+                h0(open, |x| h0(true, leaf, x), step)
+            }"#,
+            &[1, 2, 3, -1, -1, 4, 5, 6, 7],
+        ),
+        (
+            r#"{
+                type F = fn(x: i64) -> i64;
+                let leaf: F = |x| count(x);
+                let mut h0: fn(show: bool, body: F, x: i64) -> i64 = never();
+                h0 <- |show, body, x| {
+                    let mut f: [F, null] = null;
+                    seq once(x) {
+                        try {
+                            error(body)?;
+                            null
+                        } with(e) {
+                            f <- e.0.error;
+                            null
+                        }
+                    };
+                    select show { true => f$(x), false => -1 }
+                };
+                let step = array::iter(
+                    once(h0) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                );
+                let open = select step { 10 | 11 => false, _ => true };
+                h0(open, |x| h0(true, leaf, x), step)
+            }"#,
+            &[1, 2, 3, 4, -1, -1, 5, 6, 7, 8, 9],
+        ),
+    ];
+    for (idx, (code, expected)) in step_and_catch_cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(as_i64s(&values), *expected, "case {idx} failed in {mode:?}");
+    }
+
+    // Recursive calls routed through `&mut` still classify as recursion and
+    // delete unreached depths on shrink.
+    let rec_deref = r#"{
+        type G = fn(n: i64, f: Any) -> i64;
+        let mut b: G = never();
+        let a = |n: i64, f: Any| -> i64 select n {
+            0 => 0,
+            _ => {
+                let mut g: [G, null] = null;
+                let r = &mut g;
+                *r <- once(n) ~ b;
+                count(n) + g$(n - 1, f)
+            }
+        };
+        b <- |m: i64, f: Any| -> i64 select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+        let t = array::iter(once(b) ~ [2, 2, 0, 2, 2]);
+        a(t, b)
+    }"#;
+    let (values, _) = run_delta(rec_deref, mode).await?;
+    assert_eq!(as_i64s(&values), [3, 0, 4, 6], "rec_deref failed in {mode:?}");
+    Ok(())
+}
+
+modes!(nested_hof_via_connect_deref_seq_step_and_catch_pauses_not_deletes);
+
+async fn rec_through_omitted_labeled_default_deletes_unreached_depth(
+    mode: Mode,
+) -> Result<()> {
+    let omitted = r#"{
+        let mut step_fn: fn(x: i64) -> i64 = never();
+        let mut show = |#cb = step_fn, n: i64, x: i64| -> i64 select n {
+            0 => count(x),
+            _ => cb(x)
+        };
+        step_fn <- |x| show(0, x);
+        let step = array::iter(once(step_fn) ~ [0, 1, 2, 3, 4]);
+        let n = select step { 2 => 0, _ => 1 };
+        show(n, step)
+    }"#;
+    let (values, _) = run_delta(omitted, mode).await?;
+    assert_eq!(as_i64s(&values), [1, 2, 1, 1, 2], "omitted default {mode:?}");
+
+    let passed = r#"{
+        let mut step_fn: fn(x: i64) -> i64 = never();
+        let mut show = |#cb = step_fn, n: i64, x: i64| -> i64 select n {
+            0 => count(x),
+            _ => cb(x)
+        };
+        let leaf = |x: i64| -> i64 count(x);
+        step_fn <- leaf;
+        let inner = |x: i64| -> i64 show(0, x);
+        let step = array::iter(once(step_fn) ~ [0, 1, 2, 3, 4]);
+        let n = select step { 2 => 0, _ => 1 };
+        show(#cb: inner, n, step)
+    }"#;
+    let (values, _) = run_delta(passed, mode).await?;
+    assert_eq!(as_i64s(&values), [1, 2, 1, 3, 4], "passed callback {mode:?}");
+    Ok(())
+}
+
+modes!(rec_through_omitted_labeled_default_deletes_unreached_depth);
+
+async fn rec_or_handed_through_closure_captured_mut_deletes_after_write(
+    mode: Mode,
+) -> Result<()> {
+    let never_written: &[i64] = &[1, 2, -1, 3, 4, 5, -1, 6, 7];
+    let at_3: &[i64] = &[1, 2, -1, 3, 4, 5, -1, 1, 2];
+    for (written_at, expected) in [("99", never_written), ("3", at_3)] {
+        let code = format!(
+            r#"{{
+                type F = fn(x: i64) -> i64;
+                let leaf: F = |x| count(x);
+                let (pick, set_own) = {{
+                    let mut own: F = leaf;
+                    (|| own, |f: F| own <- f)
+                }};
+                let mut show: fn(open: bool, rows: Array<{{act: F}}>, x: i64) -> i64 =
+                    never();
+                show <- |open, rows, x| select open {{
+                    true => {{
+                        let f = select x > 100 {{ true => pick(), false => rows[0]$.act }};
+                        f(x)
+                    }},
+                    false => -1
+                }};
+                let step = array::iter(once(show) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                let open = select step {{ 2 | 6 => false, _ => true }};
+                let inner: F = |x| show(true, [{{act: leaf}}], x);
+                let written = select step {{ s@ {written_at} => s, _ => never() }};
+                set_own(written ~ inner);
+                show(open, [{{act: inner}}], step)
+            }}"#
+        );
+        let (values, _) = run_delta(&code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            expected,
+            "written_at={written_at} failed in {mode:?}"
+        );
+    }
+    Ok(())
+}
+
+modes!(rec_or_handed_through_closure_captured_mut_deletes_after_write);
 
 // Nested HOF calls where the callback arrives inside a struct, behind a `&`
 // reference, or invoked through a nested closure pause and resume rather than

@@ -2,8 +2,8 @@ use crate::{
     AbstractTypeRegistry, Apply, Attribute, AttributeCheckFn, AttributeTargetFn, BindId,
     BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
-    Native, Node, Notify, ParMode, Pending, PendingImport, PruneMode, StaticCallees,
-    TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode,
+    StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
     effects::LambdaFacts,
     env::{Env, ImplDef, Lexical, TraitDef, TraitMethodRef},
     expr::{Expr, ExprId, ModPath},
@@ -159,17 +159,22 @@ impl OpenUses {
         }
     }
 
-    // CR gemini for claude: [bug/medium] `OpenUses::union` copies `self.facts`
+    // XCR gemini for claude: [bug/medium] `OpenUses::union` copies `self.facts`
     // and merges `other.uses`, but never merges `other.facts` into `out.facts`.
     // When `CompileCtx::join` merges forked compile tasks, a task's `Some(f)`
     // facts are silently discarded if `self.facts` is `None` (or differ and
     // need `.join()`), causing `analysis::effects::own_facts` to fall back to
     // conservative `def_facts`. Merge `(self.facts, other.facts)`. (rev1228g-51)
+    // 2026-12-29 gemini: Pinned by open_uses_union_merges_facts.
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut out = self.clone();
         for u in other.uses.iter() {
             out.add(u.does, u.typ.clone(), u.default)
         }
+        out.facts = match (self.facts, other.facts) {
+            (Some(a), Some(b)) => Some(a.join(b)),
+            (a, b) => a.or(b),
+        };
         out
     }
 
@@ -302,6 +307,7 @@ struct ResolvingFrame {
     source: ExprId,
     r: ResolvingLambda,
     fanout: usize,
+    nest_fanout: usize,
     /// No frame under this one is an instantiation of `source`.
     first: bool,
     next: Resolving,
@@ -317,11 +323,19 @@ impl Resolving {
         self.iter().scan(false, |past, f| (!mem::replace(past, f.first)).then_some(f))
     }
 
-    fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) {
+    fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) -> bool {
         let first = !self.iter().any(|f| f.source == source);
         let next = mem::take(self);
-        self.0 =
-            Some(Arc::new(ResolvingFrame { def, source, r, fanout: 1, first, next }));
+        self.0 = Some(Arc::new(ResolvingFrame {
+            def,
+            source,
+            r,
+            fanout: 1,
+            nest_fanout: 1,
+            first,
+            next,
+        }));
+        first
     }
 
     /// Replace the innermost frame of `def` for `instance`, and what is under
@@ -345,7 +359,7 @@ impl Resolving {
         }
     }
 
-    /// Update the cached `ftype` and call-site `fanout` of the innermost frame
+    /// Update the cached `ftype` and call-site fanouts of the innermost frame
     /// of `def` for `instance`.
     fn update_ftype(
         &mut self,
@@ -353,11 +367,13 @@ impl Resolving {
         instance: LambdaInstanceId,
         ftype: FnType,
         fanout: usize,
+        nest_fanout: usize,
     ) {
         self.splice(def, instance, |f| {
             let mut f = f.clone();
             f.r.ftype = ftype;
             f.fanout = fanout.max(1);
+            f.nest_fanout = nest_fanout.max(1);
             Resolving(Some(Arc::new(f)))
         })
     }
@@ -401,6 +417,10 @@ const MAX_REENTRY_DEPTH: usize = 16;
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
 
+/// Maximum product of branching fanouts across the whole active stack for a
+/// written higher-order nest, even across fresh callback `ExprId`s.
+const MAX_NEST_BUDGET: usize = 32;
+
 /// Whether the instantiations of `source` in `frames`, innermost first, reach
 /// [`MAX_REENTRY_DEPTH`] or [`MAX_REENTRY_BUDGET`].
 fn over_cap<'a>(
@@ -417,6 +437,24 @@ fn over_cap<'a>(
         }
     }
     depth >= MAX_REENTRY_DEPTH || (depth >= 2 && second_outermost >= MAX_REENTRY_BUDGET)
+}
+
+/// Whether the branching product across the active chain reaches
+/// [`MAX_NEST_BUDGET`], bounding written nests of branching HOFs.
+fn over_nest_budget<'a>(
+    frames: impl Iterator<Item = &'a ResolvingFrame>,
+    source: ExprId,
+) -> bool {
+    let mut depth = 0;
+    let (mut prod, mut outermost, mut second_outermost) = (1usize, 1, 1);
+    for f in frames {
+        prod = prod.saturating_mul(f.nest_fanout);
+        if f.source == source {
+            depth += 1;
+            second_outermost = mem::replace(&mut outermost, prod);
+        }
+    }
+    depth >= 2 && second_outermost >= MAX_NEST_BUDGET
 }
 
 /// Outcome of looking up `(def, identity, site_ftype)` on the active
@@ -469,7 +507,7 @@ impl CompileCtx {
                 return ResolvingMatch::Same(f.r.clone());
             }
         }
-        // CR gemini for claude: [perf/critical] Gating `DepthCap` on
+        // XCR gemini for claude: [perf/critical] Gating `DepthCap` on
         // `over_cap(stack.since_first(), source) || leads_back(&over)` causes
         // an exponential `O(2^D)` compile-time OOM on written nests of
         // branching HOFs (`let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) +
@@ -482,8 +520,14 @@ impl CompileCtx {
         // `D=10` 0.26s, `D=12` 0.90s, `D=14` 5.64s; OOMs by `D=18..20`). Keep
         // `MAX_REENTRY_BUDGET` enforced across the whole stack even across
         // distinct callback `ExprId`s. (rev1228g-05)
+        // 2026-12-29 gemini: Pinned by
+        // branching_hof_nest_caps_static_instances,
+        // reentry_cap_stops_branching_hof_nest, and
+        // native_reports_static_reentry_cap_on_branching_hof_nest.
         let over = |source| over_cap(stack.iter(), source);
-        if over(source) && (over_cap(stack.since_first(), source) || leads_back(&over)) {
+        if (over(source) && (over_cap(stack.since_first(), source) || leads_back(&over)))
+            || over_nest_budget(stack.iter(), source)
+        {
             ResolvingMatch::DepthCap
         } else {
             ResolvingMatch::None
@@ -519,11 +563,11 @@ impl CompileCtx {
         def: LambdaId,
         source: ExprId,
         r: ResolvingLambda,
-    ) {
+    ) -> bool {
         self.resolving_lambdas.lock().push(def, source, r)
     }
 
-    /// Update the cached `ftype` and call-site `fanout` of an active resolving
+    /// Update the cached `ftype` and call-site fanouts of an active resolving
     /// frame after zonking.
     pub(crate) fn update_resolving_ftype(
         &self,
@@ -531,8 +575,23 @@ impl CompileCtx {
         instance: LambdaInstanceId,
         ftype: FnType,
         fanout: usize,
+        nest_fanout: usize,
     ) {
-        self.resolving_lambdas.lock().update_ftype(def, instance, ftype, fanout)
+        self.resolving_lambdas.lock().update_ftype(
+            def,
+            instance,
+            ftype,
+            fanout,
+            nest_fanout,
+        )
+    }
+
+    /// Product of active fanouts on the resolving stack.
+    pub(crate) fn resolving_fanout_prod(&self) -> usize {
+        self.resolving_lambdas
+            .lock()
+            .iter()
+            .fold(1usize, |prod, f| prod.saturating_mul(f.fanout))
     }
 
     /// Retire the innermost entry `push_resolving` made for `instance`.
@@ -889,6 +948,10 @@ struct ActiveCall {
     prev_same: Option<FramePtr>,
     site: *const AtomicBool,
     lambda: LambdaId,
+    /// Borrowed from the ancestor `CallSite::update_call` frame for the
+    /// duration of dispatch, so escaped closures keep their definition after
+    /// `Lambda::delete` removes them from `ctx.lambda_defs`.
+    def: Option<*const LambdaDef>,
     dynamic: bool,
     /// Dynamic call edges strictly below root up to and including this frame.
     dyn_count: u32,
@@ -1925,11 +1988,39 @@ impl<'a> ExecCtx<'a> {
         });
     }
 
-    fn lambda_caller_key(&self, id: LambdaId) -> CallerKey {
-        match self.cx.lambda_defs.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>()) {
+    fn frame_def(&self, frame: &ActiveCall) -> Option<&LambdaDef> {
+        frame
+            .def
+            .map(|p| unsafe { &*p })
+            .or_else(|| {
+                self.cx
+                    .lambda_defs
+                    .get(&frame.lambda)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+            })
+            .or_else(|| {
+                let NodeView::Ref(r) = unsafe { &*frame.fnode }.view() else {
+                    return None;
+                };
+                self.cx
+                    .bind_to_lambda
+                    .get(&r.id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .filter(|d| d.id == frame.lambda)
+            })
+    }
+
+    fn caller_key_of(&self, id: LambdaId, def: Option<&LambdaDef>) -> CallerKey {
+        match def.or_else(|| {
+            self.cx.lambda_defs.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())
+        }) {
             Some(def) => CallerKey::Source(def.source),
             None => CallerKey::Lambda(id),
         }
+    }
+
+    fn frame_caller_key(&self, frame: &ActiveCall) -> CallerKey {
+        self.caller_key_of(frame.lambda, self.frame_def(frame))
     }
 
     fn current_bind_value(&self, id: BindId) -> Option<Value> {
@@ -1975,6 +2066,7 @@ impl<'a> ExecCtx<'a> {
     fn check_active_call_reentry(
         &self,
         lambda: LambdaId,
+        def: Option<&LambdaDef>,
         dynamic: bool,
         site: &AtomicBool,
         not_recursion: &mut NotRecursion,
@@ -1988,12 +2080,13 @@ impl<'a> ExecCtx<'a> {
             return;
         }
         let mut reads = Reads::default();
-        let cur_caller = self.lambda_caller_key(unsafe { (*head.0).lambda });
+        let cur_caller = self.frame_caller_key(unsafe { &*head.0 });
         let repeats = |ptr: &FramePtr| {
             let frame = unsafe { &*ptr.0 };
-            let caller = frame.parent.map(|p| unsafe { (*p.0).lambda });
             frame.dynamic
-                && caller.is_some_and(|c| self.lambda_caller_key(c) == cur_caller)
+                && frame.parent.is_some_and(|p| {
+                    self.frame_caller_key(unsafe { &*p.0 }) == cur_caller
+                })
         };
         let repeated =
             std::iter::successors(Some(target), |p| unsafe { (*p.0).prev_same })
@@ -2006,7 +2099,7 @@ impl<'a> ExecCtx<'a> {
             && (Self::all_sites_marked(site, head, stop) || is_recursion(root))
         {
             stop
-        } else if dynamic && cur_caller == self.lambda_caller_key(lambda) {
+        } else if dynamic && cur_caller == self.caller_key_of(lambda, def) {
             Some(head)
         } else if dyn_count > unsafe { (*target.0).dyn_count }
             && repeated.is_none_or(|root| root.0 != target.0)
@@ -2026,6 +2119,7 @@ impl<'a> ExecCtx<'a> {
     pub(crate) fn with_active_call<T>(
         &mut self,
         lambda: LambdaId,
+        def: Option<&LambdaDef>,
         dynamic: bool,
         site: &AtomicBool,
         not_recursion: &mut NotRecursion,
@@ -2042,6 +2136,7 @@ impl<'a> ExecCtx<'a> {
         {
             self.check_active_call_reentry(
                 lambda,
+                def,
                 dynamic,
                 site,
                 not_recursion,
@@ -2056,6 +2151,7 @@ impl<'a> ExecCtx<'a> {
             prev_same,
             site: site as *const _,
             lambda,
+            def: def.map(|d| d as *const LambdaDef),
             dynamic,
             dyn_count,
             args: args as *const _,

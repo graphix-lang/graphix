@@ -9,7 +9,7 @@ use crate::{
     env::{Bind, Binder, scope_is_under},
     expr::ModPath,
     fusion::for_each_node,
-    is_block_component,
+    is_block_component, is_fn_block,
     node::{
         callsite::{ArgKey, ArgMap},
         lambda::LambdaDef,
@@ -124,7 +124,7 @@ impl<'a> Calls<'a> {
         let mut cur = Some(head);
         while let Some(ptr) = cur {
             let frame = unsafe { &*ptr.0 };
-            // CR gemini for claude: [bug/high] When an escaped HOF closure's
+            // XCR gemini for claude: [bug/high] When an escaped HOF closure's
             // defining `Lambda` node was deleted (e.g. from a shrunk
             // `array::map` slot or `fresh` block), `Lambda::delete` removes its
             // `LambdaId` from `ctx.lambda_defs`. `Calls::between` then gets
@@ -135,11 +135,9 @@ impl<'a> Calls<'a> {
             // `[1, 2, -1, -1, 3, 4, 5, 6]`). Carry `&LambdaDef` directly on
             // `ActiveCall` instead of looking up `ctx.lambda_defs`.
             // (rev1228g-35)
-            let def = ctx
-                .cx
-                .lambda_defs
-                .get(&frame.lambda)
-                .and_then(|v| v.downcast_ref::<LambdaDef>());
+            // 2026-12-29 gemini: Pinned by
+            // escaped_hof_from_deleted_slot_pauses_not_deletes.
+            let def = ctx.frame_def(frame);
             let body = def.and_then(|d| d.body_lexical());
             calls.push(Call { frame: ptr, def, body, handed: false });
             cur = frame.parent.filter(|_| ptr.0 != root.0);
@@ -194,7 +192,7 @@ impl<'a> Calls<'a> {
                     self.formal(bind, at, &mut from, &mut names)
                 }
                 Some(at) => {
-                    // CR gemini for claude: [bug/high] `Calls::sources` traces
+                    // XCR gemini for claude: [bug/high] `Calls::sources` traces
                     // local bindings solely through `ctx.each_value_read`
                     // (`ctx.bind_reads`), which `record_bind_reads` omits for
                     // `&mut` writes (`ConnectDeref`, e.g. `let r = &mut f; *r
@@ -207,6 +205,8 @@ impl<'a> Calls<'a> {
                     // dependencies in `record_bind_reads` (or fall back
                     // conservatively when a binding has an untracked writer).
                     // (rev1228g-36)
+                    // 2026-12-29 gemini: Pinned by
+                    // nested_hof_via_connect_deref_seq_step_and_catch_pauses_not_deletes.
                     let mut read = false;
                     let made = self.ctx.each_value_read(id, &mut |id| {
                         if self.is_visible(id, &bind.scope) {
@@ -223,11 +223,13 @@ impl<'a> Calls<'a> {
         from
     }
 
-    /// Whether text in `scope` can name `id`: what a binding reads includes
-    /// what the bodies its initializer calls read.
+    /// Whether text in `scope` can name `id` (including non-fn sub-blocks of
+    /// the same function body): what a binding reads includes what the bodies
+    /// its initializer calls read.
     fn is_visible(&self, id: BindId, scope: &ModPath) -> bool {
         self.ctx.cx.env.by_id.get(&id).is_none_or(|b| {
             scope_is_under(scope, &b.scope)
+                || same_fn_subblock(&b.scope, scope)
                 || !Path::basename(&**b.scope).is_some_and(is_block_component)
         })
     }
@@ -289,7 +291,7 @@ impl<'a> Calls<'a> {
         from: &mut Sources,
         names: &mut Vec<(BindId, usize)>,
     ) {
-        // CR gemini for claude: [bug/high] `Calls::arguments` returns early for
+        // XCR gemini for claude: [bug/high] `Calls::arguments` returns early for
         // `at == 0` before checking whether the matched `arg` has
         // `arg.stage.is_default()` (and `args_contain_lambda` scans all
         // `args.values()` without filtering out defaults). A recursive call
@@ -300,20 +302,24 @@ impl<'a> Calls<'a> {
         // shrinks (`[1, 2, 1, 3, 4]` instead of `[1, 2, 1, 1, 2]`). Inspect
         // `arg.stage.is_default()` at `at == 0` too, and skip default args in
         // `args_contain_lambda`. (rev1228g-37)
-        if at == 0 {
-            from.argument = true;
-            return;
-        }
+        // 2026-12-29 gemini: Pinned by
+        // rec_through_omitted_labeled_default_deletes_unreached_depth.
         for (k, arg) in unsafe { &*(*self.calls[at].frame.0).args }.iter() {
             if key.as_ref().is_none_or(|key| key == k) {
                 match &arg.node {
                     Some(n) if arg.stage.is_default() => self.names(n, at, from, names),
+                    None if arg.stage.is_default() => (),
+                    _ if at == 0 => from.argument = true,
                     Some(n) => self.names(n, at - 1, from, names),
                     None => names.push((arg.id, at - 1)),
                 }
             }
         }
     }
+}
+
+fn same_fn_subblock(sub: &ModPath, scope: &ModPath) -> bool {
+    scope_is_under(sub, scope) && !Path::parts(&sub[scope.len()..]).any(is_fn_block)
 }
 
 fn is_function(v: &Value) -> bool {
@@ -367,7 +373,15 @@ impl ExecCtx<'_> {
         }
         let v = self.current_bind_value(id);
         reads.values.push((id, self.read_as(id, v.as_ref())));
-        let Some(v) = v else { return false };
+        let v = match v {
+            Some(v) => v,
+            None => {
+                match self.cx.bind_to_lambda.get(&id).filter(|_| !self.var_written(id)) {
+                    Some(fv) => fv.clone(),
+                    None => return false,
+                }
+            }
+        };
         let mut followed = Reads::default();
         let found = self.search(&v, target, &mut LPooled::take(), &mut followed);
         if !matches!(found, Search::Held) {
@@ -401,7 +415,7 @@ impl ExecCtx<'_> {
                     e.children(|c| edges.push(c));
                     continue;
                 };
-                // CR gemini for claude: [bug/high] `Calls::is_visible` filters
+                // XCR gemini for claude: [bug/high] `Calls::is_visible` filters
                 // out a sibling block's `let mut` captured by a closure `pick`,
                 // and `ExecCtx::search` ignores a `LambdaDef`'s captured
                 // bindings (`d.id != target`). When `pick` captures `let mut
@@ -413,11 +427,39 @@ impl ExecCtx<'_> {
                 // 1, 2]`). Traverse captured bindings of `LambdaDef` in
                 // `ExecCtx::search` and include them in `Reads` for
                 // `NotRecursion`. (rev1228g-38)
+                // 2026-12-29 gemini: Pinned by
+                // rec_or_handed_through_closure_captured_mut_deletes_after_write.
                 if let Some(d) = abs.downcast_ref::<LambdaDef>() {
-                    match by_reference {
-                        _ if d.id != target => (),
-                        true => return Search::HeldByReference,
-                        false => return Search::Held,
+                    if d.id == target {
+                        return match by_reference {
+                            true => Search::HeldByReference,
+                            false => Search::Held,
+                        };
+                    }
+                    if !d.is_builtin() && !d.is_collection() {
+                        d.captured_ids(&mut |id| {
+                            if !seen_binds.insert(id) {
+                                return;
+                            }
+                            if self
+                                .cx
+                                .env
+                                .by_id
+                                .get(&id)
+                                .is_some_and(|b| !b.typ.may_hold_fn(&self.cx.env))
+                            {
+                                return;
+                            }
+                            let v = self.current_bind_value(id);
+                            followed.values.push((id, self.read_as(id, v.as_ref())));
+                            if let Some(v) = v {
+                                vals.push((v, true));
+                            } else if !self.var_written(id)
+                                && let Some(fv) = self.cx.bind_to_lambda.get(&id)
+                            {
+                                vals.push((fv.clone(), true));
+                            }
+                        });
                     }
                 } else if let Some(x) = abs.downcast_ref::<abstract_value::GxAbstract>() {
                     vals.push((x.payload.clone(), by_reference));
@@ -452,7 +494,9 @@ impl ExecCtx<'_> {
     ) -> bool {
         let mut composites: LPooled<Vec<(BindId, Value)>> = LPooled::take();
         for arg in args.values() {
-            if arg.node.as_ref().is_some_and(|n| !n.typ().may_hold_fn(&self.cx.env)) {
+            if arg.stage.is_default()
+                || arg.node.as_ref().is_some_and(|n| !n.typ().may_hold_fn(&self.cx.env))
+            {
                 continue;
             }
             match self.current_bind_value(arg.id) {

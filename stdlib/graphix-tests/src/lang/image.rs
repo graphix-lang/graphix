@@ -2475,3 +2475,134 @@ async fn a_recursion_that_branches_builds_few_instances() -> Result<()> {
     assert_eq!(built(closures).await?, (238, vec![Value::I64(7)]));
     Ok(())
 }
+
+#[tokio::test]
+async fn branching_hof_nest_caps_static_instances() -> Result<()> {
+    let nest_sum =
+        (0..20).rev().fold(String::from("x19"), |s, i| format!("h(|x{i}| {s})"));
+    let untaken = format!(
+        "{{ let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) + cb(1); \
+         select false {{ true => {nest_sum}, false => 42 }} }}"
+    );
+    let (n, vals) = built(&untaken).await?;
+    assert_eq!(vals, vec![Value::I64(42)]);
+    assert!(n < 500, "D=20 branching HOF built {n} static instances");
+
+    let nest_sel =
+        (0..20).rev().fold(String::from("x19 + 1"), |s, i| format!("h(0, |x{i}| {s})"));
+    let taken = format!(
+        "{{ let h = |n: i64, cb: fn(x: i64) -> i64| -> i64 \
+         select n {{ 0 => cb(0), _ => cb(1) }}; {nest_sel} }}"
+    );
+    let (n, vals) = built(&taken).await?;
+    assert_eq!(vals, vec![Value::I64(1)]);
+    assert!(n < 500, "D=20 select-branching HOF built {n} static instances");
+
+    // A D=20 branching collection HOF with fusion enabled must not re-expand
+    // capped collection sites during `materialize_deferred_collections`.
+    let nest_col =
+        (0..20).rev().fold(String::from("x19"), |s, i| format!("sum(xs, |x{i}| {s})"));
+    let col_prog = format!(
+        "{{ let sum = |xs: Array<i64>, g: fn(x: i64) -> i64| -> i64 \
+         array::fold(xs, 0, |a, x| a + g(x)) + array::fold(xs, 0, |a, x| a + g(x)); \
+         let xs = [1]; select false {{ true => {nest_col}, false => 7 }} }}"
+    );
+    let (cold, mut cold_rx, image) =
+        start_cold(&col_prog, BitFlags::empty(), vec![], |_| {}).await?;
+    let n = instance_count(&image);
+    let vals = first_values(&cold.rt, &mut cold_rx).await?;
+    cold.shutdown().await;
+    assert_eq!(vals, vec![Value::I64(7)]);
+    assert!(n < 1000, "D=20 branching collection HOF built {n} instances with fusion on");
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_disjoint_trait_walk_caps_static_instances() -> Result<()> {
+    let seven_tuple = r#"{
+        trait M { val m: fn(self, n: i64) -> i64 };
+        impl M for i64 { let m = |x, n| x + n };
+        impl<'a: M, 'b: M, 'c: M, 'd: M, 'e: M, 'f: M, 'g: M> M for ('a, 'b, 'c, 'd, 'e, 'f, 'g) {
+            let m = |x, n| select n {
+                0 => M::m(x.0, 0),
+                1 => M::m(x.0, 1),
+                2 => M::m(x.0, 2),
+                3 => M::m(x.0, 3),
+                4 => M::m(x.0, 4),
+                5 => M::m(x.0, 5),
+                _ => M::m(x.0, 6)
+            }
+        };
+        let t0 = 1;
+        let t1 = (t0, t0, t0, t0, t0, t0, t0);
+        let t2 = (t1, t1, t1, t1, t1, t1, t1);
+        let t3 = (t2, t2, t2, t2, t2, t2, t2);
+        let t4 = (t3, t3, t3, t3, t3, t3, t3);
+        let t5 = (t4, t4, t4, t4, t4, t4, t4);
+        let t6 = (t5, t5, t5, t5, t5, t5, t5);
+        M::m(t6, 3)
+    }"#;
+    let (n, vals) = built(seven_tuple).await?;
+    assert_eq!(vals, vec![Value::I64(4)]);
+    assert!(n < 200, "6-deep 7-tuple non-disjoint walk built {n} static instances");
+
+    let mut two_lets = String::from("let t0 = 1; ");
+    for i in 1..=14 {
+        two_lets.push_str(&format!("let t{i} = (t{}, t{}); ", i - 1, i - 1));
+    }
+    let two_tuple = format!(
+        "{{ trait M {{ val m: fn(self, n: i64) -> i64 }}; \
+         impl M for i64 {{ let m = |x, n| x + n }}; \
+         impl<'a: M, 'b: M> M for ('a, 'b) {{ \
+             let m = |x, n| select n {{ 0 => M::m(x.0, 0), _ => M::m(x.0, 1) }} \
+         }}; {two_lets} M::m(t14, 0) }}"
+    );
+    let (n, vals) = built(&two_tuple).await?;
+    assert_eq!(vals, vec![Value::I64(1)]);
+    assert!(n < 100, "14-deep 2-tuple non-disjoint walk built {n} static instances");
+
+    let dag_disjoint = r#"{
+        trait M { val m: fn(self) -> i64 };
+        impl M for i64 { let m = |x| x };
+        impl<'a: M, 'b: M, 'c: M, 'd: M, 'e: M, 'f: M, 'g: M> M for ('a, 'b, 'c, 'd, 'e, 'f, 'g) {
+            let m = |x| M::m(x.0) + M::m(x.1) + M::m(x.2) + M::m(x.3) + M::m(x.4) + M::m(x.5) + M::m(x.6)
+        };
+        let t0 = 1;
+        let t1 = (t0, t0, t0, t0, t0, t0, t0);
+        let t2 = (t1, t1, t1, t1, t1, t1, t1);
+        let t3 = (t2, t2, t2, t2, t2, t2, t2);
+        let t4 = (t3, t3, t3, t3, t3, t3, t3);
+        let t5 = (t4, t4, t4, t4, t4, t4, t4);
+        let t6 = (t5, t5, t5, t5, t5, t5, t5);
+        select false { true => M::m(t6), false => 9 }
+    }"#;
+    let (n, vals) = built(dag_disjoint).await?;
+    assert_eq!(vals, vec![Value::I64(9)]);
+    assert!(n < 200, "6-deep DAG-shared 7-tuple walk built {n} static instances");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restored_capped_recursion_matches_cold_and_keeps_cap_state() -> Result<()> {
+    let program = r#"{
+        let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+            0 => e(0),
+            _ => array::fold([n - 1], 0, |acc, x| acc + f(x, |y| e(y) + 1))
+        };
+        f(4, |x| x)
+    }"#;
+    for flags in [BitFlags::empty(), CFlag::FusionDisabled.into()] {
+        let (cold, mut cold_rx, image) =
+            start_cold(program, flags, vec![], |_| {}).await?;
+        let cold_vals = first_values(&cold.rt, &mut cold_rx).await?;
+        cold.shutdown().await;
+        let (warm, mut warm_rx) = start_warm(image, flags, vec![], None, |_| {}).await?;
+        assert!(warm.rt.env_stats().await?.restored);
+        let _prog = warm.rt.program().await?.expect("program restored");
+        let warm_vals = first_values(&warm.rt, &mut warm_rx).await?;
+        warm.shutdown().await;
+        assert_eq!(cold_vals, vec![Value::I64(4)]);
+        assert_eq!(cold_vals, warm_vals);
+    }
+    Ok(())
+}

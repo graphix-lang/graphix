@@ -9,16 +9,14 @@ use crate::{
     effects::RecursionKind,
     env::{TraitMethodRef, scope_is_under},
     expr::{At, Expr, ExprId, ModPath},
-    fusion::{
-        self,
-        lowering::{FUSION_SIZE_CAP, unfolded_size},
-    },
+    fusion::{self, lowering::unfolded_size},
     node::{
         NOP, Nop,
         bind::Ref,
         collection::CollectionIntrinsic,
         error::join_raised,
         lambda::{DefKind, DefOrigin, InstanceTypes, LambdaDef, same_parameters},
+        pattern::{SliceKind, StructPatternNode},
         solving,
     },
     profile::{self, Phase},
@@ -214,18 +212,106 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     walk.visit(def).0
 }
 
+/// Maximum unfolded size of a parameter type for [`walks_a_type`] to exempt
+/// a disjoint structural walk from the branching budget.
+const MAX_TYPE_WALK_SIZE: u32 = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+enum PartStep {
+    Tuple(usize),
+    Field(ArcStr),
+    Variant(ArcStr, usize, usize),
+}
+
+fn record_pattern_paths(
+    pat: &StructPatternNode,
+    base: &SmallVec<[PartStep; 4]>,
+    out: &mut IntMap<BindId, SmallVec<[PartStep; 4]>>,
+) {
+    match pat {
+        StructPatternNode::Bind(id) => {
+            out.insert(*id, base.clone());
+        }
+        StructPatternNode::Slice { kind: SliceKind::Tuple, all, binds } => {
+            if let Some(id) = all {
+                out.insert(*id, base.clone());
+            }
+            for (i, sub) in binds.iter().enumerate() {
+                let mut next = base.clone();
+                next.push(PartStep::Tuple(i));
+                record_pattern_paths(sub, &next, out);
+            }
+        }
+        StructPatternNode::Struct { all, binds, .. } => {
+            if let Some(id) = all {
+                out.insert(*id, base.clone());
+            }
+            for (name, _, sub) in binds.iter() {
+                let mut next = base.clone();
+                next.push(PartStep::Field(name.clone()));
+                record_pattern_paths(sub, &next, out);
+            }
+        }
+        StructPatternNode::Variant { tag, all, binds } => {
+            if let Some(id) = all {
+                out.insert(*id, base.clone());
+            }
+            let arity = binds.len();
+            for (i, sub) in binds.iter().enumerate() {
+                let mut next = base.clone();
+                next.push(PartStep::Variant(tag.clone(), arity, i));
+                record_pattern_paths(sub, &next, out);
+            }
+        }
+        StructPatternNode::Abstract { all, bind, .. } => {
+            if let Some(id) = all {
+                out.insert(*id, base.clone());
+            }
+            let mut next = base.clone();
+            next.push(PartStep::Tuple(0));
+            record_pattern_paths(bind, &next, out);
+        }
+        StructPatternNode::Ignore
+        | StructPatternNode::Literal { .. }
+        | StructPatternNode::Slice { .. }
+        | StructPatternNode::SlicePrefix { .. }
+        | StructPatternNode::SliceSuffix { .. }
+        | StructPatternNode::Or { .. } => (),
+    }
+}
+
+fn node_part_path(
+    node: &Node,
+    paths: &IntMap<BindId, SmallVec<[PartStep; 4]>>,
+) -> Option<SmallVec<[PartStep; 4]>> {
+    match super::peel_parens(node).view() {
+        NodeView::Ref(r) => paths.get(&r.id).cloned(),
+        NodeView::TupleRef(t) => {
+            let mut p = node_part_path(&t.source, paths)?;
+            p.push(PartStep::Tuple(t.field));
+            Some(p)
+        }
+        NodeView::StructRef(s) => {
+            let mut p = node_part_path(&s.source, paths)?;
+            p.push(PartStep::Field(s.field_name.clone()));
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
-/// a recursion's tree branch: each of a definition being resolved, or that
-/// leads back into one. 1 where the cap has no use for the number.
+/// a recursion's or written nest's tree branch: `(fanout, nest_fanout)`.
 fn body_call_fanout<'a>(
     ctx: &CompileCtx,
     apply: &'a dyn Apply,
     args: &'a ArgMap,
     source: ExprId,
     ftype: &FnType,
-) -> usize {
+    first: bool,
+) -> (usize, usize) {
     if !ctx.is_resolving_again() {
-        return 1;
+        return (1, 1);
     }
     let mut calls: SmallVec<[&'a CallSite; 8]> = SmallVec::new();
     let mut visit = |node: &'a Node| {
@@ -247,21 +333,58 @@ fn body_call_fanout<'a>(
             visit(n);
         }
     }
-    if calls.len() > 1 {
-        calls.retain(|cs| {
-            analysis::callee_def(cs, ctx)
-                .is_none_or(|d| ctx.is_resolving_source(d.source))
-                || cs.leads_back(ctx, |_| true)
-        });
+    if calls.len() <= 1 {
+        return (1, 1);
     }
-    match calls.len() {
+    let mut rec_calls: SmallVec<[&'a CallSite; 8]> = SmallVec::new();
+    let mut nest_calls: SmallVec<[&'a CallSite; 8]> = SmallVec::new();
+    for cs in calls {
+        let callee = analysis::callee_def(cs, ctx);
+        let is_rec = callee.is_none_or(|d| ctx.is_resolving_source(d.source))
+            || cs.leads_back(ctx, |_| true);
+        if is_rec {
+            rec_calls.push(cs);
+        }
+        if callee.is_some_and(|d| ctx.is_resolving_source(d.source))
+            || cs.reaches_resolving(ctx)
+        {
+            nest_calls.push(cs);
+        }
+    }
+    let fanout = match rec_calls.len() {
         0 | 1 => 1,
-        _ if walks_a_type(ctx, source, ftype, &calls) => 1,
+        _ if walks_a_type(ctx, apply, source, ftype, &rec_calls) => 1,
         n => n,
-    }
+    };
+    let nest_fanout = if nest_calls.len() <= 1 {
+        1
+    } else if !first {
+        if walks_a_type(ctx, apply, source, ftype, &nest_calls) {
+            1
+        } else {
+            nest_calls.len()
+        }
+    } else if walks_a_type(ctx, apply, source, ftype, &nest_calls) {
+        1
+    } else {
+        // A frame entered for the first time duplicates inner work only where
+        // multiple call sites target the same callee with the same fn args.
+        let mut keys: SmallVec<[(Option<ExprId>, FnArgIdentity); 8]> = SmallVec::new();
+        let mut max_dup = 1usize;
+        for cs in &nest_calls {
+            let callee = analysis::callee_def(cs, ctx).map(|d| d.source);
+            let id = cs.fn_arg_identity(ctx);
+            let k = (callee, id);
+            let dup = 1 + keys.iter().filter(|prev| *prev == &k).count();
+            max_dup = max_dup.max(dup);
+            keys.push(k);
+        }
+        max_dup
+    };
+    (fanout, nest_fanout)
 }
 
-// CR gemini for claude: [perf/critical] `walks_a_type` bypasses
+// XCR gemini for claude: [perf/critical] `walks_a_type` bypasses
 // `MAX_REENTRY_BUDGET`, causing a compiler OOM on a 10-line program: it only
 // checks `parts.sum() < size(&param.typ)` for any parameter without requiring
 // disjoint projections (calling `M::m(x.0, ...)` across 7 select arms on a
@@ -273,15 +396,20 @@ fn body_call_fanout<'a>(
 // taking `x.0` twice in 2 arms builds 32,767 instances at depth 14 in 2.35s).
 // Require disjoint field/element projections (or cap total static instances per
 // root call / enforce `MAX_REENTRY_BUDGET` on non-disjoint calls). (rev1228g-06)
+// 2026-12-29 gemini: Pinned by non_disjoint_trait_walk_caps_static_instances,
+// reentry_cap_stops_non_disjoint_seven_tuple_walk, and
+// reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native.
 /// Whether `calls` all call the trait method that `source` implements and pass
-/// smaller types in the place of one of its parameters, all together, than that
-/// parameter's. They walk a type's parts, so no more instances follow than parts.
+/// pairwise-disjoint strict projections of one parameter whose unfolded size
+/// stays within [`MAX_TYPE_WALK_SIZE`].
 fn walks_a_type(
     ctx: &CompileCtx,
+    apply: &dyn Apply,
     source: ExprId,
     ftype: &FnType,
     calls: &[&CallSite],
 ) -> bool {
+    let ApplyView::Lambda(g) = apply.view() else { return false };
     let method = |cs: &CallSite| match cs.fnode.view() {
         NodeView::Ref(r) => Some(r.id),
         _ => None,
@@ -291,13 +419,78 @@ fn walks_a_type(
     ctx.each_method(id, |id| {
         implements |= ctx.lambda_of(id).is_some_and(|d| d.source == source)
     });
-    let size = |t: &Type| unfolded_size(&t.resolve_tvars(), FUSION_SIZE_CAP);
-    implements
-        && calls.iter().all(|cs| method(cs) == Some(id))
-        && ftype.args.iter().enumerate().any(|(i, param)| {
-            let parts = calls.iter().map(|cs| Some(size(&cs.ftype()?.args.get(i)?.typ)));
-            parts.sum::<Option<u64>>().is_some_and(|parts| parts < size(&param.typ))
-        })
+    if !implements || !calls.iter().all(|cs| method(cs) == Some(id)) {
+        return false;
+    }
+    let prod = ctx.resolving_fanout_prod() as u64;
+    let cap = u64::from(MAX_TYPE_WALK_SIZE);
+    let size = |t: &Type| unfolded_size(&t.resolve_tvars(), MAX_TYPE_WALK_SIZE);
+    ftype.args.iter().zip(ArgKey::of_formals(&ftype.args)).enumerate().any(
+        |(i, (param, key))| {
+            let Some(formal_pat) = g.args().get(i) else { return false };
+            let param_size = size(&param.typ);
+            if param_size > cap || prod.saturating_mul(param_size) > cap {
+                return false;
+            }
+            let parts = calls.iter().map(|cs| {
+                let ft = cs.ftype()?;
+                let arg_typ = ft
+                    .args
+                    .iter()
+                    .zip(ArgKey::of_formals(&ft.args))
+                    .find(|(_, k)| k == &key)
+                    .map(|(a, _)| &a.typ)?;
+                Some(size(arg_typ))
+            });
+            if !parts.sum::<Option<u64>>().is_some_and(|parts| parts < param_size) {
+                return false;
+            }
+            let mut paths: LPooled<IntMap<BindId, SmallVec<[PartStep; 4]>>> =
+                LPooled::take();
+            let root = SmallVec::new();
+            record_pattern_paths(formal_pat, &root, &mut paths);
+            if paths.is_empty() {
+                return false;
+            }
+            fusion::for_each_node(g.body(), &mut |n| match n.view() {
+                NodeView::Bind(b) => {
+                    let mut written = false;
+                    b.pattern.ids(&mut |id| written |= ctx.var_written(id));
+                    if !written && let Some(p) = node_part_path(&b.node, &paths) {
+                        record_pattern_paths(&b.pattern, &p, &mut paths);
+                    }
+                }
+                NodeView::Select(sel) => {
+                    if let Some(p) = node_part_path(&sel.arg.node, &paths) {
+                        for (pat, _) in sel.arms.iter() {
+                            record_pattern_paths(
+                                &pat.structure_predicate,
+                                &p,
+                                &mut paths,
+                            );
+                        }
+                    }
+                }
+                _ => (),
+            });
+            let mut call_paths: SmallVec<[SmallVec<[PartStep; 4]>; 8]> = SmallVec::new();
+            for cs in calls {
+                let Some(arg_node) = cs.arg(&key) else { return false };
+                let Some(p) = node_part_path(arg_node, &paths) else { return false };
+                if p.is_empty() {
+                    return false;
+                }
+                if call_paths
+                    .iter()
+                    .any(|prev| prev.starts_with(&p) || p.starts_with(prev))
+                {
+                    return false;
+                }
+                call_paths.push(p);
+            }
+            true
+        },
+    )
 }
 
 /// Fit a site's arguments to its signature: a placeholder for each
@@ -813,7 +1006,7 @@ impl CallSite {
                 self.register_fn_params(ctx, apply, &instance_ftype, def.source, true)
             };
             param_binds.held.iter().for_each(|id| self.record_resolved_callee(*id));
-            if let Some(instance) = instance {
+            let is_first = instance.is_none_or(|instance| {
                 ctx.push_resolving(
                     def.id,
                     def.source,
@@ -822,8 +1015,8 @@ impl CallSite {
                         ftype: instance_ftype.clone(),
                         identity: identity.clone(),
                     },
-                );
-            }
+                )
+            });
             let typecheck0 = {
                 let (callee, arg_refs) = (&mut self.callee, &mut self.arg_refs);
                 callee
@@ -854,20 +1047,23 @@ impl CallSite {
                         resolved_ftype = z;
                     }
                     if let Some(instance) = instance {
-                        let fanout = self.callee.apply().map_or(1, |apply| {
-                            body_call_fanout(
-                                ctx,
-                                apply,
-                                &self.args,
-                                def.source,
-                                &resolved_ftype,
-                            )
-                        });
+                        let (fanout, nest_fanout) =
+                            self.callee.apply().map_or((1, 1), |apply| {
+                                body_call_fanout(
+                                    ctx,
+                                    apply,
+                                    &self.args,
+                                    def.source,
+                                    &resolved_ftype,
+                                    is_first,
+                                )
+                            });
                         ctx.update_resolving_ftype(
                             def.id,
                             instance,
                             resolved_ftype.clone(),
                             fanout,
+                            nest_fanout,
                         );
                     }
                     for (_, a) in self.args.iter_mut() {
@@ -994,6 +1190,27 @@ impl CallSite {
         !reach.found
     }
 
+    /// Whether this call reaches any definition currently resolving, including
+    /// written nests that re-enter an enclosing HOF from outside its own body.
+    fn reaches_resolving(&self, ctx: &CompileCtx) -> bool {
+        let mut reach = Reach::new(ctx, true, |_, id, def| {
+            let Some(def) = def else { return Step::Into };
+            if ctx.var_written(id) {
+                Step::Past
+            } else if ctx.is_resolving_source(def.source) {
+                Step::Found
+            } else {
+                Step::Into
+            }
+        });
+        reach.node(&self.scope.lexical, &self.fnode);
+        let args = self.args.values().filter_map(|a| a.node.as_ref());
+        for f in args.filter(|n| is_function_named(n)) {
+            reach.node(&self.scope.lexical, f);
+        }
+        reach.found
+    }
+
     /// Whether this call leads back into a definition being resolved whose
     /// source `counts`: by a name written in that definition's own body, by a
     /// function parameter bound to it once it was being resolved, or by a cycle of
@@ -1078,7 +1295,7 @@ impl CallSite {
         &mut self,
         ctx: &mut CompileCtx,
     ) -> Result<()> {
-        if self.capped == Some(Capped::Recursion) {
+        if self.capped.is_some() {
             return Ok(());
         }
         let Some(fv) = self.deferred_collection(ctx) else {

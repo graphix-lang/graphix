@@ -778,17 +778,13 @@ impl CallSite {
         let absent = self.absent.take();
         let returned = absent.is_some();
         let prev_learned = mem::take(&mut ctx.event.learned);
-        let lambda_id = self.callee.apply().and_then(|f| match f.view() {
-            ApplyView::Lambda(g) => Some(g.id()),
-            _ => None,
-        });
         let dynamic = !self.bound_statically();
         let runtime_recursive = &self.runtime_recursive;
         let dispatch = |ctx: &mut ExecCtx<'_>,
-                        callee: &mut Callee,
+                        apply: Option<&mut dyn Apply>,
                         arg_refs: &mut Vec<Node>,
                         step_due: bool| {
-            match callee.apply_mut() {
+            match apply {
                 None => None,
                 Some(_) if ctx.control.interrupted() => None,
                 Some(f) if !bound => match absent {
@@ -843,17 +839,69 @@ impl CallSite {
                 }
             }
         };
-        let res = match lambda_id {
-            Some(id) => ctx.with_active_call(
-                id,
-                dynamic,
-                runtime_recursive,
-                &mut self.not_recursion,
-                &self.args,
-                &self.fnode,
-                |ctx| dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due),
-            ),
-            None => dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due),
+        let res = match &mut self.callee {
+            Callee::DynamicBound { def, apply } | Callee::Prebound { def, apply } => {
+                let bound_def = def.downcast_ref::<LambdaDef>();
+                match apply.view() {
+                    ApplyView::Lambda(g) => {
+                        let id = g.id();
+                        ctx.with_active_call(
+                            id,
+                            bound_def,
+                            dynamic,
+                            runtime_recursive,
+                            &mut self.not_recursion,
+                            &self.args,
+                            &self.fnode,
+                            |ctx| {
+                                dispatch(
+                                    ctx,
+                                    Some(&mut **apply),
+                                    &mut self.arg_refs,
+                                    self.step_due,
+                                )
+                            },
+                        )
+                    }
+                    _ => dispatch(
+                        ctx,
+                        Some(&mut **apply),
+                        &mut self.arg_refs,
+                        self.step_due,
+                    ),
+                }
+            }
+            Callee::Static { apply, .. } => match apply.view() {
+                ApplyView::Lambda(g) => {
+                    let id = g.id();
+                    let bound_def = match self.fnode.view() {
+                        NodeView::Lambda(l) => l.def_value().downcast_ref::<LambdaDef>(),
+                        NodeView::Constant(c) => c.value.downcast_ref::<LambdaDef>(),
+                        _ => None,
+                    };
+                    ctx.with_active_call(
+                        id,
+                        bound_def,
+                        dynamic,
+                        runtime_recursive,
+                        &mut self.not_recursion,
+                        &self.args,
+                        &self.fnode,
+                        |ctx| {
+                            dispatch(
+                                ctx,
+                                Some(&mut **apply),
+                                &mut self.arg_refs,
+                                self.step_due,
+                            )
+                        },
+                    )
+                }
+                _ => dispatch(ctx, Some(&mut **apply), &mut self.arg_refs, self.step_due),
+            },
+            Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => {
+                dispatch(ctx, None, &mut self.arg_refs, self.step_due)
+            }
         };
         let inner_learned = ctx.event.learned;
         if bound {

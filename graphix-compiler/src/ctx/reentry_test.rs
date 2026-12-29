@@ -75,3 +75,50 @@ async fn an_event_does_not_search_the_arguments_again() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn open_uses_union_merges_facts() -> Result<()> {
+    use crate::{OpenUses, effects::LambdaFacts};
+
+    let none = OpenUses::default();
+    let pure = OpenUses { facts: Some(LambdaFacts::PURE), ..Default::default() };
+    let stateful = OpenUses { facts: Some(LambdaFacts::STATEFUL), ..Default::default() };
+    let io = OpenUses { facts: Some(LambdaFacts::IO), ..Default::default() };
+
+    assert_eq!(none.union(&none).facts, None);
+    assert_eq!(none.union(&pure).facts, Some(LambdaFacts::PURE));
+    assert_eq!(pure.union(&none).facts, Some(LambdaFacts::PURE));
+    assert_eq!(
+        stateful.union(&io).facts,
+        Some(LambdaFacts::STATEFUL.join(LambdaFacts::IO))
+    );
+
+    // Forked compile tasks that attach or refine `OpenUses::facts` preserve
+    // those facts across `CompileCtx::join`.
+    let mut state = GXRt::new_state()?;
+    let lid = LambdaId::new();
+    state.cx.open_uses.lock().insert(lid, OpenUses::default());
+    let fork1 = state.cx.fork();
+    let fork2 = state.cx.fork();
+    fork1.open_uses.lock().insert(lid, stateful.clone());
+    fork2.open_uses.lock().insert(lid, io.clone());
+    state.cx.join(fork1);
+    state.cx.join(fork2);
+    assert_eq!(
+        state.cx.open_uses.lock().get(&lid).and_then(|u| u.facts),
+        Some(LambdaFacts::STATEFUL.join(LambdaFacts::IO))
+    );
+
+    let lid2 = LambdaId::new();
+    let fork_a = state.cx.fork();
+    let fork_b = state.cx.fork();
+    fork_a.open_uses.lock().insert(lid2, OpenUses::default());
+    fork_b.open_uses.lock().insert(lid2, stateful);
+    state.cx.join(fork_a);
+    state.cx.join(fork_b);
+    assert_eq!(
+        state.cx.open_uses.lock().get(&lid2).and_then(|u| u.facts),
+        Some(LambdaFacts::STATEFUL)
+    );
+    Ok(())
+}

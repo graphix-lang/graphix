@@ -339,6 +339,25 @@ pub(super) enum Capped {
     Nest,
 }
 
+impl Capped {
+    pub(super) fn image(capped: Option<Self>) -> u8 {
+        match capped {
+            None => 0,
+            Some(Self::Recursion) => 1,
+            Some(Self::Nest) => 2,
+        }
+    }
+
+    pub(super) fn of_image(tag: u8) -> Result<Option<Self>, PackError> {
+        match tag {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Recursion)),
+            2 => Ok(Some(Self::Nest)),
+            _ => Err(PackError::UnknownTag),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CallSite {
     pub(super) slept: WakeBit,
