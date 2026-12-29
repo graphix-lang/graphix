@@ -8,14 +8,17 @@ use crate::{
         emit::{BodyCx, CompiledExpr},
     },
     image::{
-        ImageBuf,
+        self, ImageBuf,
         nodes::{NodeTag, decode_node, put_tag},
     },
     node::{
         VarRead, WakeBit,
         compiler::compile,
         delivered_view,
-        lambda::{DefOrigin, InstanceTypes, LambdaDef, call_clocked, keeps_call_clock},
+        lambda::{
+            DefOrigin, InstanceTypes, LambdaDef, call_clocked, collect_quiet_captures,
+            keeps_call_clock, with_quiet_captures,
+        },
         read_var_by,
     },
     scope::OnScope,
@@ -27,6 +30,8 @@ use arcstr::ArcStr;
 use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use triomphe::Arc as TArc;
 
 /// Wraps a compiled omitted labeled default of a lambda defined in an `on`
 /// block so derefs inside it receive a call-clock pulse whenever the call's
@@ -34,8 +39,14 @@ use netidx_value::Value;
 /// lambda's call clock fires.
 #[derive(Debug)]
 pub(crate) struct ClockedDefault {
-    clock: BindId,
+    clock: Option<BindId>,
     outer: Option<(BindId, ExprId)>,
+    outer_reader: Option<crate::prune::Reader>,
+    quiet_captures: Box<[BindId]>,
+    quiet_on: Option<(Option<OnScope>, Option<OnScope>)>,
+    /// Shared with the owning `CallSite`'s `Arg` so `fuse_fed` sees whether
+    /// this wrapper is still active even while temporarily swapped for a feeder.
+    active: TArc<AtomicBool>,
     slept: WakeBit,
     inner: Node,
 }
@@ -43,29 +54,64 @@ pub(crate) struct ClockedDefault {
 impl ClockedDefault {
     fn new(
         ctx: &mut CompileCtx,
-        clock: BindId,
+        clock: Option<BindId>,
         outer: Option<(BindId, ExprId)>,
+        quiet_captures: Box<[BindId]>,
+        quiet_on: Option<(Option<OnScope>, Option<OnScope>)>,
         inner: Node,
     ) -> Node {
-        if let Some((outer_id, tid)) = outer {
+        let outer_reader = outer.map(|(outer_id, tid)| {
             let reader = ctx.late_reader(tid);
-            ctx.record_reader(outer_id, reader);
-        }
-        Node::new(Self { clock, outer, slept: WakeBit::default(), inner })
+            ctx.record_reader(outer_id, reader.clone());
+            reader
+        });
+        let active =
+            TArc::new(AtomicBool::new(clock.is_some() || !quiet_captures.is_empty()));
+        Node::new(Self {
+            clock,
+            outer,
+            outer_reader,
+            quiet_captures,
+            quiet_on,
+            active,
+            slept: WakeBit::default(),
+            inner,
+        })
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.clock.is_some() || !self.quiet_captures.is_empty()
+    }
+
+    pub(crate) fn active_flag(&self) -> TArc<AtomicBool> {
+        self.active.clone()
     }
 
     pub(crate) fn image_decode(
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
     ) -> Result<Node, PackError> {
-        let clock = BindId::decode(buf)?;
+        let clock = Option::<BindId>::decode(buf)?;
         let outer = Option::<(BindId, ExprId)>::decode(buf)?;
+        let quiet_captures = Vec::<BindId>::decode(buf)?.into_boxed_slice();
         let inner = decode_node(ctx, buf)?;
-        if let Some((outer_id, tid)) = outer {
+        let outer_reader = outer.map(|(outer_id, tid)| {
             let reader = ctx.late_reader(tid);
-            ctx.record_reader(outer_id, reader);
-        }
-        Ok(Node::new(Self { clock, outer, slept: WakeBit::default(), inner }))
+            ctx.record_reader(outer_id, reader.clone());
+            reader
+        });
+        let active =
+            TArc::new(AtomicBool::new(clock.is_some() || !quiet_captures.is_empty()));
+        Ok(Node::new(Self {
+            clock,
+            outer,
+            outer_reader,
+            quiet_captures,
+            quiet_on: None,
+            active,
+            slept: WakeBit::default(),
+            inner,
+        }))
     }
 
     pub(super) fn inner_mut(&mut self) -> &mut Node {
@@ -79,6 +125,7 @@ impl ClockedDefault {
         mut call_tag: Option<Tag>,
         woke: bool,
     ) {
+        let Some(clock) = self.clock else { return };
         let woke = self.slept.take() || woke;
         let mut outer_stamp = None;
         if let Some((outer_id, tid)) = self.outer {
@@ -100,14 +147,13 @@ impl ClockedDefault {
             }
         }
         if let Some(tag) = call_tag {
-            ctx.deliver(self.clock, TagValue::tagged(Value::Null, tag), Notify::Walk);
+            ctx.deliver(clock, TagValue::tagged(Value::Null, tag), Notify::Walk);
         } else if (woke || ctx.event.wake())
             && let Some(outer_cyc) = outer_stamp
         {
-            let own_cyc =
-                ctx.rt.store_get(&self.clock).and_then(|(_, stamp)| stamp.cycle());
+            let own_cyc = ctx.rt.store_get(&clock).and_then(|(_, stamp)| stamp.cycle());
             if own_cyc.is_none_or(|c| outer_cyc > c) {
-                ctx.stand(self.clock, TagValue::tagged(Value::Null, Tag::MOVED));
+                ctx.stand(clock, TagValue::tagged(Value::Null, Tag::MOVED));
             }
         }
     }
@@ -115,7 +161,7 @@ impl ClockedDefault {
 
 impl Update for ClockedDefault {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        self.inner.update(ctx)
+        with_quiet_captures(ctx, &self.quiet_captures, |ctx| self.inner.update(ctx))
     }
 
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
@@ -127,9 +173,12 @@ impl Update for ClockedDefault {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
-        ctx.rt.store_release(&self.clock);
-        if let Some((outer_id, tid)) = self.outer {
-            let reader = ctx.late_reader(tid);
+        if let Some(clock) = self.clock {
+            ctx.rt.store_release(&clock);
+        }
+        if let (Some((outer_id, _)), Some(reader)) =
+            (self.outer.take(), self.outer_reader.take())
+        {
             ctx.unref_reader(outer_id, reader);
         }
         self.inner.delete(ctx);
@@ -157,7 +206,29 @@ impl Update for ClockedDefault {
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        self.inner.typecheck1(ctx)
+        self.inner.typecheck1(ctx)?;
+        if let Some(clock) = self.clock
+            && !keeps_call_clock(&ctx.env, &self.inner, clock)
+        {
+            self.clock = None;
+            if let (Some((outer_id, _)), Some(reader)) =
+                (self.outer.take(), self.outer_reader.take())
+            {
+                ctx.discard_reader(outer_id, reader);
+            }
+        }
+        if let Some((def_on, call_on)) = self.quiet_on.take() {
+            let mut refs = Refs::default();
+            self.inner.refs(&mut refs);
+            self.quiet_captures = collect_quiet_captures(
+                &ctx.env,
+                def_on.as_ref(),
+                call_on.as_ref(),
+                &refs,
+            );
+        }
+        self.active.store(self.is_active(), Relaxed);
+        Ok(())
     }
 
     fn typ(&self) -> &Type {
@@ -169,7 +240,9 @@ impl Update for ClockedDefault {
     }
 
     fn refs(&self, refs: &mut Refs) {
-        refs.bound.insert(self.clock);
+        if let Some(clock) = self.clock {
+            refs.bound.insert(clock);
+        }
         if let Some((outer_id, _)) = self.outer {
             refs.read(outer_id);
         }
@@ -197,9 +270,13 @@ impl Update for ClockedDefault {
     }
 
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        if !self.is_active() {
+            return self.inner.image_encode(buf);
+        }
         put_tag(NodeTag::ClockedDefault, buf);
         self.clock.encode(buf)?;
         self.outer.encode(buf)?;
+        image::slice_encode(&self.quiet_captures, buf)?;
         self.inner.image_encode(buf)
     }
 
@@ -208,8 +285,14 @@ impl Update for ClockedDefault {
         Ok(None)
     }
 
-    fn emit_clif(&self, _cx: &mut BodyCx) -> Result<CompiledExpr> {
-        Err(fusion::blocker(self.spec(), "clocked default runs on call clock".into()))
+    fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
+        if self.is_active() {
+            return Err(fusion::blocker(
+                self.spec(),
+                "clocked default runs on call clock".into(),
+            ));
+        }
+        self.inner.emit_clif(cx)
     }
 }
 
@@ -232,7 +315,7 @@ impl KeptImpls<'_> {
     }
 }
 
-// CR claude for claude: [perf/medium] In an `on` block, a call that leaves out a
+// XCR claude for claude: [perf/medium] In an `on` block, a call that leaves out a
 // labeled default holding a call loses native code: `let f = |#n = g(3), x: i64| x + n;
 // on k { #[native] f(k) }` is refused with `clocked default runs on call clock`, and a
 // fold of 100k elements over such an `f` takes 8 s for 30 events, against 0.3 s on
@@ -243,6 +326,15 @@ impl KeptImpls<'_> {
 // `#on-deref`. probe:
 // design/review-2026-12-26/repro/rev1230-12-default-loses-native.gx,
 // rev1230-12-default-loses-native-cost.gx (rev1230-12)
+// 2026-12-29 gemini: Deferred ClockedDefault (and GXLambda on_call) keeps_call_clock
+// pruning to typecheck1 after static callees bind, sharing an AtomicBool active flag
+// with CallSite Arg so fuse_fed still guards active defaults while pruned
+// pure/non-deref defaults emit and image-encode transparently as their inner node
+// (restoring #[native] and ~0.27s native loop speed on
+// rev1230-12-default-loses-native-cost.gx). Pinned by
+// lang::on_blocks::rev1230_12_non_deref_call_defaults_stay_native,
+// on_callback_program_image_round_trips, and
+// lang::on_blocks::rev1229_09_on_labeled_default_reads_at_call.
 /// Compile and type-check an omitted labeled default of `f` at bind time,
 /// in `f`'s lexical environment under the site's dynamic error handlers.
 #[allow(clippy::too_many_arguments)]
@@ -273,12 +365,11 @@ pub(super) fn checked_default(
     let mut env = f.env.called_in(&scope.load);
     kept.apply(ctx, &mut env);
     let def_on_scope = f.scope.dynamic.on_scope();
-    let def_on_pulse =
-        f.scope.dynamic.on_def_pulse().or_else(|| def_on_scope.and_then(OnScope::clock));
     let in_on = match def_on_scope {
         Some(os) => scope.dynamic.has_on_scope(os),
         None => scope.dynamic.on_scope().is_some(),
     };
+    let call_on_scope = in_on.then(|| scope.dynamic.on_scope()).flatten();
     let (own_clock, outer_clock, dynamic) = match in_on {
         true => {
             let has_call = call_clocked(expr);
@@ -290,13 +381,9 @@ pub(super) fn checked_default(
                     (Some(clock), outer.map(|o| (o, top_id)), Some(clock))
                 }
             };
-            (
-                own,
-                outer,
-                scope.dynamic.with_on_call(body_call).with_on_def_pulse(def_on_pulse),
-            )
+            (own, outer, scope.dynamic.with_on_call(body_call))
         }
-        false => (None, None, scope.dynamic.without_on().with_on_def_pulse(def_on_pulse)),
+        false => (None, None, scope.dynamic.without_on()),
     };
     let local_scope =
         Scope { dynamic, lexical: f.scope.lexical.clone(), load: env.load.clone() };
@@ -363,10 +450,28 @@ pub(super) fn checked_default(
                         );
                     }
                 }
-                if let Some(clock) = own_clock
-                    && keeps_call_clock(&ctx.env, &node, clock)
+                let kept_clock =
+                    own_clock.filter(|&clock| keeps_call_clock(&ctx.env, &node, clock));
+                let mut refs = Refs::default();
+                node.refs(&mut refs);
+                let quiet_captures =
+                    collect_quiet_captures(&ctx.env, def_on_scope, call_on_scope, &refs);
+                let foreign_on = def_on_scope
+                    .is_some_and(|os| !call_on_scope.is_some_and(|c| c.same(os)));
+                if kept_clock.is_some()
+                    || !quiet_captures.is_empty()
+                    || (foreign_on && call_clocked(expr))
                 {
-                    return Ok(ClockedDefault::new(ctx, clock, outer_clock, node));
+                    let outer = kept_clock.and(outer_clock);
+                    let quiet_on = Some((def_on_scope.cloned(), call_on_scope.cloned()));
+                    return Ok(ClockedDefault::new(
+                        ctx,
+                        kept_clock,
+                        outer,
+                        quiet_captures,
+                        quiet_on,
+                        node,
+                    ));
                 }
                 Ok(node)
             }

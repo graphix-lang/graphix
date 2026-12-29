@@ -34,12 +34,13 @@ fn on_twin_shapes_are_drawn() {
         assert!(n * 100 / N >= 10, "shape {i} in only {n}/{N}")
     }
     // Independent `Hand` oracle shapes: waking-arm derefs/borrows/0-arg/byref-deref/
-    // defaults, nested `on` calls to outer lambdas, select inside lambdas,
-    // external HOFs, nested `on` trigger in lambdas, `fresh` inside `on` (both
-    // detached body and clocked event), 0-arg live-capture calls in arms, late
-    // references, live re-firing references, and called defaults with live args.
+    // indexed-place/defaults, nested `on` calls to outer lambdas, select inside
+    // lambdas, external HOFs, nested `on` trigger in lambdas, `fresh` and `seq`
+    // inside `on`, 0-arg live-capture calls in arms (statement and arm-value),
+    // late references, live re-firing references, escaped lambdas, live refs in
+    // outer block lambdas, waking-arm `&rows2[i]` writes, and called defaults.
     let mut rng = Rng::new(19);
-    let mut new_seen = [0usize; 16];
+    let mut new_seen = [0usize; 22];
     for _ in 0..N {
         let p = gen_on_twin(&mut rng);
         let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
@@ -64,6 +65,12 @@ fn on_twin_shapes_are_drawn() {
             on.contains("live(y) ~ &x"),
             on.contains("fresh let fv = rfe("),
             hand.contains("any(p_at") && hand.contains("(#d:"),
+            on.contains("0 => live0()"),
+            on.contains("*(live(rk))"),
+            on.contains("&rows2[c % 2]"),
+            on.contains("seq k {") || on.contains("seq j {"),
+            on.contains("once(on k { |p: &i64| *p })"),
+            on.contains("once(on k { |q: i64| q + *ry })"),
         ];
         for (n, m) in new_seen.iter_mut().zip(marks) {
             *n += m as usize;

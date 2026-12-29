@@ -206,9 +206,8 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         state.rt.readers(var, &mut |_| n += 1);
         n
     };
-    // 1. Deref::image_decode with an OnClock and foreign_pulse
+    // 1. Deref::image_decode with an OnClock
     let clock_id = BindId::new();
-    let foreign_id = BindId::new();
     let spec = Arc::new(crate::expr::parser::parse_one("*r")?);
     let deref = Deref::with(
         spec,
@@ -218,7 +217,6 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         None,
         ReadStamp::default(),
         Some(OnClock::Event(clock_id)),
-        Some(foreign_id),
     );
     let mut enc = ImageEncoder::new();
     let mut buf = ImageBuf::default();
@@ -243,7 +241,7 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         refs.with_refs(|id| found.push(id));
         found
     };
-    assert_eq!(decoded_ids.len(), 2);
+    assert_eq!(decoded_ids.len(), 1);
     for id in decoded_ids {
         assert_eq!(
             count_readers(&state, id),
@@ -265,14 +263,15 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         refs.with_refs(|id| found.push(id));
         found
     };
-    assert_eq!(decoded_ids2.len(), 2);
+    assert_eq!(decoded_ids2.len(), 1);
     for id in decoded_ids2 {
         assert_eq!(count_readers(&state, id), 1);
     }
 
-    // 2. GXLambda::image_decode with outer_on_call
+    // 2. GXLambda::image_decode with outer_on_call and quiet_captures
     let outer_id = BindId::new();
     let on_call_id = BindId::new();
+    let quiet_id = BindId::new();
     let ftype = TypArc::new(crate::typ::FnType::default());
     let mut enc = ImageEncoder::new();
     let mut buf = ImageBuf::default();
@@ -288,7 +287,8 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         Option::<crate::node::lambda::SelfCall>::None.encode(&mut buf)?;
         crate::image::lexical_encode(&crate::env::Lexical::default(), &mut buf)?;
         Some(on_call_id).encode(&mut buf)?;
-        Some((outer_id, ExprId::new())).encode(&mut buf)
+        Some((outer_id, ExprId::new())).encode(&mut buf)?;
+        crate::image::slice_encode::<BindId>(&[quiet_id], &mut buf)
     })
     .unwrap();
     let body_len = buf.len();
@@ -309,6 +309,7 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
             let mut slice = &bytes[..body_len];
             GXLambda::image_decode(&mut ctx, &mut slice).unwrap()
         });
+        assert!(gxl.has_quiet_captures());
         ctx.drop_deferred();
         let mut refs = crate::Refs::default();
         gxl.refs(&mut refs);
@@ -326,6 +327,7 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
             let mut slice = &bytes[..body_len];
             GXLambda::image_decode(&mut ctx, &mut slice).unwrap()
         });
+        assert!(gxl.has_quiet_captures());
         let mut refs = crate::Refs::default();
         gxl.refs(&mut refs);
         let id = first_ref(&refs);
@@ -334,5 +336,63 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         id
     };
     assert_eq!(count_readers(&state, decoded_outer_id2), 0);
+
+    // 3. ClockedDefault::image_decode with outer reader rollback & active flag
+    let cd_clock = BindId::new();
+    let cd_outer = BindId::new();
+    let cd_quiet = BindId::new();
+    let mut enc = ImageEncoder::new();
+    let mut buf = ImageBuf::default();
+    EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+        Some(cd_clock).encode(&mut buf)?;
+        Some((cd_outer, ExprId::new())).encode(&mut buf)?;
+        crate::image::slice_encode::<BindId>(&[cd_quiet], &mut buf)?;
+        Nop::new(Type::Bottom).image_encode(&mut buf)
+    })
+    .unwrap();
+    let body_len = buf.len();
+    let counts = enc.counts();
+    let offsets = enc.finish(&mut buf);
+    let bytes = buf.freeze();
+    let shared = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap().share();
+    let mut state = crate::rt::GXRt::new_state()?;
+    let decoded_cd_outer = {
+        let mut dec = shared.lock();
+        let mut ctx = state.view();
+        let node = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            crate::node::callsite::ClockedDefault::image_decode(&mut ctx, &mut slice)
+                .unwrap()
+        });
+        assert!(
+            node.downcast_ref::<crate::node::callsite::ClockedDefault>()
+                .is_some_and(crate::node::callsite::ClockedDefault::is_active)
+        );
+        ctx.drop_deferred();
+        let mut refs = crate::Refs::default();
+        node.refs(&mut refs);
+        first_ref(&refs)
+    };
+    assert_eq!(
+        count_readers(&state, decoded_cd_outer),
+        0,
+        "ClockedDefault::image_decode leaked reader after drop_deferred"
+    );
+    let decoded_cd_outer2 = {
+        let mut dec = shared.lock();
+        let mut ctx = state.view();
+        let mut node = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            crate::node::callsite::ClockedDefault::image_decode(&mut ctx, &mut slice)
+                .unwrap()
+        });
+        let mut refs = crate::Refs::default();
+        node.refs(&mut refs);
+        let id = first_ref(&refs);
+        ctx.apply_deferred();
+        node.delete(&mut ctx);
+        id
+    };
+    assert_eq!(count_readers(&state, decoded_cd_outer2), 0);
     Ok(())
 }

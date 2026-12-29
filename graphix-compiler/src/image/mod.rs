@@ -174,8 +174,8 @@ fn handler_chain_decode(buf: &mut impl Buf) -> Result<Option<ErrorHandler>, Pack
             };
             let sealed = bool::decode(sub)?;
             let parent = handler_chain_decode(sub)?;
-            let scope = DynScope::from_parts(parent, None, None, None)
-                .with_catch((bind, expr), kind);
+            let scope =
+                DynScope::from_parts(parent, None, None).with_catch((bind, expr), kind);
             let h = scope.handler().expect("with_catch installs a handler");
             if sealed {
                 h.seal()
@@ -206,6 +206,7 @@ fn on_chain_encode(on: Option<&OnScope>, buf: &mut impl BufMut) -> Result<(), Pa
         buf,
         |buf| {
             on.clock().encode(buf)?;
+            on.parent_lexical().cloned().encode(buf)?;
             on_chain_encode(on.parent().as_ref(), buf)
         },
     )
@@ -217,8 +218,9 @@ fn on_chain_decode(buf: &mut impl Buf) -> Result<Option<OnScope>, PackError> {
         |ord| built::<Foreign<OnScope>>(ord).map(|Foreign(on)| Some(on)),
         |sub| {
             let clock = Option::<BindId>::decode(sub)?;
+            let parent_lexical = Option::<crate::expr::ModPath>::decode(sub)?;
             let parent = on_chain_decode(sub)?;
-            let on = OnScope::with_clock(parent, clock);
+            let on = OnScope::with_clock(parent, clock, parent_lexical);
             if !enter(Foreign(on.clone()).into_obj())? {
                 return Err(PackError::InvalidFormat);
             }
@@ -235,16 +237,14 @@ fn on_chain_decode(buf: &mut impl Buf) -> Result<Option<OnScope>, PackError> {
 fn dynscope_encode(scope: &DynScope, buf: &mut impl BufMut) -> Result<(), PackError> {
     handler_chain_encode(scope.handler().as_ref(), buf)?;
     on_chain_encode(scope.on_scope(), buf)?;
-    scope.on_call().encode(buf)?;
-    scope.on_def_pulse().encode(buf)
+    scope.on_call().encode(buf)
 }
 
 fn dynscope_decode(buf: &mut impl Buf) -> Result<DynScope, PackError> {
     let handler = handler_chain_decode(buf)?;
     let on = on_chain_decode(buf)?;
     let on_call = Option::<BindId>::decode(buf)?;
-    let on_def_pulse = Option::<BindId>::decode(buf)?;
-    Ok(DynScope::from_parts(handler, on, on_call, on_def_pulse))
+    Ok(DynScope::from_parts(handler, on, on_call))
 }
 
 pub fn scope_encode(scope: &Scope, buf: &mut impl BufMut) -> Result<(), PackError> {

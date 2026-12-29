@@ -1733,6 +1733,21 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     };
     let mut log_nf = [];
     log_nf <- nested_foreign ~ array::push(log_nf, (step, nested_foreign));
+    let esc_same_fn = once(on ev { |p: &i64| *p + cell });
+    let esc_same = esc_same_fn(ev ~ &cell);
+    let mut log_esc_same = [];
+    log_esc_same <- esc_same ~ array::push(log_esc_same, (step, esc_same));
+    let mut p_ev = &cell;
+    p_ev <- select step { 4 => &cell, 12 => &cell, _ => never() };
+    let nested_live = on outer_ev {
+        let f = |x: i64| x + *(live(p_ev));
+        on inner_ev { f(0) }
+    };
+    let mut log_nl = [];
+    log_nl <- nested_live ~ array::push(log_nl, (step, nested_live));
+    let g_pure = |y: i64| y + 4;
+    let f_nat = |#n = g_pure(3), x: i64| x + n;
+    let nat_def = on ev { #[native] f_nat(ev) };
     let cm = count(m);
     let ct = count(t);
     let cfld = count(fld);
@@ -1745,7 +1760,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     };
     let mut at20 = never();
     at20 <- select step {
-        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place, s ~! called, s ~! log_def, s ~! log_nf),
+        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place, s ~! called, s ~! log_def, s ~! log_nf, s ~! log_esc_same, s ~! log_nl, s ~! nat_def),
         _ => never()
     };
     (at12, at20)
@@ -1788,7 +1803,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
         warm_vals.last().map(String::as_str),
         Some(
             "[[[i64:10], [i64:10], i64:10, i64:10, i64:12, i64:1, i64:1, i64:1, i64:2, i64:2], \
-             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30], i64:30, [[i64:11, i64:120], [i64:18, i64:230]], [[i64:6, i64:10], [i64:16, i64:30]]]]"
+             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30], i64:30, [[i64:11, i64:120], [i64:18, i64:230]], [[i64:6, i64:10], [i64:16, i64:30]], [[i64:5, i64:20], [i64:9, i64:30], [i64:15, i64:40], [i64:16, i64:60]], [[i64:6, i64:10], [i64:13, i64:20], [i64:16, i64:30]], i64:9]]"
         )
     );
     Ok(())
@@ -2775,5 +2790,239 @@ run!(
 }"#,
     prints(
         "[[[i64:2, i64:10], [i64:7, i64:20]], [[i64:2, i64:10], [i64:7, i64:20]], [[i64:2, i64:10], [i64:7, i64:20]], [[i64:2, i64:10], [i64:7, i64:20]]]"
+    )
+);
+
+run!(
+    rev1229_07_on_zero_arg_call_as_arm_value,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let key = select step { 2 => `Inc, 10 => `Dec, 20 => `Inc, _ => never() };
+    let mut a = 0;
+    let na = || a + 1;
+    let pa = || a - 1;
+    on key { select key { `Inc => a <- na(), `Dec => a <- pa() } };
+    let mut b = 0;
+    let nb = || b + 1;
+    let pb = || b - 1;
+    on key { b <- select key { `Inc => nb(), `Dec => pb() } };
+    let mut v = 10;
+    v <- select step { 4 => 20, 14 => 30, _ => never() };
+    let total = || v + 1;
+    let mut show = false;
+    show <- select step { 6 => true, 8 => false, 16 => true, _ => never() };
+    let wake_val = on key { select live(show) { true => total(), false => 0 } };
+    let mut wake_log = [];
+    wake_log <- wake_val ~ array::push(wake_log, (step, wake_val));
+    select step { 39 => (a, b, wake_log), _ => never() }
+}"#,
+    prints(
+        "[i64:1, i64:1, [[i64:0, i64:0], [i64:7, i64:21], [i64:9, i64:0], [i64:17, i64:31], [i64:20, i64:31]]]"
+    )
+);
+
+run!(
+    rev1230_04_escaped_lambda_keeps_calls_in_defining_event_cycle,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 22 => n + 1, _ => never() };
+    let open = select step { 2 => "a", 9 => "b", 16 => "c", _ => never() };
+    let click = select step { 5 => 1, 9 => 2, 12 => 3, _ => never() };
+    let mut text = "a";
+    text <- select step { 7 => "b", 14 => "c", _ => never() };
+    let mut l_load = [];
+    let mut l_save = [];
+    let mut l_plain = [];
+    let load = on open { |doc: &string| l_load <- *doc ~ array::push(l_load, (step, *doc)) };
+    load(open ~ &text);
+    let save = once(on open { |doc: &string| *doc });
+    let got_save = save(click ~ &text);
+    l_save <- got_save ~ array::push(l_save, (step, got_save));
+    let plain = |doc: &string| *doc;
+    let got_plain = plain(click ~ &text);
+    l_plain <- got_plain ~ array::push(l_plain, (step, got_plain));
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let r = &v;
+    let refs = [&v];
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let j = select step { 6 => 1, 11 => 2, _ => never() };
+    let rd_esc = once(on k { |p: &i64| *p });
+    let rd_plain = |p: &i64| *p;
+    let idx_esc = once(on k { |i: i64| *(refs[i]$) });
+    let idx_plain = |i: i64| *(refs[i]$);
+    let o_esc = rd_esc(k ~ r);
+    let o_plain = rd_plain(k ~ r);
+    let o_esc2 = rd_esc(any(k, j) ~ r);
+    let o_plain2 = rd_plain(any(k, j) ~ r);
+    let o_idx_called = idx_esc(k ~ 0);
+    let o_idx_plain = idx_plain(k ~ 0);
+    let sv = 10;
+    let sr = &sv;
+    let srefs = [&sv];
+    let s_plain = once(on k { |_: i64| *sr })(0);
+    let s_idx = once(on k { |i: i64| *(srefs[i]$) })(0);
+    let s_const = once(on k { |_: i64| *(srefs[0]$) })(0);
+    let s_val = once(on k { |_: i64| sv })(0);
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let le = log(o_esc);
+    let lp = log(o_plain);
+    let le2 = log(o_esc2);
+    let lp2 = log(o_plain2);
+    let lic = log(o_idx_called);
+    let lip = log(o_idx_plain);
+    let l_sp = log(s_plain);
+    let l_si = log(s_idx);
+    let l_sc = log(s_const);
+    let l_sv = log(s_val);
+    select step {
+        21 => (l_load, l_save, l_plain, le, lp, le2, lp2, lic, lip, l_sp, l_si, l_sc, l_sv),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[[[i64:2, \"b\"], [i64:9, \"c\"], [i64:16, \"c\"]], \
+          [[i64:5, \"a\"], [i64:8, \"b\"], [i64:9, \"b\"], [i64:12, \"b\"], [i64:15, \"c\"]], \
+          [[i64:5, \"a\"], [i64:8, \"b\"], [i64:9, \"b\"], [i64:12, \"b\"], [i64:15, \"c\"]], \
+          [[i64:2, i64:10], [i64:5, i64:20], [i64:9, i64:20]], \
+          [[i64:2, i64:10], [i64:5, i64:20], [i64:9, i64:20]], \
+          [[i64:2, i64:10], [i64:5, i64:20], [i64:6, i64:20], [i64:9, i64:20], [i64:11, i64:20]], \
+          [[i64:2, i64:10], [i64:5, i64:20], [i64:6, i64:20], [i64:9, i64:20], [i64:11, i64:20]], \
+          [[i64:2, i64:10], [i64:5, i64:20], [i64:9, i64:20]], \
+          [[i64:2, i64:10], [i64:5, i64:20], [i64:9, i64:20]], \
+          [[i64:2, i64:10]], [[i64:2, i64:10]], [[i64:2, i64:10]], [[i64:2, i64:10]]]"
+    )
+);
+
+run!(
+    rev1230_11_live_reference_in_outer_lambda_in_nested_on,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let mut a = 10;
+    let mut b = 100;
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let j = select step { 3 => 1, 12 => 2, _ => never() };
+    let mut p = &a;
+    p <- select step { 5 => &b, 8 => &a, 10 => &b, _ => never() };
+    let o_outer = on k { let f = |x: i64| x + *(live(p)); on j { f(0) } };
+    let o_formal = on k { let f = |q: &i64, x: i64| x + *q; on j { f(live(p), 0) } };
+    let o_inner = on k { on j { let f = |x: i64| x + *(live(p)); f(0) } };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let l_outer = log(o_outer);
+    let l_formal = log(o_formal);
+    let l_inner = log(o_inner);
+    select step { 15 => (l_outer, l_formal, l_inner), _ => never() }
+}"#,
+    prints(
+        "[[[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]], \
+          [[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]], \
+          [[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]]]"
+    )
+);
+
+run!(
+    rev1230_12_non_deref_call_defaults_stay_native,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 12 => n + 1, _ => never() };
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let mut v = 5;
+    v <- select step { 5 => 2, _ => never() };
+    let xs = [1, 2, 3, 4];
+    let g = |y: i64| y + 4;
+    let h = |y: i64| g(y);
+    let f_call = |#n = g(3), x: i64| x + n;
+    let f_trans = |#n = h(3), x: i64| x + n;
+    let f_min = |#n = min(v, 3), x: i64| x + n;
+    let f_alen = |#n = array::len(xs), x: i64| x + n;
+    let f_slen = |#n = str::len("abc"), x: i64| x + n;
+    let a = on k { #[native] f_call(k) };
+    let b = on k { #[native] f_trans(k) };
+    let c = on k { #[native] f_min(k) };
+    let d = on k { #[native] f_alen(k) };
+    let e = on k { #[native] f_slen(k) };
+    let folded = on k { #[native] array::fold(xs, 0, |acc, x| acc + f_call(x)) };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let la = log(a);
+    let lb = log(b);
+    let lc = log(c);
+    let ld = log(d);
+    let le = log(e);
+    let lf = log(folded);
+    select step { 11 => (la, lb, lc, ld, le, lf), _ => never() }
+}"#,
+    prints(
+        "[[[i64:2, i64:8], [i64:9, i64:9]], \
+          [[i64:2, i64:8], [i64:9, i64:9]], \
+          [[i64:2, i64:4], [i64:6, i64:3], [i64:9, i64:4]], \
+          [[i64:2, i64:5], [i64:9, i64:6]], \
+          [[i64:2, i64:4], [i64:9, i64:5]], \
+          [[i64:2, i64:38], [i64:9, i64:38]]]"
+    )
+);
+
+run!(
+    rev1230_13_woken_arm_indexed_place_does_not_fire_on_root,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let mut rows: Array<string> = [];
+    rows <- select step { 7 => ["ant", "bat", "cat"], _ => never() };
+    let sel = 2;
+    let open = select step { 2 => 1, 18 => 2, _ => never() };
+    let mut picked_ref = "none";
+    let mut picked_val = "none";
+    let mut picked_deref = "none";
+    let mut picked_idx = "none";
+    let rrows = &rows;
+    let mut live_sel = 0;
+    live_sel <- select step { 7 => 1, _ => never() };
+    on open {
+        select live(array::len(rows)) {
+            0 => never(),
+            _ => {
+                let row = &rows[sel];
+                picked_ref <- "[*row]!"
+            }
+        }
+    };
+    on open {
+        select live(array::len(rows)) {
+            0 => never(),
+            _ => picked_val <- "[rows[sel]$]!"
+        }
+    };
+    on open {
+        select live(array::len(rows)) {
+            0 => never(),
+            _ => {
+                let row = &(*rrows)[sel];
+                picked_deref <- "[*row]!"
+            }
+        }
+    };
+    on open {
+        select live(array::len(rows)) {
+            0 => never(),
+            _ => {
+                let row = &rows[live(live_sel)];
+                picked_idx <- "[*row]!"
+            }
+        }
+    };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let lr = log(picked_ref);
+    let lv = log(picked_val);
+    let ld = log(picked_deref);
+    let li = log(picked_idx);
+    select step { 23 => (lr, lv, ld, li), _ => never() }
+}"#,
+    prints(
+        "[[[i64:0, \"none\"], [i64:19, \"cat!\"]], \
+          [[i64:0, \"none\"], [i64:19, \"cat!\"]], \
+          [[i64:0, \"none\"], [i64:19, \"cat!\"]], \
+          [[i64:0, \"none\"], [i64:9, \"bat!\"], [i64:19, \"bat!\"]]]"
     )
 );

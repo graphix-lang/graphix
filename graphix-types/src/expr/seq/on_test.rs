@@ -134,6 +134,22 @@ fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
     assert_eq!(count_attr(&d, &ON_CLOCK), 1);
 }
 
+/// Zero-arg calls written directly as an arm's value get `#on-arm-sample`,
+/// while bare constants in arm-value position remain bare.
+#[test]
+fn zero_arg_call_as_arm_value_gets_arm_sample() {
+    let l = lowered("on key { b <- select key { `Inc => nb(), `Dec => pb(), _ => 0 } }");
+    assert!(l.contains("`Inc => #onh ~! nb()"), "{l}");
+    assert!(l.contains("`Dec => #onh ~! pb()"), "{l}");
+    assert!(l.contains("_ => 0"), "{l}");
+    let e =
+        parse_one("on key { b <- select key { `Inc => nb(), `Dec => pb(), _ => 0 } }")
+            .unwrap();
+    let d = crate::expr::seq::desugar(&e, &Env::default(), &ModPath::root()).unwrap();
+    assert_eq!(count_attr(&d, &ON_ARM_SAMPLE), 2);
+    assert_eq!(count_attr(&d, &ON_CLOCK), 1);
+}
+
 /// A call none of whose arguments fires is issued by the event: each
 /// argument is, as a cell ahead of the body, and its result needs no
 /// second sample.

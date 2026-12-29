@@ -75,7 +75,7 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // CR claude for claude: [bug/high] A call with no argument in an arm of an `on`
+    // XCR claude for claude: [bug/high] A call with no argument in an arm of an `on`
     // block now acts between events. With `let total = || a + b`, ``on key { select key
     // { `Save => saved <- total() } }`` writes again each time `a` changes (three
     // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
@@ -104,6 +104,12 @@ impl Clock<'_> {
     // { `Inc => nb(), `Dec => pb() }`` gives 17 where the first spelling gives 1. Give
     // it a root in that position too. probe:
     // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-as-arm-value.gx
+    // 2026-12-29 gemini: Rooted non-hoistable non-standing select arm values (such as
+    // zero-arg calls in arm value position) with Clock::root (#on-arm-sample) in
+    // graphix-types/src/expr/seq/on.rs while leaving bare constants bare. Pinned by
+    // expr::seq::on::test::zero_arg_call_as_arm_value_gets_arm_sample,
+    // lang::on_blocks::rev1229_07_on_zero_arg_call_as_arm_value, and on_twin
+    // ArmZeroCallVal.
     /// `expr` fired where it stands: a strict sample of the clock at the
     /// block's own level, and a strict sample of the latched pulse (`#onh`)
     /// marked [`ON_ARM_SAMPLE`] inside a select arm so it stays bottom before
@@ -637,6 +643,17 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                 clock.arms += 1;
                 p.guard = p.guard.as_ref().map(|g| clocked(g, clock));
                 let body = clocked(body, clock);
+                let body = match is_value_stmt(&body)
+                    && !matches!(
+                        body.unparen().kind,
+                        ExprKind::Block { .. } | ExprKind::Select(_)
+                    )
+                    && !hoistable(&body)
+                    && !is_standing_arg(&body, &clock.standing_fns)
+                {
+                    true => root(body, clock),
+                    false => body,
+                };
                 clock.arms -= 1;
                 clock.standing_fns = saved_fns;
                 (p, body)
@@ -680,21 +697,24 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     })
 }
 
+fn is_value_stmt(x: &Expr) -> bool {
+    !matches!(
+        x.unparen().kind,
+        ExprKind::Bind(_)
+            | ExprKind::Connect { .. }
+            | ExprKind::NoOp
+            | ExprKind::Use { .. }
+            | ExprKind::TypeDef(_)
+    )
+}
+
 /// The statements of one block, the last of which is its value.
 fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
     let saved_fns = clock.standing_fns.clone();
     let last = stmts.len().saturating_sub(1);
     let out = Arc::from_iter(stmts.iter().enumerate().map(|(i, x)| {
         let x = clocked(x, clock);
-        let value = !matches!(
-            x.kind,
-            ExprKind::Bind(_)
-                | ExprKind::Connect { .. }
-                | ExprKind::NoOp
-                | ExprKind::Use { .. }
-                | ExprKind::TypeDef(_)
-        );
-        match i == last && value {
+        match i == last && is_value_stmt(&x) {
             true => root(x, clock),
             false => x,
         }

@@ -46,11 +46,12 @@ the clock's pulse. `on x { y <- z }` is `y <- x ~! z`.
    fallible operations (`?`, casts, indexing, division/mod that may
    fail), mutable borrows, or what names a binding of the block — stays
    where it is written: a strict sample of the clock (`#onk ~! e`) at
-   the block's own level, and in a select arm a strict sample of the
-   latched event pulse (`#onh ~! e`, marked `#on-arm-sample`) that stays
-   bottom before the first event, fires at each event, rides between
-   events (so a 0-arg call's live captures do not drift or self-loop),
-   and re-reads quietly when an arm wakes. A function an argument is
+   the block's own level, and in a select arm (in statement or arm-value
+   position) a strict sample of the latched event pulse (`#onh ~! e`,
+   marked `#on-arm-sample`) that stays bottom before the first event,
+   fires at each event, rides between events (so a 0-arg call's live
+   captures do not drift or self-loop), and re-reads quietly when an arm
+   wakes. A function an argument is
    stands as written; it is fired, in place, only where the call has
    nothing else to be issued by.
 3. **What the block makes is left alone.** A `let` in the block, a
@@ -151,10 +152,13 @@ shares the seq's rewrite:
   or `fresh`'s event compiles under the outer `on` scope (preserving any
   enclosing call clock), while `fresh`'s body detaches `on` (running
   live, keeping `catch` handlers) and a nested `seq` pushes an `on` scope
-  with no pulse. A lambda of the outer block called in a nested `on`, in
-  a `seq` step, or after escaping ignores reference fires in any cycle
-  where its defining block's pulse fired and is not the active pulse, so
-  outer events do not spuriously re-fire it; a triggerless or
+  with no pulse. A lambda or omitted labeled default of an `on` block
+  invoked outside its defining block's own active `on` scope — in a
+  nested `on`, in a `seq` step, or after escaping — receives its defining
+  block's own `#ons`/`#onc`/`#ond`/`#onk` samples and block-local
+  immutable bindings quietly (`Tag::MOVED`), so outer events update those
+  captures without firing the invocation while live references and calls
+  made in the outer event's cycle still fire; a triggerless or
   constant-triggered `seq`/`seqq` inside an `on` block warns, pointing
   to `seq <ev> { .. }`;
 - the event itself is held at the event like every other captured
@@ -222,12 +226,14 @@ another, and the program settles on `` `TwinDiverged `` where the two
 differ in what they write, what they answer or when. The independent
 hand-written oracle models event-clocked reads, waking-arm value selects
 (tracking arm transitions via `uniq` of the arm index for `*r`, borrows,
-`&(*rs).v`, 0-arg lambdas, and labeled defaults), nested `on` blocks
-calling outer deref lambdas, external HOFs, nested `on` triggers inside
-lambdas, `fresh` blocks inside `on` (both detached bodies and clocked
-events), untaken non-hoistable arms and 0-arg live-capture calls in awake
-arms, late and re-firing references, and called labeled defaults; one
-program in four is a naming twin instead, the block beside itself with
+`&(*rs).v`, `&rows[i]`, 0-arg lambdas, and labeled defaults), waking-arm
+`&rows[i]` statement places, nested `on` blocks calling outer deref and
+live-ref lambdas, escaped lambdas called outside their defining block
+(including in the defining block's event cycle), external HOFs, nested
+`on` triggers inside lambdas, `fresh` and `seq` blocks inside `on`,
+untaken non-hoistable arms and 0-arg live-capture calls in awake arms
+(statement and arm-value positions), late and re-firing references, and
+called labeled defaults; one program in four is a naming twin instead, the block beside itself with
 every `*r` made through a `let` of `r`, in any arm. The twin's
 first soak after a call's constant argument became a cell (nov30a) found
 that every other constant was still a sample in its arm, and had no
@@ -274,40 +280,45 @@ Every other read through a reference is marked where it stands, by where
 that is alone: `#on-arm-deref` in an arm, a guard, a `&place` root, or a
 labeled default, and `#on-deref` in a lambda it writes. A block with any
 marked deref, arm sample, or call has one latched event pulse, `let #onh
-= #onk ~! null` marked `#on-clock`. At compile time `#on-block` pushes an
-`OnScope` onto `Scope::dynamic` (carrying `#onh`'s binding when present
-and saving the enclosing call clock and defining pulse across
-`#on-trigger`, which compiles with `outside_on`); a nested `seq` machine
-pushes one with no pulse (`with_steps`), and `ExprKind::Fresh` compiles
-its event under the outer scope while detaching `on` (`without_on`) on
-its body lambda and site scope.
+= #onk ~! null` marked `#on-clock`. At compile time `#on-block` pushes an `OnScope` onto `Scope::dynamic`
+(carrying `#onh`'s binding when present, the enclosing lexical scope for
+identifying block-local bindings, and saving the enclosing call clock
+across `#on-trigger`, which compiles with `outside_on`); a nested `seq`
+machine pushes one with no pulse (`with_steps`), and `ExprKind::Fresh`
+compiles its event under the outer scope while detaching `on`
+(`without_on`) on its body lambda and site scope.
 
 Any lambda instance compiled within an active `on` scope whose body may
 reach a clocked deref (including an outside helper or HOF that may call
 an `on`-clocked callback) receives a call-clock binding (`on_call`,
-pruned after body compile if unused by `keeps_call_clock`, stamped in the
-store, forwarded from any enclosing `on_call` via `outer_on_call`, and
-pulsed on any firing argument, reinvoke via `ctx.active_call.reinvoke()`
-regardless of arity, or 0-arg birth). Omitted labeled defaults compiled
-within their defining block's `on` scope receive a `ClockedDefault`
-wrapper with their own call-clock binding pulsed by the call's firing
-written arguments, reinvoke, or enclosing `on_call`. Each lambda or
-default also carries its defining `on` block's pulse on `DynScope`
-(`on_def_pulse`), and a `Deref` records it as `foreign_pulse` whenever it
-differs from the active event pulse (including in nested `on`, `seq`
-steps, and escaped calls).
+pruned after body compile and again in `typecheck1` once static callees
+bind if unused by `keeps_call_clock`, stamped in the store, forwarded
+from any enclosing `on_call` via `outer_on_call`, and pulsed on any
+firing argument, reinvoke via `ctx.active_call.reinvoke()` regardless of
+arity, or 0-arg birth). Omitted labeled defaults compiled within their
+defining block's `on` scope receive a `ClockedDefault` wrapper with
+their own call-clock binding pulsed by the call's firing written
+arguments, reinvoke, or enclosing `on_call`; `ClockedDefault::typecheck1`
+prunes the call clock once static callees bind if `keeps_call_clock` is
+false, leaving pure non-deref defaults transparent to fusion (`#[native]`)
+and image encoding. Both `GXLambda` and `ClockedDefault` collect
+`quiet_captures` (`collect_quiet_captures`, refreshed in `typecheck1`
+over statically bound callees) — external `#ons`/`#onc`/`#ond`/`#onk`
+samples and block-local immutable non-formal bindings belonging to a
+foreign `on` block — and mask triggering deliveries of those bindings to
+`Tag::MOVED` (`with_quiet_captures`) during updates.
 
-A clocked `Deref` (`Deref::update_on_clock`) reports its clocks (and any
-`foreign_pulse`) as what it reads and not its target. It stays bottom
-before the first event, ignores a reference fire in a cycle where
-`foreign_pulse` fired, and otherwise reads the target when an active
-clock or its reference fires, or when `ctx.event.view.init()` (an entry
-or wake, quietly); it rides otherwise. An escaped `#on-deref` /
-`#on-arm-deref` runs live (`Deref::update`) and likewise quiets an
-unchanged-address fire in cycles where `foreign_pulse` fired. A wake is
-no call: a closure called with no argument acts at the events. `graphix
---expand` prints the lowered block (hiding internal `#`-prefixed
-attributes).
+A clocked `Deref` (`Deref::update_on_clock`) reports its clocks as what
+it reads and not its target. It stays bottom before the first event, and
+reads the target when an active clock or its reference fires, or when
+`ctx.event.view.init()` (an entry or wake, quietly); it rides otherwise.
+An escaped `#on-deref` / `#on-arm-deref` runs live (`Deref::update`). A
+`ByRef` place rooted at a `Ref` fires its reference address only on
+index/key step fires (while container root fires refresh its mirror
+cell), so a waking arm borrowing `&rows[sel]` does not fire `*row` when
+`rows` arrives without an event. A wake is no call: a closure called
+with no argument acts at the events. `graphix --expand` prints the
+lowered block (hiding internal `#`-prefixed attributes).
 
 ## Why each read alone
 

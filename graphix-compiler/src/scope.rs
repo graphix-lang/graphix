@@ -69,7 +69,7 @@ impl Scope {
 
     /// The scope inside an `on` block compiled here.
     pub(crate) fn with_on(&self) -> Self {
-        Self { dynamic: self.dynamic.with_on(), ..self.clone() }
+        Self { dynamic: self.dynamic.with_on(Some(self.lexical.clone())), ..self.clone() }
     }
 
     /// The scope of an `on` block's event, which the blocks around it clock.
@@ -81,7 +81,7 @@ impl Scope {
     /// scope with no pulse, since the block's event does not run a step again.
     pub(crate) fn with_steps(&self) -> Self {
         match self.dynamic.on_scope() {
-            Some(_) => self.with_on(),
+            Some(_) => Self { dynamic: self.dynamic.with_on(None), ..self.clone() },
             None => self.clone(),
         }
     }
@@ -90,12 +90,6 @@ impl Scope {
     /// it is called inside the `on` block that wrote it.
     pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {
         Self { dynamic: self.dynamic.with_on_call(on_call), ..self.clone() }
-    }
-
-    /// Carry the pulse of the `on` block that wrote the lambda or default
-    /// being compiled.
-    pub(crate) fn with_on_def_pulse(&self, on_def_pulse: Option<BindId>) -> Self {
-        Self { dynamic: self.dynamic.with_on_def_pulse(on_def_pulse), ..self.clone() }
     }
 
     /// This scope detached from any enclosing `on` block or call clock, keeping
@@ -115,13 +109,14 @@ impl Scope {
 
 /// One compiled `on` block's dynamic scope identity, chained to any
 /// enclosing `on` block so nested `on` blocks match outer definitions too,
-/// together with its latched event pulse binding (`#onh`) when present and the
-/// enclosing call clock and defining pulse saved across the block's trigger.
+/// together with its latched event pulse binding (`#onh`) when present, the
+/// enclosing call clock saved across the block's trigger, and the lexical
+/// scope enclosing the `on` block (or `None` for a `seq` step scope).
 struct OnNode {
     parent: Option<OnScope>,
     clock: OnceLock<BindId>,
     outer_call: Option<BindId>,
-    outer_def_pulse: Option<BindId>,
+    parent_lexical: Option<ModPath>,
 }
 
 impl Drop for OnNode {
@@ -143,27 +138,26 @@ impl OnScope {
     pub(crate) fn new(
         parent: Option<OnScope>,
         outer_call: Option<BindId>,
-        outer_def_pulse: Option<BindId>,
+        parent_lexical: Option<ModPath>,
     ) -> Self {
         Self(Arc::new(OnNode {
             parent,
             clock: OnceLock::new(),
             outer_call,
-            outer_def_pulse,
+            parent_lexical,
         }))
     }
 
-    pub(crate) fn with_clock(parent: Option<OnScope>, clock: Option<BindId>) -> Self {
+    pub(crate) fn with_clock(
+        parent: Option<OnScope>,
+        clock: Option<BindId>,
+        parent_lexical: Option<ModPath>,
+    ) -> Self {
         let cell = OnceLock::new();
         if let Some(id) = clock {
             let _ = cell.set(id);
         }
-        Self(Arc::new(OnNode {
-            parent,
-            clock: cell,
-            outer_call: None,
-            outer_def_pulse: None,
-        }))
+        Self(Arc::new(OnNode { parent, clock: cell, outer_call: None, parent_lexical }))
     }
 
     pub(crate) fn set_clock(&self, id: BindId) {
@@ -178,8 +172,8 @@ impl OnScope {
         self.0.outer_call
     }
 
-    pub(crate) fn outer_def_pulse(&self) -> Option<BindId> {
-        self.0.outer_def_pulse
+    pub(crate) fn parent_lexical(&self) -> Option<&ModPath> {
+        self.0.parent_lexical.as_ref()
     }
 
     pub(crate) fn identity(&self) -> usize {
@@ -195,16 +189,23 @@ impl OnScope {
     }
 }
 
+impl Debug for OnScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnScope")
+            .field("clock", &self.clock())
+            .field("parent_lexical", &self.parent_lexical())
+            .finish()
+    }
+}
+
 /// The dynamic scope visible at a point: the chain of installed error
-/// handlers (innermost first), the chain of enclosing `on` blocks, the
-/// call clock inside a lambda called within the `on` block that wrote it,
-/// and the pulse of the `on` block that wrote the enclosing lambda/default.
+/// handlers (innermost first), the chain of enclosing `on` blocks, and the
+/// call clock inside a lambda called within the `on` block that wrote it.
 #[derive(Clone, Default)]
 pub struct DynScope {
     handler: Option<ErrorHandler>,
     on: Option<OnScope>,
     on_call: Option<BindId>,
-    on_def_pulse: Option<BindId>,
 }
 
 /// What installed a handler. A seq machine's and a `try`'s count the
@@ -491,7 +492,7 @@ impl ErrorHandler {
     }
 
     pub(crate) fn parent(&self) -> DynScope {
-        DynScope::from_parts(self.0.parent.clone(), None, None, None)
+        DynScope::from_parts(self.0.parent.clone(), None, None)
     }
 
     pub(crate) fn parent_handler(&self) -> Option<ErrorHandler> {
@@ -519,16 +520,15 @@ impl Debug for ErrorHandler {
 
 impl DynScope {
     pub fn root() -> Self {
-        Self { handler: None, on: None, on_call: None, on_def_pulse: None }
+        Self { handler: None, on: None, on_call: None }
     }
 
     pub(crate) fn from_parts(
         handler: Option<ErrorHandler>,
         on: Option<OnScope>,
         on_call: Option<BindId>,
-        on_def_pulse: Option<BindId>,
     ) -> Self {
-        Self { handler, on, on_call, on_def_pulse }
+        Self { handler, on, on_call }
     }
 
     pub fn with_catch(&self, catch: (BindId, ExprId), kind: HandlerKind) -> Self {
@@ -552,47 +552,31 @@ impl DynScope {
             }))),
             on: self.on.clone(),
             on_call: self.on_call,
-            on_def_pulse: self.on_def_pulse,
         }
     }
 
-    pub(crate) fn with_on(&self) -> Self {
+    pub(crate) fn with_on(&self, parent_lexical: Option<ModPath>) -> Self {
         Self {
             handler: self.handler.clone(),
-            on: Some(OnScope::new(self.on.clone(), self.on_call, self.on_def_pulse)),
+            on: Some(OnScope::new(self.on.clone(), self.on_call, parent_lexical)),
             on_call: None,
-            on_def_pulse: None,
         }
     }
 
     pub(crate) fn outside_on(&self) -> Self {
-        let (on, on_call, on_def_pulse) = match &self.on {
-            Some(cur) => (cur.parent(), cur.outer_call(), cur.outer_def_pulse()),
-            None => (None, self.on_call, self.on_def_pulse),
+        let (on, on_call) = match &self.on {
+            Some(cur) => (cur.parent(), cur.outer_call()),
+            None => (None, self.on_call),
         };
-        Self::from_parts(self.handler.clone(), on, on_call, on_def_pulse)
+        Self::from_parts(self.handler.clone(), on, on_call)
     }
 
     pub(crate) fn without_on(&self) -> Self {
-        Self::from_parts(self.handler.clone(), None, None, None)
+        Self::from_parts(self.handler.clone(), None, None)
     }
 
     pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {
-        Self {
-            handler: self.handler.clone(),
-            on: self.on.clone(),
-            on_call,
-            on_def_pulse: self.on_def_pulse,
-        }
-    }
-
-    pub(crate) fn with_on_def_pulse(&self, on_def_pulse: Option<BindId>) -> Self {
-        Self {
-            handler: self.handler.clone(),
-            on: self.on.clone(),
-            on_call: self.on_call,
-            on_def_pulse,
-        }
+        Self { handler: self.handler.clone(), on: self.on.clone(), on_call }
     }
 
     /// The innermost visible handler, if any.
@@ -627,10 +611,6 @@ impl DynScope {
 
     pub(crate) fn on_call(&self) -> Option<BindId> {
         self.on_call
-    }
-
-    pub(crate) fn on_def_pulse(&self) -> Option<BindId> {
-        self.on_def_pulse
     }
 
     /// The number of handlers visible from here.

@@ -451,8 +451,11 @@ struct Resolved<'a> {
     address: Option<Address<'a>>,
     /// The root's production.
     root: TagValue,
-    /// Joined eventness/movedness of the root and key steps.
-    tag: Tag,
+    /// Joined eventness/movedness of the root and key steps (for the mirror cell).
+    mirror_tag: Tag,
+    /// Joined eventness/movedness of the address itself: key/index steps and
+    /// a `Deref` root's pointer, excluding a `Ref` root's value fire.
+    addr_tag: Tag,
 }
 
 /// Unwrap `#[serial]` / `#[parallel]` (`ForkControl`) wrappers around a place
@@ -566,14 +569,15 @@ impl Place {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Resolved<'_> {
         let root = self.root.update(ctx).clone();
-        let mut tag = root.tag().firing();
+        let root_tag = root.tag().firing();
+        let mut step_tag = Tag::IDENTITY;
         let mut suffix: LPooled<Vec<Step>> = LPooled::take();
         let mut complete = true;
         for step in &mut self.steps {
             match step {
                 PlaceStep::Index(n) => {
                     let tv = n.update(ctx);
-                    tag = tag.join(tv.tag().firing());
+                    step_tag = step_tag.join(tv.tag().firing());
                     let i = if tv.tag().is_bottom() {
                         None
                     } else {
@@ -588,7 +592,7 @@ impl Place {
                 PlaceStep::Field(name) => suffix.push(Step::Field(name.name.clone())),
                 PlaceStep::Key(n, check) => {
                     let tv = n.update(ctx);
-                    tag = tag.join(tv.tag().firing());
+                    step_tag = step_tag.join(tv.tag().firing());
                     if tv.tag().is_bottom() {
                         complete = false
                     } else {
@@ -610,7 +614,18 @@ impl Place {
         } else {
             None
         };
-        Resolved { address, root, tag }
+        let mirror_tag = root_tag.join(step_tag);
+        let addr_tag = match peel_fork_control(&self.root).view() {
+            NodeView::Ref(_) => {
+                if step_tag == Tag::IDENTITY {
+                    Tag::STALE
+                } else {
+                    step_tag
+                }
+            }
+            _ => mirror_tag,
+        };
+        Resolved { address, root, mirror_tag, addr_tag }
     }
 
     fn each(&mut self, f: &mut dyn FnMut(&mut Node)) {
@@ -938,13 +953,19 @@ pub(crate) fn ref_target<'a>(ctx: &'a ExecCtx<'_>, cell: BindId) -> (BindId, &'a
     }
 }
 
-// CR claude for claude: [bug/medium] An arm of an `on` block that wakes in the cycle
+// XCR claude for claude: [bug/medium] An arm of an `on` block that wakes in the cycle
 // its list changes reads through `&rows[i]` as if an event had fired: `on open { select
 // live(array::len(rows)) { 0 => never(), _ => { let row = &rows[sel]; picked <- *row }
 // } }` writes when `rows` arrives, with no `open`. By value, and on 381c57248, it
 // writes only at the event. The first address a woken arm makes carries its root's
 // fire. Let it fire for its index or pointer only. probe:
 // design/review-2026-12-26/repro/rev1230-13-woken-arm-place-fires.gx (rev1230-13)
+// 2026-12-29 gemini: Split Place::update tags in graphix-compiler/src/node/place.rs
+// into mirror_tag (root + steps for mirror cell refresh) and addr_tag (index/key step
+// fires only when the root is a Ref, else mirror_tag) so a waking arm borrowing
+// &rows[sel] does not carry rows firing onto the reference address. Pinned by
+// lang::on_blocks::rev1230_13_woken_arm_indexed_place_does_not_fire_on_root and on_twin
+// WakeIndexPlace / WakeArm::IndexPlace.
 impl Update for ByRef {
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.referent.each_ref(f)
@@ -981,12 +1002,18 @@ impl Update for ByRef {
                 None
             }
             Referent::Place(place) => {
-                let Resolved { address, root, tag } = place.update(ctx);
-                let fired = tag.triggers();
-                let moved = tag.moved();
-                // born with nothing fired, the element it reads stood
-                let fire_tag = match (fired, ctx.event.born()) {
-                    (true, _) => tag,
+                let Resolved { address, root, mirror_tag, addr_tag } = place.update(ctx);
+                let mirror_fired = mirror_tag.triggers();
+                let mirror_moved_tag = mirror_tag.moved();
+                let mirror_fire_tag = match (mirror_fired, ctx.event.born()) {
+                    (true, _) => mirror_tag,
+                    (false, true) => Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
+                    (false, false) => Tag::STALE,
+                };
+                let addr_fired = addr_tag.triggers();
+                let addr_moved = addr_tag.moved();
+                let addr_fire_tag = match (addr_fired, ctx.event.born()) {
+                    (true, _) => addr_tag,
                     (false, true) => Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
                     (false, false) => Tag::STALE,
                 };
@@ -997,13 +1024,18 @@ impl Update for ByRef {
                         self.registered = Some(RefPath::Nowhere);
                     }
                     if lost {
-                        let btag = if fired || ctx.event.born() {
-                            fire_tag.bottom()
+                        let mirror_btag = if mirror_fired || ctx.event.born() {
+                            mirror_fire_tag.bottom()
                         } else {
                             Tag::STALE_BOTTOM.moved_if(true)
                         };
-                        self.bottom_mirror(ctx, btag);
-                        return self.resident.set_bottom_as(btag);
+                        let addr_btag = if addr_fired || ctx.event.born() {
+                            addr_fire_tag.bottom()
+                        } else {
+                            Tag::STALE_BOTTOM.moved_if(true)
+                        };
+                        self.bottom_mirror(ctx, mirror_btag);
+                        return self.resident.set_bottom_as(addr_btag);
                     }
                     let btag = if ctx.event.born() {
                         Tag::FRESH_BOTTOM.caught_up_if(ctx.event.caught_up_birth())
@@ -1016,7 +1048,7 @@ impl Update for ByRef {
                 let same = matches!(&self.registered,
                     Some(RefPath::At(r, p)) if *r == bind && p == path);
                 let retargeted = !same && was_registered;
-                let mirror_moved = moved || retargeted;
+                let mirror_moved = mirror_moved_tag || retargeted;
                 if !same {
                     let to = RefPath::At(bind, path.clone());
                     ctx.rt.set_ref_path(self.id, to.clone());
@@ -1024,9 +1056,9 @@ impl Update for ByRef {
                 }
                 // the cell mirrors the element, read through the address;
                 // a bottom root sets it bottom
-                if fired || mirror_moved || !same || ctx.event.init() {
-                    let event = if fired || ctx.event.born() {
-                        fire_tag
+                if mirror_fired || mirror_moved || !same || ctx.event.init() {
+                    let event = if mirror_fired || ctx.event.born() {
+                        mirror_fire_tag
                     } else {
                         Tag::STALE.moved_if(mirror_moved)
                     };
@@ -1053,12 +1085,16 @@ impl Update for ByRef {
                 if same {
                     None
                 } else if retargeted {
-                    Some(if fired || ctx.event.born() { fire_tag } else { Tag::MOVED })
-                } else {
-                    Some(if fired || ctx.event.born() {
-                        fire_tag
+                    Some(if addr_fired || ctx.event.born() {
+                        addr_fire_tag
                     } else {
-                        Tag::STALE.moved_if(moved)
+                        Tag::MOVED
+                    })
+                } else {
+                    Some(if addr_fired || ctx.event.born() {
+                        addr_fire_tag
+                    } else {
+                        Tag::STALE.moved_if(addr_moved)
                     })
                 }
             }
@@ -1222,16 +1258,7 @@ impl OnClock {
     }
 }
 
-/// Whether `spec` is an `on`-block marked `Deref` (`ON_DEREF` or `ON_ARM_DEREF`).
-fn is_on_deref(spec: &Expr) -> bool {
-    spec.dec.as_ref().is_some_and(|d| {
-        d.attrs
-            .iter()
-            .any(|a| a.name == expr::seq::ON_DEREF || a.name == expr::seq::ON_ARM_DEREF)
-    })
-}
-
-// CR claude for claude: [bug/high] A lambda that left its `on` block loses a call made
+// XCR claude for claude: [bug/high] A lambda that left its `on` block loses a call made
 // in the cycle of the block's own event. `let load = on open { |doc: &string| log <-
 // *doc ~ .. }; load(open ~ &text)` loads twice for three `open`s, and `save(click ~
 // &text)` drops the click that lands with `open`; 381c57248 and the same function
@@ -1248,30 +1275,21 @@ fn is_on_deref(spec: &Expr) -> bool {
 // own cycle. probe:
 // design/review-2026-12-26/repro/rev1230-04-escaped-handler-loses-a-call.gx,
 // rev1230-04-escaped-lambda-loses-a-call-reduced.gx (rev1230-04)
-/// The pulse of the `on` block that wrote this `Deref`'s enclosing lambda or
-/// default when that pulse is not the active event clock here. A reference fire
-/// in a cycle where this pulse fired comes from that outer block's sample and
-/// is ignored.
-fn foreign_pulse_of(
-    spec: &Expr,
-    scope: &DynScope,
-    on_clock: Option<OnClock>,
-) -> Option<BindId> {
-    if !is_on_deref(spec) {
-        return None;
-    }
-    let def_pulse = scope.on_def_pulse()?;
-    let active_pulse = on_clock.and_then(OnClock::event);
-    (Some(def_pulse) != active_pulse).then_some(def_pulse)
-}
-
-fn pulse_fired(ctx: &ExecCtx<'_>, id: BindId, top_id: ExprId) -> bool {
-    match read_var_by(ctx, &id, top_id, None) {
-        Some(VarRead::Late(tv)) => tv.tag().is_fired(),
-        Some(VarRead::Delivered(tv)) => delivered_view(ctx.event, tv).tag().is_fired(),
-        Some(VarRead::Standing(..)) | None => false,
-    }
-}
+// 2026-12-29 gemini: Removed foreign_pulse and DynScope::on_def_pulse (and the
+// contradictory line in design/on_blocks.md); replaced with quiet delivery (Tag::MOVED)
+// of foreign on-block #ons/#onc/#ond/#onk samples and immutable block-local captures to
+// GXLambda and ClockedDefault via collect_quiet_captures/with_quiet_captures (Option
+// A). Escaped lambdas called in their defining block event cycle now fire normally
+// while uncalled escaped lambdas stay uniform across all four rev1229-08 spellings
+// (plain, indexed, const, value all produce [(2, 10)]). Note on
+// on_escaped_lambda_local_ref_alias_fires_like_formal: tick fires at 3, 7, 11 (not 9),
+// so f4(tick ~ 0) is not called at step 9 and l4 intentionally stays without [9, 20]
+// (matching l1..l3, l5, l6 and rev1229_08 esc_idx); actual step-9 calls of escaped
+// lambdas (both &T formal and indexed f4(k ~ 0)) are pinned by
+// lang::on_blocks::rev1230_04_escaped_lambda_keeps_calls_in_defining_event_cycle,
+// on_callback_program_image_round_trips,
+// node::place::test::image_decode_records_on_clock_readers_for_rollback, and on_twin
+// escaped lambdas.
 
 #[derive(Debug)]
 pub struct Deref {
@@ -1289,8 +1307,6 @@ pub struct Deref {
     /// reads the target when a clock fires, and when its body is entered or
     /// wakes, and rides that value in between.
     on_clock: Option<OnClock>,
-    /// Defining `on` block's pulse when different from the active event pulse.
-    foreign_pulse: Option<BindId>,
 }
 
 /// A reference's target as a `Deref` reads it: the reference's own
@@ -1318,7 +1334,6 @@ enum Moved {
 }
 
 impl Deref {
-    #[allow(clippy::too_many_arguments)]
     fn with(
         spec: Arc<Expr>,
         typ: Type,
@@ -1327,20 +1342,9 @@ impl Deref {
         addr: Option<Addr>,
         read: ReadStamp,
         on_clock: Option<OnClock>,
-        foreign_pulse: Option<BindId>,
     ) -> Node {
         let resident = TagValue::phantom();
-        Node::new(Self {
-            spec,
-            typ,
-            child,
-            top_id,
-            resident,
-            addr,
-            read,
-            on_clock,
-            foreign_pulse,
-        })
+        Node::new(Self { spec, typ, child, top_id, resident, addr, read, on_clock })
     }
 
     pub(crate) fn image_decode(
@@ -1352,21 +1356,11 @@ impl Deref {
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
         let on_clock = Option::<OnClock>::decode(buf)?;
-        let foreign_pulse = Option::<BindId>::decode(buf)?;
-        for id in on_clock.into_iter().flat_map(OnClock::ids).chain(foreign_pulse) {
+        for id in on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(top_id);
             ctx.record_reader(id, reader);
         }
-        Ok(Self::with(
-            spec,
-            typ,
-            child,
-            top_id,
-            None,
-            ReadStamp::default(),
-            on_clock,
-            foreign_pulse,
-        ))
+        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
     }
 
     pub(crate) fn compile(
@@ -1379,22 +1373,12 @@ impl Deref {
     ) -> Result<Node> {
         let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
         let on_clock = OnClock::of(&spec, &scope.dynamic);
-        let foreign_pulse = foreign_pulse_of(&spec, &scope.dynamic, on_clock);
-        for id in on_clock.into_iter().flat_map(OnClock::ids).chain(foreign_pulse) {
+        for id in on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(top_id);
             ctx.record_reader(id, reader);
         }
         let typ = Type::empty_tvar();
-        Ok(Self::with(
-            spec,
-            typ,
-            child,
-            top_id,
-            None,
-            ReadStamp::default(),
-            on_clock,
-            foreign_pulse,
-        ))
+        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
     }
 
     /// Address `cell`'s referent: the place it stands for, else the
@@ -1475,7 +1459,7 @@ impl Deref {
         }
     }
 
-    // CR claude for claude: [bug/medium] A live reference in an outer block's lambda,
+    // XCR claude for claude: [bug/medium] A live reference in an outer block's lambda,
     // called in a nested `on`, loses a fire that lands in the outer event's cycle: `on
     // k { let f = |x| x + *(live(p)); on j { f(0) } }` misses the read at step 9 and
     // stays stale until `p` fires again. 381c57248 reads it, and so does this commit
@@ -1484,9 +1468,16 @@ impl Deref {
     // as (rev1230-04). probe:
     // design/review-2026-12-26/repro/rev1230-11-live-reference-lost-in-nested-on.gx
     // (rev1230-11)
+    // 2026-12-29 gemini: Fixed alongside rev1230-04 by removing
+    // foreign_pulse/on_def_pulse and delivering foreign on-block samples quietly via
+    // collect_quiet_captures/with_quiet_captures so live(p) in an outer on-block
+    // lambda called in a nested on fires on outer-event cycles identically to formal
+    // and inner-lambda spellings. Pinned by
+    // lang::on_blocks::rev1230_11_live_reference_in_outer_lambda_in_nested_on,
+    // on_callback_program_image_round_trips, and on_twin OuterLiveRef.
     /// Read the target where something makes the read run: a clock, the
-    /// reference firing (except when delivered by an inactive defining block's
-    /// pulse), or the entry or wake of the body it is in, which fires nothing.
+    /// reference firing, or the entry or wake of the body it is in, which
+    /// fires nothing.
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -1513,13 +1504,10 @@ impl Deref {
                 trigger = Some(trigger.map_or(tag, |t| t.join(tag)));
             }
         }
-        let foreign_fired =
-            self.foreign_pulse.is_some_and(|id| pulse_fired(ctx, id, self.top_id));
-        if !foreign_fired && addr.triggers() {
+        if addr.triggers() {
             trigger = Some(trigger.map_or(addr, |t| t.join(addr)));
         }
-        let addr_moved = !foreign_fired && addr.moved();
-        let runs = trigger.is_some() || addr_moved || ctx.event.view.init();
+        let runs = trigger.is_some() || ctx.event.view.init();
         if !runs {
             return self.resident.ride();
         }
@@ -1576,8 +1564,7 @@ impl Update for Deref {
         self.typ.encode(buf)?;
         self.child.image_encode(buf)?;
         self.top_id.encode(buf)?;
-        self.on_clock.encode(buf)?;
-        self.foreign_pulse.encode(buf)
+        self.on_clock.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -1613,13 +1600,7 @@ impl Update for Deref {
         } else {
             Tag::IDENTITY
         };
-        let foreign_fired =
-            self.foreign_pulse.is_some_and(|id| pulse_fired(ctx, id, self.top_id));
-        let addr_tag = match moved == Moved::No && foreign_fired {
-            true => addr.quiet(),
-            false => addr,
-        };
-        let move_tag = addr_tag.join(cell_tag);
+        let move_tag = addr.join(cell_tag);
         let res = read_var_by(ctx, &id, self.top_id, Some(&self.read)).map(|read| {
             let tv = read.production(ctx, &id);
             let tag = tv.tag();
@@ -1672,9 +1653,7 @@ impl Update for Deref {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
-        for id in
-            self.on_clock.into_iter().flat_map(OnClock::ids).chain(self.foreign_pulse)
-        {
+        for id in self.on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(self.top_id);
             ctx.unref_reader(id, reader);
         }
@@ -1702,9 +1681,6 @@ impl Update for Deref {
             if a.watch_cell {
                 refs.read(a.cell);
             }
-        }
-        if let Some(id) = self.foreign_pulse {
-            refs.read(id);
         }
     }
 

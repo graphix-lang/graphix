@@ -11,15 +11,19 @@
 //!
 //! The independent hand-written oracle models event-clocked reads, waking-arm
 //! value selects (tracking arm transitions via `uniq` of the arm index so
-//! waking arms read `*r`, borrows, `&(*rs).v`, 0-arg lambdas, and labeled
-//! defaults on events and genuine arm wakes), nested `on` blocks calling outer
-//! deref-bearing lambdas (passing the calling block's pulse into hand-written
-//! lambdas), external HOFs, nested `on` triggers inside lambdas, and `fresh`
-//! blocks inside `on`. One program in four is a naming twin instead: the block
-//! beside itself with every `*r` made through a `let` of `r`, in any arm.
+//! waking arms read `*r`, borrows, `&(*rs).v`, `&rows2[c % 2]`, 0-arg lambdas,
+//! and labeled defaults on events and genuine arm wakes), waking-arm `&rows2[i]`
+//! statement places, nested `on` blocks calling outer deref and live-ref
+//! lambdas (passing the calling block's pulse into hand-written lambdas),
+//! escaped lambdas called outside their defining block (including in the
+//! defining block's event cycle), external HOFs, nested `on` triggers inside
+//! lambdas, `fresh` and `seq` blocks inside `on`, and 0-arg live-capture calls
+//! in statement and arm-value positions. One program in four is a naming twin
+//! instead: the block beside itself with every `*r` made through a `let` of `r`,
+//! in any arm.
 //!
 //! Not drawn: a glob `use` in the block (not modeled by the twin's
-//! syntax tree), `catch` and dynamic modules (refused), a nested `seq`.
+//! syntax tree), `catch` and dynamic modules (refused).
 
 use super::chance;
 use crate::{mutate::Rng, schedule::Schedule};
@@ -73,6 +77,7 @@ enum WakeArm {
     CallBorrow,
     MapBorrow,
     ByRefDeref,
+    IndexPlace,
     ZeroLam(String),
     DefaultCall(String, i64),
 }
@@ -143,6 +148,14 @@ enum S {
     FreshEvent(usize, bool),
     /// A 0-arg call to an outer live-capture function in a sampled-scrutinee arm.
     ArmZeroCall(usize),
+    /// A 0-arg call to an outer live-capture function written directly as an arm's value.
+    ArmZeroCallVal(usize),
+    /// A live reference in an outer block's lambda called in a nested `on`.
+    OuterLiveRef(usize),
+    /// `&rows2[c % 2]` borrowed in a waking arm that writes through `*row`.
+    WakeIndexPlace(usize),
+    /// A `seq` inside an `on` calling a lambda of the enclosing `on` block.
+    SeqInOn(usize, bool),
     /// A reference arriving 2 cycles after the event (`true`: in a lambda, `false`: arm).
     LateRef(usize, bool),
     /// A live reference re-firing at the same target (`true`: in a lambda, `false`: arm).
@@ -183,12 +196,16 @@ struct Scope {
     moving: Vec<String>,
     /// The functions here that read through `r` where they are called.
     through: Vec<String>,
+    /// The functions here that read outer/state samples (`Hand` gates them on
+    /// their call trigger, so they are kept out of waking arms).
+    sampled: Vec<String>,
     /// Whether this is in an arm that can wake between two events.
     wakes: bool,
-    /// Whether the top-level `x`, `y`, and `j` bindings remain unshadowed.
+    /// Whether the top-level `x`, `y`, `j`, and `c` bindings remain unshadowed.
     x_live: bool,
     y_live: bool,
     j_live: bool,
+    c_live: bool,
     /// Whether this scope is the top-level `on` block (where `let rq = rs;` lives).
     has_rq: bool,
 }
@@ -237,16 +254,22 @@ impl Scope {
         if derefs(body, &self.through) {
             self.through.push(f.to_string())
         }
+        if reads_sampled(body, &self.sampled) {
+            self.sampled.push(f.to_string())
+        }
     }
 
-    /// Without the functions that read through `r`, where a statement select
-    /// arm waking between two events must not fire writes.
+    /// Without the functions that read through `r` or outer/state samples,
+    /// where a select arm waking between two events must not fire writes or
+    /// hit an un-fired hand-oracle `Sample`.
     fn reads_nothing_through(&mut self) {
         let through = &self.through;
-        self.lams.retain(|l| !through.contains(l));
-        self.lams0.retain(|l| !through.contains(l));
-        self.lamdefs.retain(|l| !through.contains(l));
-        self.writers.retain(|w| !through.contains(w));
+        let sampled = &self.sampled;
+        let drop = |n: &String| through.contains(n) || sampled.contains(n);
+        self.lams.retain(|l| !drop(l));
+        self.lams0.retain(|l| !drop(l));
+        self.lamdefs.retain(|l| !drop(l));
+        self.writers.retain(|w| !drop(w));
     }
 
     fn with_own(&self, n: &str) -> Scope {
@@ -261,10 +284,40 @@ impl Scope {
         if n == "j" {
             sc.j_live = false;
         }
+        if n == "c" {
+            sc.c_live = false;
+        }
         if !sc.own.iter().any(|o| o == n) {
             sc.own.push(n.to_string())
         }
         sc
+    }
+}
+
+fn reads_sampled(e: &E, sampled: &[String]) -> bool {
+    match e {
+        E::Outer(_) | E::State(_) => true,
+        E::Lit(_)
+        | E::Own(_)
+        | E::Live(_)
+        | E::Deref
+        | E::ByRefDeref
+        | E::MovingAlias => false,
+        E::Bin(a, _, b) | E::Call2(a, b) => {
+            reads_sampled(a, sampled) || reads_sampled(b, sampled)
+        }
+        E::Call(f, a) | E::Hof(f, a) | E::CallDef(f, a) => {
+            sampled.iter().any(|s| s == f) || reads_sampled(a, sampled)
+        }
+        E::Call0(z) => sampled.iter().any(|s| s == z),
+        E::Sel(s, arms) => {
+            reads_sampled(s, sampled)
+                || arms.iter().any(|(_, g, x)| {
+                    g.as_ref().is_some_and(|g| reads_sampled(g, sampled))
+                        || reads_sampled(x, sampled)
+                })
+        }
+        E::Blk(_, v, x) => reads_sampled(v, sampled) || reads_sampled(x, sampled),
     }
 }
 
@@ -569,14 +622,15 @@ impl Gen<'_> {
 
     fn wake_arm(&mut self, sc: &Scope) -> WakeArm {
         let can_borrow = sc.x_live;
-        match self.rng.below(7) {
+        match self.rng.below(8) {
             0 => WakeArm::Deref,
             1 if can_borrow => WakeArm::Borrow,
             2 if can_borrow => WakeArm::CallBorrow,
             3 if can_borrow => WakeArm::MapBorrow,
             4 => WakeArm::ByRefDeref,
-            5 if !sc.lams0.is_empty() => WakeArm::ZeroLam(self.pick(&sc.lams0)),
-            6 if !sc.lamdefs.is_empty() => {
+            5 if sc.c_live => WakeArm::IndexPlace,
+            6 if !sc.lams0.is_empty() => WakeArm::ZeroLam(self.pick(&sc.lams0)),
+            7 if !sc.lamdefs.is_empty() => {
                 WakeArm::DefaultCall(self.pick(&sc.lamdefs), self.rng.below(6) as i64)
             }
             _ if can_borrow => WakeArm::Borrow,
@@ -734,17 +788,31 @@ impl Gen<'_> {
             writers: parent.map(|p| p.writers.clone()).unwrap_or_default(),
             moving: parent.map(|p| p.moving.clone()).unwrap_or_default(),
             through: parent.map(|p| p.through.clone()).unwrap_or_default(),
+            sampled: parent.map(|p| p.sampled.clone()).unwrap_or_default(),
             wakes: false,
             x_live: parent.map_or(true, |p| p.x_live),
             y_live: parent.map_or(true, |p| p.y_live),
             j_live: parent.map_or(true, |p| p.j_live),
+            c_live: parent.map_or(true, |p| p.c_live),
             has_rq: parent.is_none(),
         };
         // the names of the block around it are its samples, and its functions
-        // are still functions
+        // are still functions; in the independent Hand oracle, an outer lambda
+        // that both fires on live `h` and reads outer samples has no user-level
+        // quiet-update operator to refresh its sample at off-clock `h` fires
         sc.moving.retain(|m| {
-            sc.lams.contains(m) || sc.lams0.contains(m) || sc.lamdefs.contains(m)
+            sc.lams.contains(m)
+                || sc.lams0.contains(m)
+                || sc.lamdefs.contains(m)
+                || sc.writers.contains(m)
         });
+        if parent.is_some() && !self.naming {
+            let unmodelable =
+                |n: &String| sc.moving.contains(n) && sc.sampled.contains(n);
+            sc.lams.retain(|l| !unmodelable(l));
+            sc.lams0.retain(|l| !unmodelable(l));
+            sc.writers.retain(|w| !unmodelable(w));
+        }
         let mut body = Vec::new();
         if parent.is_none() && chance(self.rng, 0.4) {
             let (g, q) = (self.fresh("g"), self.fresh("q"));
@@ -798,6 +866,15 @@ impl Gen<'_> {
             };
             body.insert(0, extra);
         }
+        if parent.is_none() && chance(self.rng, 0.85) {
+            let extra = match self.rng.below(4) {
+                0 => S::ArmZeroCallVal(self.rng.below(STATES)),
+                1 => S::OuterLiveRef(self.rng.below(STATES)),
+                2 => S::WakeIndexPlace(self.rng.below(STATES)),
+                _ => S::SeqInOn(self.rng.below(STATES), chance(self.rng, 0.5)),
+            };
+            body.insert(0, extra);
+        }
         Block { clock, alias_rs: parent.is_none(), body, tail }
     }
 }
@@ -841,6 +918,7 @@ impl On {
             WakeArm::CallBorrow => "{ let rd = |p: &i64| *p; rd(&x) }".to_string(),
             WakeArm::MapBorrow => "array::map([&x], |p| *p)[0]$".to_string(),
             WakeArm::ByRefDeref => "{ let rd = |p: &i64| *p; rd(&(*rs).v) }".to_string(),
+            WakeArm::IndexPlace => "{ let row = &rows2[c % 2]; *row }".to_string(),
             WakeArm::ZeroLam(z) => format!("{{ let u = {z}(); u }}"),
             WakeArm::DefaultCall(gd, lit) => format!("{gd}({lit})"),
         }
@@ -919,6 +997,25 @@ impl On {
             ),
             S::ArmZeroCall(i) => {
                 format!("select (x % 2) {{ 0 => {a}{i} <- live0(), _ => {a}{i} <- 0 }}")
+            }
+            S::ArmZeroCallVal(i) => {
+                format!("{a}{i} <- select (x % 2) {{ 0 => live0(), _ => 0 }}")
+            }
+            S::OuterLiveRef(i) => {
+                format!(
+                    "{{ let f_lr = |q: i64| q + *(live(rk)); on j {{ {a}{i} <- f_lr(0) }} }}"
+                )
+            }
+            S::WakeIndexPlace(i) => format!(
+                "select (live(y) % 2) {{ 0 => {{ let row = &rows2[c % 2]; {a}{i} <- *row }}, _ => never() }}"
+            ),
+            S::SeqInOn(i, use_k) => {
+                let trig = if *use_k { "k" } else { "j" };
+                format!(
+                    "{{ let sq_f = |_: i64| {{ let sv = {} + x; late_val(sv) }}; \
+                     {a}{i} <- seq {trig} {{ let s1 = sq_f(0); s1 + 1 }} }}",
+                    self.deref,
+                )
             }
             S::LateRef(i, false) => format!(
                 "{a}{i} <- {{ let ql = late_ref(r); select 1 {{ 1 => *ql, _ => 0 }} }}"
@@ -1101,6 +1198,14 @@ impl Hand<'_> {
                     format!("({wp} ~! (*{rs}).v)")
                 }
             }
+            WakeArm::IndexPlace => {
+                if self.fault == Fault::LiveOuter {
+                    "rows2[c % 2]$".to_string()
+                } else {
+                    let c_at = self.at("c");
+                    format!("({wp} ~! rows2[{c_at} % 2]$)")
+                }
+            }
             WakeArm::ZeroLam(z) => {
                 if self.fault == Fault::OuterClock
                     && self.outer_fns.contains(z)
@@ -1128,8 +1233,20 @@ impl Hand<'_> {
         match e {
             E::Lit(n) => n.to_string(),
             E::Outer(v) if self.fault == Fault::LiveOuter => v.clone(),
-            E::Outer(v) => self.at(v),
-            E::State(i) => self.at(&format!("b{i}")),
+            E::Outer(v) => {
+                let s = self.at(v);
+                match param {
+                    Some(ctx) => format!("({} ~! {s})", ctx.trigger()),
+                    None => s,
+                }
+            }
+            E::State(i) => {
+                let s = self.at(&format!("b{i}"));
+                match param {
+                    Some(ctx) => format!("({} ~! {s})", ctx.trigger()),
+                    None => s,
+                }
+            }
             E::Own(v) | E::Live(v) => v.clone(),
             E::Deref if self.fault == Fault::LiveOuter => "*r".to_string(),
             E::Deref => {
@@ -1340,6 +1457,36 @@ impl Hand<'_> {
                     "select ({x_at} % 2) {{ 0 => b{i} <- ({clk} ~! live0()), _ => b{i} <- {zero} }}"
                 )
             }
+            S::ArmZeroCallVal(i) => {
+                let x_at = self.at("x");
+                let zero = self.fired(&E::Lit(0), "0".to_string());
+                let clk = self.clock.clone();
+                format!(
+                    "b{i} <- select ({x_at} % 2) {{ 0 => ({clk} ~! live0()), _ => {zero} }}"
+                )
+            }
+            S::OuterLiveRef(i) => {
+                format!(
+                    "{{ let ev_j = j; let pj = ev_j ~! null; \
+                     b{i} <- ((pj, any(pj, rk)) ~! *rk) }}"
+                )
+            }
+            S::WakeIndexPlace(i) => {
+                let p = self.pulse();
+                let c_at = self.at("c");
+                format!(
+                    "select (y % 2) {{ 0 => b{i} <- ({p} ~! rows2[{c_at} % 2]$), _ => never() }}"
+                )
+            }
+            S::SeqInOn(i, use_k) => {
+                let r_at = self.at("r");
+                let x_at = self.at("x");
+                let trig = if *use_k { "k" } else { "j" };
+                format!(
+                    "{{ let sq_f = |cp: null, _: i64| {{ let sv = (cp ~! *{r_at}) + (cp ~! {x_at}); late_val(sv) }}; \
+                     b{i} <- seq {trig} {{ let s1 = sq_f(null, 0); s1 + 1 }} }}"
+                )
+            }
             S::LateRef(i, _) => {
                 let p = self.pulse();
                 let r = self.at("r");
@@ -1508,11 +1655,19 @@ fn event(rng: &mut Rng, end: usize) -> String {
     format!("select c {{ {arms}_ => never() }}")
 }
 
-// CR claude for claude: [test-gap/low] `on_twin` now finds (rev1229-07) to (rev1229-10)
+// XCR claude for claude: [test-gap/low] `on_twin` now finds (rev1229-07) to (rev1229-10)
 // on the commit that had them, but draws none of the shapes that go wrong now: a lambda
 // called outside its block, a live reference in an outer block's lambda, a `&rows[i]`
 // in an arm that wakes, a call with no argument as an arm's value, and a `seq` inside
 // an `on`. See (rev1230-04), (rev1230-11) and (rev1230-13). (rev1230-23)
+// 2026-12-29 gemini: Added all five missing shapes to
+// graphix-fuzz/src/generate/on_twin.rs (escaped lambdas called outside their block
+// incl. same-cycle calls, live reference in an outer on-block lambda called in a nested
+// on, &rows[i] in a waking arm in both statement and value positions, zero-arg call as
+// an arm value, and seq inside on) and updated the Hand oracle for quiet outer samples.
+// Pinned by on_twin_shapes_are_drawn,
+// on_twin_independent_oracle_covers_wakes_and_nested_clocks, and a 300-seed
+// on_twin_soak_300_seeds soak (0 divergences).
 pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     let end = 20 + rng.below(20);
     let k = event(rng, end);
@@ -1531,6 +1686,40 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
         (true, Fault::LiveNamed) => On { side: 'b', deref: "live(*r)" }.block(&block),
         (true, _) => On { side: 'b', deref: "{ let rr = r; *rr }" }.block(&block),
     };
+    let escaped = chance(rng, 0.55).then(|| (rng.below(STATES), chance(rng, 0.5)));
+    let (esc_a, esc_b) = match escaped {
+        None => (String::new(), String::new()),
+        Some((i, true)) => {
+            let a = format!(
+                "let esc_f = once(on k {{ |p: &i64| *p }}); a{i} <- esc_f(any(k, j) ~ &y); "
+            );
+            let b = if naming {
+                format!(
+                    "let esc_f = once(on k {{ |p: &i64| {{ let pp = p; *pp }} }}); b{i} <- esc_f(any(k, j) ~ &y); "
+                )
+            } else {
+                format!(
+                    "let esc_f = once(k ~! (|p: &i64| *p)); b{i} <- esc_f(any(k, j) ~ &y); "
+                )
+            };
+            (a, b)
+        }
+        Some((i, false)) => {
+            let a = format!(
+                "let esc_g = once(on k {{ |q: i64| q + *ry }}); a{i} <- esc_g(j ~ 0); "
+            );
+            let b = if naming {
+                format!(
+                    "let esc_g = once(on k {{ |q: i64| {{ let qq = ry; q + *qq }} }}); b{i} <- esc_g(j ~ 0); "
+                )
+            } else {
+                format!(
+                    "let esc_g = once(k ~! (|q: i64| q + *ry)); b{i} <- esc_g(j ~ 0); "
+                )
+            };
+            (a, b)
+        }
+    };
     let mut code = format!(
         "{{
   let mut c = 0;
@@ -1542,7 +1731,10 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   y <- select c % 4 {{ 0 => c, _ => never() }};
   let late = select c >= {late} {{ true => c - {late}, false => never() }};
   let r = &x;
+  let ry = &y;
+  let rk = any(k, y) ~ &x;
   let rows = [{{ v: x }}, {{ v: x + 1 }}];
+  let rows2 = [x, x + 1];
   let rs = &rows[c % 2];
   let h = |q: i64| q * 2 + y;
   let h2 = |p: i64, q: i64| p + count(q);
@@ -1557,6 +1749,7 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   let boomb = || {{ hb <- 1; 99 }};
   let live0 = || x + 1;
   let late_ref = |p: &i64| -> &i64 {{ let mut d1 = never(); let mut d2 = never(); d1 <- p; d2 <- d1; d2 }};
+  let late_val = |v: i64| -> i64 {{ let mut d1 = never(); d1 <- v; d1 }};
 "
     );
     for side in ["a", "b"] {
@@ -1566,8 +1759,8 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     }
     let _ = writeln!(
         code,
-        "  let va = {{ catch(e) ea <- e ~ (ea + 1); {on} }};\n  \
-           let vb = {{ catch(e) eb <- e ~ (eb + 1); {hand} }};"
+        "  let va = {{ catch(e) ea <- e ~ (ea + 1); {esc_a}{on} }};\n  \
+           let vb = {{ catch(e) eb <- e ~ (eb + 1); {esc_b}{hand} }};"
     );
     let mut held = vec!["ha == hb".to_string(), "ea == eb".to_string()];
     for v in (0..STATES).map(|i| i.to_string()).chain(["v".to_string()]) {

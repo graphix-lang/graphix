@@ -14,7 +14,9 @@ pub use def::{
 pub(super) use gate::{has_declared_tvar, open_outer_capture, record_trait_ref};
 pub(crate) use instance::{BuiltInLambda, fit_callee, loop_callback, same_parameters};
 pub use instance::{GXLambda, SelfCall};
-pub(in crate::node) use instance::{call_clocked, keeps_call_clock};
+pub(in crate::node) use instance::{
+    call_clocked, collect_quiet_captures, keeps_call_clock, with_quiet_captures,
+};
 pub use table::{DefTable, DefTables, InstanceTypes, Tables};
 pub(crate) use table::{tables_decode, tables_encode};
 

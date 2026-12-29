@@ -160,9 +160,9 @@ pub(crate) struct Arg {
     pub id: BindId,
     pub node: Option<Node>,
     pub stage: ArgStage,
-    /// Whether this argument was compiled as a [`ClockedDefault`], which needs
-    /// the call site to pulse its clock on every call.
-    pub clocked_default: bool,
+    /// Shared active flag when this argument was compiled as a [`ClockedDefault`];
+    /// survives temporary swaps in `fuse_fed`.
+    pub clocked_default: Option<TArc<AtomicBool>>,
     /// The argument's expression, which a reference to it shows.
     pub spec: TArc<Expr>,
 }
@@ -174,8 +174,10 @@ impl Arg {
         stage: ArgStage,
         spec: TArc<Expr>,
     ) -> Self {
-        let clocked_default =
-            node.as_ref().is_some_and(|n| n.downcast_ref::<ClockedDefault>().is_some());
+        let clocked_default = node
+            .as_ref()
+            .and_then(|n| n.downcast_ref::<ClockedDefault>())
+            .map(ClockedDefault::active_flag);
         Arg { id, node, stage, clocked_default, spec }
     }
 }
@@ -1003,10 +1005,22 @@ impl CallSite {
     }
 
     pub(crate) fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
-        if self.args.values().any(|a| a.clocked_default) {
+        if self
+            .args
+            .values()
+            .any(|a| a.clocked_default.as_ref().is_some_and(|f| f.load(Relaxed)))
+        {
             return Err(fusion::blocker(&self.spec, "call has a clocked default".into()));
         }
         if let Some(f) = self.callee.apply() {
+            if let ApplyView::Lambda(g) = f.view()
+                && g.has_quiet_captures()
+            {
+                return Err(fusion::blocker(
+                    &self.spec,
+                    "call quiets foreign on-block captures".into(),
+                ));
+            }
             if let Some(cv) = f.emit_clif(self, cx)? {
                 return Ok(cv);
             }
