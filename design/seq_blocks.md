@@ -595,19 +595,21 @@ The `let` of the tuple the snapshot samples (`expr::seq::is_sampled_input`,
 `Bind::sampled`) leaves its reads out of a tracker's walk once the sample
 is taken, from the next cycle on, a fire in the sample's own cycle being
 one it read. A seq inside the step, in its text or in a function it
-calls, does so for its steps: `SeqMachine::refs` names what the awake
-step reads and what the run goes on to if nothing raises, and nothing
-once the run is over. A step it did not name, a `try`'s `with` step or
-one of another run made in the same outer step, reads what stands as it
-is entered, so an event that came meanwhile was its own: the machine
-tells the tracker around it what each step it enters reads
-(`TrackedFires::tell_entry`, `Event::entry_reads`), and the outer step
-spends those fires. So does the seq of a function the step bound as it
-ran, though the function's own reads take no fire from before. An
-`await` it enters reads only the fire it is owed. Before the inner seq's
-first step in the outer step all of its steps are named, `with` steps
-too. A collection's walk names what its slots read, and its prototype,
-which never runs, only while it has none.
+calls, does so for its steps: `SeqMachine::refs` names only what the awake
+step reads (plus steps passed in the current cycle), and nothing once the
+run is over or aborted (`update_serial` updates `told` and sets
+`Event::learned` on step transitions, handoffs, and aborts). Any step it
+did not name — a later step of the run, a `try`'s `with` step, or one of
+another run made in the same outer step — reads what stands as it is
+entered, so an event that came meanwhile was its own: after evaluating an
+entered step, the machine tells the tracker around it what the step
+actively reads (`TrackedFires::tell_entry`, `Event::entry_reads`), and
+the outer step spends those fires. So does the seq of a function the step
+bound as it ran, though the function's own reads take no fire from
+before. An `await` it enters reports only the fire it was owed on entry.
+Before the inner seq's first step in the outer step all of its steps are
+named, `with` steps too. A collection's walk names what its slots read,
+and its prototype, which never runs, only while it has none.
 Until it sleeps the step is not said to read what it let go
 (`TrackedFires::passed`), and where the machine or the select sleeps with
 it, its refs are collected again (`recollect`). Pins:
@@ -616,7 +618,9 @@ an_event_is_the_awaits_in_the_run_after_a_stopped_one,
 an_event_a_seq_run_again_in_a_step_read_is_not_the_awaits,
 an_event_an_untaken_with_names_is_the_awaits,
 an_event_a_step_reads_live_is_not_the_awaits,
-an_event_after_a_step_read_its_name_reaches_live}`.
+an_event_after_a_step_read_its_name_reaches_live,
+rev1228g_23_select_untaken_arm_and_same_cycle_read,
+rev1228g_24_nested_seq_unreached_step_and_abort}`.
 What the step learned joins its inputs when it is deselected
 (`TrackedFires::deselect`), so a fire of it between two runs is owed to
 the step's next entry.
@@ -633,9 +637,17 @@ whose input an arm or a step around the select has read since, that fire
 or a newer one (`TrackedFires::reborn`). So of an event an arm took in one
 run nothing is left for another arm in the next, however deep the arms
 are nested, and an event nobody read stays owed, also where the whole seq
-slept through a newer one. An arm counts as reading what an untaken arm
-nested in it names, as an awake step does, so such an event stays owed to
-the nested select alone. A passed step is asleep from the
+slept through a newer one. An awake `CFlag::SeqStep` select whose arms or guards read live external
+inputs (`Select::live_arms`, kept in the node-walk) reports under
+`external_refs()` only its scrutinee, consulted guards, and selected arm
+(walking every arm while asleep so sleeping trackers still observe fires),
+and sets `Event::learned` whenever its selected arm, consulted guards, or
+sleep state changes; `TrackedFires::evaluate` defers spending pending
+fires until after `evaluated` refreshes active reads. So an untaken arm
+does not spend an enclosing step's or arm's fire: such an event stays owed
+to another arm or step, and once taken there (in or after the fire's
+cycle, `CatchUp::read_after`) the sleeping select drops it on rebirth and
+waits for the next. A passed step is asleep from the
 cycle it is passed, whatever its machine does after; a step selected when its machine falls asleep
 saw every write until then, walked or not (`all_fell_asleep`). A step's
 own `let` fire
@@ -794,9 +806,11 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   spend it for another arm or guard that wakes later in the run. The
   fires no consumer has read are in `pending` as well, and a rebirth
   makes that every consumer's `live_pending` (`reborn`), less those a
-  tracker around the select read a fire of after `fired_at`: each tracker
-  keeps the cycle it last read a fire of an input in (`last_read`), and its
-  scope shows it to the selects inside. A guard is evaluated as an arm is
+  tracker around the select read a fire of in or after `fired_at` (`*at >=
+  cycle`): each tracker keeps the cycle it last read a fire of an input in
+  (`last_read`), its scope shows it to the selects inside, and non-entry
+  fires spent by a consumer propagate to enclosing trackers via
+  `Event::entry_reads`. A guard is evaluated as an arm is
   (`evaluate`), with its own consumer slot. The select's second `observe`
   of a cycle, after a deselect, leaves out the consumers that ran in it.
   Pins: `lang::seq::{an_event_a_selects_arm_took_is_not_the_next_runs,
