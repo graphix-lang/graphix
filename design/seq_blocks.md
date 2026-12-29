@@ -650,9 +650,12 @@ or a newer one (`TrackedFires::reborn`). So of an event an arm took in one
 run nothing is left for another arm in the next, however deep the arms
 are nested, and an event nobody read stays owed, also where the whole seq
 slept through a newer one. An awake `CFlag::SeqStep` select whose arms or guards read live external
-inputs (`Select::live_arms`, skipping immutable function bindings and
-`CFlag::Dispatch` trait dispatches so pure-call selects stay fused;
-kept in the node-walk otherwise) reports under
+inputs (`Select::live_arms`, skipping statically resolved call targets —
+static lambdas, their static callback arguments, and `Stateless`/`Io`
+builtins — and `CFlag::Dispatch` trait dispatches so pure-call selects
+stay fused, while keeping dynamic calls, stateful builtins, reactive
+function bindings, and unmaterialized `Callee::Imaged` calls in the
+node-walk) reports under
 `external_refs()` only its scrutinee, consulted guards, and selected arm
 (walking every arm while asleep so sleeping trackers still observe fires),
 and sets `Event::learned` whenever its selected arm, consulted guards, or

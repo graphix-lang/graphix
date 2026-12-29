@@ -2550,10 +2550,10 @@ async fn rev1228g_57_empty_collection_wake_moved_tag() -> Result<()> {
     Ok(())
 }
 
-// rev1229-23: `Select::arms_read_live` skips immutable function bindings and
-// compiler-generated dispatch selects (`CFlag::Dispatch`), keeping `#[native]`
-// fused, while still tracking untaken arms that call a closure capturing a
-// live variable.
+// rev1229-23: `Select::arms_read_live` skips statically resolved call targets
+// (and their static callback arguments) and compiler-generated dispatch
+// selects (`CFlag::Dispatch`), keeping `#[native]` fused, while still tracking
+// untaken arms that call a closure capturing a live variable.
 run!(
     rev1229_23_step_select_fn_and_dispatch_stay_native,
     r#"{
@@ -2564,6 +2564,9 @@ run!(
     let f = |x: i64| x * 3 + 1;
     let fp: Pred = |x: i64| x * 3 + 1;
     let id = |x| x;
+    let apply = |h: fn(i64) -> i64, x: i64| h(x);
+    let add = |a: i64, b: i64| a + b;
+    let rec sum_to = |k: i64| select k { 0 => 0, _ => k + sum_to(k - 1) };
     let limit = 30;
     let mut step = 0;
     step <- select step { s if s < 40 => s + 1, _ => never() };
@@ -2573,6 +2576,10 @@ run!(
     let r_fn = seq go { until #[native] (select live(step) { 0 => false, i => f(i) > limit }); step };
     let r_alias = seq go { until #[native] (select live(step) { 0 => false, i => fp(i) > limit }); step };
     let r_gen = seq go { until #[native] (select live(step) { 0 => false, i => id(i) > 10 }); step };
+    let r_hof = seq go { until #[native] (select live(step) { 0 => false, i => apply(f, i) > limit }); step };
+    let r_fold = seq go { until #[native] (select live(step) { 0 => false, i => array::fold([i, i + 1], 0, add) > limit }); step };
+    let r_rec = seq go { until #[native] (select live(step) { 0 => false, i => sum_to(i) > limit }); step };
+    let r_bi = seq go { until #[native] (select live(step) { 0 => false, i => max(i * 3, 10) > limit }); step };
     let r_guard = seq go { until #[native] (select live(step) { i if f(i) > limit => true, _ => false }); step };
     let r_trait = seq go { until #[native] Ready::ready(live(n)); step };
 
@@ -2592,8 +2599,165 @@ run!(
         (a, b)
     };
 
-    select step { 39 => (r_fn, r_alias, r_gen, r_guard, r_trait, r_capture, r_capture_const), _ => never() }
+    select step { 39 => (r_fn, r_alias, r_gen, r_hof, r_fold, r_rec, r_bi, r_guard, r_trait, r_capture, r_capture_const), _ => never() }
 }"#,
-    prints("[i64:10, i64:10, i64:11, i64:10, i64:21, [i64:10, i64:100], [i64:0, i64:100]]");
+    prints("[i64:10, i64:10, i64:11, i64:10, i64:15, i64:8, i64:11, i64:10, i64:21, [i64:10, i64:100], [i64:0, i64:100]]");
     FuseExpect::Jit
 );
+
+// rev1229-23: dynamic closure calls, reactive immutable function streams,
+// HOFs given dynamic closures, static helpers with local dynamic closures,
+// and callback-taking stateful builtins keep `live_arms = true` on both cold
+// compile and warm image restore so untaken arms never spend live events.
+const REV1229_23_DYNAMIC_FN_PROGRAM: &str = r#"{
+    let mut step = 0;
+    step <- select step { s if s < 60 => s + 1, _ => never() };
+    let go = select step { 5 => 1, 25 => 2, _ => never() };
+    let ev = select step { 10 => 100, 20 => 200, 30 => 300, 45 => 400, _ => never() };
+    let x = select step { 35 => 7, _ => never() };
+    let flag = true;
+    let cb = select flag { true => |v: i64| v + ev, false => |v: i64| v };
+    let wx = select flag { true => |_: i64| x, false => |_: i64| 0 };
+    let apply = |h: fn(i64) -> i64, v: i64| h(v);
+    let pred = |v: i64| v + ev > 0;
+    let call_local = |v: i64| {
+        let loc = select flag { true => |u: i64| u + ev, false => |u: i64| u };
+        loc(v)
+    };
+
+    let dyn_r = seq let g = go {
+        let a = select g { 1 => cb(g), _ => wx(g) };
+        let b = await(ev);
+        (a, b)
+    };
+    let mut dyn_log: Array<(i64, i64)> = [];
+    dyn_log <- dyn_r ~ array::push(dyn_log, dyn_r);
+
+    let hof_r = seq let g = go {
+        let a = select g { 1 => apply(cb, g), _ => wx(g) };
+        let b = await(ev);
+        (a, b)
+    };
+    let mut hof_log: Array<(i64, i64)> = [];
+    hof_log <- hof_r ~ array::push(hof_log, hof_r);
+
+    let loc_r = seq let g = go {
+        let a = select g { 1 => call_local(g), _ => wx(g) };
+        let b = await(ev);
+        (a, b)
+    };
+    let mut loc_log: Array<(i64, i64)> = [];
+    loc_log <- loc_r ~ array::push(loc_log, loc_r);
+
+    let flt_r = seq let g = go {
+        let a = select g { 1 => filter(g, pred), _ => wx(g) };
+        let b = await(ev);
+        (a, b)
+    };
+    let mut flt_log: Array<(i64, i64)> = [];
+    flt_log <- flt_r ~ array::push(flt_log, flt_r);
+
+    let flt_live_r = seq let g = go {
+        let a = select g { 1 => filter(g, |v| v + live(ev) > 0), _ => wx(g) };
+        let b = await(ev);
+        (a, b)
+    };
+    let mut flt_live_log: Array<(i64, i64)> = [];
+    flt_live_log <- flt_live_r ~ array::push(flt_live_log, flt_live_r);
+
+    let rstream = {
+        let mut f: fn(i64) -> i64 = never();
+        f <- select step { 5 => |v: i64| v + 100, 30 => |v: i64| v + 200, _ => never() };
+        f
+    };
+    let go_once = select step { 10 => 1, _ => never() };
+    let r_fn = seq go_once {
+        let a = select go_once { 2 => live(rstream)(1), _ => 0 };
+        let b = live(once(rstream));
+        (a, b(1))
+    };
+    let r_fn_val = seq go_once {
+        let a = select go_once { 2 => live(rstream), _ => |v: i64| v };
+        let b = live(once(rstream));
+        b(1)
+    };
+
+    select step { 59 => (dyn_log, hof_log, loc_log, flt_log, flt_live_log, r_fn, r_fn_val), _ => never() }
+}"#;
+
+const REV1229_23_DYNAMIC_FN_EXPECTED: &str = "[[[i64:101, i64:200], [i64:7, i64:300]], [[i64:101, i64:200], [i64:7, i64:300]], [[i64:101, i64:200], [i64:7, i64:300]], [[i64:1, i64:200], [i64:7, i64:300]], [[i64:1, i64:200], [i64:7, i64:300]], [i64:0, i64:101], i64:101]";
+
+run!(
+    rev1229_23_dynamic_fn_and_reactive_fn_stream_stay_tracked,
+    REV1229_23_DYNAMIC_FN_PROGRAM,
+    prints(REV1229_23_DYNAMIC_FN_EXPECTED)
+);
+
+#[tokio::test]
+async fn rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image() -> Result<()> {
+    use graphix_compiler::{
+        expr::Load,
+        rt::{GXEvent, RegistrationImage},
+    };
+    use graphix_package_core::testing::{self, TestCtx, config};
+    use tokio::sync::{mpsc, oneshot};
+
+    for mode in [Mode::Jit, Mode::Interp] {
+        let (tx, mut cold_rx) = mpsc::channel(32);
+        let (reg_tx, _reg_rx) = oneshot::channel();
+        let (prog_tx, prog_rx) = oneshot::channel();
+        let par = mode.par();
+        let cold = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
+                ctx.control.set_par_mode(par);
+            })?
+            .flags(mode.flags())
+            .registration(RegistrationImage::save(reg_tx))
+            .program(Load::Text(REV1229_23_DYNAMIC_FN_PROGRAM.into()))
+            .program_image(prog_tx),
+        )
+        .await?;
+        let image = prog_rx.await??.image;
+        let _ = cold.rt.program().await?.expect("cold program");
+        tokio::time::timeout(testing::HANG_GUARD, cold.rt.wait_settled()).await??;
+        let mut cold_last = None;
+        while let Ok(mut batch) = cold_rx.try_recv() {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = e {
+                    cold_last = Some(testing::data(v).to_string());
+                }
+            }
+        }
+        cold.shutdown().await;
+
+        let (tx, mut warm_rx) = mpsc::channel(32);
+        let warm = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
+                ctx.control.set_par_mode(par);
+            })?
+            .flags(mode.flags())
+            .registration(RegistrationImage::load(image)),
+        )
+        .await?;
+        assert!(warm.rt.env_stats().await?.restored);
+        let _ = warm.rt.program().await?.expect("warm program");
+        tokio::time::timeout(testing::HANG_GUARD, warm.rt.wait_settled()).await??;
+        let mut warm_last = None;
+        while let Ok(mut batch) = warm_rx.try_recv() {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = e {
+                    warm_last = Some(testing::data(v).to_string());
+                }
+            }
+        }
+        warm.shutdown().await;
+
+        assert_eq!(
+            cold_last.as_deref(),
+            Some(REV1229_23_DYNAMIC_FN_EXPECTED),
+            "{mode:?}"
+        );
+        assert_eq!(warm_last, cold_last, "{mode:?}");
+    }
+    Ok(())
+}

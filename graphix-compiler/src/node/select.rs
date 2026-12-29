@@ -1,13 +1,14 @@
 use super::{
     Held, WakeBit,
+    callsite::{ArgKey, Callee},
     compiler::{compile, compile_sink},
     pattern::{ArmMatch, PatternNode},
     solving,
     wake::{self, ArmMask, TrackedFires},
 };
 use crate::{
-    BindId, CFlag, CompileCtx, Effect, ExecCtx, Node, NodeView, Refs, Scope, Tag,
-    TagValue, Update, View, dbgenv,
+    ApplyView, BindId, CFlag, CompileCtx, Effect, ExecCtx, Node, NodeView, Refs, Scope,
+    Tag, TagValue, Update, View, dbgenv,
     env::Env,
     explain::{self, Because, Explain, Note},
     expr::{At, Expr, ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, Pattern},
@@ -331,38 +332,161 @@ fn evaluate_tracked_arm(
 // refreshed Select::live_arms at the end of Select::typecheck1 once types and static
 // callees are decided. Pinned by
 // lang::seq::rev1229_23_step_select_fn_and_dispatch_stay_native.
+// 2026-12-29 gemini: Narrowed Select::arms_read_live via scan_calls so only statically
+// resolved call targets (static lambdas, their static callback arguments, recursive
+// self-calls, and Stateless/Io builtins) and CFlag::Dispatch selects are skipped;
+// dynamic closure calls, reactive immutable function bindings, stateful callback
+// builtins, and Callee::Imaged calls keep live_arms = true on both cold compile and
+// warm image restore. Pinned by
+// lang::seq::{rev1229_23_step_select_fn_and_dispatch_stay_native,
+// rev1229_23_dynamic_fn_and_reactive_fn_stream_stay_tracked,
+// rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image}.
+/// Peel enclosing explicit parentheses to find a bare `Ref`'s `BindId`.
+fn bare_ref_id(mut n: &Node) -> Option<BindId> {
+    while let NodeView::ExplicitParens(p) = n.view() {
+        n = &p.n;
+    }
+    match n.view() {
+        NodeView::Ref(r) => Some(r.id),
+        _ => None,
+    }
+}
+
+/// Walk `n` for call sites. Records bindings statically resolved as callees
+/// (or passed as static callback arguments to a static lambda) in
+/// `static_callees`, and returns `true` if any call may invoke a dynamic,
+/// stateful-builtin, or unmaterialized callee.
+fn scan_calls(
+    n: &Node,
+    builtin_effect: &impl Fn(&str) -> Effect,
+    static_callees: &mut IntSet<BindId>,
+) -> bool {
+    ensure_sufficient(|| match n.view() {
+        NodeView::Lambda(_) => false,
+        NodeView::CallSite(cs) => {
+            let record_fnode =
+                |static_callees: &mut IntSet<BindId>| match bare_ref_id(&cs.fnode) {
+                    Some(id) => {
+                        static_callees.insert(id);
+                        false
+                    }
+                    None => scan_calls(&cs.fnode, builtin_effect, static_callees),
+                };
+            match &cs.callee {
+                Callee::Static { apply, .. } => match apply.view() {
+                    ApplyView::Lambda(lam) => {
+                        if record_fnode(static_callees)
+                            || scan_calls(lam.body(), builtin_effect, static_callees)
+                        {
+                            return true;
+                        }
+                        for (key, pat) in
+                            ArgKey::of_formals(&lam.typ().args).zip(lam.args().iter())
+                        {
+                            if let Some(formal) = pat.single_bind_id()
+                                && static_callees.contains(&formal)
+                                && let Some(arg_node) =
+                                    cs.args.get(&key).and_then(|a| a.node.as_ref())
+                                && let Some(arg_id) = bare_ref_id(arg_node)
+                            {
+                                static_callees.insert(arg_id);
+                            }
+                        }
+                    }
+                    ApplyView::BuiltIn(name) => {
+                        if !matches!(
+                            builtin_effect(name),
+                            Effect::Stateless(_) | Effect::Io(Some(_))
+                        ) || record_fnode(static_callees)
+                        {
+                            return true;
+                        }
+                    }
+                    ApplyView::Opaque => return true,
+                },
+                // A self-call sharing an enclosing static lambda's instance
+                // whose body `scan_calls` is already walking.
+                Callee::DynamicUnbound
+                    if cs.shares_instance() || cs.is_recursive_edge() =>
+                {
+                    if record_fnode(static_callees) {
+                        return true;
+                    }
+                }
+                Callee::DynamicUnbound
+                | Callee::DynamicBound { .. }
+                | Callee::Prebound { .. }
+                | Callee::Failed(_)
+                | Callee::Imaged { .. } => return true,
+            }
+            for arg in cs.args.values() {
+                if let Some(an) = &arg.node
+                    && scan_calls(an, builtin_effect, static_callees)
+                {
+                    return true;
+                }
+            }
+            for an in &cs.arg_refs {
+                if scan_calls(an, builtin_effect, static_callees) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => {
+            let mut dynamic = false;
+            n.for_each_child(&mut |c| {
+                if !dynamic {
+                    dynamic = scan_calls(c, builtin_effect, static_callees);
+                }
+            });
+            dynamic
+        }
+    })
+}
+
 /// Whether `arms` of a `CFlag::SeqStep` select read a live (non-step-entry)
 /// external variable in any arm body or guard.
 fn arms_read_live(
     env: &Env,
+    builtin_effect: impl Fn(&str) -> Effect,
     flags: BitFlags<CFlag>,
     arms: &[(PatternNode, Node)],
 ) -> bool {
     if !flags.contains(CFlag::SeqStep) || flags.contains(CFlag::Dispatch) {
         return false;
     }
-    let has_live = |r: &Refs| {
+    let mut static_callees: LPooled<IntSet<BindId>> = LPooled::take();
+    let has_live = |r: &Refs, static_callees: &IntSet<BindId>| {
         r.refed.difference(&r.bound).any(|id| {
-            env.by_id.get(id).is_some_and(|b| {
-                !crate::expr::seq::is_step_entry(&b.name)
-                    && !crate::is_lowered(&b.name)
-                    && (b.mutable || !b.typ.is_function(env))
-            })
+            !static_callees.contains(id)
+                && env.by_id.get(id).is_some_and(|b| {
+                    !crate::expr::seq::is_step_entry(&b.name)
+                        && !crate::is_lowered(&b.name)
+                })
         })
     };
     let mut r = Refs::default();
     for arm in arms {
+        static_callees.clear();
+        if scan_calls(&arm.1, &builtin_effect, &mut static_callees) {
+            return true;
+        }
         r.refed.clear();
         r.bound.clear();
         arm_refs(arm, &mut r);
-        if has_live(&r) {
+        if has_live(&r, &static_callees) {
             return true;
         }
-        if arm.0.guard.is_some() {
+        if let Some(guard) = &arm.0.guard {
+            static_callees.clear();
+            if scan_calls(&guard.node, &builtin_effect, &mut static_callees) {
+                return true;
+            }
             r.refed.clear();
             r.bound.clear();
             guard_refs(&arm.0, &mut r);
-            if has_live(&r) {
+            if has_live(&r, &static_callees) {
                 return true;
             }
         }
@@ -378,6 +502,7 @@ impl Select {
 
     fn new(
         env: &Env,
+        builtin_effect: impl Fn(&str) -> Effect,
         arg: Held,
         arms: Vec<(PatternNode, Node)>,
         typ: Type,
@@ -389,7 +514,7 @@ impl Select {
                 set_arm_dormant(arm, true);
             }
         }
-        let live_arms = arms_read_live(env, flags, &arms);
+        let live_arms = arms_read_live(env, builtin_effect, flags, &arms);
         Node::new(Self {
             selected: None,
             arg,
@@ -430,7 +555,15 @@ impl Select {
         if bool::decode(buf)? {
             flags |= CFlag::Dispatch
         }
-        Ok(Self::new(&ctx.env, arg, arms, typ, spec, flags))
+        Ok(Self::new(
+            &ctx.env,
+            |name| ctx.builtin_effect(name),
+            arg,
+            arms,
+            typ,
+            spec,
+            flags,
+        ))
     }
 
     pub(crate) fn compile(
@@ -466,7 +599,15 @@ impl Select {
             .at(&spec)?;
             built.push((pat, n));
         }
-        Ok(Self::new(&ctx.env, arg, built, Type::empty_tvar(), spec, flags | own))
+        Ok(Self::new(
+            &ctx.env,
+            |name| ctx.builtin_effect(name),
+            arg,
+            built,
+            Type::empty_tvar(),
+            spec,
+            flags | own,
+        ))
     }
 }
 
@@ -1617,7 +1758,12 @@ impl Update for Select {
             }
             wrap!(n, n.typecheck1(ctx))?;
         }
-        self.live_arms = arms_read_live(&ctx.env, self.flags, &self.arms);
+        self.live_arms = arms_read_live(
+            &ctx.env,
+            |name| ctx.builtin_effect(name),
+            self.flags,
+            &self.arms,
+        );
         Ok(())
     }
 
