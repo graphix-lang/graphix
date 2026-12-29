@@ -77,6 +77,21 @@ pub(in crate::node) fn has_declared_tvar(t: &Type, level: Level) -> bool {
 /// If `def` (a source expression lambda) captures an outer binding (excluding
 /// `own_ids`) whose type holds an open non-generic cell at `around` or
 /// shallower that cannot be settled immediately, return that binding's name.
+// CR gemini for claude: [bug/critical] `open_outer_capture` runs
+// `writes::free_binds` (`EnvFreeRefs`) on the unlowered `ExprKind::Seq` AST
+// using the real module/glob resolver, while `expr/seq/rewrite.rs` lowers
+// `on`/`seq`/`seqq` with its ad-hoc `LocalScope`. Wherever `LocalScope` fails
+// to see an inner binding that `EnvFreeRefs` resolves — `mod m dynamic`
+// (`x-scoping-06`) or `use a::a; use a::*;` / glob-through-glob (`fix27-f-02`)
+// — `open_outer_capture` omits the outer open `let mut` and allows `DefGate` to
+// generalize the function, then `rewrite.rs` captures the outer `let mut` as a
+// sample (`#on_acc = p ~! acc`). `DefGate::close` seals the return type before
+// a later widening write (`acc <- t ~ {a: [4702111234474983745]}`), causing
+// native JIT code to dereference `0x4141414141414141` as an `ArcStr` pointer
+// and die with SIGSEGV (exit -11) while `--check` passes and `--no-fusion`
+// runs. Unify `expr/seq/rewrite.rs` with the compiler's own `use`/module
+// resolution (or re-check captures on the lowered AST before generalizing).
+// See (fix27-f-02), (x-scoping-06). (rev1228g-01)
 pub(in crate::node) fn open_outer_capture(
     ctx: &mut CompileCtx,
     def: &LambdaDef,

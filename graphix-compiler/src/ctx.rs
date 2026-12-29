@@ -159,6 +159,12 @@ impl OpenUses {
         }
     }
 
+    // CR gemini for claude: [bug/medium] `OpenUses::union` copies `self.facts`
+    // and merges `other.uses`, but never merges `other.facts` into `out.facts`.
+    // When `CompileCtx::join` merges forked compile tasks, a task's `Some(f)`
+    // facts are silently discarded if `self.facts` is `None` (or differ and
+    // need `.join()`), causing `analysis::effects::own_facts` to fall back to
+    // conservative `def_facts`. Merge `(self.facts, other.facts)`. (rev1228g-51)
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut out = self.clone();
         for u in other.uses.iter() {
@@ -463,6 +469,19 @@ impl CompileCtx {
                 return ResolvingMatch::Same(f.r.clone());
             }
         }
+        // CR gemini for claude: [perf/critical] Gating `DepthCap` on
+        // `over_cap(stack.since_first(), source) || leads_back(&over)` causes
+        // an exponential `O(2^D)` compile-time OOM on written nests of
+        // branching HOFs (`let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) +
+        // cb(1);` nested `D` times: `h(|x0| h(|x1| ...))`). Each level passes a
+        // fresh callback lambda literal with a distinct `ExprId`, so
+        // `Resolving::push` marks it `first = true`, resetting
+        // `stack.since_first()` (both `MAX_REENTRY_DEPTH` and
+        // `MAX_REENTRY_BUDGET`) to 0 at every level while `leads_back` is
+        // false. Builds `3 * 2^D - 2` static `GXLambda` instances (`D=8` 0.14s,
+        // `D=10` 0.26s, `D=12` 0.90s, `D=14` 5.64s; OOMs by `D=18..20`). Keep
+        // `MAX_REENTRY_BUDGET` enforced across the whole stack even across
+        // distinct callback `ExprId`s. (rev1228g-05)
         let over = |source| over_cap(stack.iter(), source);
         if over(source) && (over_cap(stack.since_first(), source) || leads_back(&over)) {
             ResolvingMatch::DepthCap

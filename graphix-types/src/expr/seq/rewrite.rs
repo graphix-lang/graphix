@@ -212,6 +212,11 @@ impl<'a> LocalScope<'a> {
         // `declared_modules` (`graphix-compiler/src/node/module/uses.rs`) finds it.
         // probe: design/review-2026-12-26/repro/x-scoping-on-lambda-dynamic-glob.gx
         // (x-scoping-06)
+        // 2026-12-28 gemini: Escalated to critical JIT SIGSEGV in (rev1228g-01):
+        // because open_outer_capture uses EnvFreeRefs (which sees mod m dynamic's sig
+        // binding) while rewrite.rs ignores it, DefGate generalizes the function and
+        // captures the outer open let mut, causing native JIT code to crash with
+        // SIGSEGV (exit -11) after a later widening write.
         let ModuleKind::Resolved { exprs, .. } = kind else { return false };
         let simple = !key.starts_with('/');
         let first = if simple { key } else { Path::parts(key).next().unwrap_or("") };
@@ -295,6 +300,11 @@ impl<'a> LocalScope<'a> {
     // looks a glob's first name up through another glob of the list (case 2). Both cases
     // of the probe print inner, outer, outer on the merged tree; { use b::v; use a::*; v
     // } in either order, where a brings b, reads as the plain text does.
+    // 2026-12-28 gemini: Escalated to critical JIT SIGSEGV in (rev1228g-01): because
+    // open_outer_capture uses EnvFreeRefs (which resolves the inner binding) while
+    // rewrite.rs misses it, DefGate generalizes the function and seals its return type
+    // before a later widening write to the outer let mut, causing native JIT code to
+    // crash with SIGSEGV (exit -11) on use a::a; use a::*; inside an on-block lambda.
     fn glob_binds(&self, prefix: &[&str], key: &str) -> bool {
         if let Some(m) = self.find_local_mod(prefix) {
             return self.module_binds(m, key);
@@ -325,6 +335,16 @@ impl<'a> LocalScope<'a> {
         self.res.glob_binds(&expanded, key)
     }
 
+    // CR gemini for claude: [bug/high] `LocalScope::outer_path` only follows an
+    // alias `(n, target)` when `self.module_at(target)` (outer env) or
+    // `self.declared(first)` (`mods`/`traits`, NOT `self.uses`). A 2-hop
+    // chained module alias (`use self::a as p; use p::b as q; use q::x; x + z`)
+    // therefore aborts expansion at `/q/x`: inside an `on` lambda with outer
+    // `let mut x = 1` and `a::b::x = 10`, it emits a spurious `unused import
+    // 'x'` and silently returns `1` instead of `10` (and `use sys as s; use
+    // s::fs as f; use f::read_all` fails with a type error). Check `self.uses`
+    // (or recursively resolve `target`) when testing whether `target` names a
+    // module. See also (rev1228g-01), (fix27-f-02). (rev1228g-25)
     /// What the path `p`, written where this scope stands, names from
     /// outside the walked text: `p` with the module aliases its `use`s
     /// give followed; `None` where it leads into a local module or trait.
@@ -716,6 +736,15 @@ impl ScopeWalkView<'_, '_> {
                 Some(pre) => through(pre),
                 None => Some(p.clone()),
             }
+        // CR gemini for claude: [bug/high] For multi-segment paths `b::x`,
+        // `ScopeWalkView::outside` checks `local.uses` before `self.glob_stack`
+        // without comparing nesting depth, and `LocalScope::outer_path` never
+        // consults globs. When an inner block shadows outer `use a::b` with
+        // `use c::*` (where `c` declares submodule `b`), `use b::x; x + z`
+        // inside an `on` lambda resolves `b::x` to `a::b::x` instead of
+        // `c::b::x` and silently returns `1` instead of `2`. Track lexical
+        // depth across both explicit `use`s and globs (or delegate to the
+        // compiler's own resolver; see (rev1228g-01)). (rev1228g-26)
         } else if matches!(first, "self" | "super" | "package")
             || local.uses.iter().any(|(n, _)| *n == first)
         {

@@ -466,6 +466,17 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     undecided_in(t, &mut seen, out);
 }
 
+// CR gemini for claude: [perf/high] `of_another_form` and `looked` recurse
+// through `Type::Set` and `Type::Ref` without memoizing visited nodes, giving
+// exponential `O(2^D)` blowup on shared union-alias DAGs (`type M<'a, 'b> =
+// ['a, 'b]; type A_k = M<A_{k-1}, B_{k-1}>; type B_k = M<B_{k-1}, A_{k-1}>;
+// select (x, &mut u) { (1, _) => 0, _ => 1 }`: `D=16` 0.18s, `D=18` 0.23s,
+// `D=20` 0.56s, `D=22` 2.67s). Both functions also call committing
+// `t.lookup_ref(env)` instead of `lookup_ref_probe(env)`, mutating
+// `TypeRef::resolved` and running `hold_bounds_of` during read-only probes.
+// Memoize `(pat, t)` / visited refs and switch to `lookup_ref_probe`. Also fix
+// `parts` arity check (`ps.len() != ts.len() || ...` instead of `== && ...`).
+// (rev1228g-32)
 /// Whether `pat` takes nothing of `t`, whatever the undecided parts of `t`
 /// turn out to be: something it tests, there or inside, is of another
 /// run-time form.

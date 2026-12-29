@@ -202,6 +202,18 @@ impl Site {
         Ok(Self::new(&ctx.env, var, target))
     }
 
+    // CR gemini for claude: [bug/medium] `Site::labels` discards the `Tag` of
+    // `#strict`, `#buf_size`, and `#limit`, and `ReadOne::update` stamps the
+    // synchronous parse output with `input_tag` alone (same tag drop in
+    // `CreateWatcher::update` in `watch.rs` for `#poll_interval`/`#poll_batch_size`
+    // and `Subscribe::update` in `net.rs` for `#strict`). When a seq step's
+    // call evaluates `json::read(#strict: standing_bool, "{\"a\": 1, \"extra\":
+    // 2}")$`, `standing_bool` arrives with `Tag::CAUGHT_UP` while the literal
+    // string is `Tag::BORN`; dropping `#strict`'s tag stamps `{a: 1}` as
+    // `Tag::BORN`, causing `await(t)` to complete immediately on pre-run state
+    // (`log=[({a: 1}, 8)]` instead of `[]`). Join the label tags into the
+    // emitted `Tag` in `ReadOne::update`, `CreateWatcher::update`, and
+    // `Subscribe::update`. (rev1228g-46)
     /// `#strict`, `#buf_size` and `#limit`, which every reader takes
     /// where `at` says.
     fn labels(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node], at: Labels) {

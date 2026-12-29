@@ -112,6 +112,16 @@ pub struct GXLambda {
     outer_on_call: Option<(BindId, ExprId)>,
 }
 
+// CR gemini for claude: [bug/high] `GXLambda::new` allocates `on_call` only
+// when syntactic `call_clocked(&body)` sees a literal `ON_DEREF` in `body` (and
+// never for a helper defined outside `on`). Merely naming `let get = |p: &i64|
+// *p;` inside `on k` makes `call_clocked` return `false` on `|_| get(&v)` and
+// `|_| array::map([&v], get)`, and an external HOF `let run = |cb, p, _| cb(p)`
+// called as `run(get, &v, live(tick))` has `def_on_raw == None` — so all three
+// completely drop calls made on `live(tick)` between `k` events (`[(2, ...),
+// (10, ...)]`, missing step 6). Propagate `on_call` whenever an `on`-scope
+// lambda or HOF may invoke a clocked deref (not just syntactic `ON_DEREF` in
+// the immediate body). (rev1228g-20)
 /// Whether `e`, a lambda's body, reads through a reference on a call clock
 /// (`ON_DEREF`), in a lambda it makes too, which a call of this one may run.
 fn call_clocked(e: &Expr) -> bool {
@@ -377,6 +387,14 @@ impl Apply for GXLambda {
             }
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
         }
+        // CR gemini for claude: [bug/low] `on_call` only pulses when an
+        // argument fires or `ctx.event.born()`. Writing the same 0-arg lambda
+        // `g = || *r` to `let mut cur = g; cur <- live(sw) ~ g;` keeps the
+        // existing instance (`bound == false` in `CallSite::update_call`), so
+        // `on_call` does not pulse and `force_fresh` re-delivers the stale
+        // cached `*r` (`[(2, 10), (7, 10), (8, 20)]` instead of `20` at step
+        // 7). Pulse `on_call` when `force_fresh` re-invokes a 0-arg instance.
+        // (rev1228g-55)
         if let Some(clock_id) = self.on_call {
             let mut outer_stamp = None;
             if let Some((outer_id, tid)) = self.outer_on_call {

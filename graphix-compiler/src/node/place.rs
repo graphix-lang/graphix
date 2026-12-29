@@ -1275,6 +1275,13 @@ impl Deref {
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
         let on_clock = Option::<OnClock>::decode(buf)?;
+        // CR gemini for claude: [bug/medium] `Deref::image_decode` (and
+        // `GXLambda::image_decode`) calls `ctx.ref_reader(id, reader)` directly
+        // instead of `ctx.record_reader(id, reader)`. If image decoding fails
+        // later in the stream and `CallSite::update_call` falls back via
+        // `ctx.drop_deferred()`, those direct `rt.readers` insertions are never
+        // rolled back and leak dangling reader entries. Use `ctx.record_reader`
+        // here and in `GXLambda::image_decode`. (rev1228g-52)
         for id in on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(top_id);
             ctx.ref_reader(id, reader);
@@ -1381,6 +1388,18 @@ impl Deref {
     /// Read the target where something makes the read run: a clock, another
     /// reference, or the entry or wake of the body it is in, which fires
     /// nothing.
+    // CR gemini for claude: [bug/high] Treating any `addr.triggers()` as a
+    // trigger here causes an outer `on` block's `#ons_r = #onk_outer ~! r` to
+    // fire into captured-ref lambdas (`let f = |_| *r`) even when called inside
+    // a nested `on inner` block or a busy `seq outer` step (or after escaping).
+    // Repro: in `on outer { let f = |_: i64| *r; on inner { out <- ... f(0) } }`,
+    // `outer = 2` at step 6 fires `#ons_r` and appends spurious `(3, 1, 20)`
+    // when `inner` did not fire; in `on outer { let ask = |_| { let x = *r;
+    // asked <- x ~ asked + 1; slow(x) }; seq outer { ask(0) } }`, an `outer`
+    // event mid-step re-fires `*#ons_r` and double-increments `asked`
+    // (`(2, [10])` instead of `(1, [10])`). Gate `addr.triggers()` on the
+    // active `OnScope` / call clock (or do not rewrite captured `r` inside
+    // lambdas to `#ons_r`). (rev1228g-19)
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,

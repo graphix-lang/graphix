@@ -515,6 +515,14 @@ impl DynScope {
         }
     }
 
+    // CR gemini for claude: [bug/medium] `DynScope::with_on` resets `on_call`
+    // to `None` without saving it on `OnScope`, and `outside_on` (used to
+    // compile `#on-trigger`) hardcodes `on_call: None`. Inside an `on`-block
+    // lambda, a nested `on let x = read(0) { ... }` compiles its trigger with
+    // `on_call == None`, dropping calls between outer `on` events (`[(2, 10),
+    // (8, 20)]`, missing step 6; whereas `let trig = read(0); on let x = trig`
+    // works). Save the enclosing `on_call` on `OnScope` and restore it in
+    // `outside_on`. (rev1228g-43)
     pub(crate) fn with_on(&self) -> Self {
         Self {
             handler: self.handler.clone(),

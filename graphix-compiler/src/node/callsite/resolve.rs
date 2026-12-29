@@ -261,6 +261,18 @@ fn body_call_fanout<'a>(
     }
 }
 
+// CR gemini for claude: [perf/critical] `walks_a_type` bypasses
+// `MAX_REENTRY_BUDGET`, causing a compiler OOM on a 10-line program: it only
+// checks `parts.sum() < size(&param.typ)` for any parameter without requiring
+// disjoint projections (calling `M::m(x.0, ...)` across 7 select arms on a
+// 7-tuple still satisfies `7 * size(x.0) < size(x)`). Combined with `fanout =
+// 1` on the first instantiation (`!ctx.is_resolving_again()`) and
+// `unfolded_size` capping at `FUSION_SIZE_CAP + 1 = 4097` while
+// `MAX_REENTRY_BUDGET = 8`, a 6-deep 7-tuple builds `sum(7^i) = 137,257` static
+// `GXLambda` instances (OOM crash under 4 GB `prlimit` at depth 6; 2-tuple
+// taking `x.0` twice in 2 arms builds 32,767 instances at depth 14 in 2.35s).
+// Require disjoint field/element projections (or cap total static instances per
+// root call / enforce `MAX_REENTRY_BUDGET` on non-disjoint calls). (rev1228g-06)
 /// Whether `calls` all call the trait method that `source` implements and pass
 /// smaller types in the place of one of its parameters, all together, than that
 /// parameter's. They walk a type's parts, so no more instances follow than parts.

@@ -1350,6 +1350,22 @@ impl Update for Select {
         }
     }
 
+    // CR gemini for claude: [bug/high] `Select::refs` unconditionally walks all
+    // arms (ignoring `external_refs()` and `self.selected`), and
+    // `CatchUp::read_after` in `wake.rs` uses strict `*at > cycle`. Three
+    // broken behaviors result in both engines: (1) an untaken arm naming
+    // `live(ev)` (`select go { 0 => live(x), _ => live(ev) }`) puts `ev` into
+    // the enclosing `SeqMachine`'s `per_arm[step]`, so `observe_except` drops
+    // `ev` and a following `await(ev)` hangs forever; (2) an untaken arm naming
+    // `live(ev)` in Step 1 poisons `machine.last_read[ev]`, causing
+    // `TrackedFires::reborn` to drop `ev` and hang Run 2 (`log=[((10, 20),
+    // 14)]`); (3) when Step 1 genuinely consumes `ev = 100` in the same cycle
+    // `C` it fired, `C > C` is `false` in `CatchUp::read_after`, so Run 2
+    // re-delivers stale Run 1 `ev = 100` (`[((10, 100), 10), ((100, 100),
+    // 17)]`) instead of waiting for `200`. Under `external_refs()`, report only
+    // the selected arm (plus scrutinee/consulted guards) and track real
+    // consumption so `CatchUp::read_after` handles same-cycle reads accurately.
+    // (rev1228g-23)
     fn refs(&self, refs: &mut Refs) {
         let Self {
             selected: _,

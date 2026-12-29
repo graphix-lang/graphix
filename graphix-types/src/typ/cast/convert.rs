@@ -336,6 +336,24 @@ pub(super) fn in_own_class(
                 }
                 _ => false,
             },
+            // CR gemini for claude: [bug/high] `Value::Abstract(_) => true`
+            // matches ANY `Value::Abstract` against ANY `Type::Abstract`
+            // without checking `(id, params)`. Inside composites,
+            // `cast<[(W, i64), (string, i64)]>((S("05"), 1))$` (`W =
+            // Abstract<i64>`, `S = Abstract<string>`) returns `(W(5), 1)`
+            // (contradicting top-level `"05"`), and `cast<[(A, i64), (B,
+            // i64)]>((B(1), i32:1))$` silently flips `B(1)` to `A(1)`. Check
+            // that `v`'s abstract type actually matches `(id, params)`.
+            // (rev1228g-15)
+            // CR gemini for claude: [bug/high] `CastCx::abstracts_active` keys
+            // only by `(*id, v_addr)` without `params`, so nested parametric
+            // abstracts (`Wrap<Wrap<string>>`) hit their own entry at depth 2,
+            // cut `in_own_class` (`cx.cuts += 1`), and defeat enclosing caches:
+            // `cast<[i64, Wrap<Wrap<string>>]>("05")$` returns `5` (vs
+            // `Wrap("05")` at depth 1), and `cast<[Wrap<Wrap<i64>>,
+            // Wrap<Wrap<string>>]>("05")$` returns `Wrap(Wrap(5))`. Include
+            // `params` (or the `Type` pointer / structural key) in
+            // `abstracts_active`. (rev1228g-16)
             Type::Abstract { id, params } => match v {
                 Value::Abstract(_) => true,
                 v => env.abstract_reps.get(id).is_some_and(|rep| {

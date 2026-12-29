@@ -124,6 +124,17 @@ impl<'a> Calls<'a> {
         let mut cur = Some(head);
         while let Some(ptr) = cur {
             let frame = unsafe { &*ptr.0 };
+            // CR gemini for claude: [bug/high] When an escaped HOF closure's
+            // defining `Lambda` node was deleted (e.g. from a shrunk
+            // `array::map` slot or `fresh` block), `Lambda::delete` removes its
+            // `LambdaId` from `ctx.lambda_defs`. `Calls::between` then gets
+            // `def = None`, `made_in` cannot match `calls[0].body` for the
+            // HOF's formal `body`, and `Calls::sources` marks `body(x)` as
+            // `runtime_recursive = true` — deleting inner state on arm sleep
+            // instead of pausing (`[1, 2, -1, -1, 1, 2, 3, 4]` instead of
+            // `[1, 2, -1, -1, 3, 4, 5, 6]`). Carry `&LambdaDef` directly on
+            // `ActiveCall` instead of looking up `ctx.lambda_defs`.
+            // (rev1228g-35)
             let def = ctx
                 .cx
                 .lambda_defs
@@ -183,6 +194,19 @@ impl<'a> Calls<'a> {
                     self.formal(bind, at, &mut from, &mut names)
                 }
                 Some(at) => {
+                    // CR gemini for claude: [bug/high] `Calls::sources` traces
+                    // local bindings solely through `ctx.each_value_read`
+                    // (`ctx.bind_reads`), which `record_bind_reads` omits for
+                    // `&mut` writes (`ConnectDeref`, e.g. `let r = &mut f; *r
+                    // <- once(x) ~ body`), `seq` step `is_step` bindings, and
+                    // `catch(e)` bindings. Direct `f <- once(x) ~ body` gives
+                    // `[1, 2, 3, -1, -1, 4, 5, 6, 7, 8]`, whereas `*r <-
+                    // once(x) ~ body` misclassifies `f$(x)` as recursion and
+                    // deletes inner state on sleep (`[1, 2, 3, -1, -1, 1, 2, 3,
+                    // 4]`). Record `ConnectDeref` / `is_step` / `catch`
+                    // dependencies in `record_bind_reads` (or fall back
+                    // conservatively when a binding has an untracked writer).
+                    // (rev1228g-36)
                     let mut read = false;
                     let made = self.ctx.each_value_read(id, &mut |id| {
                         if self.is_visible(id, &bind.scope) {
@@ -265,6 +289,17 @@ impl<'a> Calls<'a> {
         from: &mut Sources,
         names: &mut Vec<(BindId, usize)>,
     ) {
+        // CR gemini for claude: [bug/high] `Calls::arguments` returns early for
+        // `at == 0` before checking whether the matched `arg` has
+        // `arg.stage.is_default()` (and `args_contain_lambda` scans all
+        // `args.values()` without filtering out defaults). A recursive call
+        // through a function's own omitted labeled default (`let mut show =
+        // |#cb = step_fn, n, x| select n { 0 => count(x), _ => cb(x) };
+        // step_fn <- |x| show(0, x)`) is therefore misclassified as a handed
+        // nested use and cached in `NotRecursion`, leaking inner state across
+        // shrinks (`[1, 2, 1, 3, 4]` instead of `[1, 2, 1, 1, 2]`). Inspect
+        // `arg.stage.is_default()` at `at == 0` too, and skip default args in
+        // `args_contain_lambda`. (rev1228g-37)
         if at == 0 {
             from.argument = true;
             return;
@@ -366,6 +401,18 @@ impl ExecCtx<'_> {
                     e.children(|c| edges.push(c));
                     continue;
                 };
+                // CR gemini for claude: [bug/high] `Calls::is_visible` filters
+                // out a sibling block's `let mut` captured by a closure `pick`,
+                // and `ExecCtx::search` ignores a `LambdaDef`'s captured
+                // bindings (`d.id != target`). When `pick` captures `let mut
+                // own` and `set_own(inner)` later mutates `own <- inner`,
+                // `NotRecursion` stays permanently valid (since `pick`'s
+                // allocation never changed) and `search` still returns
+                // `NotHeld`, leaking recursive depths across shrinks (`[1, 2,
+                // -1, 3, 4, 5, -1, 6, 7]` instead of `[1, 2, -1, 3, 4, 5, -1,
+                // 1, 2]`). Traverse captured bindings of `LambdaDef` in
+                // `ExecCtx::search` and include them in `Reads` for
+                // `NotRecursion`. (rev1228g-38)
                 if let Some(d) = abs.downcast_ref::<LambdaDef>() {
                     match by_reference {
                         _ if d.id != target => (),

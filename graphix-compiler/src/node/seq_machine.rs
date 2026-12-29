@@ -653,6 +653,18 @@ impl Update for SeqMachine {
         self.running = false;
     }
 
+    // CR gemini for claude: [bug/high] Under `external_refs()`, `SeqMachine::refs`
+    // reports `onward(&self.steps, at)` — every future step, not just the
+    // active step `at` — and `update_serial` omits updating `*told` and setting
+    // `ctx.event.learned = true` on abort (`target == Some(None)`). When a
+    // nested `seq { try { let x = live(fail)?; let y = live(ev); x + y }
+    // with(e) { 0 } }` raises `?` at Step 0, unreached inner Step 1 (`live(ev)`)
+    // was already reported to the outer tracker while Step 0 waited, so outer
+    // `observe_except` drops `ev = 42` and outer `await(ev)` hangs forever
+    // (while the identical inline `try/with` outputs `(0, 42)`). Report only
+    // the active step `at` (relying on `tell_entry` when later steps enter) and
+    // update `*told` + `ctx.event.learned` on `target == Some(None)`.
+    // (rev1228g-24)
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
         let (Some(t), Some(told), Some(at), true) =

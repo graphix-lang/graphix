@@ -240,6 +240,19 @@ impl Gen<'_> {
                     false => self.lit(),
                 }
             }
+            // CR gemini for claude: [test-gap/medium] In the 75% `naming ==
+            // false` (`On` vs independent `Hand`) twin, `E::Deref` and
+            // deref-bearing lambdas are banned from waking arms (`!sc.wakes`,
+            // `sc.reads_nothing_through()`) and all nested `on` blocks, while
+            // the 25% `naming == true` twin compares `on { *r }` against `on {
+            // let rr = r; *rr }` — running the exact same `ON_ARM_DEREF` /
+            // `ON_DEREF` compiler path on both sides so shared bugs cancel out.
+            // `on_twin` also never draws `select` inside lambdas, 0-arg
+            // lambdas, `&v`/`&place` borrows in arms, or labeled defaults,
+            // hiding (rev1228g-18)-(rev1228g-22) and (rev1228g-43)-(rev1228g-44)
+            // from the soak. Model waking-arm derefs, nested `on` blocks, and
+            // call-clocked lambdas in the independent `Hand` oracle.
+            // (rev1228g-45)
             11 if self.naming || !sc.wakes => E::Deref,
             _ => self.lit(),
         }

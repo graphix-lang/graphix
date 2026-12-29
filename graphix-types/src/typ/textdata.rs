@@ -1297,6 +1297,17 @@ impl<'a> Walk<'a> {
                 self.pack_walk(cx, &m.key)?;
                 self.pack_walk(cx, &m.value)
             }
+            // CR gemini for claude: [bug/medium] `Walk::pack_walk` does not
+            // track bare-abstract mode when descending into an abstract whose
+            // `Cast` impl omits `to_value` (writes its representation) and
+            // defines a custom `from_value` (unlike `Walk::abstract_type`'s
+            // `read_by` for `JsonData`). On the wire `to_marked_data` switches
+            // to `Forms::KeepBareAbstract` and strips inner `AMARK` tags, so
+            // `type Meters = Abstract<f64>; type Box = Abstract<[Meters, f64]>`
+            // with custom `from_value` passes `PackData` yet round-trips
+            // `Box(Meters(5.0))` as `Box(5.0)` (`back$ == orig` is `false`).
+            // Track bare-abstract mode in `pack_walk` and refuse untagged inner
+            // abstract collisions as `JsonData` does. (rev1228g-40)
             Type::Abstract { id, params } => {
                 let Some(rep) = self.env.abstract_reps.get(id) else {
                     return Ok(());
@@ -1544,6 +1555,16 @@ impl<'a> Walk<'a> {
                 let Some((_, body)) = self.expand(b) else { return false };
                 self.same(cx, a, &body)
             }
+            // CR gemini for claude: [bug/critical] `Walk::same_inner` flattens
+            // unions via `self.members(..., None)`, which strips `Typ::Error`
+            // and ignores `Type::Error(_)`. Distinct types such as
+            // `Result<i64, `A>`, `Result<i64, `B>`, and `i64` therefore compare
+            // equal, letting `[Id<Result<i64, `A>>, Id<Result<i64, `B>>]`
+            // bypass `PackData`, `JsonData`, and `TomlData`. On round-trip in
+            // both `pack` and `json`, `Id<Result<i64, `B>>(42)` silently
+            // corrupts into `Id<Result<i64, `A>>(42)`. Pass an error-collecting
+            // vec to `self.members` (and compare error sets + `Typ::Error`)
+            // inside `same_inner`. (rev1228g-07)
             (a, b) if union(a) || union(b) => {
                 let (mut xs, mut ys) = (SmallVec::new(), SmallVec::new());
                 self.members(a, &mut xs, &mut vec![], None);

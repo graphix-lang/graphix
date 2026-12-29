@@ -38,6 +38,21 @@ pub(super) fn shaped(
     given: &AHashSet<usize>,
     min: u32,
 ) -> Result<Option<Type>> {
+    // CR gemini for claude: [bug/high] `shaped` has three live bugs: (1)
+    // `let Some(root) = open(&t)` returns `None` for `Type::Set([etyp,
+    // Error<..>])`, so annotated `|xs: Array<i64>, i: i64| { let a = xs;
+    // (a[i]?, a) }` is falsely refused (`not known here`) while `let t = a[i];
+    // (t?, a)` passes (premature deletion of `c-error-op-01`); (2) `stands`
+    // extends from raw `v.cell_lower()` without expanding `Type::Ref`/`Type::Set`
+    // (e.g. `Result<i64, `A>`), fooling `!holds_errors(&stands)` so `--check`
+    // accepts a dead `error as _ => 0` arm on `f(1, false, true)` while runtime
+    // drops `error(`A)` as ignored; (3) `!copied(u)` stops `varies` at any
+    // generic identity call (`id(x)`, `once(x)`), so `let f = |x, k| (select k
+    // { true => once(x), false => null })$;` bypasses untyped-parameter refusal
+    // and returns `error:`E` unstripped through `$`. Handle `Type::Set`
+    // operands, expand `Type::Ref`/`Type::Set` in `stands`, and only exempt
+    // `copied(u)` whose own signature introduces the stripped member.
+    // (rev1228g-29)
     let t = shallow(t);
     let Some(root) = open(&t) else { return Ok(None) };
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
@@ -465,6 +480,14 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 }
 
 impl WithShape {
+    // CR gemini for claude: [perf/high] `WithShape::to_join` rescans all of
+    // `self.held` and linearly searches `kinds` on every arrival in
+    // `apply_with_record`, and `join_records` never removes joined records from
+    // `self.held`. With `EXACT = 32` and `KINDS = 256`, up to 8,192 records
+    // accumulate before joining (`O(N^2 * K)` ~4.3B `RecordTags` comparisons at
+    // `K=256`; `--check` scales `K=16` 0.11s, `K=32` 0.17s, `K=64` 0.40s,
+    // `K=96` 0.81s). Track per-kind counts incrementally in a map, deduplicate
+    // `held` by hash, and cap total held records per `WithShape`. (rev1228g-31)
     /// The kinds whose records one record is now to stand for; no tags, for all.
     fn to_join(&self) -> SmallVec<[RecordTags; 1]> {
         const EXACT: usize = 32;

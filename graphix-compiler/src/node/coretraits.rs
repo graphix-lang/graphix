@@ -1077,6 +1077,15 @@ impl<'a> Site<'a> {
     }
 }
 
+// CR gemini for claude: [bug/critical] `only_builds` returns `true` for
+// `V::Module(_)` (and `name_node` ignores `Module`), treating a dynamic module
+// declaration as value-only under D102(a). Yet `mod d dynamic { sig { use core;
+// use super::P; use super::p1; use super::p2; val r: bool }; source "let r =
+// p1 == p2" }` loads and executes in cycle 0 where it stands — before a later
+// `let k = 10; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }`. `--check`
+// and `--expand` accept it and runtime silently outputs `true` instead of
+// `false` because `k` is bottom during cycle 0. Treat dynamic modules as a use
+// (not `only_builds`) and walk the types imported by their `sig`. (rev1228g-13)
 /// Whether `n` does no more than put its children's values together, so it
 /// can run no trait method. A map literal compares its keys.
 fn only_builds(n: &Node) -> bool {
@@ -1505,6 +1514,17 @@ pub(crate) fn check_core_impl_captures(
         impls: &mut Vec<&'a Impl>,
     ) {
         crate::stack::ensure_sufficient(|| match n.view() {
+            // CR gemini for claude: [bug/medium] `collect` looks up
+            // `NodeView::TypeDef(td)` in outer `ctx.env.lexical.typedefs`,
+            // which does not contain private `type P = Abstract<..>`
+            // declarations inside a dynamic module (or a static module with a
+            // `.gxi`). `declared_abstracts` therefore omits `P` and
+            // `late_input` emits a spurious `"maps already keyed by P keep
+            // their previous order..."` warning on the very first load of
+            // `mod d dynamic { sig { use core; val r: bool }; source "type P =
+            // Abstract<i64>; impl Ord for P { ... }; let r = P(1) < P(2)" }`.
+            // Record the `AbstractId` directly on `TypeDef` (or check the
+            // module's own loaded env). (rev1228g-47)
             NodeView::TypeDef(td) => {
                 if let Some(def) = ctx
                     .env

@@ -1270,6 +1270,19 @@ impl Type {
                         _ => (false, false),
                     },
                 };
+                // CR gemini for claude: [bug/critical] `CastCx::read` keys its
+                // memo by `(ts_ptr, v_addr, cx.holds, src_bits)` where
+                // `src_bits` records only `src.is_some()` (plus array flags at
+                // `v` itself), not the identity of `src`. For a non-array
+                // composite whose inner fields depend on `src` (e.g. `{x: [1,
+                // 2]}` shared via zero-copy subtyping between `typed:
+                // Array<{x: Array<i64>}>` and `wide: Array<{x: Any}>`),
+                // `cast<[(Array<U>, Array<U>), i64]>((wide, typed))$` (with
+                // `U = [{x: [(i64, i64), Array<i64>]}, string]`) poisons the
+                // shared element on the first visit and returns `([{x: (1,
+                // 2)}], [{x: (1, 2)}])` while `(typed, wide)` returns `([{x:
+                // [1, 2]}], [{x: [1, 2]}])`. Include `src` identity in the memo
+                // key (or bypass `cx.read` when `src.is_some()`). (rev1228g-08)
                 let src_bits = (src.is_some() as u8)
                     | ((array as u8) << 1)
                     | ((array_converts as u8) << 2);
@@ -1597,6 +1610,17 @@ impl Type {
             }
             _ => in_own_class(env, cx, t, v, form).then_some(OTHER),
         };
+        // CR gemini for claude: [bug/high] When `whole == true`, `FILLED`
+        // structs are moved into `groups[WAITING]` (index 10), which sits
+        // *behind* `Data OTHER` (index 5) and `Loose OTHER` (index 9) where
+        // `Array`, `List`, and `Any` live. If the `whole` member fails (e.g.
+        // `((string, u8), (string, u8))` overflowing `u8` on `1000`), `Array`
+        // wins before `WAITING` is reached: adding that unrelated failing tuple
+        // to `cast<[{a: [i64, null], b: i64, c: i64}, Array<(string, i64)>]>`
+        // on `[["b", 1000], ["c", 2]]` flips the result from `{a: null, b:
+        // 1000, c: 2}` to `[("b", 1000), ("c", 2)]`. Place `WAITING` before
+        // `OTHER` (after `TUPLE`/`STRUCT`, before `Array`/`List`/`Any`).
+        // (rev1228g-17)
         // The groups: tagged members by form; then by form tuples, structs,
         // structs with a field to fill and the rest of the class; the fills
         // that wait; tagged members no form fits; the parsed scalar's class.
@@ -1683,6 +1707,16 @@ impl Type {
                 groups[WAITING].extend(filled)
             }
         }
+        // CR gemini for claude: [bug/medium] `rest[..=last].sort_by_key(...)`
+        // assumes structs are contiguous in `rest`, but `Type::rank` places
+        // `Type::Ref` at rank 3 sorted alphabetically by typedef name. In
+        // `[A_Fill, B_Map, C_Exact]` (`type A_Fill = {a: [i64, null], b: i64};
+        // type B_Map = Map<string, i64>; type C_Exact = {b: null}`), sorting
+        // `rest[..=2]` moves `A_Fill` behind `B_Map`, so adding the failing
+        // `C_Exact` flips `[["b", "7"]]` from `{a: null, b: 7}` to `{"b" =>
+        // 7}`. Only reorder structs relative to other structs (or place filling
+        // structs directly after exact structs without crossing non-structs).
+        // (rev1228g-39)
         // among the members that convert too, after the last struct that
         // fills nothing and no further
         let fills = |t: &Type| match (v, rep_head(env, t).as_deref()) {

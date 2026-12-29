@@ -1386,6 +1386,21 @@ impl Solving {
                 let mut starts: SmallVec<[TVar; 8]> =
                     self.select_cells(id).into_iter().collect();
                 if !starts.is_empty() {
+                    // CR gemini for claude: [bug/high] Filtering
+                    // `written.retain(|v| !looked...)` drops `&mut` targets
+                    // whenever an arm speculatively looks into them while
+                    // another part of the scrutinee (`flag`) is still open
+                    // (compounded by `of_another_form`'s arity check and
+                    // `Pat::Test` walking `&mut x` in `route.rs`). In
+                    // `let mut x = null; let mut f = null; f <- `B; let flag =
+                    // f$; select (flag, x, &mut x) { (`A, 1, _) => 0, (`B, _,
+                    // r) => { *r <- r ~ 1; 0 }, _ => 0 }; x$` (and with
+                    // `(`A, Any) as _ => 0` over `(flag, &mut x)`), `x$` runs
+                    // in iteration 1 before `flag` resolves, fixes `x` to
+                    // `null`, and arm 1 fails with `null does not contain i64`.
+                    // Keep `written` edges unless the arm that looks into `v`
+                    // is actually live once its other scrutinee parts resolve.
+                    // (rev1228g-30)
                     let s = &self.selects[id];
                     let mut written: SmallVec<[TVar; 8]> = SmallVec::new();
                     let mut looked: SmallVec<[TVar; 4]> = SmallVec::new();
@@ -2518,6 +2533,22 @@ impl Solving {
             for upper in substituted_uppers.iter() {
                 self.constrain(env, &r, upper)?;
             }
+            // CR gemini for claude: [bug/critical] `self.attempt(env, &r, w)`
+            // silently catches and rolls back `Use::Field`, `Use::Call`, and
+            // `Use::Routed` errors when a typed read fixes (`made_by_type(v)`),
+            // assuming `w` will report them when `w` fixes itself — but when
+            // `w` already has those uses marked `met = true` from another lower
+            // bound (`m <- {a: 1}` or `m <- "hi"`), `fix_cell(w)` skips them
+            // under `if !met`. Repro: `let v = json::read("1")$; let a: i64 =
+            // v; let mut m = v; m <- "hi"; (a, select m { x => str::len(x) })`
+            // passes both `--check` and `--expand`; `--no-fusion` logs a
+            // coverage hole on `i64:1`, while JIT passes `i64:1` into
+            // `str::len` and prints `(1, 0)`. With `m <- {a: 1}`, `m.a` passes
+            // `--check` and fails `--expand` (`GRAPHIX_ELAB_AUDIT=1`), and
+            // `select m { {a: x, ..} => x }` passes both and hits a runtime
+            // coverage hole. Propagate `r` through `constrain` (failing on
+            // errors instead of `attempt`) or re-check already-met uses when
+            // `r` arrives. (rev1228g-02)
             // a read made nothing for the cells above it to take until it was
             // given a type; one that refuses it says so when it is fixed itself
             if fixed_from_bound && made_by_type(v) {
@@ -3237,6 +3268,18 @@ impl Solving {
                         })
                         .normalize()
                     };
+                    // CR gemini for claude: [bug/medium] Fixing sibling open
+                    // cells unconditionally here (`self.fix(env, &w)?`, even
+                    // under `explicit_only = true`) lets a wrapped
+                    // `opt::or_default` called with two different default types
+                    // (`let w = |x, y| opt::or_default(x, y); let v =
+                    // json::read("1")$; (w(v, 1), w(v, "hi"))`) fix `'a := i64`
+                    // and `'b := string`, after which `meet`/`one_member`
+                    // silently chooses `null` as `v`'s read target. `--check`
+                    // and `--expand` accept and runtime fails with
+                    // `InvalidCast("can't cast 1 to null")`. Refuse ambiguous
+                    // conflicting sibling demands instead of collapsing to
+                    // `null`. (rev1228g-42)
                     for w in open_cells(&resolved) {
                         if (decided_in(Some(env), &w) || reads_type(&w))
                             && !asking.holds(&w)

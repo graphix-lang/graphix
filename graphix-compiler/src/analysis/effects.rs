@@ -423,6 +423,15 @@ enum Called<'a> {
     Unsaid,
 }
 
+// CR gemini for claude: [bug/critical] `asked_function` ignores `Type::Rigid`:
+// `Type::holds_fn` walks only `r.lower()` (empty for a rigid) and `first_open`
+// passes `count_rigid = false`. For a declared function-bounded variable
+// (`let apply = 'a: fn(x: i64) -> i64 |f: 'a, x: i64| array::fold([x], 0,
+// |acc, v| acc + f(v))`), `Left::used` drops `f` from `apply.param_calls.own`,
+// so calling `apply(|x| count(x), w.0)` inside `Display::fmt` (or an async
+// callback inside `#[sync]`) passes both `--check` and `--expand` and executes
+// `count(x)` inside `Display::fmt` (`r=1`). Walk `r.bounds()` for `Type::Rigid`
+// in `asked_function`. (rev1228g-09)
 /// Whether `t` holds a function by what a check still open asks of it, a
 /// variable by its bounds and those of the variables among them.
 fn asked_function(t: &Type, env: &Env) -> bool {
@@ -575,6 +584,16 @@ impl<'a> Left<'a, '_> {
         }
     }
 
+    // CR gemini for claude: [bug/critical] `Left::compared` ignores
+    // `Type::Rigid` (`has_tvar()` checks `TypeFlags::TVAR`, not `RIGID`, and
+    // `compared_ref` falls through to `false` for `Rigid`). So `let same =
+    // 'b: Discernible |x: 'b, y: 'b| x == y` records no `OpenUse::Compared`,
+    // letting `Display::fmt` call `same(d.0, d.0)` on `D = Abstract<&i64>`
+    // (referencing a written `let mut st`), passing both `--check` and
+    // `--expand` and dereferencing `&st` at runtime (`r=true`). Also see
+    // `Initializers::captures_varying` in this file for the companion purity
+    // bypasses on trait-initialized and host-varying bindings. Check
+    // `t.has_rigid()` / walk `Rigid` bounds in `Left::compared`. (rev1228g-12)
     fn compared(&mut self, t: &Type, default: Option<u32>) {
         if t.has_tvar() || t.compares_refs(&self.ctx.env) {
             self.uses.add(OpenUse::Compared, t.clone(), default)
@@ -779,6 +798,20 @@ pub(crate) fn def_body_facts(
         walk_body_pair(g, g.body(), ctx, &bind_reads, &mut |n| left.call(n, None));
     full = full.join(left.own_calls(sig));
     let body: OnceCell<LPooled<IntSet<BindId>>> = OnceCell::new();
+    // CR gemini for claude: [bug/critical] Sibling-module calls bypass `#[pure]`
+    // / `#[sync]` / core-trait checks in two ways: (1) here in `def_body_facts`,
+    // `facts = facts.join(handed_facts(n, ctx, &guess))` is guarded by
+    // `if of.is_none()`, so a non-recursive function's omitted function-valued
+    // default (`#f = |x| count(x)`) records no `OpenUse::Does(STATEFUL)`; when
+    // sibling module `a`'s `Display::fmt` calls `b::h(w.0)`, both `--check` and
+    // `--expand` accept and execute `count(x)` (`r=1`). (2) `Called::Unsaid`
+    // (`Called::includes`) checks `typ.holds_fn(env)`, which returns `false` on
+    // `Type::Abstract` — so `b::call_box(b::Box(|x| count(x)), w.0)` with
+    // `type Box<'a> = Abstract<'a>` in `b.gxi` likewise passes `--check` and
+    // `--expand` and runs `count(x)` inside `Display::fmt` (`r=1`). Record
+    // `handed_facts` when `of.is_some()` too, and treat `Type::Abstract`
+    // holding function type params as holding a function in `Called::Unsaid`.
+    // (rev1228g-11)
     // a default counts where a call leaves its label out, the body's own
     // calls included
     for (i, n) in defaulted(sig).zip(defaults) {
@@ -1125,6 +1158,18 @@ fn trait_method_floor(env: &Env, tm: TraitMethodRef) -> LambdaFacts {
     }
 }
 
+// CR gemini for claude: [bug/critical] `trait_call_receiver_type` returns
+// arg 0's raw node type instead of the widened `self` parameter type on
+// `cs.ftype` (contrast `CallSite::resolve_trait_call`). Whenever a trait method
+// mentions `self` in another parameter (`fn(self, other: self)` or `Eq::eq`
+// under D103): (1) `Pair::pair([w.0], y)` (`y: Array<[i64, string]>`, stateful
+// `impl Show for string`) only checks `Show` at `i64` (`PURE`), letting
+// `Display::fmt` pass `--check`/`--expand` and run `count(s)` (`r=<1>`); (2)
+// `Eq::eq(d.0.0, d.0.1)` on `(i64, &i64)` sees `i64`, letting `Display::fmt`
+// pass `--check`/`--expand` and dereference mutable `&st` (`r=false`); (3)
+// conversely, pure `Pair::pair([], [w.0])` sees `Array<Bottom>` on arg 0 and is
+// falsely refused as impure. Read `self`'s instantiated type from `cs.ftype`.
+// (rev1228g-10)
 fn trait_call_receiver_type<'a>(
     cs: &'a CallSite,
     tm: TraitMethodRef,
@@ -1181,6 +1226,17 @@ fn method_facts(
                         Some(false) => return LambdaFacts::PURE,
                         None => return floor,
                     }
+                    // CR gemini for claude: [bug/high] `method_facts` only
+                    // substitutes `self` (`self_pos`) into `Used.vars` (and
+                    // `OpenUse::Method` records only the receiver type). Any
+                    // method-level type parameter (`trait Helper { val go:
+                    // fn<'b: Show>(self, x: 'b) -> string }`) remains an
+                    // unmapped `Type::Scheme('b)` when checking `md`'s
+                    // `OpenUses`, so `Show::show(x)` gets `floor = ASYNC` and
+                    // valid pure `Helper::go(w.0, w.0)` inside `Display::fmt`
+                    // is falsely refused at `--check`. Match all method
+                    // parameter types against the call site's `cs.ftype`.
+                    // (rev1228g-34)
                     let mut at = Used::default();
                     if let Some(pos) = self_pos
                         && let Some(formal) =
@@ -1253,6 +1309,14 @@ fn calls_handed(d: &LambdaDef) -> bool {
     d.is_collection() || !d.param_calls.lock().own.is_empty()
 }
 
+// CR gemini for claude: [perf/medium] `open_facts` (on `OpenUse::Calls` /
+// `OpenUse::Hands`) and `default_reads` recurse without memoizing visited
+// `LambdaId`s (and without `stack::ensure_sufficient`). On a chain of `N`
+// sibling static modules where `m_i::a` and `m_i::b` each call both
+// `m_{i-1}::a` and `m_{i-1}::b`, checking `mN`'s `Display` impl takes `O(2^N)`
+// time (`N=12` 0.09s, `N=16` 0.14s, `N=20` 0.84s; hangs by `N=30`). Memoize
+// visited `(LambdaId, Used)` / `LambdaId` and guard recursion with
+// `stack::ensure_sufficient`. (rev1228g-48)
 /// The facts of what `d` does at types its check left open, used as `at`.
 fn open_facts(
     d: &LambdaDef,
@@ -1351,6 +1415,20 @@ impl<'a> Initializers<'a> {
         Self { roots, index: OnceCell::new() }
     }
 
+    // CR gemini for claude: [bug/critical] `Initializers::captures_varying`
+    // misses impure initializers and outer varying bindings: (1) it evaluates
+    // initializers under `PROVEN` (`proven_only: true`), so `let b =
+    // Gen::gen(1)` (impure trait calling `count(1)`) looks `PURE`; read through
+    // a helper `let h = |x: i64| x + b;` in `Display::fmt`, BOTH `--check` and
+    // `--expand` accept and execute it (`r=2`), while direct `w.0 + b` passes
+    // `--check` and fails `--expand` (`GRAPHIX_ELAB_AUDIT` split). (2) When
+    // `inits.get(&id)` is `None` (host bindings seen by a dynamic module or
+    // earlier REPL input), it never falls back to `ctx.bind_reads`
+    // (`var_varies`), so a dynamic module's `Display::fmt` calling a host
+    // helper over `let mut v` loads cleanly, logs `requires #[pure]` at
+    // runtime, and still runs (`FMT:12`). Check full (non-`PROVEN`) facts for
+    // initializers and consult `ctx.bind_reads` for bindings outside
+    // `self.roots`. See also (rev1228g-12). (rev1228g-58)
     /// Whether `d`, or a function it names, reads a binding whose value the
     /// check proves can change: a written one, a dynamic module's export, or
     /// one initialized from such a binding or by what is not pure. What the

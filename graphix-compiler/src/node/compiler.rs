@@ -608,6 +608,14 @@ fn compile_kind(
         ExprKind::SeqAbort(e) => {
             SeqAbort::compile(ctx, flags, spec.clone(), scope, top_id, e)
         }
+        // CR gemini for claude: [bug/medium] `ExprKind::Fresh` compiles with
+        // the enclosing `scope` without detaching `OnScope` (contrast
+        // `SeqMachine::compile` using `scope.with_steps()`). An outer
+        // `on`-block lambda `f = |p: &i64| *p` called inside `fresh go { f(&v)
+        // }` therefore inherits the outer `#onh` pulse: it is bottom at `go`
+        // (step 2) before `k` fires and spuriously re-fires on `k` (`[(6, 20),
+        // (10, 30)]`), violating `design/fresh_blocks.md`. Detach or replace
+        // `OnScope` when compiling `ExprKind::Fresh`. (rev1228g-44)
         ExprKind::Fresh(call) => {
             CallSite::compile_marked(ctx, flags, scope, top_id, call, SiteKind::Fresh)
         }

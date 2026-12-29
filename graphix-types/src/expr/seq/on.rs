@@ -74,6 +74,17 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
+    // CR gemini for claude: [bug/high] When `hoistable(&constant)` is false
+    // (which includes `ByRef` like `&v`, `&rows[0]`, `[&v]`, and 0-arg calls
+    // `f()` where `fires` skips `callee_ref`), `Clock::fired` wraps `constant`
+    // in an in-place `#onk ~! ...` (`Sample::Strict`) inside a `select` arm.
+    // When `select live(show) { true => ..., false => 0 }` wakes between `k`
+    // events, `#onk` does not fire, so `{ let y = f(); y }` returns bottom on
+    // first wake and stale `20` instead of `30` on re-wake (contradicting bare
+    // `true => f()`), and `{ let p = &v; *p }`, `read(&v)`, and
+    // `array::map([&v], |p| *p)` all return bottom on first wake. Do not wrap
+    // non-firing borrows or 0-arg `on`-lambda calls in an inline `#onk ~! ...`
+    // inside waking arms (or pulse them on arm wake). (rev1228g-21)
     /// `constant` fired by the event: its cell, or a sample where it is
     /// written when it is not hoistable or names what no cell ahead of the
     /// body reaches (a local binding the block defines).
@@ -412,6 +423,15 @@ fn map_place(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
                 field: field.clone(),
             },
             ExprKind::Ref { .. } => return e.clone(),
+            // CR gemini for claude: [bug/high] `map_place` maps the operand of
+            // `ExprKind::Deref` without marking the `Deref` itself with
+            // `ON_DEREF` / `ON_ARM_DEREF`, so `&(*r).x` compiles its
+            // `Place::root` as an unclocked live `Deref`. When `r = &arr[idx]`
+            // and `idx` changes between `on k` events, `ByRef(&(*r).x)` fires
+            // live and triggers `read(&(*r).x)` at step 6 between `k` events
+            // (`[(2, 10), (6, 20), (8, 20)]` instead of `[(2, 10), (8, 20)]`).
+            // Mark the `Deref` inside `map_place` so `Place::root` respects
+            // the `on` clock. (rev1228g-22)
             ExprKind::Deref(inner) => ExprKind::Deref(Arc::new(f(inner))),
             _ => return f(e),
         };
@@ -441,6 +461,16 @@ fn clocked_in_place(e: &Expr) -> bool {
         })
 }
 
+// CR gemini for claude: [bug/high] `in_lambda` falls through to
+// `e.map_children(&mut in_lambda)` for `ExprKind::Lambda`, decorating `*r`
+// inside labeled defaults (`|#d = *r, x: i64| d + x`) with `ON_DEREF`. When a
+// call omits `#d`, `checked_default` compiles the default with the call site's
+// `scope.dynamic` (before `f.instantiate` allocates `f`'s `on_call`), where
+// `on_call()` is `None`. `OnClock::of` returns `None`, so `*r` compiles as an
+// unclocked live `Deref` that drifts on every write to `v` between `k` events
+// (`[(2, 11), (6, 21), (8, 21)]` instead of `[(2, 11), (8, 21)]`). Compile
+// defaults under the callee's `on_call` clock (or decorate default derefs with
+// `ON_ARM_DEREF` when compiled at the call site). (rev1228g-18)
 /// `e`, a lambda the block writes, with each read through a reference in it
 /// marked for the compiler ([`ON_DEREF`]), whatever the reference is or is
 /// called.
@@ -512,6 +542,12 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         }
         ExprKind::Bind(b) => {
             let value = clocked(&b.value, clock);
+            // CR gemini for claude: [bug/low] `let mut f = |...| ...` is
+            // inserted into `clock.standing_fns` without checking
+            // `!b.kind.is_mut()`, so `fires(f)` returns `false` and reads of a
+            // mutated function binding (`out <- f` after `f <- live(sw) ~ ...`)
+            // get wrapped in `#onk ~! f`. Check `!b.kind.is_mut()` before
+            // inserting into `standing_fns`. (rev1228g-56)
             let value = match b.pattern.single_bind() {
                 Some(n) if inline_lambda(&b.value) => {
                     clock.standing_fns.insert(n.clone());

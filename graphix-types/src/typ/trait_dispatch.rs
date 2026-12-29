@@ -1371,6 +1371,22 @@ impl Type {
         }
     }
 
+    // CR gemini for claude: [bug/critical] `display_holds` has two soundness
+    // holes under D105(a)(1): (1) it only checks `matches!(m, Self::Rigid(_))`
+    // at the top level of `members` and `dispatch_holds_fn` ignores
+    // `Type::Rigid`, so `[('q, i64), null]` passes with `'q: Any`; in
+    // `let h = |x: [('q, i64), null]| Display::fmt(x); impl<'a> Eq for P<'a>
+    // { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) }; P(f) == P(g)` (`f = |v:
+    // i64| v`), `--check` and `--expand` pass, debug builds panic in
+    // `InstanceTypes::copied` (`bounds::instance failed`), and release builds
+    // fall back to structural `Eq` and silently return `false` instead of
+    // `true`. (2) `if !t.has_rigid() { return Ok(true); }` relies on
+    // `Solving::hold_inner`, which only sets `union = true` for `Type::Set` and
+    // multi-bit `Type::Primitive`, NOT `Type::Ref`: so `type U = [Array<i64>,
+    // Array<string>]; let u: U = [1]; Display::fmt(u)` passes while the
+    // identical unaliased union is refused. Walk nested `Type::Rigid` in
+    // `dispatch_holds_fn`/`display_holds` and expand `Type::Ref` in
+    // `hold_inner`. (rev1228g-03)
     /// Whether `Display::fmt` takes `t` whatever its declared variables stand
     /// for. A decided union it does not take is [`Self::bound_refusal`]'s.
     fn display_holds(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
