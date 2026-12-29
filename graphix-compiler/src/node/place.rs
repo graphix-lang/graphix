@@ -1215,71 +1215,37 @@ impl OnClock {
     }
 }
 
-/// How an address expression's firing interacts with a `Deref`'s update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddrTrigger {
-    /// Any firing of the reference expression drives the read (live derefs and
-    /// mutable reference bindings).
-    Always,
-    /// Only a change of target `(cell, id, path)` triggers the read; a quiet
-    /// re-delivery of the same immutable reference does not.
-    OnChange,
-    /// The reference expression derives from an `on` block's clock other than
-    /// the active pulse: its fires belong to that outer block, not to this read.
-    ForeignSample,
-}
-
-fn pulse_block_id(name: &str) -> Option<u64> {
-    name.strip_prefix("#onh")?.parse().ok()
-}
-
-/// Clock-block provenance carried on an `ON_DEREF` / `ON_ARM_DEREF` attribute
-/// when the deref target derives from an `on` block's clock without live or
-/// mutable inputs: `(block_id, reads_lambda_formal)`.
-fn deref_clock_block(spec: &Expr) -> Option<(u64, bool)> {
-    spec.dec.as_ref()?.attrs.iter().find_map(|a| {
-        if a.name != expr::seq::ON_DEREF && a.name != expr::seq::ON_ARM_DEREF {
-            return None;
-        }
-        let block = match a.args.first().map(|e| &e.kind) {
-            Some(expr::ExprKind::Constant(Value::U64(id))) => *id,
-            _ => return None,
-        };
-        let has_formal = matches!(
-            a.args.get(1).map(|e| &e.kind),
-            Some(expr::ExprKind::Constant(Value::Bool(true)))
-        );
-        Some((block, has_formal))
+/// Whether `spec` is an `on`-block marked `Deref` (`ON_DEREF` or `ON_ARM_DEREF`).
+fn is_on_deref(spec: &Expr) -> bool {
+    spec.dec.as_ref().is_some_and(|d| {
+        d.attrs
+            .iter()
+            .any(|a| a.name == expr::seq::ON_DEREF || a.name == expr::seq::ON_ARM_DEREF)
     })
 }
 
-impl AddrTrigger {
-    fn of(env: &env::Env, spec: &Expr, child: &Node, on_clock: Option<OnClock>) -> Self {
-        let active_block = on_clock
-            .and_then(OnClock::event)
-            .and_then(|id| env.by_id.get(&id))
-            .and_then(|b| pulse_block_id(&b.name));
-        let mut refs = Refs::default();
-        child.refs(&mut refs);
-        let mut has_mut = false;
-        refs.with_refs(|id| {
-            if let Some(b) = env.by_id.get(&id) {
-                has_mut |= b.mutable;
-            }
-        });
-        let foreign = match deref_clock_block(spec) {
-            Some((block, has_formal)) if Some(block) != active_block => {
-                on_clock.is_some() || !has_formal
-            }
-            _ => false,
-        };
-        if foreign && !has_mut {
-            Self::ForeignSample
-        } else if on_clock.is_some() && !has_mut {
-            Self::OnChange
-        } else {
-            Self::Always
-        }
+/// The pulse of the `on` block that wrote this `Deref`'s enclosing lambda or
+/// default when that pulse is not the active event clock here. A reference fire
+/// in a cycle where this pulse fired comes from that outer block's sample and
+/// is ignored.
+fn foreign_pulse_of(
+    spec: &Expr,
+    scope: &DynScope,
+    on_clock: Option<OnClock>,
+) -> Option<BindId> {
+    if !is_on_deref(spec) {
+        return None;
+    }
+    let def_pulse = scope.on_def_pulse()?;
+    let active_pulse = on_clock.and_then(OnClock::event);
+    (Some(def_pulse) != active_pulse).then_some(def_pulse)
+}
+
+fn pulse_fired(ctx: &ExecCtx<'_>, id: BindId, top_id: ExprId) -> bool {
+    match read_var_by(ctx, &id, top_id, None) {
+        Some(VarRead::Late(tv)) => tv.tag().is_fired(),
+        Some(VarRead::Delivered(tv)) => delivered_view(ctx.event, tv).tag().is_fired(),
+        Some(VarRead::Standing(..)) | None => false,
     }
 }
 
@@ -1299,7 +1265,8 @@ pub struct Deref {
     /// reads the target when a clock fires, and when its body is entered or
     /// wakes, and rides that value in between.
     on_clock: Option<OnClock>,
-    addr_trigger: AddrTrigger,
+    /// Defining `on` block's pulse when different from the active event pulse.
+    foreign_pulse: Option<BindId>,
 }
 
 /// A reference's target as a `Deref` reads it: the reference's own
@@ -1336,7 +1303,7 @@ impl Deref {
         addr: Option<Addr>,
         read: ReadStamp,
         on_clock: Option<OnClock>,
-        addr_trigger: AddrTrigger,
+        foreign_pulse: Option<BindId>,
     ) -> Node {
         let resident = TagValue::phantom();
         Node::new(Self {
@@ -1348,7 +1315,7 @@ impl Deref {
             addr,
             read,
             on_clock,
-            addr_trigger,
+            foreign_pulse,
         })
     }
 
@@ -1361,11 +1328,11 @@ impl Deref {
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
         let on_clock = Option::<OnClock>::decode(buf)?;
-        for id in on_clock.into_iter().flat_map(OnClock::ids) {
+        let foreign_pulse = Option::<BindId>::decode(buf)?;
+        for id in on_clock.into_iter().flat_map(OnClock::ids).chain(foreign_pulse) {
             let reader = ctx.late_reader(top_id);
             ctx.record_reader(id, reader);
         }
-        let addr_trigger = AddrTrigger::of(&ctx.env, &spec, &child, on_clock);
         Ok(Self::with(
             spec,
             typ,
@@ -1374,7 +1341,7 @@ impl Deref {
             None,
             ReadStamp::default(),
             on_clock,
-            addr_trigger,
+            foreign_pulse,
         ))
     }
 
@@ -1388,11 +1355,11 @@ impl Deref {
     ) -> Result<Node> {
         let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
         let on_clock = OnClock::of(&spec, &scope.dynamic);
-        for id in on_clock.into_iter().flat_map(OnClock::ids) {
+        let foreign_pulse = foreign_pulse_of(&spec, &scope.dynamic, on_clock);
+        for id in on_clock.into_iter().flat_map(OnClock::ids).chain(foreign_pulse) {
             let reader = ctx.late_reader(top_id);
             ctx.record_reader(id, reader);
         }
-        let addr_trigger = AddrTrigger::of(&ctx.env, &spec, &child, on_clock);
         let typ = Type::empty_tvar();
         Ok(Self::with(
             spec,
@@ -1402,7 +1369,7 @@ impl Deref {
             None,
             ReadStamp::default(),
             on_clock,
-            addr_trigger,
+            foreign_pulse,
         ))
     }
 
@@ -1484,7 +1451,7 @@ impl Deref {
         }
     }
 
-    // CR claude for claude: [bug/high] A reference that arrives after the event is
+    // XCR claude for claude: [bug/high] A reference that arrives after the event is
     // never read. `on k { let i = find(k); let p = &recs[i]; array::map(xs, |x| x + *p)
     // }`, with `find` answering two cycles later, gives nothing until the next event;
     // so do `*q` over a late `q` in an arm and in a lambda. ee2c0d2c3 answers when it
@@ -1508,9 +1475,21 @@ impl Deref {
     // rev1229-08-live-reference-refire-dropped.gx,
     // rev1229-08-nested-place-by-mutability.gx, rev1229-08-escaped-deref-by-spelling.gx
     // (rev1229-08)
-    /// Read the target where something makes the read run: a clock, another
-    /// reference, or the entry or wake of the body it is in, which fires
-    /// nothing.
+    // 2026-12-29 gemini: Removed AddrTrigger, ExprDeps, and on.rs arm-copied dependency
+    // tables; DynScope now records the defining on block pulse (on_def_pulse,
+    // image-encoded), and Deref stores foreign_pulse when it differs from the active
+    // event pulse, ignoring a reference fire only when that inactive defining pulse
+    // fired in the same cycle (without comparing stored addresses) while keeping
+    // self.addr updated for root_place. Bare ON_DEREF/ON_ARM_DEREF marks always emit
+    // #onh so late references, re-firing live references, nested mutable/immutable
+    // places, and escaped deref lambdas behave uniformly. Pinned by
+    // rev1229_08_on_late_and_refired_refs_and_nested_mut_and_escape_uniform,
+    // deref_marks_carry_no_args_and_emit_pulse,
+    // image_decode_records_on_clock_readers_for_rollback,
+    // on_callback_program_image_round_trips, and on_twin LateRef/LiveRefire.
+    /// Read the target where something makes the read run: a clock, the
+    /// reference firing (except when delivered by an inactive defining block's
+    /// pulse), or the entry or wake of the body it is in, which fires nothing.
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -1531,32 +1510,18 @@ impl Deref {
             };
             // nothing is read before the first event
             if absent && clock.event() == Some(id) {
-                self.addr = None;
                 return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
             }
             if tag.is_fired() {
                 trigger = Some(trigger.map_or(tag, |t| t.join(tag)));
             }
         }
-        let (addr_triggers, addr_moved) = match self.addr_trigger {
-            AddrTrigger::ForeignSample => (false, false),
-            AddrTrigger::Always => (addr.triggers(), addr.moved()),
-            AddrTrigger::OnChange => {
-                if addr.triggers() || addr.moved() {
-                    let (id, path) = ref_target(ctx, cell);
-                    let changed = self
-                        .addr
-                        .as_ref()
-                        .is_some_and(|a| a.cell != cell || a.id != id || a.path != *path);
-                    (addr.triggers() && changed, addr.moved() && changed)
-                } else {
-                    (false, false)
-                }
-            }
-        };
-        if addr_triggers {
+        let foreign_fired =
+            self.foreign_pulse.is_some_and(|id| pulse_fired(ctx, id, self.top_id));
+        if !foreign_fired && addr.triggers() {
             trigger = Some(trigger.map_or(addr, |t| t.join(addr)));
         }
+        let addr_moved = !foreign_fired && addr.moved();
         let runs = trigger.is_some() || addr_moved || ctx.event.view.init();
         if !runs {
             return self.resident.ride();
@@ -1568,13 +1533,13 @@ impl Deref {
         };
         let (id, path) = ref_target(ctx, cell);
         let path = path.clone();
+        self.addr = Some(Addr { cell, id, path: path.clone(), watch_cell: false });
         let target = read_var_by(ctx, &id, self.top_id, None)
             .map(|read| read.production(ctx, &id))
             .filter(|tv| !tv.tag().is_bottom());
         let value = target.as_ref().map(|tv| {
             with_value_hooks(ctx, || tv.with_value(|v| read_path(v, path.iter())))
         });
-        self.addr = Some(Addr { cell, id, path, watch_cell: false });
         let (tv, v) = match (target, value) {
             (Some(tv), Some(Ok(v))) => (tv, v),
             (_, Some(Err(e))) => {
@@ -1614,7 +1579,8 @@ impl Update for Deref {
         self.typ.encode(buf)?;
         self.child.image_encode(buf)?;
         self.top_id.encode(buf)?;
-        self.on_clock.encode(buf)
+        self.on_clock.encode(buf)?;
+        self.foreign_pulse.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -1650,11 +1616,12 @@ impl Update for Deref {
         } else {
             Tag::IDENTITY
         };
-        let addr_tag =
-            match moved == Moved::No && self.addr_trigger == AddrTrigger::ForeignSample {
-                true => addr.quiet(),
-                false => addr,
-            };
+        let foreign_fired =
+            self.foreign_pulse.is_some_and(|id| pulse_fired(ctx, id, self.top_id));
+        let addr_tag = match moved == Moved::No && foreign_fired {
+            true => addr.quiet(),
+            false => addr,
+        };
         let move_tag = addr_tag.join(cell_tag);
         let res = read_var_by(ctx, &id, self.top_id, Some(&self.read)).map(|read| {
             let tv = read.production(ctx, &id);
@@ -1708,7 +1675,9 @@ impl Update for Deref {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
-        for id in self.on_clock.into_iter().flat_map(OnClock::ids) {
+        for id in
+            self.on_clock.into_iter().flat_map(OnClock::ids).chain(self.foreign_pulse)
+        {
             let reader = ctx.late_reader(self.top_id);
             ctx.unref_reader(id, reader);
         }
@@ -1736,6 +1705,9 @@ impl Update for Deref {
             if a.watch_cell {
                 refs.read(a.cell);
             }
+        }
+        if let Some(id) = self.foreign_pulse {
+            refs.read(id);
         }
     }
 

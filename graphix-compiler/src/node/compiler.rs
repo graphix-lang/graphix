@@ -261,6 +261,7 @@ fn compile_inner(
             }
             if attr.name == crate::expr::seq::ON_DEREF
                 || attr.name == crate::expr::seq::ON_ARM_DEREF
+                || attr.name == crate::expr::seq::ON_ARM_SAMPLE
                 || attr.name == crate::expr::seq::MACHINE_STATE
             {
                 continue;
@@ -609,7 +610,7 @@ fn compile_kind(
             SeqAbort::compile(ctx, flags, spec.clone(), scope, top_id, e)
         }
         ExprKind::Fresh(call) => {
-            // CR claude for claude: [bug/medium] The event of a `fresh` inside an `on`
+            // XCR claude for claude: [bug/medium] The event of a `fresh` inside an `on`
             // block is no longer clocked. `on k { let f = |p: &i64| *p; fresh let x =
             // f(&v) { x } }` starts at cycle 0, before `k` ever fires, and again at
             // each write to `v`; over `f(live(tick))` with `|_| *r` it misses a call.
@@ -619,8 +620,13 @@ fn compile_kind(
             // scope. probe:
             // design/review-2026-12-26/repro/rev1229-10-fresh-event-follows-live.gx
             // (rev1229-10)
-            let scope = scope.without_on();
-            CallSite::compile_marked(ctx, flags, &scope, top_id, call, SiteKind::Fresh)
+            // 2026-12-29 gemini: ExprKind::Fresh now passes the outer scope to
+            // CallSite::compile_marked, which detaches on (scope.without_on()) only
+            // for the Fresh body function and site scope while compiling Fresh event
+            // arguments under the outer on scope. Pinned by
+            // rev1229_10_fresh_event_in_on_stays_clocked_while_body_detaches and
+            // on_twin FreshEvent.
+            CallSite::compile_marked(ctx, flags, scope, top_id, call, SiteKind::Fresh)
         }
         ExprKind::SeqAwait(call) => {
             CallSite::compile_marked(ctx, flags, scope, top_id, call, SiteKind::Await)

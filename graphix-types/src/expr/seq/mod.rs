@@ -494,6 +494,12 @@ pub const ON_DEREF: ArcStr = literal!("#on-deref");
 /// spell it.
 pub const ON_ARM_DEREF: ArcStr = literal!("#on-arm-deref");
 
+/// The attribute the lowering puts on a strict sample of an `on` block's
+/// latched pulse (`#onh ~! e`) inside a select arm, so it stays bottom before
+/// the first event, fires at each event, rides between events, and re-reads
+/// quietly when the arm wakes. No source can spell it.
+pub const ON_ARM_SAMPLE: ArcStr = literal!("#on-arm-sample");
+
 /// Whether a binding is a function: a trait method, or of a function type.
 fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {
     env.trait_methods.get(&bind.id).is_some()

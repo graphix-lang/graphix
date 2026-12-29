@@ -271,3 +271,31 @@ run!(
 }"#,
     prints("[[[i64:2, i64:10], [i64:5, i64:20], [i64:9, i64:30]], i64:1]")
 );
+
+run!(
+    rev1229_10_fresh_event_in_on_stays_clocked_while_body_detaches,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let r = &v;
+    let k = select step { 2 => 1, _ => never() };
+    let tick = select step { 2 => 1, 8 => 2, _ => never() };
+    let byref = on k { let f = |p: &i64| *p; fresh let x = f(&v) { x } };
+    let bycall = on k { let f = |_: i64| *r; fresh let x = f(live(tick)) { x } };
+    let both = on k { let f = |p: &i64| *p; fresh let x = f(&v) { (x, f(&v)) } };
+    let on_byref = on k { let f = |p: &i64| *p; on let x = f(&v) { x } };
+    let on_bycall = on k { let f = |_: i64| *r; on let x = f(live(tick)) { x } };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let la = log(byref);
+    let lb = log(bycall);
+    let lc = log(both);
+    let ld = log(on_byref);
+    let le = log(on_bycall);
+    select step { 13 => (la, lb, lc, ld, le), _ => never() }
+}"#,
+    prints(
+        "[[[i64:2, i64:10]], [[i64:2, i64:10], [i64:8, i64:20]], [[i64:2, [i64:10, i64:10]], [i64:5, [i64:10, i64:20]]], [[i64:2, i64:10]], [[i64:2, i64:10], [i64:8, i64:20]]]"
+    )
+);

@@ -1240,6 +1240,7 @@ pub(crate) enum Owed {
 pub struct Sample {
     pub(crate) spec: Arc<Expr>,
     banking: Banking,
+    wake_read: bool,
     pub typ: Type,
     top_id: ExprId,
     pub trigger: Node,
@@ -1249,6 +1250,12 @@ pub struct Sample {
 }
 
 impl Sample {
+    fn is_wake_read(spec: &Expr) -> bool {
+        spec.dec.as_ref().is_some_and(|d| {
+            d.attrs.iter().any(|a| a.name == crate::expr::seq::ON_ARM_SAMPLE)
+        })
+    }
+
     fn with(
         spec: Arc<Expr>,
         banking: Banking,
@@ -1257,9 +1264,11 @@ impl Sample {
         trigger: Node,
         arg: Held,
     ) -> Node {
+        let wake_read = Self::is_wake_read(&spec);
         Node::new(Self {
             spec,
             banking,
+            wake_read,
             typ,
             top_id,
             trigger,
@@ -1387,6 +1396,28 @@ impl Update for Sample {
         let arg_tag = self.arg.update(ctx);
         let owed = match &mut self.banking {
             Banking::Strict => {
+                if self.wake_read && !fired {
+                    if trig_tag.is_bottom() {
+                        return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
+                    }
+                    if ctx.event.view.init() {
+                        let birth = ctx.event.view == super::View::Birth;
+                        return match (self.arg.value.as_ref(), self.arg.tag.is_bottom()) {
+                            (Some(v), false) => {
+                                let tag = match birth {
+                                    true => Tag::FIRED
+                                        .caught_up_if(ctx.event.caught_up_birth()),
+                                    false => Tag::MOVED,
+                                };
+                                self.resident.set(TagValue::tagged(v.clone(), tag))
+                            }
+                            _ => self
+                                .resident
+                                .set_bottom_as(Tag::STALE_BOTTOM.moved_if(!birth)),
+                        };
+                    }
+                    return self.resident.ride();
+                }
                 return match (fired, self.arg.value.as_ref(), self.arg.tag.is_bottom()) {
                     (true, Some(v), false) => {
                         let tag = trig_tag.join(arg_tag);

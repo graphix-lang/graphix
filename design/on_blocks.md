@@ -42,12 +42,17 @@ the clock's pulse. `on x { y <- z }` is `y <- x ~! z`.
    sample out of the text of a call that takes it: a sample among the
    arguments would still feed a fused callee, but `#[native]` judges the
    expression as written and would be refused for a sample the author
-   never wrote. What names a binding of the block (a call of a function
-   the block defines) cannot stand ahead of the definition and is a
-   sample where it is written; so is everything that reads a name in a
-   block with a declaration (`use`, a type, a module) below its top
-   level. A function an argument is stands as written; it is fired, in
-   place, only where the call has nothing else to be issued by.
+   never wrote. What cannot be hoisted ahead of the body — calls,
+   fallible operations (`?`, casts, indexing, division/mod that may
+   fail), mutable borrows, or what names a binding of the block — stays
+   where it is written: a strict sample of the clock (`#onk ~! e`) at
+   the block's own level, and in a select arm a strict sample of the
+   latched event pulse (`#onh ~! e`, marked `#on-arm-sample`) that stays
+   bottom before the first event, fires at each event, rides between
+   events (so a 0-arg call's live captures do not drift or self-loop),
+   and re-reads quietly when an arm wakes. A function an argument is
+   stands as written; it is fired, in place, only where the call has
+   nothing else to be issued by.
 3. **What the block makes is left alone.** A `let` in the block, a
    pattern bind and the result of an async call the block starts derive
    from 1 and 2, or arrive later, off the clock.
@@ -115,20 +120,25 @@ shares the seq's rewrite:
   reference when it runs: called within the dynamic scope of the block
   that wrote it (directly, through a collection intrinsic or trait
   method, through a helper, via a labelled argument or a struct field), a
-  `*r` in it is clocked to the lambda's calls (and any enclosing lambda's)
-  and to the event of the innermost block around the call. So it answers
-  at every event, whether or not the reference or an argument of the call
-  fired at it (a place whose path stands, a reference a helper makes, a
-  `live` argument), and again when late rows call it. When the lambda
-  leaves the block (returned, written via `<-`, stored in data or a
-  widget) and is called outside it, the same `*r` is live;
+  `*r` in it — or in an omitted labeled default (`#d = *r`) — is clocked
+  to the call (and any enclosing lambda's call) and to the event of the
+  innermost block around the call. So it answers at every event, whether
+  or not the reference or an argument of the call fired at it (a place
+  whose path stands, a reference a helper makes, a `live` argument), at
+  each call (including when a function variable is written again,
+  whatever its arity), and again when late rows or late/re-firing
+  references arrive. When the lambda leaves the block (returned, written
+  via `<-`, stored in data or a widget) and is called outside it, the
+  same `*r` is live;
 - a block that sleeps whole, in an arm around it, keeps its own samples,
   `*r` at its own level among them; a lambda's `*r` in it is read again at
   the wake, as it is in an arm of the block;
 - a read stays where it is written, so a place that dangles in an untaken
-  arm is not reported, and `#[native]` over an arm or a lambda that reads
-  through a reference is refused, as it is outside the block (the
-  node-walk computes `*r`): read it into a `let` ahead of the loop;
+  arm is not reported, a `&(*r).x` borrow through a deref is clocked
+  where it stands rather than hoisted to `#ond`, and `#[native]` over an
+  arm or a lambda that reads through a reference is refused, as it is
+  outside the block (the node-walk computes `*r`): read it into a `let`
+  ahead of the loop;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a name a `use` in the text imports from outside is read as the path it
@@ -136,11 +146,15 @@ shares the seq's rewrite:
   it imports stays where the call resolves it;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
 - `live(e)` reads `e` where it stands;
-- a nested `on` or `seq` block is its own: the outer block samples
-  nothing in it, its event and trigger included, and a lambda of the
-  outer block called in it reads its parameters at the nested block's
-  event, or at the call alone in a seq's step, which an event during the
-  run does not run again; a triggerless or
+- a nested `on`, `seq`, or `fresh` block is its own: the outer block
+  samples nothing in it, its event and trigger included. A nested `on`'s
+  or `fresh`'s event compiles under the outer `on` scope (preserving any
+  enclosing call clock), while `fresh`'s body detaches `on` (running
+  live, keeping `catch` handlers) and a nested `seq` pushes an `on` scope
+  with no pulse. A lambda of the outer block called in a nested `on`, in
+  a `seq` step, or after escaping ignores reference fires in any cycle
+  where its defining block's pulse fired and is not the active pulse, so
+  outer events do not spuriously re-fire it; a triggerless or
   constant-triggered `seq`/`seqq` inside an `on` block warns, pointing
   to `seq <ev> { .. }`;
 - the event itself is held at the event like every other captured
@@ -154,7 +168,9 @@ shares the seq's rewrite:
 - `catch` in the block: its handler runs when an error is raised, not at
   the event. It is written around the block, where a `?` in the block
   raises to it.
-- A dynamic module in the block, as in a seq.
+- A dynamic module or any declaration (`use`, `type`, `trait`, `impl`)
+  outside lambdas in the block: write declarations outside the block or
+  inside a lambda.
 - `until`, `try .. with` and the `abort` and `flush` clauses: they are a
   seq's.
 - `on` is a reserved word.
@@ -203,11 +219,16 @@ it draws a block over a small tree of its own that says which reads are
 the block's and which are taken at the event, prints it as an `on` block
 over one copy of the state and as the hand-written `~!` form over
 another, and the program settles on `` `TwinDiverged `` where the two
-differ in what they write, what they answer or when. Nothing written out
-by hand reads again at a wake without firing, so the hand-written form
-draws no `*r` in an arm that can wake between two events; one program in
-four is a naming twin instead, the block beside itself with every `*r`
-made through a `let` of `r`, in any arm. The twin's
+differ in what they write, what they answer or when. The independent
+hand-written oracle models event-clocked reads, waking-arm value selects
+(tracking arm transitions via `uniq` of the arm index for `*r`, borrows,
+`&(*rs).v`, 0-arg lambdas, and labeled defaults), nested `on` blocks
+calling outer deref lambdas, external HOFs, nested `on` triggers inside
+lambdas, `fresh` blocks inside `on` (both detached bodies and clocked
+events), untaken non-hoistable arms and 0-arg live-capture calls in awake
+arms, late and re-firing references, and called labeled defaults; one
+program in four is a naming twin instead, the block beside itself with
+every `*r` made through a `let` of `r`, in any arm. The twin's
 first soak after a call's constant argument became a cell (nov30a) found
 that every other constant was still a sample in its arm, and had no
 value in one a live read woke (D79). The
@@ -238,34 +259,55 @@ on k { sel <- max(0, sel - 1); menu_sel <- 0; `Stop }
 
 One sample is made for each outer binding the block reads, shared by its
 reads; a name every read of which the block shadows takes none. Each
-constant the event fires is a cell of its own beside them
+hoistable constant the event fires is a cell of its own beside them
 (`Clock::fired`), so the body holds no sample but those rule 2 leaves in
-place. A read at the block's own level through a sampled reference is a
-second sample, `let #ond_r = #onk ~! *#ons_r`, shared the same way
-(`Clock::through`); one through a reference the block makes is sampled
-where it stands.
+place (`#onk ~! e` at top level, and `#onh ~! e` marked `#on-arm-sample`
+in select arms, where `Sample::update` stays bottom before the first
+event, fires at `#onh`, rides between events, and re-reads quietly when
+`ctx.event.view.init()`). A read at the block's own level through a
+sampled reference is a second sample, `let #ond_r = #onk ~! *#ons_r`,
+shared the same way (`Clock::through`); one through a reference the
+block makes is sampled where it stands, and a deref inside a `&place`
+root is marked `#on-arm-deref` rather than hoisted.
 
 Every other read through a reference is marked where it stands, by where
-that is alone: `#on-arm-deref` in an arm or a guard of the block's own
-text, `#on-deref` in a lambda it writes. A block with either to clock (one
-with a marked arm, or a call, which may run such a lambda) has one latched
-event pulse, `let #onh = #onk ~! null` marked `#on-clock`. At compile time
-`#on-block` pushes an `OnScope` onto `Scope::dynamic` (carrying `#onh`'s
-binding when present); the block's event, marked `#on-trigger`, is
-compiled outside it, and a nested seq's machine pushes one with no pulse.
-A lambda instance whose definition's `OnScope` is active at its call site
-receives a call-clock binding (`on_call`, stamped in the store and
-forwarded from any enclosing `on`-latched lambda's across nested lambdas
-and non-`on` helpers); called elsewhere it has none, and its `#on-deref`
-nodes compile as ordinary live ones.
+that is alone: `#on-arm-deref` in an arm, a guard, a `&place` root, or a
+labeled default, and `#on-deref` in a lambda it writes. A block with any
+marked deref, arm sample, or call has one latched event pulse, `let #onh
+= #onk ~! null` marked `#on-clock`. At compile time `#on-block` pushes an
+`OnScope` onto `Scope::dynamic` (carrying `#onh`'s binding when present
+and saving the enclosing call clock and defining pulse across
+`#on-trigger`, which compiles with `outside_on`); a nested `seq` machine
+pushes one with no pulse (`with_steps`), and `ExprKind::Fresh` compiles
+its event under the outer scope while detaching `on` (`without_on`) on
+its body lambda and site scope.
 
-A clocked `Deref` (`Deref::update_on_clock`) reports its clocks as what it
-reads and not its target. It reads the target when a clock or its
-reference fires, and when the view is any but an ordinary cycle, which is
-an entry or a wake; it rides otherwise, and is bottom before the first
-event. A wake is no call: a closure called with no argument acts at the
-events. `graphix --expand` prints the lowered block (hiding internal
-`#`-prefixed attributes).
+Any lambda instance compiled within an active `on` scope whose body may
+reach a clocked deref (including an outside helper or HOF that may call
+an `on`-clocked callback) receives a call-clock binding (`on_call`,
+pruned after body compile if unused by `keeps_call_clock`, stamped in the
+store, forwarded from any enclosing `on_call` via `outer_on_call`, and
+pulsed on any firing argument, reinvoke via `ctx.active_call.reinvoke()`
+regardless of arity, or 0-arg birth). Omitted labeled defaults compiled
+within their defining block's `on` scope receive a `ClockedDefault`
+wrapper with their own call-clock binding pulsed by the call's firing
+written arguments, reinvoke, or enclosing `on_call`. Each lambda or
+default also carries its defining `on` block's pulse on `DynScope`
+(`on_def_pulse`), and a `Deref` records it as `foreign_pulse` whenever it
+differs from the active event pulse (including in nested `on`, `seq`
+steps, and escaped calls).
+
+A clocked `Deref` (`Deref::update_on_clock`) reports its clocks (and any
+`foreign_pulse`) as what it reads and not its target. It stays bottom
+before the first event, ignores a reference fire in a cycle where
+`foreign_pulse` fired, and otherwise reads the target when an active
+clock or its reference fires, or when `ctx.event.view.init()` (an entry
+or wake, quietly); it rides otherwise. An escaped `#on-deref` /
+`#on-arm-deref` runs live (`Deref::update`) and likewise quiets an
+unchanged-address fire in cycles where `foreign_pulse` fired. A wake is
+no call: a closure called with no argument acts at the events. `graphix
+--expand` prints the lowered block (hiding internal `#`-prefixed
+attributes).
 
 ## Why each read alone
 

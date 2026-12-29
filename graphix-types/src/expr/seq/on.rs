@@ -7,24 +7,23 @@
 //! next.
 
 use super::{
-    ON_ARM_DEREF, ON_BLOCK, ON_CLOCK, ON_DEREF, ON_TRIGGER, Parts, block, callee_ref,
-    captured, find_outside_lambdas, fold_outside_lambdas, inline_lambda, is_declaration,
-    let_bind, let_pat, pat_wild, r#ref, ref_key, refuse_rec, renewed,
+    ON_ARM_DEREF, ON_ARM_SAMPLE, ON_BLOCK, ON_CLOCK, ON_DEREF, ON_TRIGGER, Parts, block,
+    callee_ref, captured, find_outside_lambdas, fold_outside_lambdas, inline_lambda,
+    is_declaration, let_bind, let_pat, r#ref, ref_key, refuse_rec, renewed,
     rewrite::{
         EntryBase, Names, Redirect, Resolve, Rewrite, imported_reads, rewrite_stmts,
     },
-    select, simple_name, simple_ref_name, strip_live, with_attr, with_internal_attr,
-    written_cell,
+    simple_name, simple_ref_name, strip_live, with_internal_attr, written_cell,
 };
 use crate::{
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, At, Attr, BinOp, BindExpr, ConnectKind, Expr, ExprKind,
+        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, ConnectKind, Expr, ExprKind,
         LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqTrigger,
     },
     stack::ensure_sufficient,
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
@@ -53,136 +52,6 @@ pub(super) const TARGET: &str = "#ond";
 /// #onk<id> ~! c`.
 const FIRED: &str = "#onc";
 
-/// What kind of firing inputs an expression inside an `on` block reads.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct ExprDeps {
-    /// Reads at least one binding clocked to this `on` block.
-    clock: bool,
-    /// Reads at least one lambda formal parameter (or binding derived from one).
-    formal: bool,
-    /// Reads a `live(...)`, `let mut`, nested `seq`/`on`, or unknown source.
-    other: bool,
-}
-
-impl ExprDeps {
-    const CLOCK: Self = Self { clock: true, formal: false, other: false };
-    const FORMAL: Self = Self { clock: false, formal: true, other: false };
-    const OTHER: Self = Self { clock: false, formal: false, other: true };
-
-    fn join(self, rhs: Self) -> Self {
-        Self {
-            clock: self.clock || rhs.clock,
-            formal: self.formal || rhs.formal,
-            other: self.other || rhs.other,
-        }
-    }
-}
-
-fn clone_deps(deps: &AHashMap<ArcStr, ExprDeps>) -> LPooled<AHashMap<ArcStr, ExprDeps>> {
-    deps.iter().map(|(k, v)| (k.clone(), *v)).collect()
-}
-
-fn bind_deps(b: &BindExpr, deps: &AHashMap<ArcStr, ExprDeps>) -> ExprDeps {
-    if b.kind.is_mut() {
-        ExprDeps::OTHER
-    } else if inline_lambda(&b.value) {
-        ExprDeps::default()
-    } else {
-        expr_deps(&b.value, deps)
-    }
-}
-
-fn place_deps(e: &Expr, deps: &AHashMap<ArcStr, ExprDeps>) -> ExprDeps {
-    ensure_sufficient(|| match &e.kind {
-        ExprKind::ExplicitParens(inner)
-        | ExprKind::TupleRef { source: inner, .. }
-        | ExprKind::StructRef { source: inner, .. } => place_deps(inner, deps),
-        ExprKind::ArrayRef { source, i } => {
-            place_deps(source, deps).join(expr_deps(i, deps))
-        }
-        ExprKind::MapRef { source, key } => {
-            place_deps(source, deps).join(expr_deps(key, deps))
-        }
-        ExprKind::Ref { .. } => ExprDeps::default(),
-        ExprKind::Deref(inner) => expr_deps(inner, deps),
-        _ => expr_deps(e, deps),
-    })
-}
-
-fn expr_deps(e: &Expr, deps: &AHashMap<ArcStr, ExprDeps>) -> ExprDeps {
-    ensure_sufficient(|| match &e.kind {
-        ExprKind::NoOp
-        | ExprKind::Constant(_)
-        | ExprKind::Lambda(_)
-        | ExprKind::Never { .. }
-        | ExprKind::Builtin(_)
-        | ExprKind::TypeDef(_)
-        | ExprKind::Trait(_)
-        | ExprKind::Impl(_)
-        | ExprKind::Use { .. } => ExprDeps::default(),
-        ExprKind::Live(_)
-        | ExprKind::Seq(_)
-        | ExprKind::SeqMachine(_)
-        | ExprKind::SeqAwait(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::Module { .. } => ExprDeps::OTHER,
-        ExprKind::Ref { name } => simple_name(name)
-            .and_then(|n| deps.get(n))
-            .copied()
-            .unwrap_or(ExprDeps::OTHER),
-        ExprKind::ByRef(_, x) if x.place().is_some() => place_deps(x, deps),
-        ExprKind::Apply(a) => {
-            let mut out = match callee_ref(e) {
-                Some(Expr { kind: ExprKind::Ref { name }, .. }) => simple_name(name)
-                    .and_then(|n| deps.get(n))
-                    .copied()
-                    .unwrap_or_default(),
-                _ => expr_deps(&a.function, deps),
-            };
-            for (_, arg) in a.args.iter() {
-                out = out.join(expr_deps(arg, deps));
-            }
-            out
-        }
-        ExprKind::Block { exprs } => {
-            let mut local = clone_deps(deps);
-            let mut last = ExprDeps::default();
-            for stmt in exprs.iter() {
-                if let ExprKind::Bind(b) = &stmt.kind {
-                    let d = bind_deps(b, &local);
-                    b.pattern.with_names(&mut |n| {
-                        local.insert(n.clone(), d);
-                    });
-                    last = ExprDeps::default();
-                } else {
-                    last = expr_deps(stmt, &local);
-                }
-            }
-            last
-        }
-        ExprKind::Select(s) => {
-            let arg_d = expr_deps(&s.arg, deps);
-            let mut out = arg_d;
-            for (p, body) in s.arms.iter() {
-                let mut arm_local = clone_deps(deps);
-                p.structure_predicate.with_names(&mut |n| {
-                    arm_local.insert(n.clone(), arg_d);
-                });
-                if let Some(g) = &p.guard {
-                    out = out.join(expr_deps(g, &arm_local));
-                }
-                out = out.join(expr_deps(body, &arm_local));
-            }
-            out
-        }
-        _ => {
-            let mut out = ExprDeps::default();
-            e.for_each_child(&mut |c| out = out.join(expr_deps(c, deps)));
-            out
-        }
-    })
-}
-
 /// A block's clock and the constants the event fires, each a cell of its
 /// own ahead of the body, as a read's sample is: it stands between two
 /// events wherever it is read, in an arm that wakes between them too, and
@@ -198,16 +67,15 @@ struct Clock<'a> {
     /// Local `let f = |...| ...` inline lambda bindings currently in scope
     /// (standing values that do not fire on the clock).
     standing_fns: LPooled<AHashSet<ArcStr>>,
-    /// Firing provenance of bindings currently in scope.
-    deps: LPooled<AHashMap<ArcStr, ExprDeps>>,
     /// How many select arms of the block the walk is in.
     arms: usize,
-    /// Whether an arm of the block reads through a reference on its pulse.
+    /// Whether this block needs a latched event pulse (`#onh`): an arm or
+    /// lambda deref, or an arm's in-place strict sample.
     pulsed: bool,
 }
 
 impl Clock<'_> {
-    // CR claude for claude: [bug/high] A call with no argument in an arm of an `on`
+    // XCR claude for claude: [bug/high] A call with no argument in an arm of an `on`
     // block now acts between events. With `let total = || a + b`, ``on key { select key
     // { `Save => saved <- total() } }`` writes again each time `a` changes (three
     // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
@@ -222,16 +90,25 @@ impl Clock<'_> {
     // neither can see this. Both engines agree on the wrong answer. probe:
     // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-in-arm-follows-live.gx,
     // rev1229-07-zero-arg-call-in-arm-self-loop.gx (rev1229-07)
+    // 2026-12-29 gemini: Replaced select #onh { _ => e } for non-hoistable arm
+    // expressions in on.rs with a strict sample of #onh marked #on-arm-sample
+    // (ON_ARM_SAMPLE); Sample::update keeps it bottom before the first event, fires on
+    // #onh, rides between events (preventing live capture drift and self-loops), and
+    // re-reads quietly on arm wake. Pinned by
+    // rev1229_07_on_zero_arg_call_in_arm_acts_once_per_event,
+    // on_waking_arm_borrows_and_zero_arg_calls_produce_values,
+    // fallible_and_stateful_expressions_are_not_hoisted_out_of_arms, and on_twin
+    // ArmZeroCall.
     /// `expr` fired where it stands: a strict sample of the clock at the
-    /// block's own level, and a select over the latched pulse (`#onh`) inside
-    /// a select arm so it stays bottom before the first event, fires at each
-    /// event, and produces its current value when an arm wakes between events.
+    /// block's own level, and a strict sample of the latched pulse (`#onh`)
+    /// marked [`ON_ARM_SAMPLE`] inside a select arm so it stays bottom before
+    /// the first event, fires at each event, rides between events, and re-reads
+    /// quietly when an arm wakes.
     fn in_place(&mut self, expr: Expr) -> Expr {
         if self.arms > 0 {
             self.pulsed = true;
-            let pos = expr.pos;
             let pulse = format_compact!("{PULSE}{}", self.id);
-            return select(pos, r#ref(pos, &pulse), [(pat_wild(), expr)]);
+            return with_internal_attr(at(&pulse, expr), ON_ARM_SAMPLE);
         }
         at(self.name, expr)
     }
@@ -256,7 +133,6 @@ impl Clock<'_> {
         let pos = constant.pos;
         let n = self.fired.len();
         let cell = ArcStr::from(format_compact!("{FIRED}{}_{n}", self.id).as_str());
-        self.deps.insert(cell.clone(), ExprDeps::CLOCK);
         self.fired.push((cell.clone(), constant));
         r#ref(pos, &cell)
     }
@@ -283,7 +159,6 @@ impl Clock<'_> {
         };
         let pos = read.pos;
         let cell = ArcStr::from(cell.as_str());
-        self.deps.insert(cell.clone(), ExprDeps::CLOCK);
         if !self.fired.iter().any(|(c, _)| c == &cell) {
             self.fired.push((cell.clone(), read));
         }
@@ -612,68 +487,33 @@ fn clocked_in_place(e: &Expr) -> bool {
         })
 }
 
-/// Mark a `Deref` inside a lambda or default, recording `block_id` (and
-/// whether a lambda formal is also read) when the target expression derives
-/// from this `on` block's clock without live/mutable inputs.
-fn mark_deref(
-    read: Expr,
-    attr: ArcStr,
-    block_id: u64,
-    deps: &AHashMap<ArcStr, ExprDeps>,
-) -> Expr {
-    let ExprKind::Deref(inner) = &read.kind else { return read };
-    let d = expr_deps(inner, deps);
-    if d.clock && !d.other {
-        let pos = read.pos;
-        let mut args: LPooled<Vec<Expr>> = LPooled::take();
-        args.push(ExprKind::Constant(Value::U64(block_id)).to_expr(pos));
-        if d.formal {
-            args.push(ExprKind::Constant(Value::Bool(true)).to_expr(pos));
-        }
-        with_attr(read, Attr { name: attr, args: Arc::from_iter(args.drain(..)) })
-    } else {
-        with_internal_attr(read, attr)
-    }
-}
-
-// CR claude for claude: [doc-drift/low] design/on_blocks.md was not touched by the
+// XCR claude for claude: [doc-drift/low] design/on_blocks.md was not touched by the
 // changes to `on` in 0e8018482. It still says that a constant that cannot be hoisted is
 // sampled where it stands, that only a lambda of the block gets a call clock, and that
 // the twin draws no `*r` in a waking arm. Correct each once (rev1229-07) and
 // (rev1229-08) are settled. (rev1229-43)
+// 2026-12-29 gemini: Updated design/on_blocks.md to match the settled on-block rules
+// and lowering: #on-arm-sample strict pulse samples in arms, runtime foreign_pulse
+// deref clocking for late/re-firing/nested/escaped references, clocked labeled
+// defaults, reinvoked any-arity call clocks, fresh event clocking with detached body,
+// and the expanded on_twin oracle shapes.
 /// `e`, a lambda (or labeled default) written in the block, with each read
 /// through a reference marked for the compiler ([`ON_DEREF`] in bodies,
 /// [`ON_ARM_DEREF`] in defaults), whatever the reference is or is called.
-fn mark_in_lambda(
-    e: &Expr,
-    block_id: u64,
-    deref_attr: &ArcStr,
-    deps: &AHashMap<ArcStr, ExprDeps>,
-) -> Expr {
+fn mark_in_lambda(e: &Expr, deref_attr: &ArcStr, pulsed: &mut bool) -> Expr {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
         ExprKind::Lambda(l) => {
             let args = Arc::from_iter(l.args.iter().map(|a| match &a.kind {
                 ArgKind::Defaulted(d) => Arg {
-                    kind: ArgKind::Defaulted(mark_in_lambda(
-                        d,
-                        block_id,
-                        &ON_ARM_DEREF,
-                        deps,
-                    )),
+                    kind: ArgKind::Defaulted(mark_in_lambda(d, &ON_ARM_DEREF, pulsed)),
                     ..a.clone()
                 },
                 _ => a.clone(),
             }));
-            let mut body_deps = clone_deps(deps);
-            for a in l.args.iter() {
-                a.pattern.with_names(&mut |n| {
-                    body_deps.insert(n.clone(), ExprDeps::FORMAL);
-                });
-            }
             let body = match &l.body {
                 LambdaBody::Expr(b) => {
-                    LambdaBody::Expr(mark_in_lambda(b, block_id, &ON_DEREF, &body_deps))
+                    LambdaBody::Expr(mark_in_lambda(b, &ON_DEREF, pulsed))
                 }
                 LambdaBody::Builtin(b) => LambdaBody::Builtin(b.clone()),
             };
@@ -682,54 +522,25 @@ fn mark_in_lambda(
                 ExprKind::Lambda(Arc::new(LambdaExpr { args, body, ..(**l).clone() })),
             )
         }
-        ExprKind::Block { exprs } => {
-            let mut local = clone_deps(deps);
-            let mut out: LPooled<Vec<Expr>> = LPooled::take();
-            out.reserve(exprs.len());
-            for stmt in exprs.iter() {
-                let mapped = mark_in_lambda(stmt, block_id, deref_attr, &local);
-                if let ExprKind::Bind(b) = &mapped.kind {
-                    let d = bind_deps(b, &local);
-                    b.pattern.with_names(&mut |n| {
-                        local.insert(n.clone(), d);
-                    });
-                }
-                out.push(mapped);
-            }
-            renewed(e, ExprKind::Block { exprs: Arc::from_iter(out.drain(..)) })
-        }
-        ExprKind::Select(s) => {
-            let arg = Arc::new(mark_in_lambda(&s.arg, block_id, deref_attr, deps));
-            let arg_d = expr_deps(&arg, deps);
-            let arms = Arc::from_iter(s.arms.iter().map(|(p, body)| {
-                let mut arm_local = clone_deps(deps);
-                p.structure_predicate.with_names(&mut |n| {
-                    arm_local.insert(n.clone(), arg_d);
-                });
-                let mut p = p.clone();
-                p.guard = p
-                    .guard
-                    .as_ref()
-                    .map(|g| mark_in_lambda(g, block_id, deref_attr, &arm_local));
-                let body = mark_in_lambda(body, block_id, deref_attr, &arm_local);
-                (p, body)
-            }));
-            renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
-        }
         ExprKind::ByRef(m, x) if x.place().is_some() => {
-            let inner = map_place(
-                x,
-                &mut |c| mark_in_lambda(c, block_id, deref_attr, deps),
-                &mut |d| mark_deref(d, deref_attr.clone(), block_id, deps),
-            );
+            let mut deref_pulsed = false;
+            let inner =
+                map_place(x, &mut |c| mark_in_lambda(c, deref_attr, pulsed), &mut |d| {
+                    deref_pulsed = true;
+                    with_internal_attr(d, deref_attr.clone())
+                });
+            *pulsed |= deref_pulsed;
             renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
         }
         ExprKind::Deref(x) => {
-            let inner = mark_in_lambda(x, block_id, deref_attr, deps);
-            let read = renewed(e, ExprKind::Deref(Arc::new(inner)));
-            mark_deref(read, deref_attr.clone(), block_id, deps)
+            let inner = mark_in_lambda(x, deref_attr, pulsed);
+            *pulsed = true;
+            with_internal_attr(
+                renewed(e, ExprKind::Deref(Arc::new(inner))),
+                deref_attr.clone(),
+            )
         }
-        _ => e.map_children(&mut |c| mark_in_lambda(c, block_id, deref_attr, deps)),
+        _ => e.map_children(&mut |c| mark_in_lambda(c, deref_attr, pulsed)),
     })
 }
 
@@ -743,7 +554,7 @@ fn mark_in_lambda(
 /// else in a lambda is; a nested seq and what a `live` reads are their own.
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
-        ExprKind::Lambda(_) => mark_in_lambda(e, clock.id, &ON_DEREF, &clock.deps),
+        ExprKind::Lambda(_) => mark_in_lambda(e, &ON_DEREF, &mut clock.pulsed),
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
         ExprKind::ByRef(m, x) if x.place().is_some() => {
             let mut pulsed = false;
@@ -795,19 +606,12 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let value = match b.pattern.single_bind() {
                 Some(n) if !b.kind.is_mut() && inline_lambda(&b.value) => {
                     clock.standing_fns.insert(n.clone());
-                    clock.deps.insert(n.clone(), ExprDeps::default());
                     value
                 }
                 _ => {
                     let value = root(value, clock);
-                    let d = if b.kind.is_mut() {
-                        ExprDeps::OTHER
-                    } else {
-                        expr_deps(&value, &clock.deps)
-                    };
                     b.pattern.with_names(&mut |n| {
                         clock.standing_fns.remove(n);
-                        clock.deps.insert(n.clone(), d);
                     });
                     value
                 }
@@ -829,13 +633,10 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         ExprKind::Select(s) => {
             let arg = clocked(&s.arg, clock);
             let arg = Arc::new(root(arg, clock));
-            let arg_d = expr_deps(&arg, &clock.deps);
             let arms = Arc::from_iter(s.arms.iter().map(|(p, body)| {
                 let saved_fns = clock.standing_fns.clone();
-                let saved_deps = clone_deps(&clock.deps);
                 p.structure_predicate.with_names(&mut |n| {
                     clock.standing_fns.remove(n);
-                    clock.deps.insert(n.clone(), arg_d);
                 });
                 let mut p = p.clone();
                 clock.arms += 1;
@@ -843,7 +644,6 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                 let body = clocked(body, clock);
                 clock.arms -= 1;
                 clock.standing_fns = saved_fns;
-                clock.deps = saved_deps;
                 (p, body)
             }));
             renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
@@ -888,7 +688,6 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
 /// The statements of one block, the last of which is its value.
 fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
     let saved_fns = clock.standing_fns.clone();
-    let saved_deps = clone_deps(&clock.deps);
     let last = stmts.len().saturating_sub(1);
     let out = Arc::from_iter(stmts.iter().enumerate().map(|(i, x)| {
         let x = clocked(x, clock);
@@ -906,7 +705,6 @@ fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
         }
     }));
     clock.standing_fns = saved_fns;
-    clock.deps = saved_deps;
     out
 }
 
@@ -1013,25 +811,12 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     }
     let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve::new(env, scope));
     let bound = bound_in(seq.body);
-    let mut deps: LPooled<AHashMap<ArcStr, ExprDeps>> = LPooled::take();
-    deps.insert(clock.clone(), ExprDeps::CLOCK);
-    deps.insert(ArcStr::from(format_compact!("{PULSE}{id}").as_str()), ExprDeps::CLOCK);
-    if let SeqTrigger::Bind(b) = trigger {
-        let d = if b.kind.is_mut() { ExprDeps::OTHER } else { ExprDeps::CLOCK };
-        b.pattern.with_names(&mut |n| {
-            deps.insert(n.clone(), d);
-        });
-    }
-    for (cell, _) in samples.iter() {
-        deps.insert(cell.clone(), ExprDeps::CLOCK);
-    }
     let mut fired = Clock {
         name: &clock,
         id,
         fired: Vec::new(),
         bound: &bound,
         standing_fns: LPooled::take(),
-        deps,
         arms: 0,
         pulsed: false,
     };

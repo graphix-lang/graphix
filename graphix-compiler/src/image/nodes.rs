@@ -36,7 +36,7 @@ node_tags! {
     ConnectDeref, TypeCast, Any, Sample, ArrayRef, ArraySlice, StructWith,
     StructRef, Construct, TupleRef, ByRef, Deref, Map, MapRef, Catch, Qop,
     SeqGuard, CallSite, Select, Collection, Fused, SeqAbort, SeqMachine,
-    SeqCapture, ForkControl, Prune,
+    SeqCapture, ForkControl, Prune, ClockedDefault,
 }
 
 pub(crate) fn put_tag(tag: NodeTag, buf: &mut ImageBuf) {
@@ -170,6 +170,9 @@ fn decode_tagged(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackErr
             crate::node::fork_control::ForkControl::image_decode(ctx, buf)
         }
         NodeTag::Prune => crate::node::prune::Prune::image_decode(ctx, buf),
+        NodeTag::ClockedDefault => {
+            crate::node::callsite::ClockedDefault::image_decode(ctx, buf)
+        }
         NodeTag::StringInterpolate => StringInterpolate::image_decode(ctx, buf),
         NodeTag::Connect => Connect::image_decode(ctx, buf),
         NodeTag::ConnectDeref => ConnectDeref::image_decode(ctx, buf),

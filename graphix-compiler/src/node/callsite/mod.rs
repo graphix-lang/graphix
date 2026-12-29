@@ -13,6 +13,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+pub(crate) use defaults::ClockedDefault;
 pub(crate) use dispatch::CallNode;
 pub(crate) use feeds::{Feeds, QuietAtRoot, publish_production};
 pub(crate) use image::{ImagedRefs, InstanceRefs, InstanceRefsTable};
@@ -159,6 +160,9 @@ pub(crate) struct Arg {
     pub id: BindId,
     pub node: Option<Node>,
     pub stage: ArgStage,
+    /// Whether this argument was compiled as a [`ClockedDefault`], which needs
+    /// the call site to pulse its clock on every call.
+    pub clocked_default: bool,
     /// The argument's expression, which a reference to it shows.
     pub spec: TArc<Expr>,
 }
@@ -170,7 +174,9 @@ impl Arg {
         stage: ArgStage,
         spec: TArc<Expr>,
     ) -> Self {
-        Arg { id, node, stage, spec }
+        let clocked_default =
+            node.as_ref().is_some_and(|n| n.downcast_ref::<ClockedDefault>().is_some());
+        Arg { id, node, stage, clocked_default, spec }
     }
 }
 
@@ -741,7 +747,9 @@ impl CallSite {
     }
 
     /// The call a lowering marks: a `fresh` block's `(|event| body)(event)`,
-    /// an `await`'s `core::once(e)`.
+    /// an `await`'s `core::once(e)`. For `fresh`, the event compiles under
+    /// `scope` (keeping any enclosing `on` scope or call clock) while the
+    /// body lambda and site scope detach `on`.
     pub(crate) fn compile_marked(
         ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
@@ -753,6 +761,24 @@ impl CallSite {
         let ExprKind::Apply(ApplyExpr { args, function }) = &call.kind else {
             bail!("BUG: a marked call is no call")
         };
+        if kind == SiteKind::Fresh {
+            let body_scope = scope.without_on();
+            let fnode = compile(ctx, flags, (**function).clone(), &body_scope, top_id)?;
+            let args = compile_apply_args(ctx, flags, scope, top_id, call, args)?;
+            let rtype = ctx.instance_node_type(call.id).unwrap_or_else(Type::empty_tvar);
+            let mut site = Self::unbound(
+                call.clone(),
+                None,
+                rtype,
+                fnode,
+                args,
+                body_scope,
+                flags,
+                top_id,
+            );
+            site.kind = kind;
+            return Ok(Node::new(CallNode::Call(site)));
+        }
         let mut node =
             Self::compile(ctx, flags, call.clone(), scope, top_id, args, function)?;
         match node.downcast_mut::<CallNode>().and_then(CallNode::call_mut) {
@@ -968,6 +994,9 @@ impl CallSite {
     }
 
     pub(crate) fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
+        if self.args.values().any(|a| a.clocked_default) {
+            return Err(fusion::blocker(&self.spec, "call has a clocked default".into()));
+        }
         if let Some(f) = self.callee.apply() {
             if let Some(cv) = f.emit_clif(self, cx)? {
                 return Ok(cv);

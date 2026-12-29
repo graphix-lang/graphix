@@ -139,6 +139,14 @@ enum S {
     NestedTrig(usize),
     /// `fresh j` inside `on` calling an `on`-block lambda.
     FreshInOn(usize),
+    /// `fresh` inside `on` whose event calls an `on`-block lambda (`true`: live arg).
+    FreshEvent(usize, bool),
+    /// A 0-arg call to an outer live-capture function in a sampled-scrutinee arm.
+    ArmZeroCall(usize),
+    /// A reference arriving 2 cycles after the event (`true`: in a lambda, `false`: arm).
+    LateRef(usize, bool),
+    /// A live reference re-firing at the same target (`true`: in a lambda, `false`: arm).
+    LiveRefire(usize, bool),
     /// `on .. { .. }` in a block, bound to a name or not.
     On(Option<String>, Box<Block>),
     /// An untaken `select flg { true => <non-hoistable>, false => state <- e }`.
@@ -677,7 +685,13 @@ impl Gen<'_> {
                 let rhs = self.bin(E::Own(q.clone()), lit);
                 sc.through.push(gd.clone());
                 out.push(S::LamDef(gd.clone(), q, rhs));
-                sc.lamdefs.push(gd);
+                sc.lamdefs.push(gd.clone());
+                if sc.y_live && chance(self.rng, 0.6) {
+                    out.push(S::Write(
+                        self.rng.below(STATES),
+                        E::CallDef(gd, Box::new(E::Live("y".to_string()))),
+                    ));
+                }
             }
             _ => out.push(self.write(sc)),
         }
@@ -775,6 +789,15 @@ impl Gen<'_> {
             }
         }
         let tail = self.value(&sc, 2);
+        if parent.is_none() && chance(self.rng, 0.8) {
+            let extra = match self.rng.below(4) {
+                0 => S::FreshEvent(self.rng.below(STATES), chance(self.rng, 0.5)),
+                1 => S::ArmZeroCall(self.rng.below(STATES)),
+                2 => S::LateRef(self.rng.below(STATES), chance(self.rng, 0.5)),
+                _ => S::LiveRefire(self.rng.below(STATES), chance(self.rng, 0.5)),
+            };
+            body.insert(0, extra);
+        }
         Block { clock, alias_rs: parent.is_none(), body, tail }
     }
 }
@@ -887,6 +910,28 @@ impl On {
             S::FreshInOn(i) => {
                 format!("{a}{i} <- {{ let rd_f = |p: &i64| *p; fresh j {{ rd_f(&x) }} }}")
             }
+            S::FreshEvent(i, false) => format!(
+                "{a}{i} <- {{ let rfe = |p: &i64| *p; fresh let fv = rfe(&x) {{ fv }} }}"
+            ),
+            S::FreshEvent(i, true) => format!(
+                "{a}{i} <- {{ let rfe = |_: i64| {}; fresh let fv = rfe(live(y)) {{ fv }} }}",
+                self.deref
+            ),
+            S::ArmZeroCall(i) => {
+                format!("select (x % 2) {{ 0 => {a}{i} <- live0(), _ => {a}{i} <- 0 }}")
+            }
+            S::LateRef(i, false) => format!(
+                "{a}{i} <- {{ let ql = late_ref(r); select 1 {{ 1 => *ql, _ => 0 }} }}"
+            ),
+            S::LateRef(i, true) => format!(
+                "{a}{i} <- {{ let ql = late_ref(r); let rl = |_: i64| *ql; rl(0) }}"
+            ),
+            S::LiveRefire(i, false) => format!(
+                "{a}{i} <- {{ let qf = live(y) ~ &x; select 1 {{ 1 => *qf, _ => 0 }} }}"
+            ),
+            S::LiveRefire(i, true) => format!(
+                "{a}{i} <- {{ let qf = live(y) ~ &x; let rf = |_: i64| *qf; rf(0) }}"
+            ),
             S::On(None, b) => self.block(b),
             S::On(Some(n), b) => format!("let {n} = {}", self.block(b)),
             S::Untaken(kind, i, e) => {
@@ -1122,21 +1167,25 @@ impl Hand<'_> {
                 let sa = self.e(a, param);
                 match param {
                     Some(ctx) => {
-                        let d = if self.fault == Fault::LiveOuter {
-                            "*r".to_string()
+                        if self.fault == Fault::LiveOuter {
+                            format!("{gd}(#d: *r, {sa})")
                         } else {
-                            format!("({} ~! *{r_def})", ctx.trigger())
-                        };
-                        format!("{gd}(#d: {d}, {sa})")
+                            let cp = ctx.pulse();
+                            format!(
+                                "{{ let cda = {sa}; {gd}(#d: (({cp}, any({cp}, cda)) ~! *{r_def}), cda) }}"
+                            )
+                        }
                     }
                     None => {
-                        let d = if self.fault == Fault::LiveOuter {
-                            "*r".to_string()
+                        let fa = self.fired(a, sa);
+                        if self.fault == Fault::LiveOuter {
+                            format!("{gd}(#d: *r, {fa})")
                         } else {
                             let p = self.call_pulse(gd);
-                            format!("({p} ~! *{r_def})")
-                        };
-                        format!("{gd}(#d: {d}, {})", self.fired(a, sa))
+                            format!(
+                                "{{ let cda = {fa}; {gd}(#d: (({p}, any({p}, cda)) ~! *{r_def}), cda) }}"
+                            )
+                        }
                     }
                 }
             }
@@ -1261,6 +1310,47 @@ impl Hand<'_> {
                 }
             }
             S::FreshInOn(i) => format!("b{i} <- fresh j {{ *(&x) }}"),
+            S::FreshEvent(i, false) => {
+                if self.fault == Fault::LiveOuter {
+                    format!("b{i} <- fresh let fv = *r {{ fv }}")
+                } else {
+                    let p = self.pulse();
+                    let r = self.at("r");
+                    format!(
+                        "b{i} <- {{ let fve = ({p} ~! *{r}); fresh let fv = fve {{ fv }} }}"
+                    )
+                }
+            }
+            S::FreshEvent(i, true) => {
+                if self.fault == Fault::LiveOuter {
+                    format!("b{i} <- fresh let fv = *r {{ fv }}")
+                } else {
+                    let p = self.pulse();
+                    let r = self.at("r");
+                    format!(
+                        "b{i} <- {{ let fve = (({p}, any({p}, y)) ~! *{r}); fresh let fv = fve {{ fv }} }}"
+                    )
+                }
+            }
+            S::ArmZeroCall(i) => {
+                let x_at = self.at("x");
+                let zero = self.fired(&E::Lit(0), "0".to_string());
+                let clk = self.clock.clone();
+                format!(
+                    "select ({x_at} % 2) {{ 0 => b{i} <- ({clk} ~! live0()), _ => b{i} <- {zero} }}"
+                )
+            }
+            S::LateRef(i, _) => {
+                let p = self.pulse();
+                let r = self.at("r");
+                format!(
+                    "b{i} <- {{ let ql = late_ref({r}); (({p}, any({p}, ql)) ~! *ql) }}"
+                )
+            }
+            S::LiveRefire(i, _) => {
+                let p = self.pulse();
+                format!("b{i} <- {{ let qf = y ~ &x; (({p}, any({p}, qf)) ~! *qf) }}")
+            }
             S::On(None, b) => {
                 let mut outer_fns = self.outer_fns.clone();
                 for name in self.def_r.keys() {
@@ -1460,6 +1550,8 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   let mut eb = 0;
   let booma = || {{ ha <- 1; 99 }};
   let boomb = || {{ hb <- 1; 99 }};
+  let live0 = || x + 1;
+  let late_ref = |p: &i64| -> &i64 {{ let mut d1 = never(); let mut d2 = never(); d1 <- p; d2 <- d1; d2 }};
 "
     );
     for side in ["a", "b"] {

@@ -1,6 +1,6 @@
 use super::{
     ArgStage, CallSite, Callee, LoadWatch,
-    defaults::KeptImpls,
+    defaults::{ClockedDefault, KeptImpls},
     feeds::{
         Absent, ArgsOut, Feeds, Keep, Pass, Published, QuietAtRoot, Unborn,
         collect_callee_refs, instance_boundary, publish_production, update_args,
@@ -110,6 +110,7 @@ impl CallSite {
         fv: Value,
         f: &LambdaDef,
         set: &mut Published,
+        call_tag: Option<Tag>,
     ) -> Result<()> {
         let promote_static =
             self.deferred_collection(ctx).is_some() && f.env.load.is_empty();
@@ -141,7 +142,7 @@ impl CallSite {
             }
         }
         if !ctx.control.interrupted() {
-            self.prime_bound(ctx, set);
+            self.prime_bound(ctx, set, call_tag);
         }
         Ok(())
     }
@@ -452,7 +453,12 @@ impl CallSite {
     /// `ExecCtx::enter_body` (or under `View::Birth` and a fresh frame when
     /// re-issuing a pending seq step), standing quiet productions so the
     /// callee sees their values.
-    fn prime_bound(&mut self, ctx: &mut ExecCtx<'_>, set: &mut Published) {
+    fn prime_bound(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        set: &mut Published,
+        call_tag: Option<Tag>,
+    ) {
         let birth = self.step_due;
         let run = |ctx: &mut ExecCtx<'_>| {
             for arg in self.args.values_mut() {
@@ -462,6 +468,9 @@ impl CallSite {
                 if arg.stage == ArgStage::Compiled
                     && let Some(node) = &mut arg.node
                 {
+                    if let Some(cd) = node.downcast_mut::<ClockedDefault>() {
+                        cd.pulse(ctx, call_tag, false);
+                    }
                     arg.stage = ArgStage::Running;
                     let tv = if birth && !crate::node::wake::in_fresh_frame(ctx) {
                         let frame = FreshFrame::open(ctx, |r| node.refs(r));
@@ -489,6 +498,17 @@ impl CallSite {
         } else {
             ctx.enter_body(run);
         }
+    }
+
+    fn hold_imaged_defaults(ctx: &mut ExecCtx<'_>, node: &mut Node) {
+        crate::stack::ensure_sufficient(|| {
+            if let Some(cd) = node.downcast_mut::<ClockedDefault>() {
+                Self::hold_imaged(ctx, cd.inner_mut());
+                Self::hold_imaged_defaults(ctx, cd.inner_mut());
+                return;
+            }
+            node.for_each_child_mut(&mut |c| Self::hold_imaged_defaults(ctx, c));
+        })
     }
 
     pub(crate) fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -674,10 +694,27 @@ impl CallSite {
             return self.resident.set_bottom(false);
         }
         let retired = !static_callee && self.is_retired();
+        let mut written_call_tag: Option<Tag> = None;
+        for id in &set {
+            if let Some(tv) = ctx.event.variables.get(id)
+                && tv.is_fired()
+            {
+                let t = tv.tag();
+                written_call_tag = Some(written_call_tag.map_or(t, |prev| prev.join(t)));
+            }
+        }
+        let bind_call_tag = match fnode_tag.is_fired() {
+            true => {
+                let t = fnode_tag.firing();
+                Some(written_call_tag.map_or(t, |prev| prev.join(t)))
+            }
+            false => written_call_tag,
+        };
         let bound = if let Callee::Static { first_update, .. } = &mut self.callee {
             mem::replace(first_update, false)
         } else {
-            fnode_value.is_some_and(|v| self.rebind(ctx, v, &mut set, renew))
+            fnode_value
+                .is_some_and(|v| self.rebind(ctx, v, &mut set, renew, bind_call_tag))
         };
         if ctx.control.interrupted() {
             for id in set.drain(..) {
@@ -685,7 +722,32 @@ impl CallSite {
             }
             return self.resident.ride();
         }
+        // a call born again with its step or waking in a fresh frame is
+        // written no function: the one it holds stays, and its body says what
+        // fires
+        let is_static = static_callee || matches!(self.callee, Callee::Static { .. });
+        let written =
+            !is_static && fnode_tag.is_fired() && (bound || !(reborn || quiet_wake));
+        let fire_back = self.absent.is_some() && fnode_tag.triggers();
+        let force_fresh = fire_back || written;
+        let reinvoke = (!bound && force_fresh).then_some(fnode_tag.firing());
         if (static_callee || !bound) && n_given < self.args.len() {
+            let mut default_call_tag = written_call_tag;
+            if let Some(t) = reinvoke {
+                default_call_tag = Some(default_call_tag.map_or(t, |prev| prev.join(t)));
+            }
+            if default_call_tag.is_none() && n_given == 0 && ctx.event.born() {
+                default_call_tag =
+                    Some(Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()));
+            }
+            for arg in self.args.as_mut_slice()[n_given..].values_mut() {
+                if arg.stage.runs()
+                    && let Some(node) = &mut arg.node
+                    && let Some(cd) = node.downcast_mut::<ClockedDefault>()
+                {
+                    cd.pulse(ctx, default_call_tag, woke);
+                }
+            }
             let d = update_args_in_order(
                 ctx,
                 &mut self.args.as_mut_slice()[n_given..],
@@ -777,15 +839,6 @@ impl CallSite {
         let decoded = mem::take(&mut self.decoded);
         let absent = self.absent.take();
         let returned = absent.is_some();
-        // a call born again with its step or waking in a fresh frame is
-        // written no function: the one it holds stays, and its body says what
-        // fires
-        let is_static = static_callee || matches!(self.callee, Callee::Static { .. });
-        let written =
-            !is_static && fnode_tag.is_fired() && (bound || !(reborn || quiet_wake));
-        let fire_back = returned && fnode_tag.triggers();
-        let force_fresh = fire_back || written;
-        let reinvoke = (!bound && force_fresh).then_some(fnode_tag.firing());
         let prev_learned = mem::take(&mut ctx.event.learned);
         let dynamic = !self.bound_statically();
         let runtime_recursive = &self.runtime_recursive;
@@ -934,7 +987,10 @@ impl CallSite {
             ctx.event.learned = prev_learned;
         }
         if decoded && let Some(f) = self.callee.apply_mut() {
-            f.for_each_body_mut(&mut |n| Self::hold_imaged(ctx, n));
+            f.for_each_body_mut(&mut |n| {
+                Self::hold_imaged(ctx, n);
+                Self::hold_imaged_defaults(ctx, n);
+            });
             ctx.apply_deferred();
         }
         if dbgenv::gxdbg_cs() {
@@ -1060,6 +1116,7 @@ impl CallSite {
         v: Value,
         set: &mut Published,
         renew: bool,
+        call_tag: Option<Tag>,
     ) -> bool {
         let same = match &self.callee {
             Callee::DynamicBound { def, .. } => def == &v && !self.is_retired(),
@@ -1071,7 +1128,7 @@ impl CallSite {
                     unreachable!("matched above")
                 };
                 self.set_callee(Callee::DynamicBound { def, apply });
-                self.prime_bound(ctx, set);
+                self.prime_bound(ctx, set, call_tag);
                 return true;
             }
             _ => false,
@@ -1082,7 +1139,7 @@ impl CallSite {
         let Some(lb) = v.downcast_ref::<LambdaDef>() else {
             panic!("value {v:?} is not a function")
         };
-        match self.bind(ctx, v.clone(), lb, set) {
+        match self.bind(ctx, v.clone(), lb, set, call_tag) {
             Ok(()) => true,
             Err(e) => {
                 let msg =

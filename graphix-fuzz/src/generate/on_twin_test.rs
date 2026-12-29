@@ -35,9 +35,11 @@ fn on_twin_shapes_are_drawn() {
     }
     // Independent `Hand` oracle shapes: waking-arm derefs/borrows/0-arg/byref-deref/
     // defaults, nested `on` calls to outer lambdas, select inside lambdas,
-    // external HOFs, nested `on` trigger in lambdas, and `fresh` inside `on`.
+    // external HOFs, nested `on` trigger in lambdas, `fresh` inside `on` (both
+    // detached body and clocked event), 0-arg live-capture calls in arms, late
+    // references, live re-firing references, and called defaults with live args.
     let mut rng = Rng::new(19);
-    let mut new_seen = [0usize; 11];
+    let mut new_seen = [0usize; 16];
     for _ in 0..N {
         let p = gen_on_twin(&mut rng);
         let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
@@ -57,6 +59,11 @@ fn on_twin_shapes_are_drawn() {
             on.contains("on let tv = rd_t(0)"),
             on.contains("fresh j { rd_f(&x) }"),
             on.contains("|q") && on.contains("select (q"),
+            on.contains("live0()"),
+            on.contains("late_ref(r)"),
+            on.contains("live(y) ~ &x"),
+            on.contains("fresh let fv = rfe("),
+            hand.contains("any(p_at") && hand.contains("(#d:"),
         ];
         for (n, m) in new_seen.iter_mut().zip(marks) {
             *n += m as usize;

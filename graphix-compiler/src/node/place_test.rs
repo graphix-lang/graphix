@@ -206,8 +206,9 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         state.rt.readers(var, &mut |_| n += 1);
         n
     };
-    // 1. Deref::image_decode with an OnClock
+    // 1. Deref::image_decode with an OnClock and foreign_pulse
     let clock_id = BindId::new();
+    let foreign_id = BindId::new();
     let spec = Arc::new(crate::expr::parser::parse_one("*r")?);
     let deref = Deref::with(
         spec,
@@ -217,7 +218,7 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         None,
         ReadStamp::default(),
         Some(OnClock::Event(clock_id)),
-        AddrTrigger::Always,
+        Some(foreign_id),
     );
     let mut enc = ImageEncoder::new();
     let mut buf = ImageBuf::default();
@@ -228,7 +229,7 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
     let bytes = buf.freeze();
     let shared = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap().share();
     let mut state = crate::rt::GXRt::new_state()?;
-    let decoded_clock_id = {
+    let decoded_ids: Vec<BindId> = {
         let mut dec = shared.lock();
         let mut ctx = state.view();
         let node = DecodeImage::with(&mut dec, || {
@@ -238,16 +239,19 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         ctx.drop_deferred();
         let mut refs = crate::Refs::default();
         node.refs(&mut refs);
-        let mut found = None;
-        refs.with_refs(|id| found = Some(id));
-        found.expect("decoded on_clock ref")
+        let mut found = Vec::new();
+        refs.with_refs(|id| found.push(id));
+        found
     };
-    assert_eq!(
-        count_readers(&state, decoded_clock_id),
-        0,
-        "Deref::image_decode leaked reader after drop_deferred"
-    );
-    let decoded_clock_id2 = {
+    assert_eq!(decoded_ids.len(), 2);
+    for id in decoded_ids {
+        assert_eq!(
+            count_readers(&state, id),
+            0,
+            "Deref::image_decode leaked reader after drop_deferred"
+        );
+    }
+    let decoded_ids2: Vec<BindId> = {
         let mut dec = shared.lock();
         let mut ctx = state.view();
         let node = DecodeImage::with(&mut dec, || {
@@ -257,11 +261,14 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         ctx.apply_deferred();
         let mut refs = crate::Refs::default();
         node.refs(&mut refs);
-        let mut found = None;
-        refs.with_refs(|id| found = Some(id));
-        found.expect("decoded on_clock ref")
+        let mut found = Vec::new();
+        refs.with_refs(|id| found.push(id));
+        found
     };
-    assert_eq!(count_readers(&state, decoded_clock_id2), 1);
+    assert_eq!(decoded_ids2.len(), 2);
+    for id in decoded_ids2 {
+        assert_eq!(count_readers(&state, id), 1);
+    }
 
     // 2. GXLambda::image_decode with outer_on_call
     let outer_id = BindId::new();

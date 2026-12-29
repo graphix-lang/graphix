@@ -174,8 +174,8 @@ fn handler_chain_decode(buf: &mut impl Buf) -> Result<Option<ErrorHandler>, Pack
             };
             let sealed = bool::decode(sub)?;
             let parent = handler_chain_decode(sub)?;
-            let scope =
-                DynScope::from_parts(parent, None, None).with_catch((bind, expr), kind);
+            let scope = DynScope::from_parts(parent, None, None, None)
+                .with_catch((bind, expr), kind);
             let h = scope.handler().expect("with_catch installs a handler");
             if sealed {
                 h.seal()
@@ -235,14 +235,16 @@ fn on_chain_decode(buf: &mut impl Buf) -> Result<Option<OnScope>, PackError> {
 fn dynscope_encode(scope: &DynScope, buf: &mut impl BufMut) -> Result<(), PackError> {
     handler_chain_encode(scope.handler().as_ref(), buf)?;
     on_chain_encode(scope.on_scope(), buf)?;
-    scope.on_call().encode(buf)
+    scope.on_call().encode(buf)?;
+    scope.on_def_pulse().encode(buf)
 }
 
 fn dynscope_decode(buf: &mut impl Buf) -> Result<DynScope, PackError> {
     let handler = handler_chain_decode(buf)?;
     let on = on_chain_decode(buf)?;
     let on_call = Option::<BindId>::decode(buf)?;
-    Ok(DynScope::from_parts(handler, on, on_call))
+    let on_def_pulse = Option::<BindId>::decode(buf)?;
+    Ok(DynScope::from_parts(handler, on, on_call, on_def_pulse))
 }
 
 pub fn scope_encode(scope: &Scope, buf: &mut impl BufMut) -> Result<(), PackError> {

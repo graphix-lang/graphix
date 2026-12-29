@@ -112,11 +112,11 @@ fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
     );
     assert!(l.contains("let #onc_0 = #onk ~! 42;"), "{l}");
     assert!(!l.contains("#onc_1"), "only pure constant 42 may hoist: {l}");
-    assert!(l.contains("let a = select #onh { _ => boom() }"), "{l}");
-    assert!(l.contains(r#"let b = select #onh { _ => cast<i64>("bad")? }"#), "{l}");
-    assert!(l.contains("let c = select #onh { _ => [1][5]? }"), "{l}");
-    assert!(l.contains("let d = select #onh { _ => 1 / 0 }"), "{l}");
-    assert!(l.contains("let r = select #onh { _ => &mut 0 }"), "{l}");
+    assert!(l.contains("let a = #onh ~! boom()"), "{l}");
+    assert!(l.contains(r#"let b = #onh ~! cast<i64>("bad")?"#), "{l}");
+    assert!(l.contains("let c = #onh ~! [1][5]?"), "{l}");
+    assert!(l.contains("let d = #onh ~! 1 / 0"), "{l}");
+    assert!(l.contains("let r = #onh ~! &mut 0"), "{l}");
     let l = lowered(
         "on k { select live(y) { 1 => a <- 5 % 3, 2 => a <- 10 / 2, \
              3 => a <- 10 % -3, 4 => a <- 1 / -1, _ => a <- 1 % 0 } }",
@@ -125,8 +125,13 @@ fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
     assert!(l.contains("let #onc_1 = #onk ~! 10 / 2;"), "{l}");
     assert!(l.contains("let #onc_2 = #onk ~! 10 % -3;"), "{l}");
     assert!(!l.contains("#onc_3"), "fallible div/mod must stay inline: {l}");
-    assert!(l.contains("a <- select #onh { _ => 1 / -1 }"), "{l}");
-    assert!(l.contains("a <- select #onh { _ => 1 % 0 }"), "{l}");
+    assert!(l.contains("a <- #onh ~! 1 / -1"), "{l}");
+    assert!(l.contains("a <- #onh ~! 1 % 0"), "{l}");
+    let e =
+        parse_one("on k { select live(y) { 1 => a <- boom(), _ => a <- 2 } }").unwrap();
+    let d = crate::expr::seq::desugar(&e, &Env::default(), &ModPath::root()).unwrap();
+    assert_eq!(count_attr(&d, &ON_ARM_SAMPLE), 1);
+    assert_eq!(count_attr(&d, &ON_CLOCK), 1);
 }
 
 /// A call none of whose arguments fires is issued by the event: each
@@ -345,7 +350,7 @@ fn derefs_are_clocked_by_where_they_stand() {
             0,
             0,
         ),
-        ("on k { cb <- |f| *f }", 1, 0, 0, 0, 0),
+        ("on k { cb <- |f| *f }", 1, 0, 1, 0, 0),
         ("on k { a <- array::map([r], |p| live(*p)) }", 0, 0, 1, 0, 0),
         (
             "on k { array::map([r], |p| { let s = &mut (*p)[0]; *s <- 5; 0 }) }",
@@ -380,57 +385,37 @@ fn derefs_are_clocked_by_where_they_stand() {
 }
 
 #[test]
-fn deref_clock_block_tracks_block_vs_formal_provenance() {
+fn deref_marks_carry_no_args_and_emit_pulse() {
     let mut env = Env::default();
     let root = ModPath::root();
     let ori = Arc::new(Origin::default());
     for name in ["r", "rows", "idx", "fields", "v"] {
         env.bind_variable(&root, name, Type::Bottom, Default::default(), ori.clone());
     }
-    let collect_tags = |e: &Expr| -> Vec<Option<(u64, bool)>> {
-        let mut out = Vec::new();
-        e.fold((), &mut |(), x| {
+    for src in [
+        "on k { |_| *r }",
+        "on k { let q = r; |_| *q }",
+        "on k { |_| { let q = r; *q } }",
+        "on k { let p = &rows[idx]; |_| *p }",
+        "on k { let q = r; |#d = *q, x: i64| d + x }",
+        "on k { |i| *(fields[i]$) }",
+        "on k { |p| *p }",
+        "on k { let lr = live(r); |_| *lr }",
+        "on k { let mut q = r; |_| *q }",
+    ] {
+        let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let l = crate::expr::seq::desugar(&e, &env, &root)
+            .unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        assert_eq!(count_attr(&l, &ON_CLOCK), 1, "{src}");
+        l.fold((), &mut |(), x| {
             if let Some(dec) = &x.dec {
                 for a in dec.attrs.iter() {
                     if a.name == ON_DEREF || a.name == ON_ARM_DEREF {
-                        let tag = match a.args.first().map(|e| &e.kind) {
-                            Some(ExprKind::Constant(Value::U64(id))) => Some((
-                                *id,
-                                matches!(
-                                    a.args.get(1).map(|e| &e.kind),
-                                    Some(ExprKind::Constant(Value::Bool(true)))
-                                ),
-                            )),
-                            _ => None,
-                        };
-                        out.push(tag);
+                        assert!(a.args.is_empty(), "{src}: unexpected args {:?}", a.args);
                     }
                 }
             }
         });
-        out
-    };
-    for (src, expect) in [
-        ("on k { |_| *r }", Some(false)),
-        ("on k { let q = r; |_| *q }", Some(false)),
-        ("on k { |_| { let q = r; *q } }", Some(false)),
-        ("on k { let p = &rows[idx]; |_| *p }", Some(false)),
-        ("on k { |_| { let p = &rows[idx]; *p } }", Some(false)),
-        ("on k { let q = r; |#d = *q, x: i64| d + x }", Some(false)),
-        ("on k { |i| *(fields[i]$) }", Some(true)),
-        ("on k { let fs = fields; |i| *(fs[i]$) }", Some(true)),
-        ("on k { |p| *p }", None),
-        ("on k { |p| { let q = p; *q } }", None),
-        ("on k { |p, b| { let q = select b { true => p, false => &v }; *q } }", None),
-        ("on k { let lr = live(r); |_| *lr }", None),
-        ("on k { let mut q = r; |_| *q }", None),
-    ] {
-        let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
-        let bid = e.id.inner();
-        let l = crate::expr::seq::desugar(&e, &env, &root)
-            .unwrap_or_else(|e| panic!("{src}: {e:#}"));
-        let tags = collect_tags(&l);
-        assert_eq!(tags, vec![expect.map(|f| (bid, f))], "{src}");
         let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
         assert!(!text.contains("#on-"), "a mark is printed: {text}");
     }

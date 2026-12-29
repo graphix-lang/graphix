@@ -112,10 +112,11 @@ pub struct GXLambda {
     outer_on_call: Option<(BindId, ExprId)>,
 }
 
-/// Whether `e`, a lambda's body, may run a clocked deref on a call clock:
-/// a marked deref directly, a call (which may invoke a helper or callback
-/// that reads through a reference), or a nested block whose trigger does.
-fn call_clocked(e: &Expr) -> bool {
+/// Whether `e`, a lambda's body (or default), may run a clocked deref on a
+/// call clock: a marked deref directly, a call (which may invoke a helper or
+/// callback that reads through a reference), or a nested block whose trigger
+/// does.
+pub(in crate::node) fn call_clocked(e: &Expr) -> bool {
     crate::stack::ensure_sufficient(|| match &e.kind {
         expr::ExprKind::Module { .. } | expr::ExprKind::Live(_) => false,
         expr::ExprKind::Seq(s) => {
@@ -175,7 +176,11 @@ fn type_mentions_fn(env: &crate::env::Env, t: &Type, depth: usize) -> bool {
 
 /// Whether `body` reads `clock` directly (through a deref or statically bound
 /// callee) or holds a deferred call that may bind a clocked callback at runtime.
-fn keeps_call_clock(env: &crate::env::Env, body: &Node, clock: BindId) -> bool {
+pub(in crate::node) fn keeps_call_clock(
+    env: &crate::env::Env,
+    body: &Node,
+    clock: BindId,
+) -> bool {
     let mut refs = Refs::default();
     body.refs(&mut refs);
     let mut used = false;
@@ -493,24 +498,24 @@ impl Apply for GXLambda {
                     Some(VarRead::Late(_)) | None => (),
                 }
             }
+            // XCR claude for claude: [bug/low] (rev1228g-55) is fixed only
+            // for a function with no parameters, since `reinvoke` is read
+            // only where `args` is empty. With `|_: i64| *(&v)`, writing
+            // the same function again answers 10 where `|| *(&v)` answers
+            // 20. Pulse `on_call` whatever the number of parameters. probe:
+            // design/review-2026-12-26/repro/rev1229-11-reinvoked-one-arg-stale.gx
+            // (rev1229-11)
+            // 2026-12-29 gemini: GXLambda::update now folds
+            // ctx.active_call.reinvoke() into call_tag for any parameter count,
+            // keeping only the birth fallback gated on self.args.is_empty().
+            // Pinned by rev1229_11_on_reinvoked_any_arity_refreshes_on_call and
+            // on_reinvoked_zero_arg_lambda_refreshes_on_call.
+            if let Some(t) = ctx.active_call.reinvoke() {
+                call_tag = Some(call_tag.map_or(t, |prev| prev.join(t)));
+            }
             let tag = call_tag.or_else(|| {
-                self.args
-                    .is_empty()
-                    .then(|| {
-                        // CR claude for claude: [bug/low] (rev1228g-55) is fixed only
-                        // for a function with no parameters, since `reinvoke` is read
-                        // only where `args` is empty. With `|_: i64| *(&v)`, writing
-                        // the same function again answers 10 where `|| *(&v)` answers
-                        // 20. Pulse `on_call` whatever the number of parameters. probe:
-                        // design/review-2026-12-26/repro/rev1229-11-reinvoked-one-arg-stale.gx
-                        // (rev1229-11)
-                        ctx.active_call.reinvoke().or_else(|| {
-                            ctx.event.born().then_some(
-                                Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
-                            )
-                        })
-                    })
-                    .flatten()
+                (self.args.is_empty() && ctx.event.born())
+                    .then_some(Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()))
             });
             if let Some(tag) = tag {
                 ctx.deliver(clock_id, TagValue::tagged(Value::Null, tag), Notify::Walk);
@@ -783,12 +788,19 @@ impl GXLambda {
             _ => written_tvars(&typ, None),
         };
         let own = typ.clone();
-        let def_on_raw = ctx
-            .lambda_defs
-            .get(&id)
-            .and_then(|v| v.downcast_ref::<LambdaDef>())
-            .and_then(|d| d.scope.dynamic.on_scope())
-            .cloned();
+        let (def_on_raw, def_on_pulse) =
+            ctx.lambda_defs
+                .get(&id)
+                .and_then(|v| v.downcast_ref::<LambdaDef>())
+                .map(|d| {
+                    let os = d.scope.dynamic.on_scope().cloned();
+                    let pulse =
+                        d.scope.dynamic.on_def_pulse().or_else(|| {
+                            os.as_ref().and_then(crate::scope::OnScope::clock)
+                        });
+                    (os, pulse)
+                })
+                .unwrap_or((None, None));
         let in_on = match def_on_raw {
             None => scope.dynamic.on_scope().is_some(),
             Some(os) => scope.dynamic.has_on_scope(&os),
@@ -805,9 +817,15 @@ impl GXLambda {
                         (Some(own_clock), outer.map(|o| (o, tid)), Some(own_clock))
                     }
                 };
-                (on_call, outer_on_call, scope.with_on_call(body_call))
+                (
+                    on_call,
+                    outer_on_call,
+                    scope.with_on_call(body_call).with_on_def_pulse(def_on_pulse),
+                )
             }
-            (_, false) => (None, None, scope.with_on_call(None)),
+            (_, false) => {
+                (None, None, scope.with_on_call(None).with_on_def_pulse(def_on_pulse))
+            }
         };
         let build = |ctx: &mut CompileCtx, _argpats: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {
