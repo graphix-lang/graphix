@@ -346,7 +346,11 @@ because a runtime type test cannot match a function type. When only one member
 holds a function, write a <code>select</code> that matches the other members and binds the
 function-holding member as the catch-all arm. A parameterless abstract wrapper
 (<code>type Wrap = Abstract&lt;fn(q: i64) -&gt; i64&gt;</code>) carries its own runtime tag and
-dispatches over a union normally.</p>
+dispatches over a union normally. When a union member holds a declared type
+variable (<code>['a, null]</code>, <code>[Array&lt;'a&gt;, null]</code>), bound the variable with <code>NoFun</code>
+(or a stronger bound such as <code>Data</code>, <code>Concrete</code>, <code>PackData</code>, <code>JsonData</code> or
+<code>TomlData</code>) so no call can instantiate it to a function; <code>NoFun</code> accepts
+non-<code>Cast</code> abstract types as well.</p>
 <h2 id="traits-as-bounds"><a class="header" href="#traits-as-bounds">Traits as Bounds</a></h2>
 <p>A trait names no value's type; it constrains a type variable:</p>
 <pre><code class="language-graphix fragment">let describe = 'a: Show |x: 'a| "&lt;[show(x)]&gt;";
@@ -479,7 +483,7 @@ rule of the previous section). For a parametric abstract type
 instantiations of <code>T</code>: it takes <code>T</code>'s own distinct parameters with no
 concrete specialization (<code>impl Eq for Opt&lt;i64&gt;</code> is refused), adds no
 bounds beyond what <code>T</code> itself declares, and every parameter bound must
-be union-closed (<code>Any</code>, <code>Ordered</code>, <code>Discernible</code>, <code>Data</code>, <code>NoError</code>,
+be union-closed (<code>Any</code>, <code>Ordered</code>, <code>Discernible</code>, <code>Data</code>, <code>NoError</code>, <code>NoFun</code>,
 <code>Concrete</code>, <code>Number</code>, <code>Real</code>, <code>Int</code>, <code>Primitive</code>, and concrete types or
 unions — not <code>Singleton</code>, <code>OneNumber</code>, <code>Function</code>, <code>JsonData</code>,
 <code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>).

@@ -244,10 +244,13 @@ error: ... 'a is declared but the signature does not hold it: write it on a para
 <p>A variable's bound is exactly what you write for it, <code>Any</code> where you
 write none, and a body may not ask more of the variable than that: a
 call, an operator or a builtin that needs <code>Number</code>, <code>Singleton</code>,
-<code>Ordered</code> or <code>Discernible</code> of a variable bounded by less is refused.
-<code>|y: 'c| -&gt; 'c f(y)</code> over an <code>f</code> that needs <code>Number</code> is refused until
-the signature says <code>'c: Number</code>, and <code>|x: 'a, y: 'a| x == y</code> until it
-says <code>'a: Discernible</code>, which the message names. Nothing is added to the
+<code>Ordered</code>, <code>Discernible</code>, <code>NoError</code> or <code>NoFun</code> of a variable bounded by
+less is refused. <code>|y: 'c| -&gt; 'c f(y)</code> over an <code>f</code> that needs <code>Number</code> is
+refused until the signature says <code>'c: Number</code>, <code>|x: 'a, y: 'a| x == y</code>
+until it says <code>'a: Discernible</code>, and a trait call over <code>['a, null]</code>
+until it says <code>'a: Show + NoFun</code>, which the message names (<code>NoFun</code>
+excludes functions in dispatch-tested positions while still accepting
+abstract types without <code>Cast</code>). Nothing is added to the
 signature quietly: whoever reads <code>'a</code> with no bound may pass anything
 for it. Where you want the check to work the bound out, leave the
 parameter untyped: <code>|x, y| x + y</code> is generic over one numeric type with
