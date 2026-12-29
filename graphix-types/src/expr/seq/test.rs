@@ -613,3 +613,71 @@ fn rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod() {
 
     let _ = res;
 }
+
+#[test]
+fn long_seq_rewrites_linearly_with_one_rewriter() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    env.bind_variable(
+        &root,
+        "t",
+        Type::Primitive(Typ::I64.into()),
+        Default::default(),
+        ori,
+    );
+
+    let make_seq = |n: usize| {
+        let mut src = String::from("seq t { let x0 = t; ");
+        for i in 1..n {
+            use std::fmt::Write;
+            let _ = write!(src, "let x{i} = x{} + 1; ", i - 1);
+        }
+        src.push_str(&format!("x{} }}", n - 1));
+        parse_one(&src).expect("parses")
+    };
+
+    let s400 = make_seq(400);
+    rewrite::reset_rewrite_stats();
+    let l400 = desugar(&s400, &env, &root).expect("lowers 400");
+    let (builds_400, binds_400) = rewrite::rewrite_stats();
+
+    let s800 = make_seq(800);
+    rewrite::reset_rewrite_stats();
+    let l800 = desugar(&s800, &env, &root).expect("lowers 800");
+    let (builds_800, binds_800) = rewrite::rewrite_stats();
+
+    assert_eq!(builds_400, 1, "a plain seq builds one EnvRewriter");
+    assert_eq!(builds_800, 1, "an 800-step seq still builds one EnvRewriter");
+    assert!(binds_400 < 1_000, "400 steps should bind O(N) locals, got {binds_400}");
+    assert!(
+        binds_800 <= binds_400 * 2 + 50,
+        "local binds should scale linearly: 400->{binds_400}, 800->{binds_800}"
+    );
+
+    let count_steps = |e: &Expr| {
+        e.fold(0, &mut |n, x| match &x.kind {
+            ExprKind::SeqMachine(m) => n + m.steps.len(),
+            _ => n,
+        })
+    };
+    assert_eq!(count_steps(&l400), 401);
+    assert_eq!(count_steps(&l800), 801);
+
+    // Shadowing across try/with, `{ .. }` blocks, and function rebindings
+    // stays exact with the persistent rewriter.
+    let scoped = parse_one(
+        "seq t { \
+            let x = t; \
+            let y = try { let x = 9; x + 1 } with(e) { x + 2 }; \
+            let f = |z| z + x; \
+            let b = { let x = 5; f(x) }; \
+            let f = 42; \
+            (x, y, b, f) \
+        }",
+    )
+    .expect("parses");
+    let lowered = desugar(&scoped, &env, &root).expect("lowers scoped");
+    let text = lowered.to_string();
+    assert!(text.contains("x + 2"), "with body must still see outer step let x: {text}");
+}

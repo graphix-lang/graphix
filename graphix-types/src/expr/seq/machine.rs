@@ -6,8 +6,8 @@ use super::{
     is_function, lambda_sampling, let_bind, let_mut_bind, let_pat, machine_state, never,
     note_lowered, pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
-        EntryBase, Issue, Names, Redirect, Resolve, Rewrite, fn_names, imported_reads,
-        issue_expr, redirect, rewrite, rewrite_target, rewrite_with, scope, shadow,
+        EntryBase, EnvRewriter, Issue, Names, Redirect, Resolve, Rewrite, fn_names,
+        imported_reads, redirect, rewrite, rewrite_target,
     },
     sample, select, simple_name, strip_live, written_cell,
 };
@@ -27,9 +27,11 @@ use anyhow::{Result, anyhow};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use indexmap::IndexMap;
+use netidx_core::path::Path;
 use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::mem;
 use triomphe::Arc;
 
 /// What a `seqq` hands its machine: the credit clock an abort returns a
@@ -278,14 +280,24 @@ pub(super) fn desugar_plain(
         .to_expr(pos)
     };
 
+    let res = Resolve::new(env, scope_path);
     let no_captures = AHashSet::new();
+    let captures = queue.as_ref().map_or(&no_captures, |q| &q.captures);
+    let (rew, rew_scope) = EnvRewriter::new_for_block(
+        res,
+        &visible,
+        (!captures.is_empty()).then_some(captures),
+    );
     let mut machine = Machine {
         issue: Issue { pc: &pc },
         result: &result,
         id,
         env,
         scope_path,
-        captures: queue.as_ref().map_or(&no_captures, |q| &q.captures),
+        captures,
+        rew,
+        rew_scope,
+        vis: ScopedNames::new(visible),
         snapshots: 0,
         steps: LPooled::take(),
         scopes: LPooled::take(),
@@ -295,8 +307,9 @@ pub(super) fn desugar_plain(
     machine.scopes.push(0);
     let mut sink = Sink::new();
     sink.push(Write::Result);
-    machine.lower_stmts(&steps, &sink, &visible)?;
-    let Machine { steps: mut built, scopes, decls: mut join_cells, .. } = machine;
+    machine.lower_stmts(&steps, &sink)?;
+    let Machine { steps: mut built, scopes, decls: mut join_cells, vis, .. } = machine;
+    let visible = vis.into_map();
     let labels: SmallVec<[ArcStr; 8]> = (0..built.len()).map(label).collect();
 
     let mut exprs: LPooled<Vec<Expr>> = LPooled::take();
@@ -310,7 +323,6 @@ pub(super) fn desugar_plain(
     exprs.push(let_mut_bind(pos, &result, None, never(pos)));
     exprs.extend(snapshot_decls);
     exprs.extend(join_cells.drain(..));
-    let res = Resolve::new(env, scope_path);
     let lent = queue.as_ref().map_or_else(|| Arc::from_iter([]), |q| q.lent.clone());
     let flush_handoff = queue.as_ref().and_then(|q| q.flush.map(|_| q.clock));
     run_events(&mut exprs, spec, &idle, &aborted, abort, flush, queue, &visible, res);
@@ -543,6 +555,86 @@ struct StepBuild {
     next: Option<u32>,
 }
 
+/// Visible redirects with a scoped undo log for nested blocks and per-step
+/// entry snapshots.
+struct ScopedNames {
+    map: LPooled<Names>,
+    frames: SmallVec<[usize; 4]>,
+    undo: LPooled<Vec<(ArcStr, Option<Redirect>)>>,
+}
+
+impl ScopedNames {
+    fn new(map: LPooled<Names>) -> Self {
+        Self { map, frames: SmallVec::new(), undo: LPooled::take() }
+    }
+
+    fn into_map(self) -> LPooled<Names> {
+        debug_assert!(self.frames.is_empty());
+        self.map
+    }
+
+    fn push_frame(&mut self) {
+        self.frames.push(self.undo.len());
+    }
+
+    fn pop_frame(&mut self) {
+        let start = self.frames.pop().expect("balanced frames");
+        for (k, prev) in self.undo.drain(start..).rev() {
+            match prev {
+                Some(v) => {
+                    self.map.insert(k, v);
+                }
+                None => {
+                    self.map.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, k: ArcStr, v: Redirect) {
+        let prev = self.map.insert(k.clone(), v);
+        self.undo.push((k, prev));
+    }
+
+    fn insert_if_absent(&mut self, k: ArcStr, v: Redirect) {
+        if !self.map.contains_key(&k) {
+            self.insert(k, v);
+        }
+    }
+
+    fn remove(&mut self, k: &str) {
+        if let Some((k, prev)) = self.map.remove_entry(k) {
+            self.undo.push((k, Some(prev)));
+        }
+    }
+
+    fn shadow(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Bind(b) => match b.pattern.single_bind() {
+                Some(n) if !b.kind.is_mut() && direct_lambda(&b.value) => {
+                    self.insert(n.clone(), Redirect::Function(n.clone()));
+                }
+                _ => b.pattern.with_names(&mut |n| self.remove(n.as_str())),
+            },
+            ExprKind::Module { name, .. } => {
+                let mut dropped: SmallVec<[ArcStr; 4]> = SmallVec::new();
+                for k in self.map.keys() {
+                    if k == name.as_str()
+                        || (k.starts_with('/')
+                            && Path::parts(k.as_str()).next() == Some(name.as_str()))
+                    {
+                        dropped.push(k.clone());
+                    }
+                }
+                for k in dropped {
+                    self.remove(k.as_str());
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
 /// The steps under construction, in the order they are lowered, the
 /// lexical scopes they compile in (each a parent index; 0 is the
 /// machine's), and the cells the prelude declares: each try's `e` and
@@ -557,6 +649,12 @@ struct Machine<'a> {
     scope_path: &'a ModPath,
     /// A `seqq`'s capture cells, read like the variables they capture.
     captures: &'a AHashSet<ArcStr>,
+    /// Persistent rewriter shared across the seq's steps.
+    rew: EnvRewriter<'a>,
+    /// Current lexical scope in `rew`.
+    rew_scope: ModPath,
+    /// Visible redirects for snapshots and connect targets.
+    vis: ScopedNames,
     /// Entry snapshots made so far, for their names.
     snapshots: usize,
     steps: LPooled<Vec<StepBuild>>,
@@ -569,7 +667,7 @@ struct Machine<'a> {
 /// to cells ([`Machine::snapshot`]), and each cell's read, which the step
 /// takes once it is built ([`Machine::enter`]).
 struct Snapshot {
-    map: LPooled<Names>,
+    entries: LPooled<Vec<(ArcStr, Redirect)>>,
     reads: LPooled<Vec<(ArcStr, Expr)>>,
     n: usize,
     pos: SourcePosition,
@@ -580,8 +678,25 @@ fn label(k: usize) -> ArcStr {
 }
 
 impl<'a> Machine<'a> {
-    fn res(&self) -> Resolve<'a> {
-        Resolve::new(self.env, self.scope_path)
+    fn enter_rew_scope(&mut self) -> ModPath {
+        let child = self.rew.child_scope(&self.rew_scope);
+        mem::replace(&mut self.rew_scope, child)
+    }
+
+    fn with_snapshot<T>(
+        &mut self,
+        entries: &[(ArcStr, Redirect)],
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.vis.push_frame();
+        for (k, r) in entries {
+            self.vis.insert(k.clone(), r.clone());
+        }
+        self.rew.set_step_entries(&self.rew_scope, entries);
+        let out = f(self);
+        self.rew.clear_step_entries();
+        self.vis.pop_frame();
+        out
     }
 
     /// The step's entry snapshot of `e`'s external variables and completed
@@ -591,9 +706,10 @@ impl<'a> Machine<'a> {
     /// call takes its argument tuple. The references the
     /// step's `sink` writes through are read at its entry too, and so are a
     /// `seqq`'s capture cells, whose variables a callee's write makes live.
-    fn snapshot(&mut self, e: &Expr, sink: &[Write], visible: &Names) -> Snapshot {
+    fn snapshot(&mut self, e: &Expr, sink: &[Write]) -> Snapshot {
         let mut vars: LPooled<IndexMap<ArcStr, (Expr, EntryBase)>> = LPooled::take();
-        let (env, scope_path, captures) = (self.env, self.scope_path, self.captures);
+        let (env, scope_path, captures, visible) =
+            (self.env, self.scope_path, self.captures, &self.vis.map);
         let mut read = |name: &ModPath, at: &Expr, pos: SourcePosition| {
             let key = ref_key(name);
             if vars.contains_key(key) {
@@ -620,7 +736,8 @@ impl<'a> Machine<'a> {
                 vars.insert(ArcStr::from(key), (read, base));
             }
         };
-        let imports = imported_reads(std::slice::from_ref(e), self.res());
+        let imports =
+            imported_reads(std::slice::from_ref(e), Resolve::new(env, scope_path));
         for x in std::iter::once(e).chain(imports.iter()) {
             captured(x, false, &mut |r| {
                 let (name, pos) = match &r.kind {
@@ -641,14 +758,14 @@ impl<'a> Machine<'a> {
         let n = self.snapshots;
         self.snapshots += 1;
         let id = self.id;
-        let mut map = scope(visible);
+        let mut entries: LPooled<Vec<(ArcStr, Redirect)>> = LPooled::take();
         let mut reads: LPooled<Vec<(ArcStr, Expr)>> = LPooled::take();
         for (i, (k, (read, base))) in vars.drain(..).enumerate() {
             let c = written_cell(&format_compact!("{ENTRY_SNAPSHOT}{id}_{n}_{i}"), &k);
-            map.insert(k, Redirect::Entry(c.clone(), base));
+            entries.push((k, Redirect::Entry(c.clone(), base)));
             reads.push((c, read));
         }
-        Snapshot { map, reads, n, pos: e.pos }
+        Snapshot { entries, reads, n, pos: e.pos }
     }
 
     /// Put step `k`'s entry snapshot ahead of its value: the cells its items
@@ -702,7 +819,7 @@ impl<'a> Machine<'a> {
         &mut self,
         until: bool,
         value: Expr,
-        writes: impl FnOnce(&str) -> LPooled<Vec<Expr>>,
+        writes: impl FnOnce(&str, &Names) -> LPooled<Vec<Expr>>,
     ) -> usize {
         let k = self.steps.len();
         let name = ArcStr::from(format_compact!("{STEP_VALUE}{}_{k}", self.id).as_str());
@@ -710,7 +827,7 @@ impl<'a> Machine<'a> {
         // an until's condition is a boolean
         let typ = until.then(|| Type::Primitive(Typ::Bool.into()));
         items.push(let_bind(value.pos, &name, typ, value));
-        items.extend(writes(&name).drain(..));
+        items.extend(writes(&name, &self.vis.map).drain(..));
         self.steps.push(StepBuild {
             scope: self.scope,
             until,
@@ -723,12 +840,7 @@ impl<'a> Machine<'a> {
 
     /// Lower `stmts` in a lexical scope of their own, below the current,
     /// unless `stmts` introduces no bindings or declarations of its own.
-    fn lower_scoped(
-        &mut self,
-        stmts: &[&Expr],
-        sink: &Sink,
-        visible: &Names,
-    ) -> Result<Tails> {
+    fn lower_scoped(&mut self, stmts: &[&Expr], sink: &Sink) -> Result<Tails> {
         let needs_scope = sink.iter().any(|w| matches!(w, Write::Let { .. }))
             || stmts.iter().any(|s| {
                 matches!(
@@ -742,12 +854,12 @@ impl<'a> Machine<'a> {
                 )
             });
         if !needs_scope {
-            return self.lower_stmts(stmts, sink, visible);
+            return self.lower_stmts(stmts, sink);
         }
         let parent = self.scope;
         self.scope = self.scopes.len() as u32;
         self.scopes.push(parent);
-        let res = self.lower_stmts(stmts, sink, visible);
+        let res = self.lower_stmts(stmts, sink);
         self.scope = parent;
         res
     }
@@ -761,32 +873,34 @@ impl<'a> Machine<'a> {
     /// Lower `stmts` in order, each statement's steps continuing to the
     /// next statement's first; the last writes `sink`. A `let`'s names
     /// are visible to the statements after it.
-    fn lower_stmts(
-        &mut self,
-        stmts: &[&Expr],
-        sink: &Sink,
-        visible: &Names,
-    ) -> Result<Tails> {
-        let mut vis = scope(visible);
-        let mut tails = Tails::new();
-        let none = Sink::new();
-        for (i, stmt) in stmts.iter().enumerate() {
-            let first = self.steps.len();
-            let sink = if i + 1 == stmts.len() { sink } else { &none };
-            let next = ensure_sufficient(|| self.lower_stmt(stmt, sink, &vis))?;
-            self.patch(&tails, first);
-            tails = next;
-            shadow(stmt, &mut vis);
-            if let ExprKind::Bind(b) = &stmt.kind {
-                b.pattern.with_names(&mut |n| {
-                    vis.entry(n.clone()).or_insert_with(|| Redirect::Local(n.clone()));
-                });
+    fn lower_stmts(&mut self, stmts: &[&Expr], sink: &Sink) -> Result<Tails> {
+        let prev_rew = self.enter_rew_scope();
+        self.vis.push_frame();
+        let res = (|| -> Result<Tails> {
+            let mut tails = Tails::new();
+            let none = Sink::new();
+            for (i, stmt) in stmts.iter().enumerate() {
+                let first = self.steps.len();
+                let sink = if i + 1 == stmts.len() { sink } else { &none };
+                let next = ensure_sufficient(|| self.lower_stmt(stmt, sink))?;
+                self.patch(&tails, first);
+                tails = next;
+                self.vis.shadow(stmt);
+                if let ExprKind::Bind(b) = &stmt.kind {
+                    b.pattern.with_names(&mut |n| {
+                        self.vis.insert_if_absent(n.clone(), Redirect::Local(n.clone()));
+                    });
+                }
+                self.rew.add_step_binding(&self.rew_scope, stmt);
             }
-        }
-        Ok(tails)
+            Ok(tails)
+        })();
+        self.vis.pop_frame();
+        self.rew_scope = prev_rew;
+        res
     }
 
-    fn lower_stmt(&mut self, stmt: &Expr, sink: &Sink, visible: &Names) -> Result<Tails> {
+    fn lower_stmt(&mut self, stmt: &Expr, sink: &Sink) -> Result<Tails> {
         let pos = stmt.pos;
         if let ExprKind::Until(cond) = &stmt.kind {
             if !sink.is_empty() {
@@ -797,10 +911,13 @@ impl<'a> Machine<'a> {
                 .at(stmt));
             }
             let cond = decorated(cond, &stmt.dec);
-            let snap = self.snapshot(&cond, &[], visible);
-            let value =
-                guard(entry_fire(rewrite(&cond, &snap.map, self.res()), self.issue.pc));
-            let k = self.step(true, value, |_| LPooled::take());
+            let snap = self.snapshot(&cond, &[]);
+            let pc = self.issue.pc;
+            let rewritten = self.with_snapshot(&snap.entries, |m| {
+                m.rew.rewrite_at(&m.rew_scope, &cond, Rewrite::Bindings)
+            });
+            let value = guard(entry_fire(rewritten, pc));
+            let k = self.step(true, value, |_, _| LPooled::take());
             self.enter(k, snap);
             return Ok(Tails::from_iter([k]));
         }
@@ -839,7 +956,7 @@ impl<'a> Machine<'a> {
                 ),
                 _ => (),
             }
-            return self.lower_try(spec, t, &sink, visible);
+            return self.lower_try(spec, t, &sink);
         }
         if is_declaration(stmt) {
             return Err(declaration_refused(stmt));
@@ -847,65 +964,78 @@ impl<'a> Machine<'a> {
         let (k, snap) = match &stmt.kind {
             ExprKind::Bind(b) => {
                 let value = decorated(&b.value, &stmt.dec);
-                let snap = self.snapshot(&value, sink, visible);
-                let snapped = &snap.map;
-                let mut vis = scope(snapped);
-                shadow(stmt, &mut vis);
+                let snap = self.snapshot(&value, sink);
                 let result = self.result;
-                let k = match self.bound_lambda(b, &value, snapped) {
-                    Some((name, bind)) => {
-                        let value = guard(entry_fire(r#ref(pos, &name), self.issue.pc));
-                        let k = self
-                            .step(false, value, |v| writes(sink, result, pos, v, &vis));
-                        self.steps[k].items.insert(0, bind);
-                        k
+                let pc = self.issue.pc;
+                let k = self.with_snapshot(&snap.entries, |m| -> Result<usize> {
+                    match m.bound_lambda(b, &value) {
+                        Some((name, bind)) => {
+                            m.vis.push_frame();
+                            m.vis.shadow(stmt);
+                            let val_expr = guard(entry_fire(r#ref(pos, &name), pc));
+                            let k = m.step(false, val_expr, |v, vis| {
+                                writes(sink, result, pos, v, vis)
+                            });
+                            m.vis.pop_frame();
+                            m.steps[k].items.insert(0, bind);
+                            Ok(k)
+                        }
+                        None => {
+                            let val_expr = m.stmt_value(&value)?;
+                            m.vis.push_frame();
+                            m.vis.shadow(stmt);
+                            let k = m.step(false, val_expr, |v, vis| {
+                                let mut out = writes(sink, result, pos, v, vis);
+                                out.insert(
+                                    0,
+                                    let_pat(
+                                        pos,
+                                        b.kind,
+                                        b.pattern.clone(),
+                                        b.typ.clone(),
+                                        r#ref(pos, v),
+                                    ),
+                                );
+                                out
+                            });
+                            m.vis.pop_frame();
+                            Ok(k)
+                        }
                     }
-                    None => {
-                        let value = self.stmt_value(&value, snapped)?;
-                        self.step(false, value, |v| {
-                            let mut out = writes(sink, result, pos, v, &vis);
-                            out.insert(
-                                0,
-                                let_pat(
-                                    pos,
-                                    b.kind,
-                                    b.pattern.clone(),
-                                    b.typ.clone(),
-                                    r#ref(pos, v),
-                                ),
-                            );
-                            out
-                        })
-                    }
-                };
+                })?;
                 (k, snap)
             }
             ExprKind::Connect { name, at, value, kind } => {
                 let value = decorated(value, &stmt.dec);
-                let snap = self.snapshot(stmt, sink, visible);
-                let value = self.stmt_value(&value, &snap.map)?;
-                let target = rewrite_target(
-                    name,
-                    at.get().unwrap_or(pos),
-                    kind.is_deref(),
-                    &snap.map,
-                );
+                let snap = self.snapshot(stmt, sink);
                 let result = self.result;
-                let k = self.step(false, value, |v| {
-                    let mut out = writes(sink, result, pos, v, &snap.map);
-                    out.insert(0, connect_path(pos, target, *at, *kind, r#ref(pos, v)));
-                    out
-                });
+                let k = self.with_snapshot(&snap.entries, |m| -> Result<usize> {
+                    let value = m.stmt_value(&value)?;
+                    let target = rewrite_target(
+                        name,
+                        at.get().unwrap_or(pos),
+                        kind.is_deref(),
+                        &m.vis.map,
+                    );
+                    Ok(m.step(false, value, |v, vis| {
+                        let mut out = writes(sink, result, pos, v, vis);
+                        out.insert(
+                            0,
+                            connect_path(pos, target, *at, *kind, r#ref(pos, v)),
+                        );
+                        out
+                    }))
+                })?;
                 (k, snap)
             }
             _ => {
-                let snap = self.snapshot(stmt, sink, visible);
-                let value = self.stmt_value(stmt, &snap.map)?;
+                let snap = self.snapshot(stmt, sink);
                 let result = self.result;
-                (
-                    self.step(false, value, |v| writes(sink, result, pos, v, &snap.map)),
-                    snap,
-                )
+                let k = self.with_snapshot(&snap.entries, |m| -> Result<usize> {
+                    let value = m.stmt_value(stmt)?;
+                    Ok(m.step(false, value, |v, vis| writes(sink, result, pos, v, vis)))
+                })?;
+                (k, snap)
             }
         };
         self.enter(k, snap);
@@ -917,13 +1047,7 @@ impl<'a> Machine<'a> {
     /// drain action jumps to the with body's first step. When the try's
     /// value is used, both bodies end by writing a join cell, and a join
     /// step reads it and writes `sink`.
-    fn lower_try(
-        &mut self,
-        spec: &Expr,
-        t: &TryWithExpr,
-        sink: &Sink,
-        visible: &Names,
-    ) -> Result<Tails> {
+    fn lower_try(&mut self, spec: &Expr, t: &TryWithExpr, sink: &Sink) -> Result<Tails> {
         let pos = spec.pos;
         let body: SmallVec<[&Expr; 8]> =
             t.body.iter().filter(|e| !matches!(e.kind, ExprKind::NoOp)).collect();
@@ -965,7 +1089,7 @@ impl<'a> Machine<'a> {
             None => (),
         }
         let mark = self.steps.len();
-        let mut tails = self.lower_scoped(&body, &branch, visible)?;
+        let mut tails = self.lower_scoped(&body, &branch)?;
         let with_entry = self.steps.len() as i64;
         let caught = ArcStr::from(format_compact!("#seqtry{}", spec.id.inner()).as_str());
         // an inner try catches every error its body raises (a constraint
@@ -991,18 +1115,28 @@ impl<'a> Machine<'a> {
             .to_expr(pos);
             step.items.insert(0, jump);
         }
-        let mut wvis = scope(visible);
         note_lowered(&e_cell, &t.bind, None, Some((t.bind.pos_or(spec.pos), &spec.ori)));
-        wvis.insert(t.bind.name.clone(), Redirect::Cell(e_cell));
-        tails.extend(self.lower_scoped(&handler, &branch, &wvis)?);
+        let prev_rew = self.enter_rew_scope();
+        self.rew.add_cell(&self.rew_scope, &t.bind.name, e_cell.clone());
+        self.vis.push_frame();
+        self.vis.insert(t.bind.name.clone(), Redirect::Cell(e_cell));
+        let handler_tails = self.lower_scoped(&handler, &branch);
+        self.vis.pop_frame();
+        self.rew_scope = prev_rew;
+        tails.extend(handler_tails?);
         match join {
             None => Ok(tails),
             Some((cell, _)) => {
                 let value = guard(entry_fire(r#ref(pos, &cell), self.issue.pc));
-                let snap = self.snapshot(&value, sink, visible);
+                let snap = self.snapshot(&value, sink);
                 let result = self.result;
+                self.vis.push_frame();
+                for (k, r) in snap.entries.iter() {
+                    self.vis.insert(k.clone(), r.clone());
+                }
                 let j =
-                    self.step(false, value, |v| writes(sink, result, pos, v, &snap.map));
+                    self.step(false, value, |v, vis| writes(sink, result, pos, v, vis));
+                self.vis.pop_frame();
                 self.enter(j, snap);
                 self.patch(&tails, j);
                 Ok(Tails::from_iter([j]))
@@ -1012,17 +1146,13 @@ impl<'a> Machine<'a> {
 
     /// A `let` of one name to a lambda literal: the name and its binding
     /// to the lambda itself, so calls through it resolve statically.
-    fn bound_lambda(
-        &self,
-        b: &BindExpr,
-        value: &Expr,
-        visible: &Names,
-    ) -> Option<(ArcStr, Expr)> {
+    fn bound_lambda(&mut self, b: &BindExpr, value: &Expr) -> Option<(ArcStr, Expr)> {
         let name = b.pattern.single_bind()?;
         if !direct_lambda(value) {
             return None;
         }
-        let lambda = rewrite_with(value, visible, Rewrite::Issue(self.issue), self.res());
+        let lambda =
+            self.rew.rewrite_at(&self.rew_scope, value, Rewrite::Issue(self.issue));
         let bind = let_pat(value.pos, b.kind, b.pattern.clone(), b.typ.clone(), lambda);
         Some((name.clone(), bind))
     }
@@ -1030,7 +1160,7 @@ impl<'a> Machine<'a> {
     /// A statement's value. A block in statement position, or as a
     /// let's or a connect's right-hand side, is lowered as a block;
     /// anything else is issued.
-    fn stmt_value(&self, e: &Expr, visible: &Names) -> Result<Expr> {
+    fn stmt_value(&mut self, e: &Expr) -> Result<Expr> {
         ensure_sufficient(|| {
             let mut cur = e;
             let mut has_attrs = cur.dec.as_ref().is_some_and(|d| !d.attrs.is_empty());
@@ -1039,10 +1169,8 @@ impl<'a> Machine<'a> {
                 has_attrs |= cur.dec.as_ref().is_some_and(|d| !d.attrs.is_empty());
             }
             match &cur.kind {
-                ExprKind::Block { exprs } => {
-                    self.lower_block(e, has_attrs, exprs, visible)
-                }
-                _ => Ok(issue_expr(e, visible, self.issue, self.res())),
+                ExprKind::Block { exprs } => self.lower_block(e, has_attrs, exprs),
+                _ => Ok(self.rew.issue_expr_at(&self.rew_scope, e, self.issue)),
             }
         })
     }
@@ -1051,11 +1179,10 @@ impl<'a> Machine<'a> {
     /// the block, connects clocked to the entry, and the value the last
     /// statement's once every statement has produced.
     fn lower_block(
-        &self,
+        &mut self,
         spec: &Expr,
         has_attrs: bool,
         exprs: &[Expr],
-        visible: &Names,
     ) -> Result<Expr> {
         if has_attrs {
             return Err(anyhow!(
@@ -1073,106 +1200,130 @@ impl<'a> Machine<'a> {
             .at(last));
         }
         let pos = spec.pos;
-        let res = self.res();
-        let mut vis = scope(visible);
-        let mut body: LPooled<Vec<Expr>> = LPooled::take();
-        let mut vals: LPooled<Vec<Expr>> = LPooled::take();
-        for (i, s) in exprs.iter().enumerate() {
-            if try_of(s).is_some() {
-                return Err(
-                    anyhow!("try is a seq statement; write it at the seq level").at(s)
-                );
-            }
-            if let ExprKind::Until(_) = s.kind {
-                return Err(anyhow!(
-                    "until is a seq statement; write it at the seq level"
-                )
-                .at(s));
-            }
-            let v = format_compact!("{STATEMENT_VALUE}{}_{i}", spec.id.inner());
-            match &s.kind {
-                ExprKind::NoOp => continue,
-                ExprKind::Bind(b) if b.kind.is_rec() => {
-                    let Some(name) = b.pattern.single_bind() else {
-                        return Err(anyhow!("can't use rec on a complex pattern").at(s));
-                    };
-                    shadow(s, &mut vis);
-                    let value = rewrite(&b.value, &vis, res);
-                    let mut bind = ExprKind::Bind(Arc::new(BindExpr {
-                        kind: BindKind::Rec,
-                        pattern: b.pattern.clone(),
-                        typ: b.typ.clone(),
-                        value,
-                    }))
-                    .to_expr(s.pos);
-                    bind.dec = s.dec.clone();
-                    body.push(bind);
-                    let bound = issue_expr(&r#ref(s.pos, name), &vis, self.issue, res);
-                    body.push(let_bind(s.pos, &v, None, bound));
+        let prev_rew = self.enter_rew_scope();
+        self.vis.push_frame();
+        let res = (|| -> Result<Expr> {
+            let mut body: LPooled<Vec<Expr>> = LPooled::take();
+            let mut vals: LPooled<Vec<Expr>> = LPooled::take();
+            for (i, s) in exprs.iter().enumerate() {
+                if try_of(s).is_some() {
+                    return Err(anyhow!(
+                        "try is a seq statement; write it at the seq level"
+                    )
+                    .at(s));
                 }
-                ExprKind::Bind(b) => {
-                    let value = decorated(&b.value, &s.dec);
-                    match self.bound_lambda(b, &value, &vis) {
-                        Some((name, bind)) => {
-                            body.push(bind);
-                            let value =
-                                guard(entry_fire(r#ref(s.pos, &name), self.issue.pc));
-                            body.push(let_bind(s.pos, &v, None, value));
-                        }
-                        None => {
-                            let value = self.stmt_value(&value, &vis)?;
-                            body.push(let_bind(s.pos, &v, None, value));
-                            body.push(let_pat(
-                                s.pos,
-                                b.kind,
-                                b.pattern.clone(),
-                                b.typ.clone(),
-                                r#ref(s.pos, &v),
-                            ));
-                        }
+                if let ExprKind::Until(_) = s.kind {
+                    return Err(anyhow!(
+                        "until is a seq statement; write it at the seq level"
+                    )
+                    .at(s));
+                }
+                let v = format_compact!("{STATEMENT_VALUE}{}_{i}", spec.id.inner());
+                match &s.kind {
+                    ExprKind::NoOp => continue,
+                    ExprKind::Bind(b) if b.kind.is_rec() => {
+                        let Some(name) = b.pattern.single_bind() else {
+                            return Err(
+                                anyhow!("can't use rec on a complex pattern").at(s)
+                            );
+                        };
+                        self.vis.shadow(s);
+                        self.rew.add_block_binding(&self.rew_scope, s);
+                        let value = self.rew.rewrite_at(
+                            &self.rew_scope,
+                            &b.value,
+                            Rewrite::Bindings,
+                        );
+                        let mut bind = ExprKind::Bind(Arc::new(BindExpr {
+                            kind: BindKind::Rec,
+                            pattern: b.pattern.clone(),
+                            typ: b.typ.clone(),
+                            value,
+                        }))
+                        .to_expr(s.pos);
+                        bind.dec = s.dec.clone();
+                        body.push(bind);
+                        let bound = self.rew.issue_expr_at(
+                            &self.rew_scope,
+                            &r#ref(s.pos, name),
+                            self.issue,
+                        );
+                        body.push(let_bind(s.pos, &v, None, bound));
                     }
-                    shadow(s, &mut vis);
+                    ExprKind::Bind(b) => {
+                        let value = decorated(&b.value, &s.dec);
+                        match self.bound_lambda(b, &value) {
+                            Some((name, bind)) => {
+                                body.push(bind);
+                                let value =
+                                    guard(entry_fire(r#ref(s.pos, &name), self.issue.pc));
+                                body.push(let_bind(s.pos, &v, None, value));
+                            }
+                            None => {
+                                let value = self.stmt_value(&value)?;
+                                body.push(let_bind(s.pos, &v, None, value));
+                                body.push(let_pat(
+                                    s.pos,
+                                    b.kind,
+                                    b.pattern.clone(),
+                                    b.typ.clone(),
+                                    r#ref(s.pos, &v),
+                                ));
+                            }
+                        }
+                        self.vis.shadow(s);
+                        self.rew.add_block_binding(&self.rew_scope, s);
+                    }
+                    ExprKind::Connect { name, at, value, kind } => {
+                        let value = self.stmt_value(&decorated(value, &s.dec))?;
+                        body.push(let_bind(s.pos, &v, None, value));
+                        body.push(connect_path(
+                            s.pos,
+                            rewrite_target(
+                                name,
+                                at.get().unwrap_or(s.pos),
+                                kind.is_deref(),
+                                &self.vis.map,
+                            ),
+                            *at,
+                            *kind,
+                            // the value's first fire after entry: an answer, or the
+                            // level as it stands at entry
+                            apply_core(s.pos, "once", [(None, r#ref(s.pos, &v))]),
+                        ));
+                    }
+                    _ if is_declaration(s) => {
+                        body.push(self.rew.rewrite_at(
+                            &self.rew_scope,
+                            s,
+                            Rewrite::Bindings,
+                        ));
+                        self.vis.shadow(s);
+                        self.rew.add_block_binding(&self.rew_scope, s);
+                        continue;
+                    }
+                    _ => body.push(let_bind(s.pos, &v, None, self.stmt_value(s)?)),
                 }
-                ExprKind::Connect { name, at, value, kind } => {
-                    let value = self.stmt_value(&decorated(value, &s.dec), &vis)?;
-                    body.push(let_bind(s.pos, &v, None, value));
-                    body.push(connect_path(
-                        s.pos,
-                        rewrite_target(
-                            name,
-                            at.get().unwrap_or(s.pos),
-                            kind.is_deref(),
-                            &vis,
-                        ),
-                        *at,
-                        *kind,
-                        // the value's first fire after entry: an answer, or the
-                        // level as it stands at entry
-                        apply_core(s.pos, "once", [(None, r#ref(s.pos, &v))]),
-                    ));
-                }
-                _ if is_declaration(s) => {
-                    body.push(rewrite(s, &vis, res));
-                    shadow(s, &mut vis);
-                    continue;
-                }
-                _ => body.push(let_bind(s.pos, &v, None, self.stmt_value(s, &vis)?)),
+                vals.push(r#ref(s.pos, &v));
             }
-            vals.push(r#ref(s.pos, &v));
-        }
-        let value = match vals.len() {
-            0 => return Err(declaration_refused(spec)),
-            1 => vals.pop().unwrap(),
-            n => ExprKind::TupleRef {
-                source: Arc::new(
-                    ExprKind::Tuple { args: Arc::from_iter(vals.drain(..)) }.to_expr(pos),
-                ),
-                field: n - 1,
-            }
-            .to_expr(pos),
-        };
-        body.push(value);
-        Ok(block(pos, body.drain(..)))
+            let value = match vals.len() {
+                0 => return Err(declaration_refused(spec)),
+                1 => vals.pop().unwrap(),
+                n => ExprKind::TupleRef {
+                    source: Arc::new(
+                        ExprKind::Tuple { args: Arc::from_iter(vals.drain(..)) }
+                            .to_expr(pos),
+                    ),
+                    field: n - 1,
+                }
+                .to_expr(pos),
+            };
+            body.push(value);
+            Ok(block(pos, body.drain(..)))
+        })();
+        self.vis.pop_frame();
+        self.rew_scope = prev_rew;
+        res
     }
 }
 

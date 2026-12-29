@@ -150,9 +150,12 @@ and `live(count(ev))` there counts it. A fire the step awake at the time
 read, under `live` or in a function it called, is not a missed one: after `until live(wait(0))`, with `ev` read
 inside `wait`, `live(count(ev))` is owed none of the fires `wait` saw.
 An untaken arm of a `select` written in a step (or an unreached step or
-untaken arm of a nested `seq`) does not spend an event: the event stays
-owed to another arm or a later `await`/`live`, and once taken there the
-sleeping arm or nested `seq` does not receive it again on the next run.
+untaken arm of a nested `seq`) does not spend an event read under `live`
+(or a capture of a function it would call): the event stays owed to
+another arm or a later `await`/`live`, and once taken there the sleeping
+arm or nested `seq` does not receive it again on the next run. A plain
+name in an untaken arm is still taken at step entry as part of the step's
+snapshot.
 A called function reads all of its captures as a whole while the step
 runs, including any named only in an untaken arm of a `select` inside the
 function.

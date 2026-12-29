@@ -53,6 +53,132 @@ pub(crate) fn stopped(ctx: &ExecCtx<'_>) -> u64 {
     STOPPED.get().unwrap_or_else(|| ctx.rt.cycle())
 }
 
+/// Recorded read cycles of one input across consumers/entries: stores the
+/// latest read `(cycle, token)` and the latest cycle of any read by a
+/// different token, exact for `exists (c, t) with t != cur && c >= fired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LastRead {
+    latest_cycle: u64,
+    latest_token: u64,
+    prev_other_cycle: Option<u64>,
+}
+
+impl LastRead {
+    fn new(cycle: u64, token: u64) -> Self {
+        Self { latest_cycle: cycle, latest_token: token, prev_other_cycle: None }
+    }
+
+    fn record(&mut self, cycle: u64, token: u64) {
+        if token == self.latest_token {
+            self.latest_cycle = self.latest_cycle.max(cycle);
+        } else if cycle >= self.latest_cycle {
+            self.prev_other_cycle = Some(self.latest_cycle);
+            self.latest_cycle = cycle;
+            self.latest_token = token;
+        } else {
+            self.prev_other_cycle =
+                Some(self.prev_other_cycle.map_or(cycle, |p| p.max(cycle)));
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.record(other.latest_cycle, other.latest_token);
+        if let Some(c) = other.prev_other_cycle
+            && self.latest_token == other.latest_token
+        {
+            self.prev_other_cycle = Some(self.prev_other_cycle.map_or(c, |p| p.max(c)));
+        }
+    }
+
+    fn read_by_other_since(self, fired_at: u64, cur_token: u64) -> bool {
+        if cur_token != self.latest_token {
+            self.latest_cycle >= fired_at
+        } else {
+            self.prev_other_cycle.is_some_and(|c| c >= fired_at)
+        }
+    }
+}
+
+fn record_last_read(
+    map: &mut IntMap<BindId, LastRead>,
+    id: BindId,
+    cycle: u64,
+    token: u64,
+) {
+    match map.get_mut(&id) {
+        Some(lr) => lr.record(cycle, token),
+        None => {
+            map.insert(id, LastRead::new(cycle, token));
+        }
+    }
+}
+
+fn remap_last_reads(
+    aliases: &VarAliases,
+    map: &mut Arc<IntMap<BindId, LastRead>>,
+) -> bool {
+    if !map.keys().any(|id| aliases.var(*id) != *id) {
+        return false;
+    }
+    let m = Arc::make_mut(map);
+    for (id, lr) in mem::take(m) {
+        let var = aliases.var(id);
+        match m.get_mut(&var) {
+            Some(cur) => cur.merge(lr),
+            None => {
+                m.insert(var, lr);
+            }
+        }
+    }
+    true
+}
+
+/// Snapshot of an enclosing tracker's read history for [`CatchUp::read_after`].
+#[derive(Debug, Clone)]
+enum ReadHistory {
+    /// A `SeqMachine` (or non-step-select) tracker: any read by a different
+    /// step or an earlier entry of this step counts.
+    Steps { last_read: Arc<IntMap<BindId, LastRead>>, cur_token: u64 },
+    /// A `CFlag::SeqStep` select tracker: any read from an earlier run of the
+    /// select (by any arm or guard), or an earlier entry of this same consumer
+    /// in this run, counts; another arm's read in this same run does not.
+    StepSelect {
+        prev_run_read: Arc<IntMap<BindId, u64>>,
+        consumer_reads: Arc<IntMap<BindId, LastRead>>,
+        cur_token: u64,
+    },
+}
+
+impl ReadHistory {
+    fn read_after(&self, id: &BindId, cycle: u64) -> bool {
+        match self {
+            Self::Steps { last_read, cur_token } => last_read
+                .get(id)
+                .is_some_and(|lr| lr.read_by_other_since(cycle, *cur_token)),
+            Self::StepSelect { prev_run_read, consumer_reads, cur_token } => {
+                prev_run_read.get(id).is_some_and(|&at| at >= cycle)
+                    || consumer_reads
+                        .get(id)
+                        .is_some_and(|lr| lr.read_by_other_since(cycle, *cur_token))
+            }
+        }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Steps { last_read: a, cur_token: ta },
+                Self::Steps { last_read: b, cur_token: tb },
+            ) => Arc::ptr_eq(a, b) && ta == tb,
+            (
+                Self::StepSelect { prev_run_read: pa, consumer_reads: ca, cur_token: ta },
+                Self::StepSelect { prev_run_read: pb, consumer_reads: cb, cur_token: tb },
+            ) => Arc::ptr_eq(pa, pb) && Arc::ptr_eq(ca, cb) && ta == tb,
+            _ => false,
+        }
+    }
+}
+
 /// What an evaluation catching up owes the inputs it learns only as it
 /// runs (a callee bound at its dispatch, a reference's new target): the
 /// fire of one written from `unseen` on, while the evaluating arm slept,
@@ -70,8 +196,8 @@ enum CatchUpKind {
         /// The pending fires this evaluation was owed: it read them, so it
         /// consumes their bits when it ends.
         taken: Mutex<IntSet<BindId>>,
-        /// [`TrackedFires::last_read`].
-        last_read: Arc<IntMap<BindId, u64>>,
+        /// Enclosing read history relative to the currently running consumer entry.
+        read: ReadHistory,
     },
     /// A call issued as a fresh frame ([`FreshFrame`]): every input that
     /// stands is owed, unless a select inside it tracks the input.
@@ -80,9 +206,10 @@ enum CatchUpKind {
     /// collection's slots, an absent call's instance): it owes nothing.
     Body,
     /// An ordinary-cycle enclosing tracker (`!ctx.event.init()`): it owes
-    /// nothing of its own, carrying only `last_read` so a nested seq starting
-    /// its run or a select reborn inside it drops fires already read around it.
-    History { last_read: Arc<IntMap<BindId, u64>> },
+    /// nothing of its own, carrying only its read history so a nested seq
+    /// starting its run or a select reborn inside it drops fires already read
+    /// by another step/run or an earlier entry.
+    History { read: ReadHistory },
 }
 
 #[derive(Debug)]
@@ -136,13 +263,12 @@ impl CatchUp {
         true
     }
 
-    /// Whether an evaluation under a tracker around this one read a fire
-    /// of `id` in or after `cycle`.
+    /// Whether another consumer or an earlier entry/run under a tracker around
+    /// this one read a fire of `id` in or after `cycle`.
     fn read_after(&self, id: &BindId, cycle: u64) -> bool {
         successors(Some(self), |s| s.outer.as_deref()).any(|s| match &s.kind {
-            CatchUpKind::Tracker { last_read, .. }
-            | CatchUpKind::History { last_read } => {
-                last_read.get(id).is_some_and(|at| *at >= cycle)
+            CatchUpKind::Tracker { read, .. } | CatchUpKind::History { read } => {
+                read.read_after(id, cycle)
             }
             CatchUpKind::Fresh | CatchUpKind::Body => false,
         })
@@ -346,6 +472,13 @@ struct StepSelectFires {
     entry_fired: IntSet<BindId>,
     entry_spent: Vec<IntSet<BindId>>,
     live_pending: Vec<Arc<IntSet<BindId>>>,
+    /// Last cycle any arm or guard of an earlier run of this select read an input.
+    prev_run_read: Arc<IntMap<BindId, u64>>,
+    /// Last cycle any arm or guard of the current run of this select read an input.
+    cur_run_read: IntMap<BindId, u64>,
+    /// Per consumer: reads made in the current run (tracks earlier entries of the
+    /// same consumer).
+    consumer_reads: Vec<Arc<IntMap<BindId, LastRead>>>,
 }
 
 /// The seq machine's fire tracking (`design/seq_blocks.md`): one fire
@@ -369,11 +502,16 @@ pub(crate) struct TrackedFires {
     /// The cycle each `pending` entry last genuinely fired (excluding quiet
     /// `Tag::MOVED` stands that advance `store_get`'s `Stamp` without firing).
     fired_at: IntMap<BindId, u64>,
-    /// The last cycle an evaluation read a fire of an input in, for the
-    /// step's selects and nested machines inside to know it from one nobody
-    /// read.
-    last_read: Arc<IntMap<BindId, u64>>,
-    /// Cached ordinary-cycle history scope wrapping `last_read`.
+    /// The last cycle an evaluation read a fire of an input in (by consumer
+    /// entry token), for the step's selects and nested machines inside to know
+    /// it from one nobody read.
+    last_read: Arc<IntMap<BindId, LastRead>>,
+    /// Per consumer: monotonic entry token assigned when the consumer wakes from
+    /// asleep; stays constant across cycles of the same entry.
+    active_token: Vec<u64>,
+    /// Next non-zero entry token to hand out.
+    next_token: u64,
+    /// Cached ordinary-cycle history scope wrapping the read history.
     history: Option<Arc<CatchUp>>,
     /// Inputs read by `await(e)` steps in a `SeqMachine`.
     awaited: IntSet<BindId>,
@@ -653,14 +791,28 @@ impl TrackedFires {
                     remap_set(Arc::make_mut(lp));
                 }
             }
-        }
-        if self.last_read.keys().any(|id| aliases.var(*id) != *id) {
-            self.history = None;
-            let last_read = Arc::make_mut(&mut self.last_read);
-            for (id, c) in mem::take(last_read) {
-                let at = last_read.entry(aliases.var(id)).or_default();
-                *at = c.max(*at);
+            if ss.prev_run_read.keys().any(|id| aliases.var(*id) != *id) {
+                self.history = None;
+                let prev = Arc::make_mut(&mut ss.prev_run_read);
+                for (id, c) in mem::take(prev) {
+                    let at = prev.entry(aliases.var(id)).or_default();
+                    *at = c.max(*at);
+                }
             }
+            if ss.cur_run_read.keys().any(|id| aliases.var(*id) != *id) {
+                for (id, c) in mem::take(&mut ss.cur_run_read) {
+                    let at = ss.cur_run_read.entry(aliases.var(id)).or_default();
+                    *at = c.max(*at);
+                }
+            }
+            for cr in ss.consumer_reads.iter_mut() {
+                if remap_last_reads(aliases, cr) {
+                    self.history = None;
+                }
+            }
+        }
+        if remap_last_reads(aliases, &mut self.last_read) {
+            self.history = None;
         }
         if self.pending.iter().any(|id| aliases.var(*id) != *id) {
             let pending = Arc::make_mut(&mut self.pending);
@@ -706,6 +858,8 @@ impl TrackedFires {
             pending: Arc::default(),
             fired_at: IntMap::default(),
             last_read: Arc::default(),
+            active_token: vec![0; n],
+            next_token: 0,
             history: None,
             awaited: IntSet::default(),
             await_consumers: ArmMask::default(),
@@ -746,6 +900,9 @@ impl TrackedFires {
             entry_fired: IntSet::default(),
             entry_spent: (0..n).map(|_| IntSet::default()).collect(),
             live_pending: (0..n).map(|_| Arc::default()).collect(),
+            prev_run_read: Arc::default(),
+            cur_run_read: IntMap::default(),
+            consumer_reads: (0..n).map(|_| Arc::default()).collect(),
         });
         t
     }
@@ -758,7 +915,7 @@ impl TrackedFires {
         self.aliases_read_at = u64::MAX;
     }
 
-    // CR claude for claude: [bug/high] A `seq` inside a step loses events nobody took,
+    // XCR claude for claude: [bug/high] A `seq` inside a step loses events nobody took,
     // among them its own trigger. `seq ev { let r = seq y { until live(count(y)) > 0; y
     // }; r }` answers its first round and never again; 381c57248 answers all three.
     // `select go { 1 => seq { let v = live(once(ev)); v }, _ => ev }` skips the event
@@ -776,6 +933,15 @@ impl TrackedFires {
     // design/review-2026-12-26/repro/rev1230-05-nested-seq-answers-once.gx,
     // rev1230-05-nested-seq-loses-own-trigger.gx,
     // rev1230-05-nested-seq-drops-its-steps-event.gx (rev1230-05)
+    // 2026-12-29 gemini: Tracked read history by consumer entry token (LastRead +
+    // ReadHistory in node/wake.rs; record_live_reads in node/seq_machine.rs) so
+    // TrackedFires::drop_read only drops fires read by another step or an earlier entry
+    // of this step (and for enclosing step selects, by an earlier run or an earlier
+    // entry of this arm, never a sibling arm in the same run). Preserves rev1229-20 and
+    // same-cycle rev1229-22 while keeping nested seq triggers and events named by their
+    // step. Pinned by
+    // lang::seq_await::rev1230_05_nested_seq_keeps_own_trigger_and_steps_event (all 4
+    // modes) and rev1230_05_nested_seq_warm_image.
     /// Drop each pending fire whose input an enclosing tracker read in or
     /// after the fire's cycle.
     pub(crate) fn drop_read(&mut self, ctx: &ExecCtx<'_>) {
@@ -798,12 +964,69 @@ impl TrackedFires {
     pub(crate) fn reborn(&mut self, ctx: &ExecCtx<'_>) {
         self.drop_read(ctx);
         let Some(ss) = &mut self.step_select else { return };
+        if !ss.cur_run_read.is_empty() {
+            self.history = None;
+            let prev = Arc::make_mut(&mut ss.prev_run_read);
+            for (id, c) in ss.cur_run_read.drain() {
+                let at = prev.entry(id).or_default();
+                *at = (*at).max(c);
+            }
+        }
+        for cr in &mut ss.consumer_reads {
+            if !cr.is_empty() {
+                self.history = None;
+                *cr = Arc::default();
+            }
+        }
         ss.entry_fired.clear();
         for s in &mut ss.entry_spent {
             s.clear();
         }
         for lp in &mut ss.live_pending {
             *lp = self.pending.clone();
+        }
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
+    }
+
+    fn record_read(&mut self, cycle: u64, i: usize, id: BindId) {
+        let token = self.active_token[i];
+        self.history = None;
+        if let Some(ss) = &mut self.step_select {
+            let at = ss.cur_run_read.entry(id).or_default();
+            *at = (*at).max(cycle);
+            record_last_read(Arc::make_mut(&mut ss.consumer_reads[i]), id, cycle, token);
+        } else {
+            record_last_read(Arc::make_mut(&mut self.last_read), id, cycle, token);
+        }
+    }
+
+    /// Record live fires consumed by step `i` right as it finishes, so a
+    /// same-cycle successor sees them immediately even before `deselect` or
+    /// `observe_except`.
+    pub(crate) fn record_live_reads(
+        &mut self,
+        ctx: &ExecCtx<'_>,
+        i: usize,
+        carried: &IntSet<BindId>,
+    ) {
+        self.sync_aliases(ctx.rt.var_aliases());
+        let cycle = ctx.rt.cycle();
+        let carry_vars: Scratch = carried.iter().map(|id| ctx.rt.var(*id)).collect();
+        let tok = self.active_token[i];
+        let Self { per_arm, learned, passed, last_read, history, .. } = self;
+        for id in per_arm[i]
+            .iter()
+            .chain(learned[i].iter())
+            .filter(|id| !passed[i].contains(id))
+        {
+            if !carry_vars.contains(id) && fires(ctx, id) {
+                *history = None;
+                record_last_read(Arc::make_mut(last_read), *id, cycle, tok);
+            }
         }
     }
 
@@ -828,8 +1051,7 @@ impl TrackedFires {
             owed = true;
         }
         if owed {
-            self.history = None;
-            Arc::make_mut(&mut self.last_read).insert(*id, cycle);
+            self.record_read(cycle, i, *id);
         }
         owed
     }
@@ -983,7 +1205,7 @@ impl TrackedFires {
         all: &mut Inputs,
         pending: &mut Arc<IntSet<BindId>>,
         fired_at: &mut IntMap<BindId, u64>,
-        last_read: &mut Arc<IntMap<BindId, u64>>,
+        last_read: &mut Arc<IntMap<BindId, LastRead>>,
         history: &mut Option<Arc<CatchUp>>,
         awaited_values: &mut IntMap<BindId, Value>,
         carried: &mut IntSet<BindId>,
@@ -1011,6 +1233,17 @@ impl TrackedFires {
                 for lp in &mut ss.live_pending {
                     if lp.contains(id) {
                         Arc::make_mut(lp).remove(id);
+                    }
+                }
+                if ss.prev_run_read.contains_key(id) {
+                    *history = None;
+                    Arc::make_mut(&mut ss.prev_run_read).remove(id);
+                }
+                ss.cur_run_read.remove(id);
+                for cr in &mut ss.consumer_reads {
+                    if cr.contains_key(id) {
+                        *history = None;
+                        Arc::make_mut(cr).remove(id);
                     }
                 }
             }
@@ -1133,29 +1366,39 @@ impl TrackedFires {
         let carry_vars: Option<Scratch> =
             carried.map(|c| c.iter().map(|id| ctx.rt.var(*id)).collect());
         let mut seen: Scratch = LPooled::take();
-        for i in evaluated {
-            self.with_reads(*i, |id| {
-                seen.insert(id);
-            })
-        }
         let Self {
+            per_arm,
+            learned,
+            passed,
             all,
             pending,
             fired_at,
             last_read,
+            active_token,
             history,
             awaited,
             awaited_values,
             carried: carried_bits,
             ..
         } = self;
+        for &i in evaluated {
+            let tok = active_token[i];
+            for id in per_arm[i]
+                .iter()
+                .chain(learned[i].iter())
+                .filter(|id| !passed[i].contains(id))
+            {
+                seen.insert(*id);
+                let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
+                if !carry && fires(ctx, id) {
+                    *history = None;
+                    record_last_read(Arc::make_mut(last_read), *id, cycle, tok);
+                }
+            }
+        }
         for id in all.keys.iter() {
             let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
-            if !(carry || !seen.contains(id)) {
-                if fires(ctx, id) {
-                    *history = None;
-                    Arc::make_mut(last_read).insert(*id, cycle);
-                }
+            if !carry && seen.contains(id) {
                 continue;
             }
             if !carry && awaited.contains(id) {
@@ -1353,7 +1596,30 @@ impl TrackedFires {
         r
     }
 
-    fn history_scope(&mut self, outer: Option<&Arc<CatchUp>>) -> Arc<CatchUp> {
+    fn read_history(&self, i: usize) -> ReadHistory {
+        let cur_token = self.active_token[i];
+        match &self.step_select {
+            Some(ss) => ReadHistory::StepSelect {
+                prev_run_read: ss.prev_run_read.clone(),
+                consumer_reads: ss.consumer_reads[i].clone(),
+                cur_token,
+            },
+            None => ReadHistory::Steps { last_read: self.last_read.clone(), cur_token },
+        }
+    }
+
+    fn has_read_history(&self, i: usize) -> bool {
+        match &self.step_select {
+            Some(ss) => !ss.prev_run_read.is_empty() || !ss.consumer_reads[i].is_empty(),
+            None => !self.last_read.is_empty(),
+        }
+    }
+
+    fn history_scope(
+        &mut self,
+        read: ReadHistory,
+        outer: Option<&Arc<CatchUp>>,
+    ) -> Arc<CatchUp> {
         let same_outer =
             match (self.history.as_ref().and_then(|c| c.outer.as_ref()), outer) {
                 (None, None) => true,
@@ -1361,8 +1627,8 @@ impl TrackedFires {
                 _ => false,
             };
         if let Some(cached) = &self.history
-            && let CatchUpKind::History { last_read } = &cached.kind
-            && Arc::ptr_eq(last_read, &self.last_read)
+            && let CatchUpKind::History { read: cached_read } = &cached.kind
+            && cached_read.same_as(&read)
             && same_outer
         {
             return cached.clone();
@@ -1370,7 +1636,7 @@ impl TrackedFires {
         let scope = Arc::new(CatchUp {
             unseen: u64::MAX,
             fresh: false,
-            kind: CatchUpKind::History { last_read: self.last_read.clone() },
+            kind: CatchUpKind::History { read },
             outer: outer.cloned(),
         });
         self.history = Some(scope.clone());
@@ -1379,17 +1645,22 @@ impl TrackedFires {
 
     /// Arm `i` runs: under a wake or step view, open the catch-up scope
     /// for what it learns as it runs; in an ordinary cycle, carry only
-    /// `last_read` so nested machines starting inside can drop already-read
-    /// fires. What to put back, for [`Self::ran`].
+    /// its read history so nested machines starting inside can drop fires
+    /// already read by another step/run or an earlier entry. What to put
+    /// back, for [`Self::ran`].
     fn open(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Opened {
         self.sync_aliases(ctx.rt.var_aliases());
+        if matches!(self.clock[i], ArmClock::Asleep(_)) {
+            self.active_token[i] = self.alloc_token();
+        }
         let learned = mem::take(&mut ctx.event.learned);
         let entry_reads = ctx.event.entry_reads.replace(EntryReads::new());
         if !ctx.event.init() {
-            if self.last_read.is_empty() {
+            if !self.has_read_history(i) {
                 return Opened { scope: None, learned, entry_reads };
             }
-            let scope = self.history_scope(ctx.catch_up.as_ref());
+            let read = self.read_history(i);
+            let scope = self.history_scope(read, ctx.catch_up.as_ref());
             let outer = mem::replace(&mut ctx.catch_up, Some(scope));
             return Opened { scope: Some(outer), learned, entry_reads };
         }
@@ -1426,7 +1697,7 @@ impl TrackedFires {
                 pending,
                 entry_owed,
                 taken: Mutex::default(),
-                last_read: self.last_read.clone(),
+                read: self.read_history(i),
             },
             outer: ctx.catch_up.clone(),
         };
@@ -1473,8 +1744,7 @@ impl TrackedFires {
                 && self.passed[i].contains(&canon)
                 && ctx.rt.store_get(&canon).is_some_and(|(tv, _)| !tv.is_bottom())
             {
-                self.history = None;
-                Arc::make_mut(&mut self.last_read).insert(canon, cycle);
+                self.record_read(cycle, i, canon);
             }
             if let Some(around) = &mut ctx.event.entry_reads {
                 around.push(id)

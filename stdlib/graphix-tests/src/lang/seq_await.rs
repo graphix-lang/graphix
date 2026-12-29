@@ -1414,3 +1414,199 @@ run!(
          [[i64:0, i64:100], [i64:0, i64:200]]]"
     )
 );
+
+const REV1230_05_NESTED_SEQ_PROGRAM: &str = r#"{
+    let mut step = 0;
+    step <- select step { n if n < 120 => n + 1, _ => never() };
+
+    let mut y_m = never<i64>();
+    let mut ev_m = never<i64>();
+    ev_m <- select step { 5 => 1, 35 => 5, 65 => 9, _ => never() };
+    y_m <- select step { 10 => 20, 40 => 60, 70 => 100, _ => never() };
+    let multi_until = seq ev_m { let r = seq y_m { until live(count(y_m)) > 0; y_m }; r };
+    let multi_double = seq ev_m {
+        let r = seq let v = y_m {
+            let q = seq y_m { let p = v; let q = p + 1; (p, q) };
+            q
+        };
+        r
+    };
+    let mut la = []; la <- multi_until ~ array::push(la, multi_until);
+    let mut ld = []; ld <- multi_double ~ array::push(ld, multi_double);
+
+    let go0 = 1;
+    let x0 = 1;
+    let y0 = 2;
+    let alone = seq y0 { let w = live(count(y0)); w };
+    let nested = seq go0 { let r = seq y0 { let w = live(count(y0)); w }; r };
+    let until_q = seqq go0 { let r = seqq y0 { until live(count(y0)) > 0; y0 }; r };
+    let h0 = |_: i64| seq y0 { let v = live(y0 ~ x0); v };
+    let helper = seq go0 { let r = h0(0); r };
+    let any_ = seq go0 { let r = seq y0 { let v = live(any(y0, x0)); v }; r };
+    let twice = seq go0 {
+        let r = seq let v = y0 {
+            let q = seq y0 { let a = 1; let b = 2; (a, b, v) };
+            q
+        };
+        r
+    };
+
+    let go = select step { 10 => 1, _ => never() };
+    let mut ev = never<i64>(); ev <- select step { 4 => 100, 60 => 200, _ => never() };
+    let mut one = never<i64>(); one <- select step { 4 => 100, _ => never() };
+    let mut mid = never<i64>(); mid <- select step { 20 => 100, 60 => 200, _ => never() };
+    let mut c = never<i64>(); c <- select step { 80 => 1, _ => never() };
+    let mut k = 1; k <- select step { 30 => 2, _ => never() };
+    let h_ref = |_: &i64| seq { let v = live(once(ev)); v };
+    let direct = seq go { let a = select go { 1 => live(once(ev)), _ => ev }; a };
+    let untaken = seq go { let a = select go { 1 => seq { let v = live(once(ev)); v }, _ => ev }; a };
+    let hang = seq go { let a = select go { 1 => seq { let v = live(once(one)); v }, _ => one }; (1, a) };
+    let sib_direct = seq go { let a = select live(k) { 2 => live(once(mid)), _ => live(once(mid)) + live(c) }; a };
+    let sibling = seq go { let a = select live(k) { 2 => seq { let v = live(once(mid)); v }, _ => live(once(mid)) + live(c) }; a };
+    let scrutinee = seq go { let a = select ev { 100 => seq { let v = live(once(ev)); v }, _ => 0 }; a };
+    let block = seq go { let a = { let cur = ev; seq { let v = live(once(ev)); v } }; a };
+    let by_ref = seq go { let a = h_ref(&ev); a };
+
+    // Multi-run and same-cycle guards: earlier run or earlier step in the same
+    // cycle must still drop already-consumed events.
+    let go2 = select step { 10 => 1, 50 => 2, _ => never() };
+    let mut ev2 = never<i64>(); ev2 <- select step { 4 => 100, 70 => 200, _ => never() };
+    let mut k2 = 1; k2 <- select step { 50 => 2, _ => never() };
+    let mut c2 = never<i64>(); c2 <- select step { 20 => 1, _ => never() };
+    let sib_two_runs = seq go2 {
+        let a = select live(k2) {
+            2 => seq { let v = live(once(ev2)); v },
+            _ => live(once(ev2)) + live(c2)
+        };
+        a
+    };
+    let mut lsib2 = []; lsib2 <- sib_two_runs ~ array::push(lsib2, sib_two_runs);
+
+    let untaken_two_runs = seq go2 {
+        let a = select go2 { 2 => seq { let v = live(once(ev2)); v }, _ => ev2 };
+        a
+    };
+    let mut lunt2 = []; lunt2 <- untaken_two_runs ~ array::push(lunt2, untaken_two_runs);
+
+    let h_ref2 = |_: &i64| seq { let v = live(once(ev2)); v };
+    let by_ref_two_runs = seq go2 { let a = h_ref2(&ev2); a };
+    let mut lref2 = []; lref2 <- by_ref_two_runs ~ array::push(lref2, by_ref_two_runs);
+
+    let mut ev_sc = never<i64>(); ev_sc <- select step { 25 => 100, 45 => 200, _ => never() };
+    let same_cycle_with_plain = seq go {
+        let a = await(ev_sc);
+        let b = { let cur = ev_sc; (cur, seq { let v = await(ev_sc); v }) };
+        (a, b)
+    };
+
+    select step {
+        119 => (
+            la, ld,
+            (alone, nested, until_q, helper, any_, twice),
+            (direct, untaken, hang, sib_direct, sibling, scrutinee, block, by_ref),
+            (lsib2, lunt2, lref2, same_cycle_with_plain)
+        ),
+        _ => never()
+    }
+}"#;
+
+const REV1230_05_NESTED_SEQ_EXPECTED: &str = "[[i64:20, i64:60, i64:100], \
+     [[i64:20, i64:21], [i64:60, i64:61], [i64:100, i64:101]], \
+     [i64:1, i64:1, i64:2, i64:1, i64:2, [i64:1, i64:2, i64:2]], \
+     [i64:100, i64:100, [i64:1, i64:100], i64:100, i64:100, i64:100, i64:100, i64:100], \
+     [[i64:101, i64:200], [i64:100, i64:200], [i64:100, i64:200], [i64:100, [i64:100, i64:200]]]]";
+
+run!(
+    rev1230_05_nested_seq_keeps_own_trigger_and_steps_event,
+    REV1230_05_NESTED_SEQ_PROGRAM,
+    prints(REV1230_05_NESTED_SEQ_EXPECTED)
+);
+
+#[tokio::test]
+async fn rev1230_05_nested_seq_warm_image() -> Result<()> {
+    use graphix_compiler::{
+        expr::Load,
+        rt::{GXEvent, RegistrationImage},
+    };
+    use graphix_package_core::testing::{self, TestCtx, config};
+    use tokio::sync::{mpsc, oneshot};
+
+    for mode in [Mode::Jit, Mode::Interp] {
+        let (tx, mut cold_rx) = mpsc::channel(32);
+        let (reg_tx, _reg_rx) = oneshot::channel();
+        let (prog_tx, prog_rx) = oneshot::channel();
+        let par = mode.par();
+        let cold = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
+                ctx.control.set_par_mode(par);
+            })?
+            .flags(mode.flags())
+            .registration(RegistrationImage::save(reg_tx))
+            .program(Load::Text(REV1230_05_NESTED_SEQ_PROGRAM.into()))
+            .program_image(prog_tx),
+        )
+        .await?;
+        let image = prog_rx.await??.image;
+        let _ = cold.rt.program().await?.expect("cold program");
+        tokio::time::timeout(testing::HANG_GUARD, cold.rt.wait_settled()).await??;
+        let mut cold_last = None;
+        while let Ok(mut batch) = cold_rx.try_recv() {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = e {
+                    cold_last = Some(testing::data(v).to_string());
+                }
+            }
+        }
+        cold.shutdown().await;
+
+        let (tx, mut warm_rx) = mpsc::channel(32);
+        let warm = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
+                ctx.control.set_par_mode(par);
+            })?
+            .flags(mode.flags())
+            .registration(RegistrationImage::load(image)),
+        )
+        .await?;
+        assert!(warm.rt.env_stats().await?.restored);
+        let _ = warm.rt.program().await?.expect("warm program");
+        tokio::time::timeout(testing::HANG_GUARD, warm.rt.wait_settled()).await??;
+        let mut warm_last = None;
+        while let Ok(mut batch) = warm_rx.try_recv() {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = e {
+                    warm_last = Some(testing::data(v).to_string());
+                }
+            }
+        }
+        warm.shutdown().await;
+
+        assert_eq!(
+            cold_last.as_deref(),
+            Some(REV1230_05_NESTED_SEQ_EXPECTED),
+            "{mode:?}"
+        );
+        assert_eq!(warm_last, cold_last, "{mode:?}");
+    }
+    Ok(())
+}
+
+run!(
+    rev1230_25_untaken_plain_name_spends_while_live_does_not,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 60 => n + 1, _ => never() };
+    let go = select step { 5 => 1, _ => never() };
+    let mut d: i64 = never(); d <- select step { 20 => 1, _ => never() };
+    let mut ev: i64 = never(); ev <- select step { 2 => 50, 10 => 100, 30 => 200, _ => never() };
+    let plain = seq go { let w = await(d); let a = select go { 1 => 7, _ => ev }; let b = await(ev); (a, b) };
+    let live_ = seq go { let w = await(d); let a = select go { 1 => 7, _ => live(ev) }; let b = await(ev); (a, b) };
+    let liveo = seq go { let w = await(d); let a = select go { 1 => 7, _ => live(once(ev)) }; let b = await(ev); (a, b) };
+    let nested = seq go { let w = await(d); let a = seq { let q = select go { 1 => 7, _ => ev }; q }; let b = await(ev); (a, b) };
+    let noname = seq go { let w = await(d); let a = 7; let b = await(ev); (a, b) };
+    select step { 59 => (plain, live_, liveo, nested, noname), _ => never() }
+}"#,
+    prints(
+        "[[i64:7, i64:200], [i64:7, i64:100], [i64:7, i64:100], [i64:7, i64:200], [i64:7, i64:100]]"
+    )
+);

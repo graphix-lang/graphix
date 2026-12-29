@@ -2550,10 +2550,10 @@ async fn rev1228g_57_empty_collection_wake_moved_tag() -> Result<()> {
     Ok(())
 }
 
-// rev1229-23: `Select::arms_read_live` skips statically resolved call targets
-// (and their static callback arguments) and compiler-generated dispatch
-// selects (`CFlag::Dispatch`), keeping `#[native]` fused, while still tracking
-// untaken arms that call a closure capturing a live variable.
+// `Select::arms_read_live` skips statically resolved call targets (and their
+// static callback arguments), keeping pure-call selects and pure trait
+// dispatches fused under `#[native]`, while still tracking untaken arms that
+// call a closure or trait impl capturing a live variable.
 run!(
     rev1229_23_step_select_fn_and_dispatch_stay_native,
     r#"{
@@ -2755,6 +2755,121 @@ async fn rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image() -> Result<()>
         assert_eq!(
             cold_last.as_deref(),
             Some(REV1229_23_DYNAMIC_FN_EXPECTED),
+            "{mode:?}"
+        );
+        assert_eq!(warm_last, cold_last, "{mode:?}");
+    }
+    Ok(())
+}
+
+const REV1230_18_TRAIT_DISPATCH_PROGRAM: &str = r#"{
+    let mut step = 0;
+    step <- select step { n if n < 90 => n + 1, _ => never() };
+    let go = select step { 5 => 1, _ => never() };
+    let mut d = never<i64>(); d <- select step { 19 => 1, _ => never() };
+    let mut ev = never<i64>(); ev <- select step { 9 => 100, 29 => 200, _ => never() };
+    let mut once_ev = never<i64>(); once_ev <- select step { 9 => 100, _ => never() };
+    let mut shape: [i64, f64] = 1; shape <- select step { 75 => 2.0, _ => never() };
+    trait Next { val next: fn(self) -> i64; };
+    impl Next for i64 { let next = |self| self + 1 };
+    impl Next for f64 { let next = |self| 5 + ev };
+    trait Next1 { val next1: fn(self) -> i64; };
+    impl Next1 for i64 { let next1 = |self| self + 1 };
+    impl Next1 for f64 { let next1 = |self| 5 + once_ev };
+    let fi = |x: i64| x + 1;
+    let ff = |x: f64| 5 + ev;
+    let r_trait = seq go { let w = await(d); let a = Next::next(live(shape)); let b = await(ev); (a, b) };
+    let r_plain = seq go { let w = await(d); let a = Next::next(shape); let b = await(ev); (a, b) };
+    let r_hang = seq go { let w = await(d); let a = Next1::next1(shape); let b = await(once_ev); (a, b) };
+    let r_select = seq go { let w = await(d); let a = select shape { i64 as i => fi(i), f64 as f => ff(f) }; let b = await(ev); (a, b) };
+
+    let go2 = select step { 5 => 1, 50 => 2, _ => never() };
+    let mut ev2 = never<i64>(); ev2 <- select step { 9 => 100, 60 => 200, _ => never() };
+    let mut sh2: [i64, f64] = 1; sh2 <- select step { 45 => 2.0, _ => never() };
+    trait Next2 { val next2: fn(self) -> i64; };
+    impl Next2 for i64 { let next2 = |self| self + 1 };
+    impl Next2 for f64 { let next2 = |self| 5 + ev2 };
+    let two_runs = seq go2 {
+        let a = Next2::next2(sh2);
+        let b = await(ev2);
+        (a, b)
+    };
+    let mut log2 = []; log2 <- two_runs ~ array::push(log2, two_runs);
+
+    select step { 89 => (r_trait, r_plain, r_hang, r_select, log2), _ => never() }
+}"#;
+
+const REV1230_18_TRAIT_DISPATCH_EXPECTED: &str = "[[i64:2, i64:100], [i64:2, i64:100], [i64:2, i64:100], [i64:2, i64:100], \
+     [[i64:2, i64:100], [i64:105, i64:200]]]";
+
+run!(
+    rev1230_18_trait_dispatch_untaken_impl_does_not_spend_event,
+    REV1230_18_TRAIT_DISPATCH_PROGRAM,
+    prints(REV1230_18_TRAIT_DISPATCH_EXPECTED)
+);
+
+#[tokio::test]
+async fn rev1230_18_trait_dispatch_warm_image() -> Result<()> {
+    use graphix_compiler::{
+        expr::Load,
+        rt::{GXEvent, RegistrationImage},
+    };
+    use graphix_package_core::testing::{self, TestCtx, config};
+    use tokio::sync::{mpsc, oneshot};
+
+    for mode in [Mode::Jit, Mode::Interp] {
+        let (tx, mut cold_rx) = mpsc::channel(32);
+        let (reg_tx, _reg_rx) = oneshot::channel();
+        let (prog_tx, prog_rx) = oneshot::channel();
+        let par = mode.par();
+        let cold = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
+                ctx.control.set_par_mode(par);
+            })?
+            .flags(mode.flags())
+            .registration(RegistrationImage::save(reg_tx))
+            .program(Load::Text(REV1230_18_TRAIT_DISPATCH_PROGRAM.into()))
+            .program_image(prog_tx),
+        )
+        .await?;
+        let image = prog_rx.await??.image;
+        let _ = cold.rt.program().await?.expect("cold program");
+        tokio::time::timeout(testing::HANG_GUARD, cold.rt.wait_settled()).await??;
+        let mut cold_last = None;
+        while let Ok(mut batch) = cold_rx.try_recv() {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = e {
+                    cold_last = Some(testing::data(v).to_string());
+                }
+            }
+        }
+        cold.shutdown().await;
+
+        let (tx, mut warm_rx) = mpsc::channel(32);
+        let warm = TestCtx::start(
+            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
+                ctx.control.set_par_mode(par);
+            })?
+            .flags(mode.flags())
+            .registration(RegistrationImage::load(image)),
+        )
+        .await?;
+        assert!(warm.rt.env_stats().await?.restored);
+        let _ = warm.rt.program().await?.expect("warm program");
+        tokio::time::timeout(testing::HANG_GUARD, warm.rt.wait_settled()).await??;
+        let mut warm_last = None;
+        while let Ok(mut batch) = warm_rx.try_recv() {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(_, v) = e {
+                    warm_last = Some(testing::data(v).to_string());
+                }
+            }
+        }
+        warm.shutdown().await;
+
+        assert_eq!(
+            cold_last.as_deref(),
+            Some(REV1230_18_TRAIT_DISPATCH_EXPECTED),
             "{mode:?}"
         );
         assert_eq!(warm_last, cold_last, "{mode:?}");

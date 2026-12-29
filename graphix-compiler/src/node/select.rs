@@ -406,7 +406,7 @@ fn scan_calls(
     })
 }
 
-// CR claude for claude: [bug/medium] A trait call in a step uses up an event that only
+// XCR claude for claude: [bug/medium] A trait call in a step uses up an event that only
 // an impl it does not take reads: with `impl Next for f64 { let next = |self| 5 + ev }`
 // and an `i64` value, `let a = Next::next(shape); let b = await(ev)` waits for the next
 // `ev`, or for ever. 381c57248 and the same written as a `select` take the one that
@@ -416,6 +416,13 @@ fn scan_calls(
 // `#[native]`. probe:
 // design/review-2026-12-26/repro/rev1230-18-dispatch-spends-untaken-event.gx
 // (rev1230-18)
+// 2026-12-29 gemini: Removed the CFlag::Dispatch early return in arms_read_live
+// (node/select.rs) so trait dispatch selects whose untaken impls capture live variables
+// stay tracked in the node-walk while pure trait dispatches continue to fuse via
+// scan_calls. Pinned by
+// lang::seq::rev1230_18_trait_dispatch_untaken_impl_does_not_spend_event (all 4 modes),
+// rev1230_18_trait_dispatch_warm_image, and
+// rev1229_23_step_select_fn_and_dispatch_stay_native (FuseExpect::Jit).
 /// Whether `arms` of a `CFlag::SeqStep` select read a live (non-step-entry)
 /// external variable in any arm body or guard.
 fn arms_read_live(
@@ -424,7 +431,7 @@ fn arms_read_live(
     flags: BitFlags<CFlag>,
     arms: &[(PatternNode, Node)],
 ) -> bool {
-    if !flags.contains(CFlag::SeqStep) || flags.contains(CFlag::Dispatch) {
+    if !flags.contains(CFlag::SeqStep) {
         return false;
     }
     let mut static_callees: LPooled<IntSet<BindId>> = LPooled::take();

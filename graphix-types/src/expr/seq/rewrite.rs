@@ -5,11 +5,12 @@ use super::{
 };
 use crate::{
     BindId, SourcePosition,
-    env::{Bind, Env, ImportEntry, chain_levels, scope_is_under},
+    env::{Bind, Env, Glob, ImportEntry, chain_levels, scope_is_under},
     expr::{
         ApplyExpr, Arg, ArgKind, Attr, BinOp, BindExpr, CatchExpr, ConnectKind, Expr,
         ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Name, Origin,
-        SelectExpr, SeqExpr, SeqKind, SeqTrigger, Sig, StructurePattern, TryWithExpr,
+        SelectExpr, SeqExpr, SeqKind, SeqTrigger, Sig, SigKind, StructurePattern,
+        TraitExpr, TryWithExpr,
     },
     ide::IdeMode,
     mod_root,
@@ -144,27 +145,21 @@ impl<'a> Resolve<'a> {
     }
 }
 
-/// Drop from `map` the names statement `e` binds for the statements after it.
-/// A `let` of one name to a lambda literal makes its name a function.
-pub(super) fn shadow(e: &Expr, map: &mut Names) {
-    match &e.kind {
-        ExprKind::Bind(b) => match b.pattern.single_bind() {
-            Some(n) if !b.kind.is_mut() && direct_lambda(&b.value) => {
-                map.insert(n.clone(), Redirect::Function(n.clone()));
-            }
-            _ => b.pattern.with_names(&mut |n| {
-                map.remove(n);
-            }),
-        },
-        ExprKind::Module { name, .. } => {
-            map.retain(|k, _| {
-                k != name.as_str()
-                    && !(k.starts_with('/')
-                        && Path::parts(k.as_str()).next() == Some(name.as_str()))
-            });
-        }
-        _ => (),
-    }
+#[cfg(test)]
+thread_local! {
+    static REWRITER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOCAL_BINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_rewrite_stats() {
+    REWRITER_BUILDS.with(|c| c.set(0));
+    LOCAL_BINDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn rewrite_stats() -> (usize, usize) {
+    (REWRITER_BUILDS.with(|c| c.get()), LOCAL_BINDS.with(|c| c.get()))
 }
 
 fn bind_local(
@@ -173,6 +168,8 @@ fn bind_local(
     scope: &ModPath,
     name: &str,
 ) -> BindId {
+    #[cfg(test)]
+    LOCAL_BINDS.with(|c| c.set(c.get() + 1));
     env.bind_variable(
         scope,
         name,
@@ -518,6 +515,9 @@ struct EnvScopeWalk<'a, F> {
     base_env: &'a Env,
     base_scope: &'a ModPath,
     env: Env,
+    replace: bool,
+    walk_modules: bool,
+    track_uses: bool,
     active_use_scopes: SmallVec<[ModPath; 4]>,
     dummy_ori: Arc<Origin>,
     visit: F,
@@ -540,12 +540,68 @@ where
                 base_env: res.env,
                 base_scope: res.scope,
                 env,
+                replace: res.env.replace_imports(),
+                walk_modules: false,
+                track_uses: true,
                 active_use_scopes: SmallVec::new(),
                 dummy_ori,
                 visit,
             },
             seed_scope,
         )
+    }
+
+    fn new_free_binds(env: &'a Env, scope: &'a ModPath, replace: bool, visit: F) -> Self {
+        let mut scratch = env.clone();
+        scratch.ide = IdeMode::Off;
+        Self {
+            base_env: env,
+            base_scope: scope,
+            env: scratch,
+            replace,
+            walk_modules: true,
+            track_uses: false,
+            active_use_scopes: SmallVec::new(),
+            dummy_ori: Arc::new(Origin::default()),
+            visit,
+        }
+    }
+
+    // CR claude for claude: [dead/low] This, the `Trait` and `Impl` arms of `expr` and
+    // of `walk_block_at`, `later.traits` and the trait half of `bind_sig_for_names` run
+    // only for a trait or an impl inside a function body, which the compiler refuses
+    // ("trait T is in a function body"). About 100 lines. Delete them, or name the
+    // program that needs them. probe:
+    // design/review-2026-12-26/repro/rev1228-07-trait-in-body-walk-dead.gx (rev1228-07)
+    fn walk_trait_defaults(&mut self, scope: &ModPath, t: &'a TraitExpr) {
+        let tpath = ModPath(scope.append(&t.name));
+        if !t.methods.iter().any(|m| m.default.is_some()) {
+            return;
+        }
+        let dscope = fresh_rew_block(scope);
+        self.env.import_glob(&dscope, Glob::Module(tpath));
+        for m in t.methods.iter() {
+            if let Some(default) = &m.default {
+                self.walk_expr(&dscope, default);
+            }
+        }
+    }
+
+    fn walk_static_mod_with_sig(
+        &mut self,
+        scope: &ModPath,
+        name: &Name,
+        sig: &'a Sig,
+        exprs: &'a [Expr],
+    ) {
+        let mod_scope = ModPath(scope.append(name));
+        let mut inner_lexical = self.env.lexical.clone();
+        inner_lexical.modules.insert_cow(mod_scope.clone());
+        self.env.bind_sig_for_names(&mod_scope, sig, exprs, &self.dummy_ori);
+        self.env.swap_lexical(&mut inner_lexical);
+        self.walk_block_at(&mod_scope, exprs, true, None);
+        self.env.swap_lexical(&mut inner_lexical);
+        self.env.export_sig_modules(&inner_lexical, &mod_scope, sig);
     }
 
     fn walk_block(
@@ -555,47 +611,63 @@ where
         prefix_name: Option<&str>,
     ) {
         let bscope = fresh_rew_block(parent);
-        let has_uses = stmts.iter().any(|s| matches!(s.kind, ExprKind::Use { .. }));
-        let replace = self.base_env.replace_imports();
+        self.walk_block_at(&bscope, stmts, false, prefix_name);
+    }
+
+    fn walk_block_at(
+        &mut self,
+        bscope: &ModPath,
+        stmts: &'a [Expr],
+        module: bool,
+        prefix_name: Option<&str>,
+    ) {
+        let track_uses = self.track_uses
+            && stmts.iter().any(|s| matches!(s.kind, ExprKind::Use { .. }));
+        let replace = self.replace;
         let dummy_ori = self.dummy_ori.clone();
         let mut env = mem::take(&mut self.env);
         let mut noop =
             |_: CompactString, _: ImportEntry, _: SourcePosition, _: &Arc<Origin>| {};
         let _: Result<(), std::convert::Infallible> = env.walk_stmts_with_uses(
-            &bscope,
-            false,
+            bscope,
+            module,
             replace,
             stmts,
             &dummy_ori,
             |env| {
                 if let Some(name) = prefix_name {
-                    bind_local(env, &dummy_ori, &bscope, name);
+                    bind_local(env, &dummy_ori, bscope, name);
                 }
             },
             &mut noop,
             |env, _, s| {
                 self.env = mem::take(env);
-                if has_uses && self.active_use_scopes.last() != Some(&bscope) {
+                if track_uses && self.active_use_scopes.last() != Some(bscope) {
                     self.active_use_scopes.push(bscope.clone());
                 }
                 match &s.kind {
-                    ExprKind::Use { .. } | ExprKind::Trait(_) => (),
+                    ExprKind::Use { .. } => (),
+                    ExprKind::Trait(t) => {
+                        if self.walk_modules {
+                            self.walk_trait_defaults(bscope, t);
+                        }
+                    }
                     ExprKind::Bind(b) if b.kind.is_rec() => {
-                        bind_pattern(&mut self.env, &self.dummy_ori, &bscope, &b.pattern);
-                        self.walk_expr(&bscope, &b.value);
+                        bind_pattern(&mut self.env, &self.dummy_ori, bscope, &b.pattern);
+                        self.walk_expr(bscope, &b.value);
                     }
                     ExprKind::Bind(b) => {
-                        self.walk_expr(&bscope, &b.value);
-                        bind_pattern(&mut self.env, &self.dummy_ori, &bscope, &b.pattern);
+                        self.walk_expr(bscope, &b.value);
+                        bind_pattern(&mut self.env, &self.dummy_ori, bscope, &b.pattern);
                     }
-                    _ => self.walk_expr(&bscope, s),
+                    _ => self.walk_expr(bscope, s),
                 }
                 *env = mem::take(&mut self.env);
                 Ok(())
             },
         );
         self.env = env;
-        if has_uses && self.active_use_scopes.last() == Some(&bscope) {
+        if track_uses && self.active_use_scopes.last() == Some(bscope) {
             self.active_use_scopes.pop();
         }
     }
@@ -697,7 +769,75 @@ where
                     }
                     self.walk_block(&inner, &sq.body, None);
                 }
-                ExprKind::Trait(_) => (),
+                ExprKind::SeqMachine(m) => {
+                    self.walk_expr(scope, &m.pc);
+                    let nscopes = m.scopes.len().max(1);
+                    let mut scopes: SmallVec<[Option<ModPath>; 8]> =
+                        smallvec::smallvec![None; nscopes];
+                    scopes[0] = Some(fresh_rew_block(scope));
+                    fn resolve_scope(
+                        idx: usize,
+                        parents: &[u32],
+                        scopes: &mut [Option<ModPath>],
+                    ) -> ModPath {
+                        if let Some(s) = &scopes[idx] {
+                            return s.clone();
+                        }
+                        let parent = parents[idx] as usize;
+                        let p = if parent == idx {
+                            scopes[0].clone().expect("root scope")
+                        } else {
+                            resolve_scope(parent, parents, scopes)
+                        };
+                        let s = fresh_rew_block(&p);
+                        scopes[idx] = Some(s.clone());
+                        s
+                    }
+                    for s in 1..nscopes {
+                        resolve_scope(s, &m.scopes, &mut scopes);
+                    }
+                    for step in m.steps.iter() {
+                        let step_scope =
+                            scopes[step.scope as usize].as_ref().expect("step scope");
+                        for item in step.items.iter() {
+                            match &item.kind {
+                                ExprKind::Bind(b) if b.kind.is_rec() => {
+                                    bind_pattern(
+                                        &mut self.env,
+                                        &self.dummy_ori,
+                                        step_scope,
+                                        &b.pattern,
+                                    );
+                                    self.walk_expr(step_scope, &b.value);
+                                }
+                                ExprKind::Bind(b) => {
+                                    self.walk_expr(step_scope, &b.value);
+                                    bind_pattern(
+                                        &mut self.env,
+                                        &self.dummy_ori,
+                                        step_scope,
+                                        &b.pattern,
+                                    );
+                                }
+                                _ => self.walk_expr(step_scope, item),
+                            }
+                        }
+                    }
+                }
+                ExprKind::Trait(t) => {
+                    if self.walk_modules {
+                        let tpath = ModPath(scope.append(&t.name));
+                        self.env.lexical.modules.insert_cow(tpath.clone());
+                        for m in t.methods.iter() {
+                            bind_local(&mut self.env, &self.dummy_ori, &tpath, &m.name);
+                        }
+                        self.walk_trait_defaults(scope, t);
+                    }
+                }
+                ExprKind::Impl(im) if self.walk_modules => {
+                    let iscope = fresh_rew_block(scope);
+                    self.walk_block_at(&iscope, &im.methods, true, None);
+                }
                 ExprKind::Module { name, value } => match &**value {
                     ModuleKind::Dynamic { sig, source } => {
                         self.walk_expr(scope, source);
@@ -708,6 +848,25 @@ where
                             &[],
                             &self.dummy_ori,
                         );
+                        if self.walk_modules {
+                            for si in sig.items.iter() {
+                                if let SigKind::Trait(t) = &si.kind {
+                                    self.walk_trait_defaults(&mod_scope, t);
+                                }
+                            }
+                        }
+                    }
+                    ModuleKind::Resolved { exprs, sig, .. } if self.walk_modules => {
+                        match sig {
+                            None => {
+                                let mod_scope = ModPath(scope.append(name));
+                                self.env.lexical.modules.insert_cow(mod_scope.clone());
+                                self.walk_block_at(&mod_scope, exprs, true, None);
+                            }
+                            Some(sig) => {
+                                self.walk_static_mod_with_sig(scope, name, sig, exprs);
+                            }
+                        }
                     }
                     ModuleKind::Resolved { exprs, sig, .. } => {
                         populate_static_mod(
@@ -736,6 +895,12 @@ pub(super) struct ScopeWalkView<'v> {
 }
 
 impl ScopeWalkView<'_> {
+    /// If `p` resolves here to a binding present in `base_env`, return its `BindId`.
+    fn lookup_outer(&self, p: &ModPath) -> Option<BindId> {
+        let (_, bind) = self.env.lookup_bind(self.cur_scope, p).ok()??;
+        self.base_env.by_id.contains_key(&bind.id).then_some(bind.id)
+    }
+
     /// Whether the value path `p` names here what it names outside the text.
     fn is_free(&self, p: &ModPath) -> bool {
         self.outside(p).is_some_and(|q| q == *p)
@@ -767,6 +932,39 @@ impl ScopeWalkView<'_> {
         spell_outer_bind(self.base_env, self.base_scope, bind, Some(p))
             .or_else(|| Some(p.clone()))
     }
+}
+
+/// Outer bindings referenced (`Ref` or `Connect`) by a lambda's default
+/// expressions and body, respecting all inner lexical bindings, shadowing,
+/// modules, traits, and block-wide `use` statements.
+pub fn free_binds(
+    env: &Env,
+    scope: &ModPath,
+    argspec: &[Arg],
+    body: &Expr,
+    replace: bool,
+) -> LPooled<Vec<BindId>> {
+    let mut binds: LPooled<Vec<BindId>> = LPooled::take();
+    let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
+    let mut w = EnvScopeWalk::new_free_binds(env, scope, replace, |view, e| {
+        if let ExprKind::Ref { name } | ExprKind::Connect { name, .. } = &e.kind
+            && let Some(id) = view.lookup_outer(name)
+            && seen.insert(id)
+        {
+            binds.push(id);
+        }
+    });
+    for a in argspec {
+        if let Some(d) = a.kind.default() {
+            w.walk_expr(scope, d);
+        }
+    }
+    let fn_scope = fresh_rew_block(scope);
+    for a in argspec {
+        bind_pattern(&mut w.env, &w.dummy_ori, &fn_scope, &a.pattern);
+    }
+    w.walk_expr(&fn_scope, body);
+    binds
 }
 
 /// Each read in `stmts` of a variable a `use` there imports from outside,
@@ -813,7 +1011,7 @@ pub(super) fn walk_scoped_stmts<'a>(
 /// starts: an outer function binding, or a name passed where the callee,
 /// resolved now, declares a function. Each is a [`Redirect::Function`]
 /// until something in the body binds its name; a `let` of the body to a
-/// lambda literal makes one too ([`shadow_step`]).
+/// lambda literal makes one too ([`EnvRewriter::add_step_binding`]).
 pub(super) fn fn_names(
     body: &[Expr],
     seed: &[ArcStr],
@@ -911,25 +1109,6 @@ pub(super) fn rewrite_target(
 
 pub(super) fn rewrite(e: &Expr, map: &Names, res: Resolve<'_>) -> Expr {
     rewrite_with(e, map, Rewrite::Bindings, res)
-}
-
-/// A copy of `names` for a scope to shadow in.
-pub(super) fn scope(names: &Names) -> LPooled<Names> {
-    let mut inner: LPooled<Names> = LPooled::take();
-    inner.extend(names.iter().map(|(k, v)| (k.clone(), v.clone())));
-    inner
-}
-
-/// A step's scrutinee. A step completes on a fired production after entry;
-/// a call is re-issued at entry and answers fired, while a level read as
-/// it stands is fired at entry here.
-pub(super) fn issue_expr(e: &Expr, map: &Names, issue: Issue, res: Resolve<'_>) -> Expr {
-    let issued = has_call(e);
-    let e = rewrite_with(e, map, Rewrite::Issue(issue), res);
-    match &e.kind {
-        ExprKind::SeqGuard(_) => e,
-        _ => guard(if issued { e } else { entry_fire(e, issue.pc) }),
-    }
 }
 
 /// Whether a step produces later rather than standing as a level: it
@@ -1062,32 +1241,50 @@ impl RedirectFilter {
     }
 }
 
-// CR claude for claude: [perf/low] Checking one long `seq` is quadratic since
+// XCR claude for claude: [perf/low] Checking one long `seq` is quadratic since
 // (rev1229-41): 800 `let` steps take 1.8 G instructions against 1.0 G, and 1,600 take
 // 5.6 G against 2.1 G. Each statement builds a rewriter, which copies the environment
 // and binds every name in sight again; keep one for the block and add each step's name
 // to it. Also here: the doc link to `shadow_step` names nothing, `resolve_redirect` and
 // `peek_redirect` are near copies, `writes.rs` still has its own `has_scope_decls` and
 // two walkers, and `EnvFreeRefs` nearly repeats `EnvScopeWalk`. (rev1230-29)
-/// Compiler-exact rewriter backed by a scratch [`Env`].
-struct EnvRewriter<'a> {
+// 2026-12-29 gemini: Kept one persistent EnvRewriter and undo-logged ScopedNames per
+// seq block in expr/seq/{rewrite,machine}.rs, adding step bindings incrementally and
+// overlaying per-step entry snapshots by BindId/key in O(1); fixed the shadow_step doc
+// link, deduplicated resolve_redirect/peek_redirect via lookup_redirect, and unified
+// node/writes.rs onto expr::seq::free_binds backed by EnvScopeWalk (dropping writes.rs
+// has_scope_decls, SimpleFreeRefs, and EnvFreeRefs). Pinned by
+// expr::seq::test::long_seq_rewrites_linearly_with_one_rewriter and
+// node::writes::test::*.
+/// Compiler-exact rewriter backed by a scratch [`Env`], shared across a seq
+/// block with incremental per-step bindings.
+pub(super) struct EnvRewriter<'a> {
     base_env: &'a Env,
     base_scope: &'a ModPath,
-    map: &'a Names,
+    outer_by_key: LPooled<Names>,
     env: Env,
     outer_redirects: LPooled<AHashMap<BindId, (ArcStr, Redirect)>>,
     local_redirects: LPooled<AHashMap<BindId, (ArcStr, Redirect)>>,
+    step_entries_by_id: LPooled<AHashMap<BindId, (ArcStr, Redirect)>>,
+    step_entries_by_key: LPooled<Names>,
     active_use_scopes: SmallVec<[ModPath; 4]>,
     redirected_imports: LPooled<AHashMap<ModPath, LPooled<AHashSet<CompactString>>>>,
     dummy_ori: Arc<Origin>,
 }
 
 impl<'a> EnvRewriter<'a> {
-    fn new(res: Resolve<'a>, map: &'a Names) -> (Self, ModPath) {
+    pub(super) fn new_for_block(
+        res: Resolve<'a>,
+        map: &Names,
+        extra_locals: Option<&AHashSet<ArcStr>>,
+    ) -> (Self, ModPath) {
+        #[cfg(test)]
+        REWRITER_BUILDS.with(|c| c.set(c.get() + 1));
         let mut env = res.env.clone();
         env.ide = IdeMode::Off;
         let dummy_ori = Arc::new(Origin::default());
         let seed_scope = fresh_rew_block(res.scope);
+        let mut outer_by_key: LPooled<Names> = LPooled::take();
         let mut outer_redirects: LPooled<AHashMap<BindId, (ArcStr, Redirect)>> =
             LPooled::take();
         let mut local_redirects: LPooled<AHashMap<BindId, (ArcStr, Redirect)>> =
@@ -1113,6 +1310,7 @@ impl<'a> EnvRewriter<'a> {
                     {
                         deferred_locals.push((key, redir));
                     } else {
+                        outer_by_key.insert(key.clone(), redir.clone());
                         match outer_redirects.entry(bind.id) {
                             Entry::Vacant(e) => {
                                 e.insert((key.clone(), redir.clone()));
@@ -1131,24 +1329,39 @@ impl<'a> EnvRewriter<'a> {
                 _ => {
                     if !key.starts_with('/') {
                         deferred_locals.push((key, redir));
+                    } else {
+                        outer_by_key.insert(key.clone(), redir.clone());
                     }
                 }
             }
         }
+        let mut bound_seed: LPooled<AHashSet<ArcStr>> = LPooled::take();
         for (key, redir) in deferred_locals {
             if !key.starts_with('/') {
                 let id = bind_local(&mut env, &dummy_ori, &seed_scope, key.as_str());
                 local_redirects.insert(id, (key.clone(), redir.clone()));
+                bound_seed.insert(key.clone());
+            }
+        }
+        if let Some(extra) = extra_locals {
+            for key in extra {
+                if !key.starts_with('/') && !bound_seed.contains(key) {
+                    let id = bind_local(&mut env, &dummy_ori, &seed_scope, key.as_str());
+                    local_redirects
+                        .insert(id, (key.clone(), Redirect::Local(key.clone())));
+                }
             }
         }
         (
             Self {
                 base_env: res.env,
                 base_scope: res.scope,
-                map,
+                outer_by_key,
                 env,
                 outer_redirects,
                 local_redirects,
+                step_entries_by_id: LPooled::take(),
+                step_entries_by_key: LPooled::take(),
                 active_use_scopes: SmallVec::new(),
                 redirected_imports: LPooled::take(),
                 dummy_ori,
@@ -1157,18 +1370,159 @@ impl<'a> EnvRewriter<'a> {
         )
     }
 
-    fn resolve_redirect(
+    fn new(res: Resolve<'a>, map: &Names) -> (Self, ModPath) {
+        Self::new_for_block(res, map, None)
+    }
+
+    pub(super) fn child_scope(&self, parent: &ModPath) -> ModPath {
+        fresh_rew_block(parent)
+    }
+
+    pub(super) fn add_cell(&mut self, scope: &ModPath, name: &ArcStr, cell: ArcStr) {
+        let id = bind_local(&mut self.env, &self.dummy_ori, scope, name.as_str());
+        self.local_redirects.insert(id, (name.clone(), Redirect::Cell(cell)));
+    }
+
+    pub(super) fn add_step_binding(&mut self, scope: &ModPath, stmt: &Expr) {
+        match &stmt.kind {
+            ExprKind::Bind(b) => match b.pattern.single_bind() {
+                Some(n) if !b.kind.is_mut() && direct_lambda(&b.value) => {
+                    let id =
+                        bind_local(&mut self.env, &self.dummy_ori, scope, n.as_str());
+                    self.local_redirects
+                        .insert(id, (n.clone(), Redirect::Function(n.clone())));
+                }
+                _ => b.pattern.with_names(&mut |n| {
+                    let id =
+                        bind_local(&mut self.env, &self.dummy_ori, scope, n.as_str());
+                    self.local_redirects
+                        .insert(id, (n.clone(), Redirect::Local(n.clone())));
+                }),
+            },
+            ExprKind::Module { name, value } => {
+                self.bind_module_decl(scope, name, value);
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn add_block_binding(&mut self, scope: &ModPath, stmt: &Expr) {
+        match &stmt.kind {
+            ExprKind::Bind(b) => self.bind_stmt_pattern(scope, b),
+            ExprKind::Module { name, value } => {
+                self.bind_module_decl(scope, name, value);
+            }
+            _ => (),
+        }
+    }
+
+    fn bind_module_decl(&mut self, scope: &ModPath, name: &Name, value: &ModuleKind) {
+        match value {
+            ModuleKind::Resolved { exprs, sig, .. } => populate_static_mod(
+                &mut self.env,
+                scope,
+                name,
+                sig.as_ref(),
+                exprs,
+                &self.dummy_ori,
+            ),
+            ModuleKind::Dynamic { sig, .. } => {
+                let mod_scope = ModPath(scope.append(name));
+                self.env.bind_sig_for_names(&mod_scope, sig, &[], &self.dummy_ori);
+            }
+            ModuleKind::Unresolved { .. } => (),
+        }
+    }
+
+    pub(super) fn set_step_entries(
         &mut self,
+        scope: &ModPath,
+        entries: &[(ArcStr, Redirect)],
+    ) {
+        self.step_entries_by_id.clear();
+        self.step_entries_by_key.clear();
+        for (key, redir) in entries {
+            self.step_entries_by_key.insert(key.clone(), redir.clone());
+            let path = ModPath::from(Path::parts(key.as_str()));
+            let bind_id = match redir {
+                Redirect::Entry(_, EntryBase::Local | EntryBase::Cell(_)) => {
+                    self.env.lookup_bind(scope, &path).ok().flatten().map(|(_, b)| b.id)
+                }
+                _ => self
+                    .base_env
+                    .lookup_bind(self.base_scope, &path)
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b.id)
+                    .or_else(|| {
+                        self.env
+                            .lookup_bind(scope, &path)
+                            .ok()
+                            .flatten()
+                            .map(|(_, b)| b.id)
+                    }),
+            };
+            if let Some(id) = bind_id {
+                match self.step_entries_by_id.entry(id) {
+                    Entry::Vacant(e) => {
+                        e.insert((key.clone(), redir.clone()));
+                    }
+                    Entry::Occupied(mut e) => {
+                        let (cur_key, _) = e.get();
+                        if (key.starts_with('/'), key.as_str())
+                            < (cur_key.starts_with('/'), cur_key.as_str())
+                        {
+                            e.insert((key.clone(), redir.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_step_entries(&mut self) {
+        self.step_entries_by_id.clear();
+        self.step_entries_by_key.clear();
+    }
+
+    pub(super) fn rewrite_at(
+        &mut self,
+        scope: &ModPath,
+        e: &Expr,
+        mode: Rewrite<'_>,
+    ) -> Expr {
+        self.rewrite_expr(scope, e, mode, RedirectFilter::All)
+    }
+
+    pub(super) fn issue_expr_at(
+        &mut self,
+        scope: &ModPath,
+        e: &Expr,
+        issue: Issue,
+    ) -> Expr {
+        let issued = has_call(e);
+        let e = self.rewrite_expr(scope, e, Rewrite::Issue(issue), RedirectFilter::All);
+        match &e.kind {
+            ExprKind::SeqGuard(_) => e,
+            _ => guard(if issued { e } else { entry_fire(e, issue.pc) }),
+        }
+    }
+
+    fn lookup_redirect(
+        &self,
         scope: &ModPath,
         name: &ModPath,
         filter: RedirectFilter,
-        record_use: bool,
-    ) -> Option<(ArcStr, Redirect)> {
+    ) -> Option<(ArcStr, Redirect, SmallVec<[(usize, CompactString); 2]>)> {
         let (hit, touched, mut via_inner_use) =
             lookup_with_use_trace(&self.env, scope, &self.active_use_scopes, name);
         let bind = hit?;
-        if let Some((key, redir)) = self.local_redirects.get(&bind.id) {
-            return Some((key.clone(), filter.apply(redir)?));
+        if let Some((local_key, local_redir)) = self.local_redirects.get(&bind.id) {
+            let (key, redir) = self
+                .step_entries_by_id
+                .get(&bind.id)
+                .map_or((local_key, local_redir), |(k, r)| (k, r));
+            return Some((key.clone(), filter.apply(redir)?, SmallVec::new()));
         }
         if !self.base_env.by_id.contains_key(&bind.id) {
             return None;
@@ -1188,14 +1542,33 @@ impl<'a> EnvRewriter<'a> {
             if !bind.mutable && is_function(self.base_env, bind) {
                 let n = ArcStr::from(bind.name.as_str());
                 let r = Redirect::Function(n.clone());
-                return Some((n, filter.apply(&r)?));
+                return Some((n, filter.apply(&r)?, SmallVec::new()));
             }
-            self.outer_redirects.get(&bind.id)?.clone()
+            self.step_entries_by_id
+                .get(&bind.id)
+                .or_else(|| self.outer_redirects.get(&bind.id))?
+                .clone()
         } else {
             let k = ref_key(name);
-            (ArcStr::from(k), self.map.get(k)?.clone())
+            let r = self
+                .step_entries_by_key
+                .get(k)
+                .or_else(|| self.outer_by_key.get(k))?
+                .clone();
+            (ArcStr::from(k), r)
         };
         let r = filter.apply(&redir)?;
+        Some((key, r, touched))
+    }
+
+    fn resolve_redirect(
+        &mut self,
+        scope: &ModPath,
+        name: &ModPath,
+        filter: RedirectFilter,
+        record_use: bool,
+    ) -> Option<(ArcStr, Redirect)> {
+        let (key, r, touched) = self.lookup_redirect(scope, name, filter)?;
         if record_use
             && !matches!(
                 r,
@@ -1219,36 +1592,7 @@ impl<'a> EnvRewriter<'a> {
         name: &ModPath,
         filter: RedirectFilter,
     ) -> Option<Redirect> {
-        let (hit, _, mut via_inner_use) =
-            lookup_with_use_trace(&self.env, scope, &self.active_use_scopes, name);
-        let bind = hit?;
-        if let Some((_, redir)) = self.local_redirects.get(&bind.id) {
-            return filter.apply(redir);
-        }
-        if !self.base_env.by_id.contains_key(&bind.id) {
-            return None;
-        }
-        if !via_inner_use {
-            let base_id = self
-                .base_env
-                .lookup_bind(self.base_scope, name)
-                .ok()
-                .flatten()
-                .map(|(_, b)| b.id);
-            if base_id != Some(bind.id) {
-                via_inner_use = true;
-            }
-        }
-        let redir = if via_inner_use {
-            if !bind.mutable && is_function(self.base_env, bind) {
-                let r = Redirect::Function(ArcStr::from(bind.name.as_str()));
-                return filter.apply(&r);
-            }
-            &self.outer_redirects.get(&bind.id)?.1
-        } else {
-            self.map.get(ref_key(name))?
-        };
-        filter.apply(redir)
+        self.lookup_redirect(scope, name, filter).map(|(_, r, _)| r)
     }
 
     fn rewrite_path(

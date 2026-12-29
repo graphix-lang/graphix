@@ -36,6 +36,7 @@ mod machine;
 mod on;
 mod queued;
 mod rewrite;
+pub use rewrite::free_binds;
 #[cfg(test)]
 mod test;
 

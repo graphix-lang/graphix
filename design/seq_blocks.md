@@ -610,11 +610,13 @@ the outer step spends those fires. So does the seq of a function the step
 bound as it ran, though the function's own reads take no fire from
 before. An `await` it enters reports only the fire it was owed on entry.
 When a machine's run starts, it drops each pending fire whose input an
-enclosing tracker read in or after the fire's cycle
-(`TrackedFires::drop_read`, visible even during ordinary-cycle updates of
-enclosing trackers through `CatchUpKind::History`), so a nested `seq` or
-one inside a helper function never re-delivers an event an earlier step
-already took. A collection's walk names what its slots read,
+enclosing tracker read in or after the fire's cycle by another step or an
+earlier entry of this step (or, for an enclosing step select, in an
+earlier run or an earlier entry of this arm; `TrackedFires::drop_read`,
+visible even during ordinary-cycle updates of enclosing trackers through
+`CatchUpKind::History`), so a nested `seq` or one inside a helper function
+keeps its own trigger and events named by its step while never
+re-delivering an event an earlier step or run already took. A collection's walk names what its slots read,
 and its prototype, which never runs, only while it has none.
 Until it sleeps the step is not said to read what it let go
 (`TrackedFires::passed`, which leaves `per_arm` and `pending` intact until
@@ -652,10 +654,10 @@ are nested, and an event nobody read stays owed, also where the whole seq
 slept through a newer one. An awake `CFlag::SeqStep` select whose arms or guards read live external
 inputs (`Select::live_arms`, skipping statically resolved call targets —
 static lambdas, their static callback arguments, and `Stateless`/`Io`
-builtins — and `CFlag::Dispatch` trait dispatches so pure-call selects
-stay fused, while keeping dynamic calls, stateful builtins, reactive
-function bindings, and unmaterialized `Callee::Imaged` calls in the
-node-walk) reports under
+builtins — so pure-call selects and pure trait dispatches stay fused,
+while keeping trait dispatches whose impls capture live variables, dynamic
+calls, stateful builtins, reactive function bindings, and unmaterialized
+`Callee::Imaged` calls in the node-walk) reports under
 `external_refs()` only its scrutinee, consulted guards, and selected arm
 (walking every arm while asleep so sleeping trackers still observe fires),
 and sets `Event::learned` whenever its selected arm, consulted guards, or
@@ -663,10 +665,11 @@ sleep state changes; `TrackedFires::evaluate` defers spending pending
 fires until after `evaluated` refreshes active reads. A `select` inside a
 called function is an ordinary body select (no `CFlag::SeqStep`), so the
 call counts as reading all of the function's captures while the step runs. So an untaken arm
-does not spend an enclosing step's or arm's fire: such an event stays owed
-to another arm or step, and once taken there (in or after the fire's
-cycle, `CatchUp::read_after`) the sleeping select drops it on rebirth and
-waits for the next. A passed step is asleep from the
+does not spend an enclosing step's or arm's fire under `live` (or through
+a call it would make): such an event stays owed to another arm or step,
+and once taken there (in or after the fire's cycle, `CatchUp::read_after`)
+the sleeping select drops it on rebirth and waits for the next, while a
+plain name in an untaken arm is still taken in the step's entry snapshot. A passed step is asleep from the
 cycle it is passed, whatever its machine does after; a step selected when its machine falls asleep
 saw every write until then, walked or not (`all_fell_asleep`). A step's
 own `let` fire
@@ -826,10 +829,12 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   spend it for another arm or guard that wakes later in the run. The
   fires no consumer has read are in `pending` as well, and a rebirth
   makes that every consumer's `live_pending` (`reborn`), less those a
-  tracker around the select read a fire of in or after `fired_at` (`*at >=
-  cycle`): each tracker keeps the cycle it last read a fire of an input in
-  (`last_read`), its scope shows it to the selects inside, and non-entry
-  fires spent by a consumer propagate to enclosing trackers via
+  tracker around the select read a fire of in or after `fired_at` by
+  another step/run or an earlier entry (`ReadHistory`): each tracker keeps
+  its read history (`last_read` per `(cycle, token)` for machines;
+  `prev_run_read` plus per-consumer `consumer_reads` for step selects),
+  its scope shows it to the selects and nested machines inside, and
+  non-entry fires spent by a consumer propagate to enclosing trackers via
   `Event::entry_reads`. A guard is evaluated as an arm is
   (`evaluate`), with its own consumer slot. The select's second `observe`
   of a cycle, after a deselect, leaves out the consumers that ran in it.
