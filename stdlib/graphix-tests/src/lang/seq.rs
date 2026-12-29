@@ -2693,13 +2693,12 @@ run!(
     prints(REV1229_23_DYNAMIC_FN_EXPECTED)
 );
 
-#[tokio::test]
-async fn rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image() -> Result<()> {
-    use graphix_compiler::{
-        expr::Load,
-        rt::{GXEvent, RegistrationImage},
-    };
-    use graphix_package_core::testing::{self, TestCtx, config};
+pub(super) async fn assert_warm_image_matches(
+    program: &str,
+    expected: &str,
+) -> Result<()> {
+    use graphix_compiler::{expr::Load, rt::RegistrationImage};
+    use graphix_package_core::testing::{self, Collect, TestCtx, config, updates_until};
     use tokio::sync::{mpsc, oneshot};
 
     for mode in [Mode::Jit, Mode::Interp] {
@@ -2713,21 +2712,22 @@ async fn rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image() -> Result<()>
             })?
             .flags(mode.flags())
             .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(REV1229_23_DYNAMIC_FN_PROGRAM.into()))
+            .program(Load::Text(program.into()))
             .program_image(prog_tx),
         )
         .await?;
         let image = prog_rx.await??.image;
-        let _ = cold.rt.program().await?.expect("cold program");
-        tokio::time::timeout(testing::HANG_GUARD, cold.rt.wait_settled()).await??;
-        let mut cold_last = None;
-        while let Ok(mut batch) = cold_rx.try_recv() {
-            for e in batch.drain(..) {
-                if let GXEvent::Updated(_, v) = e {
-                    cold_last = Some(testing::data(v).to_string());
-                }
-            }
-        }
+        let compiled = cold.rt.program().await?.expect("cold program");
+        let cold_vals = updates_until(
+            &cold.rt,
+            &mut cold_rx,
+            compiled.exprs.last().unwrap().id,
+            Collect::Settled,
+        )
+        .await?;
+        let cold_last =
+            cold_vals.into_iter().last().map(|v| testing::data(v).to_string());
+        drop(compiled);
         cold.shutdown().await;
 
         let (tx, mut warm_rx) = mpsc::channel(32);
@@ -2740,26 +2740,32 @@ async fn rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image() -> Result<()>
         )
         .await?;
         assert!(warm.rt.env_stats().await?.restored);
-        let _ = warm.rt.program().await?.expect("warm program");
-        tokio::time::timeout(testing::HANG_GUARD, warm.rt.wait_settled()).await??;
-        let mut warm_last = None;
-        while let Ok(mut batch) = warm_rx.try_recv() {
-            for e in batch.drain(..) {
-                if let GXEvent::Updated(_, v) = e {
-                    warm_last = Some(testing::data(v).to_string());
-                }
-            }
-        }
+        let compiled = warm.rt.program().await?.expect("warm program");
+        let warm_vals = updates_until(
+            &warm.rt,
+            &mut warm_rx,
+            compiled.exprs.last().unwrap().id,
+            Collect::Settled,
+        )
+        .await?;
+        let warm_last =
+            warm_vals.into_iter().last().map(|v| testing::data(v).to_string());
+        drop(compiled);
         warm.shutdown().await;
 
-        assert_eq!(
-            cold_last.as_deref(),
-            Some(REV1229_23_DYNAMIC_FN_EXPECTED),
-            "{mode:?}"
-        );
+        assert_eq!(cold_last.as_deref(), Some(expected), "{mode:?}");
         assert_eq!(warm_last, cold_last, "{mode:?}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image() -> Result<()> {
+    assert_warm_image_matches(
+        REV1229_23_DYNAMIC_FN_PROGRAM,
+        REV1229_23_DYNAMIC_FN_EXPECTED,
+    )
+    .await
 }
 
 const REV1230_18_TRAIT_DISPATCH_PROGRAM: &str = r#"{
@@ -2810,69 +2816,9 @@ run!(
 
 #[tokio::test]
 async fn rev1230_18_trait_dispatch_warm_image() -> Result<()> {
-    use graphix_compiler::{
-        expr::Load,
-        rt::{GXEvent, RegistrationImage},
-    };
-    use graphix_package_core::testing::{self, TestCtx, config};
-    use tokio::sync::{mpsc, oneshot};
-
-    for mode in [Mode::Jit, Mode::Interp] {
-        let (tx, mut cold_rx) = mpsc::channel(32);
-        let (reg_tx, _reg_rx) = oneshot::channel();
-        let (prog_tx, prog_rx) = oneshot::channel();
-        let par = mode.par();
-        let cold = TestCtx::start(
-            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
-                ctx.control.set_par_mode(par);
-            })?
-            .flags(mode.flags())
-            .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(REV1230_18_TRAIT_DISPATCH_PROGRAM.into()))
-            .program_image(prog_tx),
-        )
-        .await?;
-        let image = prog_rx.await??.image;
-        let _ = cold.rt.program().await?.expect("cold program");
-        tokio::time::timeout(testing::HANG_GUARD, cold.rt.wait_settled()).await??;
-        let mut cold_last = None;
-        while let Ok(mut batch) = cold_rx.try_recv() {
-            for e in batch.drain(..) {
-                if let GXEvent::Updated(_, v) = e {
-                    cold_last = Some(testing::data(v).to_string());
-                }
-            }
-        }
-        cold.shutdown().await;
-
-        let (tx, mut warm_rx) = mpsc::channel(32);
-        let warm = TestCtx::start(
-            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
-                ctx.control.set_par_mode(par);
-            })?
-            .flags(mode.flags())
-            .registration(RegistrationImage::load(image)),
-        )
-        .await?;
-        assert!(warm.rt.env_stats().await?.restored);
-        let _ = warm.rt.program().await?.expect("warm program");
-        tokio::time::timeout(testing::HANG_GUARD, warm.rt.wait_settled()).await??;
-        let mut warm_last = None;
-        while let Ok(mut batch) = warm_rx.try_recv() {
-            for e in batch.drain(..) {
-                if let GXEvent::Updated(_, v) = e {
-                    warm_last = Some(testing::data(v).to_string());
-                }
-            }
-        }
-        warm.shutdown().await;
-
-        assert_eq!(
-            cold_last.as_deref(),
-            Some(REV1230_18_TRAIT_DISPATCH_EXPECTED),
-            "{mode:?}"
-        );
-        assert_eq!(warm_last, cold_last, "{mode:?}");
-    }
-    Ok(())
+    assert_warm_image_matches(
+        REV1230_18_TRAIT_DISPATCH_PROGRAM,
+        REV1230_18_TRAIT_DISPATCH_EXPECTED,
+    )
+    .await
 }

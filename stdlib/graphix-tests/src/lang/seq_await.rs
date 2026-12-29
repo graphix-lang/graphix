@@ -1524,71 +1524,11 @@ run!(
 
 #[tokio::test]
 async fn rev1230_05_nested_seq_warm_image() -> Result<()> {
-    use graphix_compiler::{
-        expr::Load,
-        rt::{GXEvent, RegistrationImage},
-    };
-    use graphix_package_core::testing::{self, TestCtx, config};
-    use tokio::sync::{mpsc, oneshot};
-
-    for mode in [Mode::Jit, Mode::Interp] {
-        let (tx, mut cold_rx) = mpsc::channel(32);
-        let (reg_tx, _reg_rx) = oneshot::channel();
-        let (prog_tx, prog_rx) = oneshot::channel();
-        let par = mode.par();
-        let cold = TestCtx::start(
-            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
-                ctx.control.set_par_mode(par);
-            })?
-            .flags(mode.flags())
-            .registration(RegistrationImage::save(reg_tx))
-            .program(Load::Text(REV1230_05_NESTED_SEQ_PROGRAM.into()))
-            .program_image(prog_tx),
-        )
-        .await?;
-        let image = prog_rx.await??.image;
-        let _ = cold.rt.program().await?.expect("cold program");
-        tokio::time::timeout(testing::HANG_GUARD, cold.rt.wait_settled()).await??;
-        let mut cold_last = None;
-        while let Ok(mut batch) = cold_rx.try_recv() {
-            for e in batch.drain(..) {
-                if let GXEvent::Updated(_, v) = e {
-                    cold_last = Some(testing::data(v).to_string());
-                }
-            }
-        }
-        cold.shutdown().await;
-
-        let (tx, mut warm_rx) = mpsc::channel(32);
-        let warm = TestCtx::start(
-            config(tx, &crate::TEST_REGISTER, vec![], move |ctx| {
-                ctx.control.set_par_mode(par);
-            })?
-            .flags(mode.flags())
-            .registration(RegistrationImage::load(image)),
-        )
-        .await?;
-        assert!(warm.rt.env_stats().await?.restored);
-        let _ = warm.rt.program().await?.expect("warm program");
-        tokio::time::timeout(testing::HANG_GUARD, warm.rt.wait_settled()).await??;
-        let mut warm_last = None;
-        while let Ok(mut batch) = warm_rx.try_recv() {
-            for e in batch.drain(..) {
-                if let GXEvent::Updated(_, v) = e {
-                    warm_last = Some(testing::data(v).to_string());
-                }
-            }
-        }
-        warm.shutdown().await;
-
-        assert_eq!(
-            cold_last.as_deref(),
-            Some(REV1230_05_NESTED_SEQ_EXPECTED),
-            "{mode:?}"
-        );
-        assert_eq!(warm_last, cold_last, "{mode:?}");
-    }
-    Ok(())
+    super::seq::assert_warm_image_matches(
+        REV1230_05_NESTED_SEQ_PROGRAM,
+        REV1230_05_NESTED_SEQ_EXPECTED,
+    )
+    .await
 }
 
 run!(
