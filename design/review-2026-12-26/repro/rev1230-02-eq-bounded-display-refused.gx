@@ -1,0 +1,9 @@
+// An impl over 'a: Eq (a trait bound) that compares its variable is refused as impure
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: true
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .."
+// observed on base (381c57248): true
+type D<'a> = Abstract<'a>;
+impl<'a: Eq> Display for D<'a> { let fmt = |d| "[Eq::eq(d.0, d.0)]" };
+println("[D(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

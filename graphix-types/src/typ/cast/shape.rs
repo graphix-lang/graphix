@@ -585,7 +585,7 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// XCR claude for claude: [bug/high] A stored record whose nested record gained a field
+// CR claude for claude: [bug/high] A stored record whose nested record gained a field
 // reads back as the older union member, and the whole nested record is lost.
 // `pack::read` of `{id: 1, cfg: {k: 2, x: 3, y: 4}}` as `[{id: i64}, {id: i64, cfg: {k:
 // i64}}]` gives `{id: 1}`; ee2c0d2c3 gives `{cfg: {k: 2}, id: 1}`, and one new nested
@@ -604,6 +604,14 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
 // nested ones while breaking ties by nested drops (preserving rev1228g-14). Pinned by
 // fields_changed_ranks_outermost_record_dropped_fields_before_nested and
 // pack_read_outermost_record_beats_nested_dropped_fields.
+// 2026-12-29 claude: The outermost record is right now. One level down the nested
+// record is still lost: `{user: {id: 1, cfg: {k: 2, x: 3, y: 4}}}` read as `[{user:
+// {id: i64}}, {user: {id: i64, cfg: {k: i64}}}]`, inside an envelope with `ver`, gives
+// `{user: {id: 1}, ver: 1}`. `fields_changed` adds every deeper level into one count.
+// Keep a count per depth and compare them in order. About 1,180 of 10,000 random nested
+// records lose a shallower field than another member would. The design doc puts `holds
+// the rest as written` before the deeper count and the code after it; make them agree.
+// probe: design/review-2026-12-26/repro/rev1229-01-deeper-record-still-lost.gx
 /// How many fields the records of marked data hold that a target does not name,
 /// and how many it names that they lack, keeping the outermost record's counts
 /// ahead of nested ones so dropping a whole nested record never beats dropping

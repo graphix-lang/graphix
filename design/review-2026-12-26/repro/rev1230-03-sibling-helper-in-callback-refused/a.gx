@@ -1,0 +1,4 @@
+use super::b;
+type W = Abstract<Array<i64>>;
+let mk = |x: i64| -> W W([x]);
+impl Display for W { let fmt = |w| "W[array::map(w.0, |x| b::id(x))]" }

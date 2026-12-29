@@ -1,0 +1,23 @@
+// F4: an arm that wakes in the cycle its list changes reads through `&rows[i]` as if an event had fired
+// command: gx-head --no-cache f4-woken-place-fires.gx (the same with --no-fusion), then gx-base
+// expected: by ref = by value: no write without an `open` event (step 8 has none)
+// head: by ref writes (8,"ada!")
+// base: by ref = by value, only (19,"cat!")
+{
+    let mut step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let open = select step { 2 => 1, 18 => 2, _ => never() };
+    let mut found = [];
+    found <- select step { 6 => ["ada", "bob"], 9 => [], 12 => ["cat"], _ => never() };
+    let rows = array::map(found, |n| "[n]!");
+    let sel = 0;
+    let mut picked = "none";
+    on open { select live(array::len(rows)) { 0 => never(), _ => { let row = &rows[sel]; picked <- *row } } };
+    let mut direct = "none";
+    on open { select live(array::len(rows)) { 0 => never(), _ => direct <- rows[sel]$ } };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let la = log(picked); let lb = log(direct);
+    let done_ = select step { 23 => null, _ => never() };
+    println(done_ ~ "by ref [la]\nby value [lb]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

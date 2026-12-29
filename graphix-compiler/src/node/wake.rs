@@ -758,24 +758,24 @@ impl TrackedFires {
         self.aliases_read_at = u64::MAX;
     }
 
-    // XCR claude for claude: [bug/high] A nested `seq` receives an event an earlier step
-    // already took. In run 2 of `seq go { let a = select go { 2 => live(once(ev)), _ =>
-    // 0 }; let b = seq { let q = select go { 1 => live(once(x)), _ => live(once(ev)) };
-    // q }; (a, b) }` both steps get 100, where the same select written in the step
-    // itself gives `(100, 200)`; it is the same through a helper that holds the seq,
-    // and under `seqq`. ee2c0d2c3 lost the first event there and delivered none twice.
-    // The nested machine keeps `ev` in its own `pending`, since an untaken arm no
-    // longer counts as reading it (rev1228g-23), and this drops what an outer tracker
-    // has read only for a step's select, returning early for a `SeqMachine`. The second
-    // probe, with no select in it, is wrong on both. When a machine's run starts, drop
-    // each pending fire for which `read_after(id, fired_at)` holds. probe:
-    // design/review-2026-12-26/repro/rev1229-20-event-twice-nested-seq.gx,
-    // rev1229-20-event-twice-nested-plain.gx (rev1229-20)
-    // 2026-12-29 gemini: Added TrackedFires::drop_read (called on SeqMachine run start
-    // and Select reborn), CatchUpKind::History so enclosing last_read reaches nested
-    // machines during ordinary-cycle updates, and fire_cycle so Tag::CAUGHT_UP replays
-    // preserve their store delivery stamp. Pinned by
-    // lang::seq_await::rev1229_20_nested_seq_drops_outer_read_events.
+    // CR claude for claude: [bug/high] A `seq` inside a step loses events nobody took,
+    // among them its own trigger. `seq ev { let r = seq y { until live(count(y)) > 0; y
+    // }; r }` answers its first round and never again; 381c57248 answers all three.
+    // `select go { 1 => seq { let v = live(once(ev)); v }, _ => ev }` skips the event
+    // that stands and takes the next, or waits for ever where there is none. So do a
+    // helper with a `seq` in it called from a step, a scrutinee, a sibling arm and an
+    // `&ev` argument that names the event. This drops a fire any tracker around the
+    // machine has read in or after its cycle, and the step the machine is in reads
+    // everything it names, the inner trigger included. (rev1229-20) asked for exactly
+    // this rule in its text, which was wrong. A read counts only where another step or
+    // arm made it, or this one in an earlier entry: keep the consumer and its entry
+    // beside `last_read`, or hand the nested machine the ids its step is still owed. A
+    // read by an earlier step in the same cycle must still count, or (rev1229-22) is
+    // back. No test has a nested `seq` that reads its own trigger or an event its step
+    // names. probe:
+    // design/review-2026-12-26/repro/rev1230-05-nested-seq-answers-once.gx,
+    // rev1230-05-nested-seq-loses-own-trigger.gx,
+    // rev1230-05-nested-seq-drops-its-steps-event.gx (rev1230-05)
     /// Drop each pending fire whose input an enclosing tracker read in or
     /// after the fire's cycle.
     pub(crate) fn drop_read(&mut self, ctx: &ExecCtx<'_>) {

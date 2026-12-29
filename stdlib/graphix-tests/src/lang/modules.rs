@@ -5797,25 +5797,6 @@ run!(
 // inside the lambda as well as at module root) for both `use b::x; x` and
 // qualified `b::x` inside `on`, `seq`, and `seqq` lambdas.
 run!(
-    // XCR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, so it does not
-    // pin (rev1228g-26): the bug needs the alias, `use a::b`, inside the lambda. The
-    // probe gives 11 there and 21 here. The same part of
-    // `rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod` puts the
-    // alias at the root too. And
-    // `drain_uses_multi_glob_order_independent_and_scales_linearly` allows 2 s for 400
-    // root globs, which ee2c0d2c3 does in 0.23 s: 800 globs in a block tell the two
-    // apart, counted by work and not by the clock. probe:
-    // design/review-2026-12-26/repro/rev1229-42-inner-glob-shadows-alias/main.gx
-    // (rev1229-42)
-    // 2026-12-29 gemini: Moved use a::b inside the lambda in
-    // lang::modules::rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda
-    // and
-    // expr::seq::test::rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod;
-    // replaced the 2s wall-clock check in
-    // node::module::test::drain_uses_multi_glob_order_independent_and_scales_linearly
-    // with 800 block globs plus deterministic work-count tests
-    // env::lexical::use_order::tests::drain_uses_block_globs_scale_linearly and
-    // deep_nesting::many_globs_in_a_block_check_in_linear_time.
     rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda,
     is(Value::String("21-22-23-24-11".into())),
     "/test.gx" => r#"

@@ -1,0 +1,9 @@
+// array
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: :map(w.0, |x| b::id(x)) in a Display method, b a sibling module, is refused as impure:W["1"]
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .."
+// observed on base (381c57248): :map(w.0, |x| b::id(x)) in a Display method, b a sibling module, is refused as impure:W["1"]
+mod b;
+mod a;
+println("[a::mk(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

@@ -1,0 +1,18 @@
+// A plain name in an untaken arm still uses the event up, which seq.md now says it does not
+// run: gx-head --no-cache untaken_plain_spends.gx   (same with --no-fusion)
+// expected by seq.md ("An untaken arm ... does not spend an event"): plain and nested (7, 100), as live, liveo and noname
+// head: plain (7, 200), nested (7, 200); live, liveo, noname (7, 100)
+// base: plain (7, 200), nested (7, 200)
+{
+  let mut step = 0;
+  step <- select step { n if n < 60 => n + 1, _ => never() };
+  let go = select step { 5 => 1, _ => never() };
+  let mut d: i64 = never(); d <- select step { 20 => 1, _ => never() };
+  let mut ev: i64 = never(); ev <- select step { 2 => 50, 10 => 100, 30 => 200, _ => never() };
+  let plain = seq go { let w = await(d); let a = select go { 1 => 7, _ => ev }; let b = await(ev); (a, b) };
+  let live_ = seq go { let w = await(d); let a = select go { 1 => 7, _ => live(ev) }; let b = await(ev); (a, b) };
+  let liveo = seq go { let w = await(d); let a = select go { 1 => 7, _ => live(once(ev)) }; let b = await(ev); (a, b) };
+  let nested = seq go { let w = await(d); let a = seq { let q = select go { 1 => 7, _ => ev }; q }; let b = await(ev); (a, b) };
+  let noname = seq go { let w = await(d); let a = 7; let b = await(ev); (a, b) };
+  select step { t@ 59 => { println(t ~ "plain=[plain] live=[live_] liveo=[liveo] nested=[nested] noname=[noname]"); sys::exit(t ~ 0) }, _ => never() }
+}

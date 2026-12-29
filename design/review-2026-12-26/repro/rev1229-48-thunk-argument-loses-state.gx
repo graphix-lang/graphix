@@ -1,0 +1,14 @@
+// title: a callback out of a thunk handed to a helper, called where it is returned, loses its state when hidden
+// command: $GRAPHIX --no-cache st-thunkarg.gx (and with --no-fusion)
+// expected: 1 2 -1 -1 3 4 (the same program with a second copy of `panel` for the inner call)
+// observed on head: 1 2 -1 -1 1 2, both engines
+// observed on base: 1 2 -1 -1 1 2, both engines
+let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+    let call = |f: fn() -> fn(x: i64) -> i64| f();
+    select open { true => call(|| body)(x), false => -1 }
+};
+let step = array::iter([0, 1, 2, 3, 4, 5]);
+let open = select step { 2 | 3 => false, _ => true };
+let r = panel(open, |x| panel(true, |x| count(x), x), step);
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

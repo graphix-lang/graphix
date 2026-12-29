@@ -1080,7 +1080,7 @@ impl<'a> Site<'a> {
     }
 }
 
-// XCR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
+// CR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
 // function called above the captured `let` is not seen. With `let f = |x| { mod d
 // dynamic { .. source "let r = p1 == p2" }; d::r }; let r0 = f(1); let k = 10; impl Eq
 // for P { .. a.0 % k .. }`, the check and the build accept it and `p1 == p2` is `true`,
@@ -1092,6 +1092,12 @@ impl<'a> Site<'a> {
 // coretraits::Uses::name_def and walked their surviving ScopeNames via
 // name_dynamic_scopes so calls above a captured let reach dynamic modules inside their
 // callees. Pinned by lang::traits::rev1229_18_*.
+// 2026-12-29 claude: Calls through functions, callbacks, methods and struct fields are
+// caught now. A dynamic module inside a labelled default is not: the probe is accepted
+// and prints a wrong `true`, where the same default without the module is refused.
+// `name_def` collects the module names of the defaults but searches only the scopes
+// under `body_lexical`. probe:
+// design/review-2026-12-26/repro/rev1229-18-dynamic-module-in-default.gx
 /// Whether `n` does no more than put its children's values together, so it
 /// can run no trait method. A map literal compares its keys; a dynamic module
 /// loads and runs its body where it stands.

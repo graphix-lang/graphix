@@ -1,0 +1,24 @@
+// F2: `*(live(p))` in an outer block's lambda, called in a nested `on`, loses the reference's fire when it lands in the outer event's cycle, and reads stale from there on
+// command: gx-head --no-cache f2-live-ref-lost-in-nested.gx (the same with --no-fusion), then gx-base
+// expected: the three spellings agree: [(3,10),(6,100),(9,10),(11,100),(12,100)]
+// head: outerlam has no (9,10); formal and innerlam have it
+// base: all three agree
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let v = 10;
+    let w = 100;
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let j = select step { 3 => 1, 12 => 2, _ => never() };
+    let mut p = &v;
+    p <- select step { 5 => &w, 8 => &v, 10 => &w, _ => never() };
+    let a = on k { let f = |x: i64| x + *(live(p)); on j { f(0) } };
+    let b = on k { let f = |x: i64, q: &i64| x + *q; on j { f(0, live(p)) } };
+    let c = on k { on j { let f = |x: i64| x + *(live(p)); f(0) } };
+    let mut la = []; la <- a ~ array::push(la, (step, a));
+    let mut lb = []; lb <- b ~ array::push(lb, (step, b));
+    let mut lc = []; lc <- c ~ array::push(lc, (step, c));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "outerlam [la]\nformal   [lb]\ninnerlam [lc]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

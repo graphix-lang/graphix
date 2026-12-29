@@ -1,0 +1,8 @@
+// The refusal of a missing NoFun under a constructor does not say which variable to bound (Data's does)
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: add NoFun to the bound of 'a
+// observed on head (7d6b86f7d): the body needs Array<'a> to be NoFun, which the bounds of the signature's variables do not say
+// observed on base (381c57248): NoFun is not a type there; with Data: add Data to the bound of 'a
+mod b;
+println(b::f([1]));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

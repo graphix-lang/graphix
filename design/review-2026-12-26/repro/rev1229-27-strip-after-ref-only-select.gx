@@ -1,0 +1,7 @@
+// title: `x$` after a select over a parameter that holds `&mut x` but not `x` is still refused (rev1229-27's third probe without the `x`)
+// command: $GRAPHIX --check F
+// expected: checks, prints 3 then 4 (what is written is the definition's own i64)
+// observed on head and base: refused, "the type of the operand of ? or $ is not known here: annotate it"
+let f = |p| { let mut x = null; x <- p ~ 3; select (p, &mut x) { (`A, r) => *r <- p ~ 4, _ => never() }; x$ };
+println("[f(`A)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

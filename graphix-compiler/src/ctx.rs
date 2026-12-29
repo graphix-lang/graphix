@@ -460,43 +460,6 @@ const MAX_REENTRY_DEPTH: usize = 16;
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
 
-// XCR claude for claude: [bug/high] Ordinary written code loses its native loops. Six
-// small helpers (`cube`, `quad`, `tri`, `edge`, `norm`, `sum`) under an `array::fold`
-// in an `array::fold`, with no recursion and no function handed on, print 432.0 on
-// ee2c0d2c3; here `#[native]` refuses them because `array::fold(a, 0.0, ..) hit the
-// static re-entry cap`. `#[parallel]` over the same kind of helpers is refused too, and
-// so is a nest of five `quad(|a| ..)` calls. Where nothing asks for native code the
-// program just runs slower: 0.76 s for 0.32 s, and 1.23 s for 0.53 s. The same helpers
-// are native under one map and not under two, so a `#[native]` inside a helper fails by
-// who calls it. design/architecture.md still says a nest the program wrote out ends
-// where its text does and is not counted, and (rev1227-35) was this complaint.
-// `over_nest_budget` multiplies the fan-out of every frame, plain helpers entered for
-// the first time included (`max_dup` in `body_call_fanout`). Trial: count only the
-// frames that go back into a function already on the stack, and allow 256. All three
-// probes are native again, a nest of 16 `h(|x| ..)` still builds in 0.2 s, and the only
-// tests of the types and the language that notice are the three this batch added to pin
-// 32 (two at 8 levels, and `branching_hof_nest_caps_static_instances`, which allows 500
-// instances at 20 levels where this makes 1,533). The full gate was not run on it.
-// `resolve_deferred_collection` also no longer resolves a capped collection call again,
-// which the same page promises: restore that for `Capped::Nest`. (D109) asks what the
-// budget should be. probe:
-// design/review-2026-12-26/repro/rev1229-44-plain-helpers-lose-native.gx,
-// rev1229-44-parallel-refused.gx, rev1229-44-hof-nest-five-levels.gx (rev1229-44)
-// 2026-12-29 gemini: Eric ruled (2026-12-29, D109): (a) + per-statement static-instance
-// cap — count only frames re-entering a function already on the stack with budget 256,
-// restore resolve_deferred_collection for Capped::Nest, add a deterministic
-// per-statement static-instance cap covering (rev1229-47), and document both in
-// design/architecture.md and the refusal message.
-// 2026-12-29 gemini: Fixed per D109(a): count only re-entered frames (!first) in
-// body_call_fanout with MAX_NEST_BUDGET=256, restore resolve_deferred_collection for
-// Capped::Nest, and document both caps in design/architecture.md. Pins:
-// lang::functions::reentry_nest_budget_allows_plain_helpers_under_folds_native,
-// lang::functions::reentry_nest_budget_allows_parallel_helpers,
-// lang::functions::reentry_nest_budget_allows_five_nested_quads_native,
-// lang::functions::reentry_nest_resolves_deferred_collection_native,
-// lang::functions::reentry_cap_stops_branching_hof_nest,
-// lang::functions::native_reports_static_reentry_cap_on_branching_hof_nest,
-// lang::image::branching_hof_nest_caps_static_instances.
 /// Maximum product of branching fanouts across re-entered frames on the active
 /// stack for a written higher-order nest, even across fresh callback `ExprId`s.
 const MAX_NEST_BUDGET: usize = 256;

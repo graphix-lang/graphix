@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
-// XCR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
+// CR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
 // function with untyped parameters: `|m, k| map::get(m, k)$`, `|xs, p| array::find(xs,
 // p)$`, `|l| list::head(l)$`, `|a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ }` and
 // `y <- a ~ opt::or(y, a)$` all say `the type of the operand of ? or $ is not known
@@ -63,9 +63,32 @@ use triomphe::Arc;
 // rev1229_25_error_beside_opt_or_strip_passes,
 // rev1229_25_error_beside_opt_or_raise_refused, and
 // rev1229_25_identity_callee_beside_null_stays_refused.
+// 2026-12-29 claude: The four probes pass, and three shapes that ran on 381c57248 are
+// refused now: `$` on a part of the result (`pick(a, b).host$`, `.0`, a destructuring
+// let, an element, a payload), and `$$` or `?$` that takes the error and then a null
+// (`y <- opt::ok_or(a, `Missing); y$$`). A callee that returns a bare variable
+// (`(select ready { true => once(a), false => null })$`) is still refused, as before,
+// though design/tvar_constraints.md accepts it, and
+// `rev1229_25_identity_callee_beside_null_stays_refused` pins that.
+// `note_callee_strippable` looks only at the top of the return type and keeps one flag.
+// Tried again: `exempt_copied` returning `copied(u)`, as this CR asked, accepts all
+// three and the four probes, and `note_callee_strippable`, the `STRIP_*` flags and
+// `callee_strippable` can go. Seven of the `rev1228g_29_shaped_*_refused` tests, that
+// one and `rev1229_25_error_beside_opt_or_raise_refused` pin these refusals and must
+// change with it: with the change seven of the nine are accepted, and what they print
+// is right, and two are refused for a better reason. probe:
+// design/review-2026-12-26/repro/rev1229-25-strip-field-of-result-refused.gx,
+// rev1229-25-error-then-null-refused.gx, rev1229-25-plain-variable-callee-refused.gx
 pub(super) const STRIP_NULL: u8 = 1;
 pub(super) const STRIP_ERROR: u8 = 2;
 
+// CR claude for claude: [bug/medium] ``let shown: [i64, null] = cfg; let n =
+// opt::ok_or(cfg, `Missing)$; n + 1`` over a `cfg` read from JSON is refused as
+// `ambiguous between [i64, null] and [null, 'a]`, where `[i64, null]` is the one
+// answer. 381c57248 accepts it, reads null and prints nothing. The trace shows `i64 <=
+// Error<'e>` related for the callee's variable, so the `$` binds it to a member it
+// takes off. probe:
+// design/review-2026-12-26/repro/rev1230-16-ok-or-beside-annotated-read.gx (rev1230-16)
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a
@@ -588,25 +611,17 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
     }
 }
 
+// CR claude for claude: [perf/medium] A chain of conditional updates of a tagged union
+// checks two to three times slower: eight `select c { true => {s with f: 1}, false => s
+// }` over 100 kinds take 5.0 s, against 1.9 s on 381c57248, and over 40 kinds 1.0 s
+// against 0.5 s. (rev1229-29) took away the limit on what is held in all, and each step
+// now holds every member of the one before. Above 256 kinds the order of the members
+// still decides whether an update is accepted, as before. probe:
+// design/review-2026-12-26/repro/rev1230-17-conditional-updates-cost.py,
+// rev1230-17-with-257-kinds-order.py (rev1230-17)
 impl WithShape {
     const EXACT: usize = 32;
     const KINDS: usize = 256;
-    // XCR claude for claude: [bug/low] `{s with ..}` over more than 256 records loses
-    // which fields go together, and whether it does depends on the order of the writes:
-    // 129 kinds of two records are refused where 128 check, and the same writes check
-    // with the 36-record kind first and are refused with it last. ee2c0d2c3 accepts all
-    // three. A kind over 32 records is joined and leaves `held`, so whether the total
-    // passes the cap turns on what arrived before. No rule may accept or refuse by
-    // order: count every record that ever arrived, or drop the total and keep the
-    // limits per kind and on the number of kinds. `rev1228g_31_..` asserts the cap at
-    // exactly 128 kinds, one short of where it bites. probe:
-    // design/review-2026-12-26/repro/rev1229-29-with-258-records.gx,
-    // rev1229-29-with-big-first.gx, rev1229-29-with-big-last.gx (rev1229-29)
-    // 2026-12-29 gemini: Removed order-dependent WithShape::MAX_HELD cap (keeping
-    // per-kind EXACT=32, KINDS=256, and hash dedup) and added per-cell BoundIndex in
-    // Solving::record so large lower-bound lists stay O(1) amortized. Pinned by
-    // rev1229_29_with_update_258_records_and_order_independent and
-    // rev1228g_31_with_many_kinds_and_variants_scales_linearly.
     const HASH_THRESHOLD: usize = 8;
     const JOINED_INDEX_THRESHOLD: usize = 4;
 

@@ -1,0 +1,14 @@
+// title: the order of two writes decides whether a read in a loop checks (CR 35 again, new pair)
+// command: $GRAPHIX --no-cache --check F ; compare with f2-write-order-B.gx (the two `<-` lines swapped)
+// expected: one verdict for both files; tvar_constraints.md "statement order does not change the verdict"
+// observed on head: A refused, "ambiguous between [null, 'a]: annotate it"; B checks, prints (7, 7, 7)
+// observed on base: both check and print (7, 7, 7)
+let w = |x, y| opt::or_default(x, y);
+let v = json::read("7")$;
+let mut a = v;
+let mut b = v;
+let r = opt::or(b, 1);
+b <- once(w(a, 1));
+a <- once(w(a, b));
+println((a, b, r));
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

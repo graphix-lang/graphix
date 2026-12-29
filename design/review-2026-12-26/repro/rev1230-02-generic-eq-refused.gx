@@ -1,0 +1,9 @@
+// An Eq impl of a generic type bounded by Discernible is refused as impure (rev1229-17 fix)
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: true false; D100 allows Discernible on an Eq impl, and with no bound the check says "add Discernible to the bound of 'a"
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .."
+// observed on base (381c57248): true false
+type Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>;
+impl<'a: Discernible> Eq for Opt<'a> { let eq = |a, b| a.0 == b.0 };
+println("[Opt(`Some(1)) == Opt(`Some(1))] [Opt(`Some("a")) == Opt(`Some("b"))]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

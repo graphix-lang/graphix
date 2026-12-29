@@ -1,0 +1,12 @@
+// title: a state seeded from a read that two writers default from itself is refused (CR 32's null-only test)
+// command: $GRAPHIX --no-cache F   (and --check F)
+// expected: checks, prints 7 7 7 (one writer alone checks; so does `let v: [i64, null] = ..`; tvar_constraints.md
+//   row 123, 188: v is asked at [i64, null] by both). skill: "Do not write a type annotation unless the checker asks"
+// observed on head (7d6b86f7d): refused, "the type of this value is ambiguous between [null, 'a]: annotate it" (one type)
+// observed on base (381c57248): prints 7 7 7
+let v = json::read("7")$;
+let mut m = v;
+m <- once(opt::or_default(m, 1));
+m <- once(opt::or_default(m, 2));
+println(m);
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

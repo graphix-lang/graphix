@@ -1,0 +1,23 @@
+// title: PackData now refuses an optional field of a type with a written to_value, inside a type with a written from_value
+// command: $GRAPHIX --no-cache 03-optional-to-value.gx   (and --check)
+// expected: accepted, as json accepts the same type: book/src/stdlib/json.md "an abstract type stands in a union only beside `null`"
+// observed head: refused, "null and Day in [null, Day] collide"
+// observed base: true [User({joined: Day(3), name: "ann"}), User({joined: null, name: "bob"})]
+// an optional field of a type with a written to_value, inside a type with a written from_value
+type Day = Abstract<i64>;
+impl Cast for Day {
+    let to_value = |d: Day| -> Any "day [d.0]";
+    let from_value = |v| select cast<string>(v) { error as e => e, s => select str::strip_prefix(#pfx: "day ", s) { null as _ => error(`InvalidCast("not a day")), n => select str::parse(n) { error as _ => error(`InvalidCast("not a day")), i64 as i => Day(i) } } }
+};
+type User = Abstract<{joined: [Day, null], name: string}>;
+impl Cast for User {
+    let from_value = |v| select cast<{joined: [Day, null], name: string}>(v) {
+        error as e => e,
+        {name: "", ..} => error(`InvalidCast("a user needs a name")),
+        x => User(x)
+    }
+};
+let us = [User({joined: Day(3), name: "ann"}), User({joined: null, name: "bob"})];
+let back: Array<User> = pack::read(pack::write_bytes(us)$)$;
+println("[back == us] [back]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

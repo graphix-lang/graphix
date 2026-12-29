@@ -1,0 +1,9 @@
+// A 'a: NoFun value handed to a sibling module's helper counts as a possible function; with Data or Discernible in its place it prints W1
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: W1
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .."
+// observed on base (381c57248): NoFun is not a type there
+mod b;
+mod a;
+println("[a::mk(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

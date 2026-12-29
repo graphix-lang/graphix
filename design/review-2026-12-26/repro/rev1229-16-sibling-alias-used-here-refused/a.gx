@@ -1,0 +1,5 @@
+use super::{m0, m1};
+type W = Abstract<i64>;
+let q = m0::h0;
+impl Display for W { let fmt = |w| "W[q(w.0)]" };
+let mk = |x: i64| W(x)

@@ -1,0 +1,18 @@
+// title: fused and node-walk disagree on a nested callback stored through a reference by a map's callback
+// command: $GRAPHIX --no-cache engines-split.gx (and with --no-fusion)
+// expected: 1 2 3 4 -1 -1 5 -1 -1 -1 6 7 8 (panels one inside another pause; the node-walk's answer)
+// observed on head: fused 1 2 3 4 -1 -1 5 -1 -1 -1 1 2 ; node-walk 1 2 3 4 -1 -1 5 -1 -1 -1 6 7 8
+// observed on base: both engines 1 2 3 4 -1 -1 -1 -1 -1 1
+let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+    let runs = array::map([0], |i| body);
+    let mut run: [fn(x: i64) -> i64, null] = null;
+    array::map([&mut run], |r| *r <- once(x) ~ runs[0]$);
+    let get = || run$;
+    select open { true => get()(x), false => -1 }
+};
+let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+let open = select step { 7 | 8 | 12 => false, _ => true };
+let open2 = select step { 10 | 11 => false, _ => true };
+let r = panel(open, |x| panel(open2, |x| panel(true, |x| count(x), x), x), step);
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

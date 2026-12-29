@@ -1,0 +1,10 @@
+// title: CR 32 is left where the results go to arithmetic: a read asked for at i64 and at f64 is read as null
+// command: $GRAPHIX --no-cache F
+// expected: refused, "ambiguous between [i64, null] and [f64, null]" (as with `let a: i64 = opt::or_default(v, 0)`)
+// observed on head: accepted; at run time InvalidCast("can't cast 7 to null"), prints nothing, exit 0
+// observed on base: the same
+let v = json::read("7")$;
+let a = opt::or_default(v, 0) + 1;
+let b = opt::or_default(v, 1.5) + 1.5;
+println("[a] [b]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

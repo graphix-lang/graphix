@@ -323,23 +323,6 @@ impl Read {
     }
 }
 
-// XCR claude for claude: [perf/medium] Check time doubles with each helper in a chain
-// over a union with two open members. With ``type W<'m> = [`Text(string),
-// `Button(string, 'm), `Row(Array<W<'m>>)]`` and `h1 = |w| h0(w) + h0(w)` and so on, 14
-// helpers take 42 G instructions and 3.2 s, against 1.0 G and 0.1 s on ee2c0d2c3;
-// ``[`Ok('a), `Err('b)]`` and `['a, Error<'b>]` grow the same way. Any two open members
-// count as ambiguous, though their heads differ and the value alone picks one, so
-// `Read::below` gives nothing, the cells count as fed and never merge, and each layer
-// doubles them (rev1228g-27). Count a union ambiguous only where two open members can
-// hold one value: their heads overlap, or one is a bare variable. Pin it by a count of
-// steps. probe: design/review-2026-12-26/repro/rev1229-31-helper-chain-exponential.gx
-// (rev1229-31)
-// 2026-12-29 gemini: Classify flattened open union members by OpenHead in
-// has_ambiguous_union_cell so only overlapping heads or bare variables (checking
-// may_hold_error for Error) count as ambiguous, keeping disjoint-head unions and
-// Result<NoError, E> linear. Pinned by
-// rev1229_31_disjoint_tag_union_helper_chain_scales_linearly and
-// rev1229_31_unbounded_var_beside_error_not_merged.
 /// Whether `t` contains a union whose open-cell routing is ambiguous: two or
 /// more open flattened union members can hold one value (overlapping heads or
 /// a bare variable that may hold the other member), or a parameterized trait /

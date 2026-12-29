@@ -1,0 +1,13 @@
+// title: the same with two `on` handlers over saved state
+// command: $GRAPHIX --no-cache F
+// expected: checks, prints anon (saved is null)
+// observed on head: refused, "the type of this value is ambiguous between [null, 'a]: annotate it"
+// observed on base: checks, prints null, anon, anon
+let saved = json::read("null")$;
+let mut name = saved;
+let load = once(1);
+let reset = sys::time::timer(duration:20.ms, false);
+on load { name <- opt::or_default(name, "anon") };
+on reset { name <- opt::or_default(name, "guest") };
+println(name);
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

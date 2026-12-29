@@ -1,0 +1,12 @@
+// title: PackData now admits [List<Port>, Array<Port>] in a from_value's data; the list reads back as an array
+// command: $GRAPHIX --no-cache 03-list-becomes-array.gx ; expected: refused (base) or true ; head: false .. Ports([Port(1), Port(2)])
+type Port = Abstract<i64>;
+impl Cast for Port {};
+type Ports = Abstract<[List<Port>, Array<Port>]>;
+impl Cast for Ports {
+    let from_value = |v| select cast<[List<Port>, Array<Port>]>(v) { error as e => e, x => Ports(x) }
+};
+let v = Ports([<Port(1), Port(2)>]);
+let back: Ports = pack::read(pack::write_bytes(v)$)$;
+println("[back == v] [v] [back]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

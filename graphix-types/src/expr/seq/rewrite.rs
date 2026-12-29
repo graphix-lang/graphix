@@ -245,18 +245,6 @@ fn populate_mod_body(
     let mut noop =
         |_: CompactString, _: ImportEntry, _: SourcePosition, _: &Arc<Origin>| {};
     let replace = env.replace_imports();
-    // XCR claude for claude: [bug/low] In the REPL, a lambda in an `on` or `seqq` block
-    // reads the first of two imports of one name: `on 1 { let f = |q| { use a::x; use
-    // b::x; x }; f(0) }` gives 1, where the same text outside the block, and ee2c0d2c3,
-    // give 50. The REPL compiles with `CFlag::ReplaceImports`, which the compiler and
-    // `EnvFreeRefs` honour and the three `walk_stmts_with_uses` calls here do not (they
-    // pass `replace = false`). probe:
-    // design/review-2026-12-26/repro/rev1229-39-repl-second-use-ignored.sh (rev1229-39)
-    // 2026-12-29 gemini: Carried CFlag::ReplaceImports on InputTables via
-    // Env::enter_input_with (set in input::compile_top) and Env::replace_imports, and
-    // passed it to all three walk_stmts_with_uses calls in seq/rewrite.rs. Pinned by
-    // lang::modules::rev1229_39_replace_imports_in_on_seq_seqq_lambda and
-    // expr::seq::test::rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
     let _: Result<(), std::convert::Infallible> = env.walk_stmts_with_uses(
         mod_scope,
         true,
@@ -525,20 +513,6 @@ impl Rewrite<'_> {
     }
 }
 
-// XCR claude for claude: [structure/low] The scoping fixes added about 1,060 lines here
-// and hold two of everything: two walkers (`SimpleScopeWalk`, `EnvScopeWalk`) and two
-// rewriters (the map one and `EnvRewriter`), picked by `has_scope_decls`, though the
-// `Env` pair does both jobs. In `lexical.rs`, `record_waiting`, `retry_in`, `mark_read`
-// and `install_scratch_uses` are near copies of `node/module/uses.rs`, and
-// `has_scope_decls` is also in `node/writes.rs`. `LocalScope` is an empty struct, and
-// the `Trait` arms with `rewrite_trait_defaults` look unreachable, since a trait in a
-// function body is refused. Keep the `Env` pair and one copy of the rest. (rev1229-41)
-// 2026-12-29 gemini: Deleted SimpleScopeWalk, the duplicate map rewriter,
-// has_scope_decls in seq/rewrite.rs, empty LocalScope (replaced by free fn shadow), and
-// unreachable Trait/rewrite_trait_defaults arms in rewrite.rs (preserving live CR
-// t-seq-04 on EnvRewriter); unified Waiting, WaitingList, WaitingUses, sig_uses,
-// drain_uses, install_uses, and mark_read in env/lexical.rs with node/module/uses.rs as
-// a thin compiler wrapper.
 /// Compiler-exact AST walker backed by a scratch [`Env`].
 struct EnvScopeWalk<'a, F> {
     base_env: &'a Env,
@@ -1088,6 +1062,13 @@ impl RedirectFilter {
     }
 }
 
+// CR claude for claude: [perf/low] Checking one long `seq` is quadratic since
+// (rev1229-41): 800 `let` steps take 1.8 G instructions against 1.0 G, and 1,600 take
+// 5.6 G against 2.1 G. Each statement builds a rewriter, which copies the environment
+// and binds every name in sight again; keep one for the block and add each step's name
+// to it. Also here: the doc link to `shadow_step` names nothing, `resolve_redirect` and
+// `peek_redirect` are near copies, `writes.rs` still has its own `has_scope_decls` and
+// two walkers, and `EnvFreeRefs` nearly repeats `EnvScopeWalk`. (rev1230-29)
 /// Compiler-exact rewriter backed by a scratch [`Env`].
 struct EnvRewriter<'a> {
     base_env: &'a Env,

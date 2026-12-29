@@ -1464,38 +1464,6 @@ impl Type {
         }
     }
 
-    // XCR claude for claude: [risk/high] (D106) A trait call over a union with a declared
-    // variable in it is now refused at the definition unless the variable is bounded by
-    // `Data`: `let f = 'a: Show |x: ['a, null]| Show::show(x)`, `[Array<'a>, null]`,
-    // `'q: Display` over `['q, null]`, and `impl<'a: Show> Show for Row<'a>` over a
-    // field `['a, null]`. Each checked, built and printed the right answer on
-    // ee2c0d2c3. Four language tests were edited to add `Data +`, no doc states the
-    // rule, and the message is only `[null, 'a] does not implement Show`. `Data` is the
-    // wrong bound besides: a type `C = Abstract<i64>` with `impl Show` is refused at
-    // the call for having no `impl Cast`. The hole behind it (rev1228g-03) is real but
-    // smaller: a variable that turns out to be a function. A direct call with one was
-    // already refused with a good message, one through a second declared function
-    // passed the check and failed the build, and one in an `Eq` impl over the impl's
-    // own variable compared by structure without a word. My preference is in D106:
-    // carry the requirement to the callers of a declared function, as is done for an
-    // untyped one, and refuse at the definition only in an impl over its own variables,
-    // where no caller can be asked. probe:
-    // design/review-2026-12-26/repro/rev1229-12-nullable-generic-refused.gx,
-    // rev1229-12-nullable-generic-impl-refused.gx,
-    // rev1229-12-hole-impl-eq-structural.gx, rev1229-12-hole-through-a-function.gx
-    // (rev1229-12)
-    // 2026-12-29 gemini: Eric ruled (2026-12-29, D106(b)): keep definition-site
-    // checking, introduce a dedicated `NoFun` bound ('holds no function') in
-    // place of `Data` so non-Cast abstracts work, and name `NoFun` clearly in
-    // the refusal message.
-    // 2026-12-29 gemini: Implemented D106(b): added Bound::NoFun (holds no function in
-    // dispatch-tested positions; Data/Concrete/PackData/JsonData/TomlData imply NoFun,
-    // non-Cast abstracts satisfy NoFun, OneNumber does not; union-closed), emitted
-    // refusal messages naming NoFun via UndeclaredBound, updated the 4 Data+ language
-    // tests to NoFun+, and documented NoFun in generics.md, polymorphism.md, traits.md,
-    // and graphix-highlight.js. Pinned by
-    // typ::trait_dispatch::test::no_fun_bound_excludes_functions_and_admits_non_cast_abstracts
-    // and lang::traits::rev1229_12_*.
     /// Whether every subtype of `b` has `!dispatch_holds_fn(env)`.
     fn bound_excludes_fn(
         env: &Env,
@@ -1858,7 +1826,7 @@ impl Type {
         Ok(true)
     }
 
-    // XCR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
+    // CR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
     // `None]`` that the build refuses: with an impl for `` `Some('a)`` and one for ``
     // `None``, `` let f = 'a: Data |x: [`Some('a), `None]| Show::show(x); f(`None) ``
     // fails to build with ``pattern `Some(_) will never match``. The dispatch arm the
@@ -1873,6 +1841,11 @@ impl Type {
     // calls. Pinned by
     // typ::trait_dispatch::test::dispatch_arms_drops_uninhabited_members and
     // lang::traits::rev1229_19_*.
+    // 2026-12-29 claude: Empty variant, tuple and struct members build now. An
+    // abstract over an empty array does not: `'a: Data |x: [Bx<'a>, null]|
+    // Show::show(x)` called with `Bx([])` passes the check, and the build says
+    // `missing match cases: nothing matches Bx<Array<_>>`. probe:
+    // design/review-2026-12-26/repro/rev1229-19-abstract-over-empty-array.gx
     fn trait_holds_in(tid: TraitId, env: &Env, t: &Self, may_fit: bool) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {

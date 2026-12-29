@@ -1,0 +1,12 @@
+// title: `$$` (or `?$`) that takes a callee's error and then a null beside it is newly refused (CR 25's fix)
+// command: $GRAPHIX --no-cache F
+// expected: checks, prints 3 (skill: "Errors come off first: on [T, null, Error<E>] one ? leaves [T, null] .. ?$ takes both")
+// observed on head: refused, "the type of the operand of ? or $ is not known here: annotate it"
+// observed on base: checks, prints 3
+let f = |a| {
+    let mut y = null;
+    y <- opt::ok_or(a, `Missing);
+    y$$
+};
+println(f(3));
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

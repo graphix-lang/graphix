@@ -1,0 +1,43 @@
+// title: PackData now admits a union, inside data a from_value reads, whose arrays, lists and maps read back as another member
+// command: $GRAPHIX --no-cache 03-array-becomes-tuple.gx   (same with --no-fusion)
+// expected: refused by PackData as on base, or `true` each: book/src/stdlib/pack.md "Tuple, struct, variant, list, and abstract kinds
+//   are preserved .. so a value in a union reads back as the member that wrote it"
+// observed head: accepted; 1 false Ports((Port(80), Port(443))) ; 2 false L([Port(1), Port(2)]) ; 3 false (an array of pairs) ; 4 false N((1.0, 2.0))
+// observed base: each of the four refused by --check, "PackData refuses Ports: Array<Port> and (Port, Port) .. collide"
+type Port = Abstract<i64>;
+impl Cast for Port {};
+// a list of ports, or a range
+type Ports = Abstract<[Array<Port>, (Port, Port)]>;
+impl Cast for Ports {
+    let from_value = |v| select cast<[Array<Port>, (Port, Port)]>(v) { error as e => e, x => Ports(x) }
+};
+let v = Ports([Port(80), Port(443)]);
+let back: Ports = pack::read(pack::write_bytes(v)$)$;
+println("1 [back == v] [v] [back]");
+// a list
+type L = Abstract<[List<Port>, Array<Port>]>;
+impl Cast for L {
+    let from_value = |v| select cast<[List<Port>, Array<Port>]>(v) { error as e => e, x => L(x) }
+};
+let v2 = L([<Port(1), Port(2)>]);
+let back2: L = pack::read(pack::write_bytes(v2)$)$;
+println("2 [back2 == v2] [v2] [back2]");
+// a map (its values' stored form is a marked variant)
+type State = Abstract<[`On, `Off]>;
+impl Cast for State {};
+type M = Abstract<[Map<string, State>, Array<(string, State)>]>;
+impl Cast for M {
+    let from_value = |v| select cast<[Map<string, State>, Array<(string, State)>]>(v) { error as e => e, x => M(x) }
+};
+let v3 = M({"a" => State(`On)});
+let back3: M = pack::read(pack::write_bytes(v3)$)$;
+println("3 [back3 == v3] [v3] [back3]");
+// an abstract type in another member only
+type N = Abstract<[Array<f64>, (f64, f64), `Named(Port)]>;
+impl Cast for N {
+    let from_value = |v| select cast<[Array<f64>, (f64, f64), `Named(Port)]>(v) { error as e => e, x => N(x) }
+};
+let v4 = N([1.0, 2.0]);
+let back4: N = pack::read(pack::write_bytes(v4)$)$;
+println("4 [back4 == v4] [v4] [back4]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

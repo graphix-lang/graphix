@@ -1527,21 +1527,6 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
-    // XCR claude for claude: [bug/medium] A helper that only calls another is refused
-    // where the direct call is accepted. With `let title = |over, r| { let row = select
-    // (over, r) { (true, q) => q, (false, _) => {title: null} }; row.title }`,
-    // `title(true, {title: "x"})` prints `x`, and through `let show = |over, r|
-    // title(over, r)` it is refused with `null does not contain string`. It takes an
-    // untyped selector and a field read, of a struct or a tuple, from the select's
-    // result; with the selector annotated it checks. By the trace, the copied field's
-    // result has closed at `null` by the time the string arrives; where that happens
-    // was not found, and this is only where the read's variable is made the scheme's.
-    // It may be (fix27-a-02) again. Older than 4429f6c87. probe:
-    // design/review-2026-12-26/repro/rev1229-34-wrapper-field-of-select.gx (rev1229-34)
-    // 2026-12-29 gemini: Defer unresolved scheme/var from-provenance edges during
-    // copy_in and flush them in flush_copied_from after Left::Waiting completes, and
-    // record self.sent for copied use outputs so wrapper calls keep select-field
-    // provenance. Pinned by rev1229_34_wrapper_over_field_of_select.
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the
@@ -1613,6 +1598,20 @@ impl Solving {
     // of such chains (~/ptmp/fix27/scratch/a/cp-wrong.py). probe:
     // design/review-2026-12-26/repro/fix27-a-02-chained-selects-refused.gx
     // (fix27-a-02)
+
+    // CR claude for claude: [bug/medium] A state compared after a select that writes it
+    // through a bound reference is refused at a call that takes another arm: ``let f =
+    // |ev| { let mut mode = `Idle; select (ev, &mut mode) { (`Go, r) => *r <- ev ~
+    // `Busy, _ => never() }; mode == `Busy }`` accepts ``f(`Go)`` and refuses
+    // ``f(`Stop)`` with ``cannot compare `Idle with `Busy``. With `mode <- ..` in the
+    // arm both are accepted. The state is each instance's since (rev1229-26), and the
+    // write through `r` reaches it only in an instance that takes that arm. 381c57248
+    // never judged the comparison, so it also accepted `mode == 5`. Bind a part of the
+    // pattern the undecided part does not touch in the definition, so its writes count
+    // there. The `quantify_selected` row of design/tvar_constraints.md still names only
+    // what a select binds. probe:
+    // design/review-2026-12-26/repro/rev1230-14-state-compare-refused-at-other-event.gx,
+    // rev1230-14-state-compare-refused-helper.gx (rev1230-14)
     /// Where a select waits on a value the scheme's variables decide, what
     /// it binds and any local open cells in its waiting scrutinees are each
     /// instance's too: a value passes through a select (including `&mut`

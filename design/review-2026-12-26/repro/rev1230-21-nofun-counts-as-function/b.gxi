@@ -1,0 +1,1 @@
+val id: fn<'q: NoFun>(x: 'q) -> string;

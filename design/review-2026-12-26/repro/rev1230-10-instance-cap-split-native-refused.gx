@@ -1,0 +1,24 @@
+// title: a call beside it in the same block takes the native code of a tree an eighth the size of the instance cap
+// command: $GRAPHIX --no-cache cap-split.gx
+// expected: 3336 (1,030 instances in the call tree of `view`, cap 8,192)
+// observed on head: exit 1, `#[native]` refused: "hit the per-statement static instance cap"
+//   (with `let b = x` for `let b = t0(x)` in the three functions, head accepts it and prints 3333)
+// observed on base: 3336
+let t0 = |x: i64| -> i64 x + 1;
+let t1 = |x: i64| -> i64 t0(x) + t0(x + 1);
+let t2 = |x: i64| -> i64 t1(x) + t1(x + 1);
+let t3 = |x: i64| -> i64 t2(x) + t2(x + 1);
+let t4 = |x: i64| -> i64 t3(x) + t3(x + 1);
+let t5 = |x: i64| -> i64 t4(x) + t4(x + 1);
+let t6 = |x: i64| -> i64 t5(x) + t5(x + 1);
+let t7 = |x: i64| -> i64 t6(x) + t6(x + 1);
+let t8 = |x: i64| -> i64 t7(x) + t7(x + 1);
+let t9 = |x: i64| -> i64 t8(x) + t8(x + 1);
+// t9 is 1,023 instances; the whole call tree of `view` is 1,030, an eighth of the cap
+let scene = |x: i64| -> i64 { let a = t9(x) + t0(x); let b = t0(x); a + b };
+let frame = |x: i64| -> i64 { let a = scene(x); let b = t0(x); a + b };
+let view = |x: i64| -> i64 { let a = frame(x); let b = t0(x); a + b };
+let k = 1;
+let r = #[native] view(k);
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

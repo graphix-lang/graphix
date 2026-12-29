@@ -1,0 +1,2 @@
+use super::m0;
+let g = |x: i64| x

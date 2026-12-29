@@ -610,22 +610,6 @@ fn compile_kind(
             SeqAbort::compile(ctx, flags, spec.clone(), scope, top_id, e)
         }
         ExprKind::Fresh(call) => {
-            // XCR claude for claude: [bug/medium] The event of a `fresh` inside an `on`
-            // block is no longer clocked. `on k { let f = |p: &i64| *p; fresh let x =
-            // f(&v) { x } }` starts at cycle 0, before `k` ever fires, and again at
-            // each write to `v`; over `f(live(tick))` with `|_| *r` it misses a call.
-            // `on let`, `seq let` and `seqq let` in the same place are right, and so
-            // was ee2c0d2c3. (rev1228g-44) takes the clock off the whole call, event
-            // included. Detach only the body, and compile the event under the outer
-            // scope. probe:
-            // design/review-2026-12-26/repro/rev1229-10-fresh-event-follows-live.gx
-            // (rev1229-10)
-            // 2026-12-29 gemini: ExprKind::Fresh now passes the outer scope to
-            // CallSite::compile_marked, which detaches on (scope.without_on()) only
-            // for the Fresh body function and site scope while compiling Fresh event
-            // arguments under the outer on scope. Pinned by
-            // rev1229_10_fresh_event_in_on_stays_clocked_while_body_detaches and
-            // on_twin FreshEvent.
             CallSite::compile_marked(ctx, flags, scope, top_id, call, SiteKind::Fresh)
         }
         ExprKind::SeqAwait(call) => {

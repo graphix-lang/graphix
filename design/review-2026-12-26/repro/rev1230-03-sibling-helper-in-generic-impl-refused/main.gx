@@ -1,0 +1,9 @@
+// impl<'a> Display for W<'a> calling a sibling module's generic helper is refused as impure
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: W1
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .."
+// observed on base (381c57248): W1
+mod b;
+mod a;
+println("[a::mk(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

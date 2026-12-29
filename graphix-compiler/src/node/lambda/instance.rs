@@ -498,18 +498,6 @@ impl Apply for GXLambda {
                     Some(VarRead::Late(_)) | None => (),
                 }
             }
-            // XCR claude for claude: [bug/low] (rev1228g-55) is fixed only
-            // for a function with no parameters, since `reinvoke` is read
-            // only where `args` is empty. With `|_: i64| *(&v)`, writing
-            // the same function again answers 10 where `|| *(&v)` answers
-            // 20. Pulse `on_call` whatever the number of parameters. probe:
-            // design/review-2026-12-26/repro/rev1229-11-reinvoked-one-arg-stale.gx
-            // (rev1229-11)
-            // 2026-12-29 gemini: GXLambda::update now folds
-            // ctx.active_call.reinvoke() into call_tag for any parameter count,
-            // keeping only the birth fallback gated on self.args.is_empty().
-            // Pinned by rev1229_11_on_reinvoked_any_arity_refreshes_on_call and
-            // on_reinvoked_zero_arg_lambda_refreshes_on_call.
             if let Some(t) = ctx.active_call.reinvoke() {
                 call_tag = Some(call_tag.map_or(t, |prev| prev.join(t)));
             }

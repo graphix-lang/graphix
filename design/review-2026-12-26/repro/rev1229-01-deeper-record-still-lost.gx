@@ -1,0 +1,27 @@
+// title: a stored record whose record two levels in gained fields still loses it whole
+// command: $GRAPHIX --no-cache 01-deeper.gx   (same with --no-fusion)
+// expected: 1 and 5 keep cfg, as 2, 3, 4 and 6 do: dropping `cfg` whole is worse than dropping two fields inside it
+// observed head: 1 {user: {id: 1}} ; 5 {user: {id: 1}, ver: 1}   (2, 3, 4, 6 keep it)
+// observed base: 1, 2, 3, 4, 5 lose cfg ; 6 keeps it
+type Err = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];
+// the reviewed shape, one record further in
+type U = [{user: {id: i64}}, {user: {id: i64, cfg: {k: i64}}}];
+let r1: Result<U, Err> = pack::read(pack::write_bytes({user: {id: 1, cfg: {k: 2, x: 3, y: 4}}})$);
+println("1 [r1]");
+// under a variant / tuple: still outermost
+type V = [`U({id: i64}), `U({id: i64, cfg: {k: i64}})];
+let r2: Result<V, Err> = pack::read(pack::write_bytes(`U({id: 1, cfg: {k: 2, x: 3, y: 4}}))$);
+println("2 [r2]");
+type T3 = [({id: i64}, i64), ({id: i64, cfg: {k: i64}}, i64)];
+let r3: Result<T3, Err> = pack::read(pack::write_bytes(({id: 1, cfg: {k: 2, x: 3, y: 4}}, 1))$);
+println("3 [r3]");
+// the union inside a field: judged on its own
+type W = {user: [{id: i64}, {id: i64, cfg: {k: i64}}]};
+let r4: Result<W, Err> = pack::read(pack::write_bytes({user: {id: 1, cfg: {k: 2, x: 3, y: 4}}})$);
+println("4 [r4]");
+type U5 = [{ver: i64, user: {id: i64}}, {ver: i64, user: {id: i64, cfg: {k: i64}}}];
+let r5: Result<U5, Err> = pack::read(pack::write_bytes({ver: 1, user: {id: 1, cfg: {k: 2, x: 3, y: 4}}})$);
+println("5 [r5]");
+let r6: Result<U, Err> = pack::read(pack::write_bytes({user: {id: 1, cfg: {k: 2, x: 3}}})$);
+println("6 [r6]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

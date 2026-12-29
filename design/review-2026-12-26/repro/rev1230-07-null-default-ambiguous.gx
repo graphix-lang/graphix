@@ -1,0 +1,10 @@
+// title: a null default beside a real one is called ambiguous, though a second null default alone is "[null, null]"
+// command: $GRAPHIX --no-cache F
+// expected: checks, prints (7, 7): CR 32 says "leave a null-only demand out of the choice", so v is [i64, null],
+//   and `opt::or_default(v, null)` takes a [i64, null] (with `let v: [i64, null]` it checks and prints (7, 7))
+// observed on head: refused, "ambiguous between [null, i64] and [null, null]: annotate it";
+//   `(opt::or_default(v, null), opt::or_default(v, null))` says "ambiguous between [null, null]"
+// observed on base: checks, and reads null: InvalidCast at run time, prints nothing
+let v = json::read("7")$;
+println((opt::or_default(v, 1), opt::or_default(v, null)));
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

@@ -1,0 +1,8 @@
+// title: a typed read asked for as [i64, null] by an annotated parameter is still refused when a select bind of it goes into `+`
+// command: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints (0, 2)
+// observed on head: refused, "the type 'b must be known here ..."      observed on base: checks, prints (0, 2)
+let known = |c: [i64, null]| 0;
+let f = |t| { let c = json::read(t)$; (known(c), select c { null as _ => 0, v => v + 1 }) };
+println("[f("1")]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

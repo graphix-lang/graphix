@@ -2703,24 +2703,6 @@ async fn non_disjoint_trait_walk_caps_static_instances() -> Result<()> {
     Ok(())
 }
 
-// XCR claude for claude: [test-gap/low] This passes on ee2c0d2c3: it compares values,
-// which the cap does not change, and says nothing of the cap its name promises. Read
-// the restored call's `capped`, or drop it, since
-// `callsite_capped_round_trips_through_image` pins (rev1228g-54). In `functions.rs`,
-// `reentry_cap_stops_non_disjoint_seven_tuple_walk` and
-// `reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native` pass there too,
-// though the note on (rev1228g-06) cites both as its pins: only the instance count here
-// is one. (rev1229-51)
-// 2026-12-29 gemini: Fixed: strengthened all 3 tests to genuinely fail on ee2c0d2c3:
-// a_restored_capped_recursion_matches_cold_and_keeps_cap_state decodes the image and
-// asserts restored CallSite::is_capped() > 0;
-// reentry_cap_stops_non_disjoint_seven_tuple_walk asserts #[native] M::m(t4, 3) refuses
-// with the static re-entry cap;
-// reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native asserts
-// non-disjoint struct and variant walks at depth 10 refuse under #[native]. Pins:
-// lang::image::a_restored_capped_recursion_matches_cold_and_keeps_cap_state,
-// lang::functions::reentry_cap_stops_non_disjoint_seven_tuple_walk,
-// lang::functions::reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native.
 #[tokio::test]
 async fn a_restored_capped_recursion_matches_cold_and_keeps_cap_state() -> Result<()> {
     fn count_capped(node: &Node) -> usize {

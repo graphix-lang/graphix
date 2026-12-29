@@ -1,0 +1,10 @@
+// let q = m0::h0 used by a Display method of the same module is still refused (rev1229-16 left)
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: W4
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .."
+// observed on base (381c57248): the same
+mod m0;
+mod m1;
+mod a;
+println("[a::mk(3)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

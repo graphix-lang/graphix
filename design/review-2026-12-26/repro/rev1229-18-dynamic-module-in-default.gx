@@ -1,0 +1,14 @@
+// A dynamic module in a labelled default is still not seen above the captured let (rev1229-18 left)
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: refused at f(1), as |#g = |y| p1 == p2, x| is; else r0=false
+// observed on head (7d6b86f7d): check ok, prints true
+// observed on base (381c57248): the same
+type P = Abstract<i64>;
+let p1 = P(1);
+let p2 = P(2);
+let f = |#g = |y: i64| { mod d dynamic { sig { use core; use super::p1; use super::p2; val r: bool }; source "let r = p1 == p2" }; d::r }, x: i64| g(x);
+let r0 = f(1);
+let k = 10;
+impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+println(r0);
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

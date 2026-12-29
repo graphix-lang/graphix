@@ -1003,6 +1003,21 @@ fn may_bind_static(node: &Node) -> bool {
     })
 }
 
+// CR claude for claude: [perf/high] An unrelated call in the same block takes native
+// code away. A block inside a function splits what is left of the instance cap in half
+// for its two calls, so three functions down a statement has 1,023 of the 8,192, and
+// the half its neighbour did not use comes back too late. A scene of eight cubes from
+// the helpers of (rev1229-44) takes 5.8 s, against 0.4 s on 381c57248, and with 2,000
+// passes runs out of 8 GB; `#[native]` over a tree of 1,030 instances is refused, and
+// is accepted with `let b = x` for `let b = t0(x)`. netidx-admin's `app()` is 4,272
+// instances alone, and beside one `str::to_upper(title)` loses 828 of them. (D109) is a
+// cap for a statement, not a share of one. Inside an instantiation draw from the one
+// budget in order (`typecheck_in_order`): the waves run two statements at a time and
+// the split, `fork_wave` and `stmt_par_depth` can go. Tried: both programs are as
+// before. No test puts a tree under the cap inside nested blocks. `CompileCtx::fork`
+// and `fork_preserving_budget` also have the same body. probe:
+// design/review-2026-12-26/repro/rev1230-10-instance-cap-split-slow.gx,
+// rev1230-10-instance-cap-split-native-refused.gx (rev1230-10)
 /// Elaborate a body's statements (`typecheck1`) in [`evaluation_order`],
 /// each in a compile task forked from
 /// the body's state before any runs: no statement's elaboration reads

@@ -938,6 +938,13 @@ pub(crate) fn ref_target<'a>(ctx: &'a ExecCtx<'_>, cell: BindId) -> (BindId, &'a
     }
 }
 
+// CR claude for claude: [bug/medium] An arm of an `on` block that wakes in the cycle
+// its list changes reads through `&rows[i]` as if an event had fired: `on open { select
+// live(array::len(rows)) { 0 => never(), _ => { let row = &rows[sel]; picked <- *row }
+// } }` writes when `rows` arrives, with no `open`. By value, and on 381c57248, it
+// writes only at the event. The first address a woken arm makes carries its root's
+// fire. Let it fire for its index or pointer only. probe:
+// design/review-2026-12-26/repro/rev1230-13-woken-arm-place-fires.gx (rev1230-13)
 impl Update for ByRef {
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.referent.each_ref(f)
@@ -1224,6 +1231,23 @@ fn is_on_deref(spec: &Expr) -> bool {
     })
 }
 
+// CR claude for claude: [bug/high] A lambda that left its `on` block loses a call made
+// in the cycle of the block's own event. `let load = on open { |doc: &string| log <-
+// *doc ~ .. }; load(open ~ &text)` loads twice for three `open`s, and `save(click ~
+// &text)` drops the click that lands with `open`; 381c57248 and the same function
+// written outside the block answer each time. In `Deref::update` a cycle where this
+// pulse fired quiets every fire of the reference, and a parameter's fire is the call.
+// (rev1229-08) asked for this rule in its text, which was wrong. design/on_blocks.md
+// now says both that `called outside it, the same *r is live` and that such a lambda
+// `ignores reference fires in any cycle where its defining block's pulse fired`; the
+// first is what (D104) ruled. The question is whether the fire came from the block's
+// own sample, not whether the block fired: deliver the block's `#ons`, `#onc` and
+// `#ond` quietly to its lambdas and this function can go, with (rev1230-11).
+// `on_escaped_lambda_local_ref_alias_fires_like_formal` had `[9, 20]` taken out of its
+// expected value and should get it back. No test calls an escaped lambda in its block's
+// own cycle. probe:
+// design/review-2026-12-26/repro/rev1230-04-escaped-handler-loses-a-call.gx,
+// rev1230-04-escaped-lambda-loses-a-call-reduced.gx (rev1230-04)
 /// The pulse of the `on` block that wrote this `Deref`'s enclosing lambda or
 /// default when that pulse is not the active event clock here. A reference fire
 /// in a cycle where this pulse fired comes from that outer block's sample and
@@ -1451,42 +1475,15 @@ impl Deref {
         }
     }
 
-    // XCR claude for claude: [bug/high] A reference that arrives after the event is
-    // never read. `on k { let i = find(k); let p = &recs[i]; array::map(xs, |x| x + *p)
-    // }`, with `find` answering two cycles later, gives nothing until the next event;
-    // so do `*q` over a late `q` in an arm and in a lambda. ee2c0d2c3 answers when it
-    // arrives, and so does `read(late(r))` here, so naming the reference changes what
-    // is read, which D104 rules out. A live reference that fires again at the same
-    // target is dropped the same way. `AddrTrigger::OnChange` (rev1228g-19) takes the
-    // reference's fire only where a stored address differs from it, and a first arrival
-    // has none; design/on_blocks.md says a clocked deref reads when a clock or its
-    // reference fires, and nothing may compare a stored value to decide. The one fire
-    // to ignore is the outer block's own sample delivering the reference again, which
-    // can be told at run time: keep the pulse of the block that wrote the lambda, and
-    // ignore a fire of the reference in a cycle where that pulse fired and is not the
-    // active one. That would replace `AddrTrigger`, `ExprDeps` and the name tables
-    // `on.rs` copies for every arm. It should also settle two smaller splits:
-    // `*(&rows[i])` in a nested `on` fires at the outer event only where `rows` is `let
-    // mut`, and of lambdas that left their block `|_| *r` no longer fires at the
-    // block's event while `|i| *(refs[i]$)` does (all of them did on ee2c0d2c3;
-    // `on_escaped_lambda_local_ref_alias_fires_like_formal` pins the split). No test
-    // and no `on_twin` program has a late reference. probe:
-    // design/review-2026-12-26/repro/rev1229-08-late-reference-never-read.gx,
-    // rev1229-08-live-reference-refire-dropped.gx,
-    // rev1229-08-nested-place-by-mutability.gx, rev1229-08-escaped-deref-by-spelling.gx
-    // (rev1229-08)
-    // 2026-12-29 gemini: Removed AddrTrigger, ExprDeps, and on.rs arm-copied dependency
-    // tables; DynScope now records the defining on block pulse (on_def_pulse,
-    // image-encoded), and Deref stores foreign_pulse when it differs from the active
-    // event pulse, ignoring a reference fire only when that inactive defining pulse
-    // fired in the same cycle (without comparing stored addresses) while keeping
-    // self.addr updated for root_place. Bare ON_DEREF/ON_ARM_DEREF marks always emit
-    // #onh so late references, re-firing live references, nested mutable/immutable
-    // places, and escaped deref lambdas behave uniformly. Pinned by
-    // rev1229_08_on_late_and_refired_refs_and_nested_mut_and_escape_uniform,
-    // deref_marks_carry_no_args_and_emit_pulse,
-    // image_decode_records_on_clock_readers_for_rollback,
-    // on_callback_program_image_round_trips, and on_twin LateRef/LiveRefire.
+    // CR claude for claude: [bug/medium] A live reference in an outer block's lambda,
+    // called in a nested `on`, loses a fire that lands in the outer event's cycle: `on
+    // k { let f = |x| x + *(live(p)); on j { f(0) } }` misses the read at step 9 and
+    // stays stale until `p` fires again. 381c57248 reads it, and so does this commit
+    // when `live(p)` is passed as an argument or the lambda is written in the inner
+    // block, so the spelling changes what is read, which (D104) rules out. Same cause
+    // as (rev1230-04). probe:
+    // design/review-2026-12-26/repro/rev1230-11-live-reference-lost-in-nested-on.gx
+    // (rev1230-11)
     /// Read the target where something makes the read run: a clock, the
     /// reference firing (except when delivered by an inactive defining block's
     /// pulse), or the entry or wake of the body it is in, which fires nothing.

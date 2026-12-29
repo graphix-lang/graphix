@@ -1,0 +1,35 @@
+// A nested or called `seq` loses an event that the step it is in read itself
+// run: gx-head --no-cache nested_drops_own_steps_event.gx   (same with --no-fusion)
+// expected: every line takes the 100, as `direct` does and as each nested form did on base.
+//   seq.md: "An untaken arm of a `select` written in a step ... does not spend an event"
+//   and "within a run each is owed the fires made while it was not taken, also one another arm read"
+// head: untaken, sibling, scrutinee, block, by_ref answer 200 (after step 60); hang never completes
+// base: all 100 (sibling after step 32, the rest before step 20), hang (1, 100)
+{
+  let mut step = 0;
+  step <- select step { n if n < 90 => n + 1, _ => never() };
+  let go = select step { 10 => 1, _ => never() };
+  let mut ev = never<i64>(); ev <- select step { 4 => 100, 60 => 200, _ => never() };
+  let mut one = never<i64>(); one <- select step { 4 => 100, _ => never() };
+  let mut mid = never<i64>(); mid <- select step { 20 => 100, 60 => 200, _ => never() };
+  let mut c = never<i64>(); c <- select step { 80 => 1, _ => never() };
+  let mut k = 1; k <- select step { 30 => 2, _ => never() };
+  let h = |r: &i64| seq { let v = live(once(ev)); v };
+  let direct = seq go { let a = select go { 1 => live(once(ev)), _ => ev }; a };
+  let untaken = seq go { let a = select go { 1 => seq { let v = live(once(ev)); v }, _ => ev }; a };
+  let hang = seq go { let a = select go { 1 => seq { let v = live(once(one)); v }, _ => one }; (1, a) };
+  let sib_direct = seq go { let a = select live(k) { 2 => live(once(mid)), _ => live(once(mid)) + live(c) }; a };
+  let sibling = seq go { let a = select live(k) { 2 => seq { let v = live(once(mid)); v }, _ => live(once(mid)) + live(c) }; a };
+  let scrutinee = seq go { let a = select ev { 100 => seq { let v = live(once(ev)); v }, _ => 0 }; a };
+  let block = seq go { let a = { let cur = ev; seq { let v = live(once(ev)); v } }; a };
+  let by_ref = seq go { let a = h(&ev); a };
+  println("direct [direct]@[direct ~ step]");
+  println("untaken [untaken]@[untaken ~ step]");
+  println("hang [hang]@[hang ~ step]");
+  println("sib_direct [sib_direct]@[sib_direct ~ step]");
+  println("sibling [sibling]@[sibling ~ step]");
+  println("scrutinee [scrutinee]@[scrutinee ~ step]");
+  println("block [block]@[block ~ step]");
+  println("by_ref [by_ref]@[by_ref ~ step]");
+  select step { t@ 89 => sys::exit(t ~ 0), _ => never() }
+}

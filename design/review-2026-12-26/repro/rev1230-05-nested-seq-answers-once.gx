@@ -1,0 +1,13 @@
+// The same bug with real events: a seq inside a step works in its first run and never
+// again. `ev` fires, then `y`, three times over.
+// command: $GRAPHIX --no-cache nested-seq-second-event-lost.gx
+// expected: a 20, a 60, a 100 and d (20, 21), d (60, 61), d (100, 101)
+// head 7d6b86f7d: a 20 and d (20, 21) only
+// base 381c57248: as expected
+let mut y = never(); let mut ev = never();
+let c = count(sys::time::timer(duration:0.05s, 12));
+select c % 4 { t@ 1 => ev <- t ~ c, t@ 2 => y <- t ~ c * 10, _ => never() };
+let a = seq ev { let r = seq y { until live(count(y)) > 0; y }; r };
+let d = seq ev { let r = seq let v = y { let q = seq y { let p = v; let q = p + 1; (p, q) }; q }; r };
+println("a [a]"); println("d [d]");
+sys::exit(sys::time::after_idle(duration:500.ms, c ~ 0))

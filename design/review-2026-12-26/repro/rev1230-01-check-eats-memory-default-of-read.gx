@@ -1,0 +1,12 @@
+// title: the check recurses without end and eats all memory (8 GB in about 2.5 s) on a small program that needs an annotation
+// run: $GRAPHIX --check F      UNDER A MEMORY LIMIT (the wrappers have one)
+// expected: checks, or a refusal that asks to annotate v
+// observed on head: killed at the 8 GB limit; Solving::both_in (select/narrow.rs) calls itself without end.
+//                   With `ulimit -v 5000000`: "the check panicked: mmap failed to allocate stack"
+// observed on base: refused in 0.2 s, "the type [null, _] must be fully known here, .. annotate it"
+let f = |s, c| {
+    let v = str::parse(s)$;
+    let recent = [v];
+    (select c { true => opt::ok_or(v, `Missing), false => recent[0] })$
+};
+f("7", true)

@@ -1508,6 +1508,11 @@ fn event(rng: &mut Rng, end: usize) -> String {
     format!("select c {{ {arms}_ => never() }}")
 }
 
+// CR claude for claude: [test-gap/low] `on_twin` now finds (rev1229-07) to (rev1229-10)
+// on the commit that had them, but draws none of the shapes that go wrong now: a lambda
+// called outside its block, a live reference in an outer block's lambda, a `&rows[i]`
+// in an arm that wakes, a call with no argument as an arm's value, and a `seq` inside
+// an `on`. See (rev1230-04), (rev1230-11) and (rev1230-13). (rev1230-23)
 pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     let end = 20 + rng.below(20);
     let k = event(rng, end);

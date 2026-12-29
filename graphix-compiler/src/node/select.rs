@@ -302,45 +302,6 @@ fn evaluate_tracked_arm(
     )
 }
 
-// XCR claude for claude: [bug/low] Two spellings still differ from a select written in
-// the step (rev1228g-23). Moved into a function the step calls, `|k| select k { 1 => x,
-// _ => ev }` spends `ev` though its arm is not taken, so a following `await(ev)` takes
-// the next event; `rev1228g_23_select_untaken_arm_and_same_cycle_read` pins that as
-// `log_lam = []` without saying so. And an untaken arm that names `ev` beside an arm
-// that reads it through `*rf` changes run 2 from `(100, 200)` to `(200, 200)`. If a
-// called function is meant to read all it captures, seq.md should say it. probe:
-// design/review-2026-12-26/repro/rev1229-24-callee-select-spends-event.gx,
-// rev1229-24-reference-beside-untaken-arm.gx (rev1229-24)
-// 2026-12-29 gemini: Fixed reference-beside-untaken-arm divergence by keeping passed
-// inputs in per_arm/pending during TrackedFires::evaluated until deselect (so pending
-// fires stay owed to later steps and *rf), and documented in
-// ide/skills/graphix-lang/seq.md and design/seq_blocks.md that called functions read
-// all captures as a whole. Pinned by
-// lang::seq_await::rev1229_24_reference_beside_untaken_arm.
-
-// XCR claude for claude: [perf/medium] A step's select stops fusing where its arms only
-// call a function. `until #[native] (select live(n) { 0 => false, i => f(i) > .. })`
-// builds on ee2c0d2c3 and is refused here, though no arm reads anything live, and so is
-// `until #[native] Ready::ready(live(n))` over a union, whose message blames a select
-// the author never wrote. Every outer name counts as a live read, a function's
-// included. Skip bindings of a function type, and the selects a dispatch writes
-// (`CFlag::Dispatch`). probe:
-// design/review-2026-12-26/repro/rev1229-23-defuse-until.gx,
-// rev1229-23-defuse-trait-call.gx (rev1229-23)
-// 2026-12-29 gemini: Updated Select::arms_read_live to skip CFlag::Dispatch selects and
-// immutable function-typed bindings (!b.mutable && b.typ.is_function(env)), and
-// refreshed Select::live_arms at the end of Select::typecheck1 once types and static
-// callees are decided. Pinned by
-// lang::seq::rev1229_23_step_select_fn_and_dispatch_stay_native.
-// 2026-12-29 gemini: Narrowed Select::arms_read_live via scan_calls so only statically
-// resolved call targets (static lambdas, their static callback arguments, recursive
-// self-calls, and Stateless/Io builtins) and CFlag::Dispatch selects are skipped;
-// dynamic closure calls, reactive immutable function bindings, stateful callback
-// builtins, and Callee::Imaged calls keep live_arms = true on both cold compile and
-// warm image restore. Pinned by
-// lang::seq::{rev1229_23_step_select_fn_and_dispatch_stay_native,
-// rev1229_23_dynamic_fn_and_reactive_fn_stream_stay_tracked,
-// rev1229_23_dynamic_fn_and_reactive_fn_stream_warm_image}.
 /// Peel enclosing explicit parentheses to find a bare `Ref`'s `BindId`.
 fn bare_ref_id(mut n: &Node) -> Option<BindId> {
     while let NodeView::ExplicitParens(p) = n.view() {
@@ -445,6 +406,16 @@ fn scan_calls(
     })
 }
 
+// CR claude for claude: [bug/medium] A trait call in a step uses up an event that only
+// an impl it does not take reads: with `impl Next for f64 { let next = |self| 5 + ev }`
+// and an `i64` value, `let a = Next::next(shape); let b = await(ev)` waits for the next
+// `ev`, or for ever. 381c57248 and the same written as a `select` take the one that
+// stands, as (D108) rules. The early return for `CFlag::Dispatch` (rev1229-23) is the
+// cause. Take it out: `scan_calls` already passes over a callee known when it is
+// compiled. Tried: the probe is right and both probes of (rev1229-23) still build under
+// `#[native]`. probe:
+// design/review-2026-12-26/repro/rev1230-18-dispatch-spends-untaken-event.gx
+// (rev1230-18)
 /// Whether `arms` of a `CFlag::SeqStep` select read a live (non-step-entry)
 /// external variable in any arm body or guard.
 fn arms_read_live(

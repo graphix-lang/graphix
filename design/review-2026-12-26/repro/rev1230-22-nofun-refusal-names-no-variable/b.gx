@@ -1,0 +1,2 @@
+let g = 'q: NoFun |x: 'q| -> i64 1;
+let f = |x| g(x)

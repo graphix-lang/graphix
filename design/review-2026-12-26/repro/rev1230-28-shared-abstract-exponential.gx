@@ -1,0 +1,9 @@
+// title: (older, not in this range) casting values shared under an abstract type doubles a level, generic or not
+// command: T=60 $GRAPHIX --no-cache older-abstract-sharing.gx ; 16 levels 0.55 s, 18 1.7 s, 20 7 s, 22 over 20 s, head and base alike
+// cause: Type::cast_out_abstract (cast/mod.rs) keeps a fresh clone of the payload at each visit (`cx.keep(data)`), so the memo keyed by the value's address never hits
+type A = Abstract<T>; impl Cast for A {}; type T = [`Leaf(i64), `Node(A, A)];
+type U = [`Leaf(string), `Node(U, U)];
+let t = array::fold(array::init(20, |i| i), `Leaf(1), |acc: T, _| -> T `Node(A(acc), A(acc)));
+let r = cast<U>(t);
+println("[is_err(r)]");
+sys::exit(r ~ 0)

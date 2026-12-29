@@ -1,0 +1,12 @@
+// Ordered does not exclude a reference compare: R holds a reference and has Ord but no Eq (rev1229-17 left)
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: refused, as it is where D is written Abstract<R>
+// observed on head (7d6b86f7d): true
+// observed on base (381c57248): true
+let mut st = 1;
+type R = Abstract<&i64>;
+impl Ord for R { let cmp = |a, b| `Equal };
+type D<'a: Ordered> = Abstract<'a>;
+impl<'a: Ordered> Display for D<'a> { let fmt = |d| "[d.0 == d.0]" };
+println("[D(R(&st))]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

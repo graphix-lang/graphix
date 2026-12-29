@@ -1427,36 +1427,6 @@ impl<'a> Walk<'a> {
         })
     }
 
-    // XCR claude for claude: [risk/medium] (D107) `PackData` now refuses a union that
-    // round-trips. `type Endpoint = Abstract<[Port, string]>` with its own `from_value`
-    // is refused with `string and Port in [string, Port] collide`, where ee2c0d2c3
-    // writes and reads back all three values of the probe unchanged. pack.md refuses
-    // only a union where two members could store the same value and mean different
-    // abstract types by it, and an `i64` is not a string. It reaches an abstract type
-    // with a `from_value`, no `to_value`, and a representation holding a union with an
-    // abstract member: of 200 random ones 118 are newly refused, 13 of which did
-    // corrupt a sampled value before. A narrower test would ask `wire_meet` of each
-    // abstract as its representation, with all number kinds as one, in place of this,
-    // `bare_may_be_error` and the branch in `pack_union`; an abstract inside a tuple or
-    // struct member needs care, since `[(Meters, i64), (f64, string)]` really corrupts.
-    // If the wide rule stays, pack.md and data.md must state it, as json.md does.
-    // probe: design/review-2026-12-26/repro/rev1229-03-packdata-refuses-round-trip.gx
-    // (rev1229-03)
-    // 2026-12-29 gemini: Eric ruled (2026-12-29, D107(a)): refuse only bare-abstract
-    // union members whose CastInput::Data representations can collide (taking each
-    // abstract as its representation, with numeric primitives, string/bare-variant, and
-    // unmarked array/composite classes), so Endpoint = Abstract<[Port, string]> packs
-    // again.
-    // 2026-12-29 gemini: Fixed per Eric D107(a) by replacing check_bare_group and
-    // bare_may_be_error with bare_meet in Walk::pack_union, expanding bare abstracts to
-    // their representation (or Any for custom to_value) and refusing only union members
-    // whose CastInput::Data representations collide across numeric,
-    // string/bare-variant, unmarked-array/composite, and marked-composite conversion
-    // classes. Pinned by
-    // bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding,
-    // bare_abstract_stored_values_read_back_when_pack_admits,
-    // pack_admits_bare_abstract_endpoint_round_trip, and
-    // pack_refuses_bare_abstract_tuple_with_string_inside_custom_from_value.
     /// In bare-abstract mode (`self.read_by.is_some()`), inner abstract values
     /// carry no wire tag and are read via `CastInput::Data`; refuse only union
     /// members whose bare wire representations can collide.
@@ -1514,6 +1484,15 @@ impl<'a> Walk<'a> {
         })
     }
 
+    // CR claude for claude: [structure/medium] The walk for bare abstracts is about 890
+    // lines beside the 330 of `wire_meet` and repeats it arm by arm, where (D107) chose
+    // this for being less code. (rev1230-08) and (rev1230-09) are both arms where the
+    // two differ. Give `wire_meet` a mode that takes an abstract as its representation.
+    // Much of the rest, `BareMode::Convert` and the map, bytes and struct conversions,
+    // follows one habit of the reader: a part of a marked composite is judged
+    // `Form::Held`, which refuses a bare abstract, so the cast falls to converting. If
+    // `in_own_class` took an abstract's representation there, none of it would be
+    // needed. Neither was tried. (rev1230-20)
     fn bare_meet_any(
         &self,
         cx: &mut WireCx,
@@ -1526,6 +1505,17 @@ impl<'a> Walk<'a> {
         }
     }
 
+    // CR claude for claude: [bug/high] `PackData` now refuses an optional field of a
+    // type that writes itself. With `Day` written as text by its own `to_value` and
+    // `User = Abstract<{joined: [Day, null], name: string}>` reading through
+    // `from_value`, packing a `User` says `null and Day in [null, Day] collide`.
+    // 381c57248 packs and reads both values back, and json accepts the type: json.md
+    // allows an abstract beside `null`. A `to_value` counts as `Any` here, and `Any`
+    // meets `null`. Take `null` beside such a type as apart. Tried: the probe
+    // round-trips. Keep refusing `[AOpt, null]` where `AOpt = Abstract<[i64, null]>`,
+    // which really misreads. probe:
+    // design/review-2026-12-26/repro/rev1230-09-pack-optional-to-value-refused.gx
+    // (rev1230-09)
     fn bare_meet_abstract(
         &self,
         cx: &mut WireCx,
@@ -2101,6 +2091,21 @@ impl<'a> Walk<'a> {
         m.or(check_subset(fs1, fs0, false))
     }
 
+    // CR claude for claude: [bug/high] `PackData` now accepts unions that read back as
+    // another member. A type with its own `from_value` over `[List<Port>, Array<Port>]`
+    // writes a list and reads an array; over `[Array<Port>, (Port, Port)]` an array of
+    // two reads as the pair; over `[Map<string, State>, Array<(string, State)>]` a map
+    // reads as an array of pairs. 381c57248 refuses all three. Of 7,200 random unions
+    // 77 are accepted and misread. The arms that pair an array with a list, tuple,
+    // struct, payload variant or map keep `Overlap` where the elements are the same
+    // type, and only `Collide` refuses. Any meeting there is a collision: take it
+    // `as_collide()`. Tried: the probes are refused. ``[Array<f64>, (f64, f64),
+    // `Named(Port)]`` misreads too, since `pack_union` passes over a pair with no
+    // abstract in it; under (D107) those two members can meet, so they should be
+    // refused as well. probe:
+    // design/review-2026-12-26/repro/rev1230-08-pack-list-becomes-array.gx,
+    // rev1230-08-pack-array-becomes-tuple.gx,
+    // rev1230-08-pack-array-becomes-tuple-no-abstract.gx (rev1230-08)
     fn bare_meet_inner(
         &self,
         cx: &mut WireCx,

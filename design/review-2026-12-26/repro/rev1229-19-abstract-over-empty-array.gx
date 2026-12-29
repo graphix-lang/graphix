@@ -1,0 +1,12 @@
+// The check accepts a dispatch over [Bx<'a>, null] at Bx([]) that the build refuses (rev1229-19 left)
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: Bx
+// observed on head (7d6b86f7d): check ok; build: missing match cases: nothing matches Bx<Array<_>>
+// observed on base (381c57248): the same
+trait Show { val show: fn(self) -> string };
+type Bx<'z> = Abstract<'z>;
+impl<'z> Show for Bx<'z> { let show = |x| "Bx" };
+impl Show for null { let show = |x| "null" };
+let f = 'a: Data |x: [Bx<'a>, null]| Show::show(x);
+println(f(Bx([])));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

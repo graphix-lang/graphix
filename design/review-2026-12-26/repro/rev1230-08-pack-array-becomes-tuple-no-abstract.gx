@@ -1,0 +1,11 @@
+// title: (older) an array of two reads back as a pair, inside data a from_value reads, with no abstract type in the union
+// command: $GRAPHIX --no-cache 03-noabs-older.gx
+// expected: true, or refused; observed head and base: false N([1.0, 2.0]) N((1.0, 2.0))
+type N = Abstract<[Array<f64>, (f64, f64)]>;
+impl Cast for N {
+    let from_value = |v| select cast<[Array<f64>, (f64, f64)]>(v) { error as e => e, x => N(x) }
+};
+let v = N([1.0, 2.0]);
+let back: N = pack::read(pack::write_bytes(v)$)$;
+println("[back == v] [v] [back]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

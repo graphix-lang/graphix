@@ -75,7 +75,7 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // XCR claude for claude: [bug/high] A call with no argument in an arm of an `on`
+    // CR claude for claude: [bug/high] A call with no argument in an arm of an `on`
     // block now acts between events. With `let total = || a + b`, ``on key { select key
     // { `Save => saved <- total() } }`` writes again each time `a` changes (three
     // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
@@ -99,6 +99,11 @@ impl Clock<'_> {
     // on_waking_arm_borrows_and_zero_arg_calls_produce_values,
     // fallible_and_stateful_expressions_are_not_hoisted_out_of_arms, and on_twin
     // ArmZeroCall.
+    // 2026-12-29 claude: `a <- na()` written in an arm acts once an event now. A call
+    // with no argument that is the value of the arm still runs away: ``b <- select key
+    // { `Inc => nb(), `Dec => pb() }`` gives 17 where the first spelling gives 1. Give
+    // it a root in that position too. probe:
+    // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-as-arm-value.gx
     /// `expr` fired where it stands: a strict sample of the clock at the
     /// block's own level, and a strict sample of the latched pulse (`#onh`)
     /// marked [`ON_ARM_SAMPLE`] inside a select arm so it stays bottom before
@@ -487,16 +492,6 @@ fn clocked_in_place(e: &Expr) -> bool {
         })
 }
 
-// XCR claude for claude: [doc-drift/low] design/on_blocks.md was not touched by the
-// changes to `on` in 0e8018482. It still says that a constant that cannot be hoisted is
-// sampled where it stands, that only a lambda of the block gets a call clock, and that
-// the twin draws no `*r` in a waking arm. Correct each once (rev1229-07) and
-// (rev1229-08) are settled. (rev1229-43)
-// 2026-12-29 gemini: Updated design/on_blocks.md to match the settled on-block rules
-// and lowering: #on-arm-sample strict pulse samples in arms, runtime foreign_pulse
-// deref clocking for late/re-firing/nested/escaped references, clocked labeled
-// defaults, reinvoked any-arity call clocks, fresh event clocking with detached body,
-// and the expanded on_twin oracle shapes.
 /// `e`, a lambda (or labeled default) written in the block, with each read
 /// through a reference marked for the compiler ([`ON_DEREF`] in bodies,
 /// [`ON_ARM_DEREF`] in defaults), whatever the reference is or is called.

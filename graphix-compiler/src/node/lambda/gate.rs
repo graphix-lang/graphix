@@ -907,28 +907,6 @@ impl Lambda {
             res?;
             let inferred_throws = gate.thrown(ctx).normalize();
             ftyp.throws.check_contains(&ctx.env, &inferred_throws).at(spec)?;
-            // XCR claude for claude: [bug/high] A function is refused for a binding it
-            // never names. With `let mut st = 0; impl Sh for A { let sh = |self|
-            // "[self.0] [st]" }; st <- 5; let f = |xs: Array<A>| array::map(xs,
-            // Sh::sh)`, `f` is told it `cannot capture st whose type is not yet
-            // decided`; ee2c0d2c3 prints `1 0`, then `1 5`. `|p| { let g = |q|
-            // Sh::sh(q); g(p) }` is refused too, with every parameter annotated, while
-            // `|p| Sh::sh(p)` and the nested form above the `impl` are accepted, so
-            // statement order decides. D91 is about what the function itself reads.
-            // This second check (rev1228g-01) also judges what a nested lambda took in
-            // through `capture_impls`, the methods of every impl of a trait it calls,
-            // and the trait's signature already types those calls. Delete it: the first
-            // check now resolves names as the rewrite does, and on 2,300 generated
-            // programs its refusals were exactly what the text reads. Otherwise leave
-            // out the ids `capture_impls` added. probe:
-            // design/review-2026-12-26/repro/rev1229-37-gate-refuses-impl-capture.gx
-            // (rev1229-37)
-            // 2026-12-29 gemini: Deleted the redundant post-compile capture check and
-            // DefGate::pre_checked in Lambda::typecheck0_inner; DefGate::open already
-            // resolves free bindings with EnvFreeRefs without pulling in capture_impls
-            // methods. Pinned by
-            // lang::modules::rev1229_37_trait_impl_capturing_open_mut_not_refused_in_caller
-            // alongside all rev1228g_01 tests.
             Ok(())
         });
         if res.is_ok() {

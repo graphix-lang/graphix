@@ -1188,6 +1188,15 @@ impl Solving {
         Ok(())
     }
 
+    // CR claude for claude: [bug/medium] A state that starts `null` and takes an
+    // event's payload in an arm that matches it is refused: ``let mut x = null; select
+    // (p, x) { (`Go(v), null) => { x <- v; 0 }, _ => 1 }`` says `type mismatch null
+    // does not contain i64` and names no remedy, where an unannotated binding is the
+    // union of what is written to it. By the trace the select fixes `x` before it
+    // routes the arm that widens it; the line was not found. (rev1229-26)'s program
+    // with `null` for its start value is the same. Older than 381c57248. probe:
+    // design/review-2026-12-26/repro/rev1230-15-null-state-first-value-refused.gx
+    // (rev1230-15)
     /// Fix the cells met since `mark` that are at `min` or deeper and that
     /// no scheme variable reaches; with `last`, every cell left. Stage 1
     /// drains unfed pending uses (`Flow`) and non-waiting cells to a fixed
@@ -1429,7 +1438,7 @@ impl Solving {
         out
     }
 
-    // XCR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
+    // CR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
     // scrutinee are newly refused (rev1228g-30): two that each write what the other
     // reads, or two over `([&mut n], n)`, say `type inference cycle`, and `x$` after
     // one over a parameter says `not known here`. ee2c0d2c3 checks and runs all three
@@ -1448,26 +1457,11 @@ impl Solving {
     // rev1229_27_two_selects_over_slice_of_mut_ref,
     // rev1229_27_two_selects_mutually_reading_and_writing, and
     // rev1229_27_strip_after_param_select_reading_mut_state.
+    // 2026-12-29 claude: The three probes pass and order no longer matters. `x$` after
+    // a select that holds `&mut x` and not `x` is still refused, `not known here`, on
+    // 381c57248 too. probe:
+    // design/review-2026-12-26/repro/rev1229-27-strip-after-ref-only-select.gx
 
-    // XCR claude for claude: [bug/high] A select passes the check and the build and then
-    // matches nothing at run time. In `let f = |p| { let mut sel = 0; let a = select
-    // (p, sel, &mut sel) { (`Up, 0, r) => { *r <- p ~ 1; 0 }, _ => 2 }; select (sel, a)
-    // { (0, _) => "top", _ => "other" } }` the second select says `no arm matches: a
-    // coverage hole in the check` and gives nothing; ee2c0d2c3 prints `top`, then
-    // `other`. With no arm of the first select reading `sel`, ee2c0d2c3 has the hole
-    // too (second probe). As I read it, (rev1228g-30) keeps the edge by which the first
-    // select writes `sel` for as long as `p` is open, so the second waits on a select
-    // only an instance decides and is never routed. A select still unrouted when its
-    // definition closes must be routed on the fixed type or refused, never passed;
-    // (rev1229-27) is the same edge refusing a good program. probe:
-    // design/review-2026-12-26/repro/rev1229-26-no-arm-matches.gx,
-    // rev1229-26-no-arm-matches-older.gx (rev1229-26)
-    // 2026-12-29 gemini: Quantify local open cells in waiting select scrutinees in
-    // generalize::quantify_selected so downstream selects attach to the scheme, and
-    // force-route (or refuse) any remaining unrouted non-polymorphic local select via
-    // Solving::force_route_select in generalize and finish. Pinned by
-    // rev1229_26_select_after_param_select_mut_state_routes and
-    // rev1229_26_select_after_param_select_missing_arm_refused.
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
     /// since `mark`, through no cell of `given`.
@@ -3253,27 +3247,6 @@ impl Solving {
                                     anyhow!("{t} does not implement {p}")
                                 }));
                         }
-                    // XCR claude for claude: [readability/low] A trait bound's refusal
-                    // got worse in 4429f6c87, and its tests were edited to match.
-                    // `string does not implement M` at the call `M::f(z)` is now `type
-                    // mismatch M does not contain string` at the `str::parse` above it
-                    // (`bounds_hold_checks_non_ctor_trait_bound_on_demand_fixed_cell_refused`),
-                    // and `Display::fmt(u)` over `[Array<i64>, Array<string>]` no
-                    // longer says that a Display call tests each member and a value may
-                    // be both, only `Display does not contain ..`. Ask
-                    // `Type::bound_refusal` first for a union, as before that commit,
-                    // and put the two tests' texts back. (rev1229-30)
-                    // 2026-12-29 gemini: Ask Type::bound_refusal first for unions in
-                    // hold_inner, wrap ground trait-ref mismatches in handle_cells with
-                    // Told::over from Type::bound_refusal, and check uses before
-                    // fixed_from_bound in fix_cell so method refusals report at the method
-                    // call. Restored
-                    // bounds_hold_checks_non_ctor_trait_bound_on_demand_fixed_cell_refused and
-                    // rev1228g_03_hold_inner_aliased_union_display_refused.
-                    // 2026-12-29 gemini: Also place trait-ref upper-bound failures at the
-                    // receiver cell in Solving::arrive so M::f(z) reports at the method call
-                    // rather than the upstream str::parse cell; pinned by
-                    // rev1229_30_trait_bound_refusal_reports_at_method_call.
                     } else if union
                         && let Some(e) = Type::bound_refusal(env, p, t, &mut Vec::new())
                     {
@@ -3405,39 +3378,7 @@ impl Solving {
     // 02006be5a. probe:
     // design/review-2026-12-26/repro/rev1228-22-demand-equal-to-bound.gx (rev1228-22)
 
-    // XCR claude for claude: [bug/low] The order of two writes decides whether a program
-    // checks. Over a read `v`, `m0 <- once(or2(m0, null)); m0 <- once(or2(m0, m1))` is
-    // refused as `used as [null, 'a] and as Array<i64>`, and with the two statements
-    // swapped it checks and prints `[]`. No rule may accept or refuse by order. About 3
-    // of 2,300 random read loops do this. Older than 4429f6c87. probe:
-    // design/review-2026-12-26/repro/rev1229-35-write-order-decides-read.gx
-    // (rev1229-35)
-    // 2026-12-29 gemini: Probe meet_demands without solver writes during read-only
-    // explicit_only walks, avoid skipping active asking cells in unasked, and track
-    // Asking::hit_cycle so cycle-dependent partial answers are not cached across write
-    // orders. Pinned by rev1229_35_cyclic_read_write_order_independent.
-    // 2026-12-29 gemini: Replace Asking::hit_cycle with per-frame dependency tracking
-    // (CachedAnswer::CycleNone, FrameState, Asking::min_dep, cycle_nones) so intra-walk
-    // cycles evict only cycle-dependent Nones when an ancestor resolves Some(_) while
-    // keeping readloop (deep_nesting::a_read_through_a_loop_of_calls_checks_at_once)
-    // linear; also pinned by rev1229_35_cyclic_read_one_sided_exit_order_independent.
-
-    // XCR claude for claude: [bug/low] (rev1228g-42) refuses demands that share a usable
-    // member: with `let h = |x: ['a, i64], y: 'a| x`, `(h(v, null), h(v, "s"))` over a
-    // read `v` says `ambiguous between [i64, null] and [i64, string]`, where ee2c0d2c3
-    // reads an `i64` and prints `(7, 7)`. It wants one demand below all the others and
-    // never tries what they share. Take the shared part where it is one member and not
-    // null. The two refusals of this kind also print raw variables, `Number does not
-    // contain [null, 'a: i64]` and `[null, Array<'_1>]`. probe:
-    // design/review-2026-12-26/repro/rev1229-33-common-member-refused.gx (rev1229-33)
-    // 2026-12-29 gemini: Use one_member in Solving::meet_demands to pick a unique
-    // shared non-null member across sibling demands and format demands via
-    // Message::enter() and deep(&at_lower_bound(d)) so dereferenced types print without
-    // raw internal variables. Pinned by
-    // rev1229_33_sibling_demands_sharing_single_non_null_member and
-    // rev1229_33_ambiguous_demand_prints_dereferenced_types_refused.
-
-    // XCR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
+    // CR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
     // `i64` and at `string` still passes the check and is then read as null. `let v =
     // json::read(r"7")$; let a: i64 = opt::or_default(v, 0); let b: string =
     // opt::or_default(v, "x")` drops `can't cast 7 to null` at run time and gives
@@ -3457,6 +3398,20 @@ impl Solving {
     // rev1229_32_annotated_call_demands_sharing_only_null_refused,
     // rev1229_32_null_default_does_not_hide_ambiguity_refused, and
     // rev1229_32_direct_nullable_annotations_still_meet_at_null.
+    // 2026-12-29 claude: Both probes are refused now. The silent null read is still
+    // there where arithmetic has settled the callee's variable first:
+    // `opt::or_default(v, 0) + 1` beside `opt::or_default(v, 1.5) + 1.5` is accepted,
+    // logs `can't cast 7 to null` and prints nothing. `from_call` is set only while
+    // the callee's cell is open; record where a bound came from when it is made. Two
+    // refusals this brought in are (rev1230-07). probe:
+    // design/review-2026-12-26/repro/rev1229-32-arith-demands-read-null.gx
+
+    // CR claude for claude: [perf/low] A read that goes round many state variables
+    // checks in cubic time: 32 pairs with four writes each take 3.6 s, against 0.2 s on
+    // 381c57248. When a cyclic answer closes, every `None` below it that rests on the
+    // cycle is dropped and asked again (rev1229-35). Rings and chains of up to 200
+    // calls cost what they did. probe:
+    // design/review-2026-12-26/repro/rev1230-24-read-loop-cost.py (rev1230-24)
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -4236,6 +4191,24 @@ impl Solving {
         false
     }
 
+    // CR claude for claude: [bug/high] A function that reads JSON and does arithmetic
+    // on what a select binds is refused at every call: `let num = |txt| { let c =
+    // json::read(txt)$; select c { null as _ => 0, i64 as v => v + 1 } }; num("4")`
+    // says `the type 'b must be known here`. 381c57248 prints 5. The same with
+    // `str::parse` and `pack::read`, a struct or tag pattern, `?`, a helper that takes
+    // the value, and a read an annotated parameter asks for: about 70 of 225 random
+    // decoders. The fix for (rev1229-34) records in every instance where a copied value
+    // came from (`flush_copied_from`), and this walk follows those edges as if the
+    // whole value flowed: `v` must be one number type, so the read `[i64, null]` must
+    // be too, and its only demand is dropped. A cell that has its type asks nothing
+    // more, so skip a bound one, `if seen.contains(&addr) || c.is_bound()`; and an edge
+    // that is there only because a use of `u` gives a part of it to `c` is not the
+    // value flowing, so do not follow it. Tried, both are needed: every probe runs and
+    // that of (rev1229-34) still does. No test reads data inside a function and
+    // computes with a select's bind. probe:
+    // design/review-2026-12-26/repro/rev1230-06-json-read-select-arith-refused.gx,
+    // rev1230-06-json-read-annotated-param-refused.gx,
+    // rev1230-06-json-read-helper-refused.gx (rev1230-06)
     /// Whether `v` or any cell it flows into requires a single type (`Singleton`).
     fn singleton_above(&self, v: &TVar) -> bool {
         let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([v.cell_addr()]);

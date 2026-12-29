@@ -1,0 +1,22 @@
+// A seq inside a step (or in a helper a step calls) that reads its own trigger again
+// under `live` never gets the event that started it: the run stalls for good, or gives
+// another value. The same seq alone is right. No earlier step took the event.
+// command: $GRAPHIX --no-cache nested-seq-loses-own-trigger.gx   (same with --no-fusion)
+// expected: alone 1, nested 1, until 2, helper 1, any 2, twice (1, 2, 2)
+//   (seq_blocks.md 6.4: a nested seq "never re-delivers an event an earlier step already
+//   took"; here no step took it but this one)
+// head 7d6b86f7d: alone 1, any 1, and nothing for nested, until, helper and twice
+// base 381c57248: alone 1, nested 1, until 2, helper 1, any 2, twice (1, 2, 2)
+let go = 1;
+let x = 1;
+let y = 2;
+let alone = seq y { let w = live(count(y)); w };
+let nested = seq go { let r = seq y { let w = live(count(y)); w }; r };
+let until_ = seqq go { let r = seqq y { until live(count(y)) > 0; y }; r };
+let h = |_: i64| seq y { let v = live(y ~ x); v };
+let helper = seq go { let r = h(0); r };
+let any_ = seq go { let r = seq y { let v = live(any(y, x)); v }; r };
+let twice = seq go { let r = seq let v = y { let q = seq y { let a = 1; let b = 2; (a, b, v) }; q }; r };
+let done = sys::time::after_idle(duration:300.ms, go);
+println("alone [alone]"); println("nested [nested]"); println("until [until_]"); println("helper [helper]"); println("any [any_]"); println("twice [twice]");
+sys::exit(done ~ 0)

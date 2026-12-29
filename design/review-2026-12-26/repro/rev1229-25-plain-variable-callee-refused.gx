@@ -1,0 +1,12 @@
+// title: `$` over a null beside what a callee returns as its plain variable is still refused (CR 25 half fixed)
+// command: $GRAPHIX --no-cache F
+// expected: checks, prints 3 x h: tvar_constraints.md row 171 takes "a variable of a called function's signature as itself";
+//   CR 25 asks for `copied(u)` and names the tests that pin the refusal
+// observed on head: refused, "not known here" (each line alone too)
+// observed on base: refused, the same (ee2c0d2c3 accepted it by the CR's text; not run here)
+let total = |xs, ready| (select ready { true => array::fold(xs, 0, |a, x| a + x), false => null })$;
+let first = |a, ready| (select ready { true => once(a), false => null })$;
+let look = |m, k| {v: map::get(m, k), k};
+let val_of = |m, k| look(m, k).v$;
+println("[total([1, 2], true)] [first("x", true)] [val_of({"k" => "h"}, "k")]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

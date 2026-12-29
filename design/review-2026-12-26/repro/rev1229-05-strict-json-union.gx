@@ -1,0 +1,25 @@
+// title: `#strict: true` over [{id: i64}, null] in JSON names no field (pack now does)
+// command: $GRAPHIX --no-cache t05.gx ; first line, head and base: "can't cast .. to [null, { id: i64 }]: no member admits it"; the bare struct says "the type names no field x"
+type PErr = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];
+type S = [{id: i64}, null];
+let j: Result<S, json::ReadError> = json::read(#strict: true, "{\"id\": 1, \"x\": 2}");
+println("json union [j]");
+let j2: Result<{id: i64}, json::ReadError> = json::read(#strict: true, "{\"id\": 1, \"x\": 2}");
+println("json bare [j2]");
+let a: Result<{r: S}, PErr> = pack::read(#strict: true, pack::write_bytes({r: {id: 1, x: 2}})$);
+println("nested [a]");
+let b: Result<[{id: i64}, {id: i64, y: string}], PErr> = pack::read(#strict: true, pack::write_bytes({id: 1, x: 2})$);
+println("two [b]");
+let c: Result<[{id: i64, cfg: {k: i64}}, null], PErr> = pack::read(#strict: true, pack::write_bytes({id: 1, cfg: {k: 1, z: 2}})$);
+println("deep [c]");
+let d: Result<[`A({id: i64}), null], PErr> = pack::read(#strict: true, pack::write_bytes(`A({id: 1, x: 2}))$);
+println("variant [d]");
+let e: Result<[{id: i64}, string], PErr> = pack::read(#strict: true, pack::write_bytes({id: 1, x: 2})$);
+println("str [e]");
+let f: Result<[{id: i64}, Array<(string, i64)>], PErr> = pack::read(#strict: true, pack::write_bytes({id: 1, x: 2})$);
+println("arr [f]");
+let g: Result<[{id: string}, {name: string}], PErr> = pack::read(#strict: true, pack::write_bytes({id: 1, x: 2})$);
+println("conv [g]");
+let h: Result<[{id: i64, cfg: {k: i64}}, {id: i64}], PErr> = pack::read(#strict: true, pack::write_bytes({id: 1, cfg: {k: 1, z: 2}})$);
+println("best [h]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

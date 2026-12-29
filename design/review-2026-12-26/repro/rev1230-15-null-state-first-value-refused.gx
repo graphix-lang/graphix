@@ -1,0 +1,7 @@
+// title: a state that starts null, is matched on beside an event and takes the event's payload in that arm is refused
+// command: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks (design/tvar_constraints.md: "an unannotated binding is the union of what is written to it"), prints (0, null) then (1, 1)
+// observed on head and base: refused, "type mismatch null does not contain i64" (older; `let mut x: [i64, null]` is accepted and prints that)
+let f = |p| { let mut x = null; let a = select (p, x) { (`Go(v), null) => { x <- v; 0 }, _ => 1 }; (a, x) };
+println("[f(`Go(1))]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

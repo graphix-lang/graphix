@@ -150,18 +150,6 @@ struct Tracking {
     awaited: IntSet<BindId>,
 }
 
-// XCR claude for claude: [bug/medium] One event completes two awaits where the second is
-// in a nested seq: `let a = await(ev); let b = seq { let c = await(ev); c }`, or `let b
-// = next(0)` over a helper that awaits, gives `(100, 100)` for one fire, where two
-// awaits in a row give `(100, 200)`. seq.md says two awaits in a row take two events.
-// This stops at a nested machine and never enters a callee, so the step is not known to
-// await and starts in the same cycle, reading the fire live. Older than 4429f6c87. The
-// drop at a run's start in (rev1229-20) would fix it too. probe:
-// design/review-2026-12-26/repro/rev1229-22-await-twice-nested.gx (rev1229-22)
-// 2026-12-29 gemini: Fixed by TrackedFires::drop_read on SeqMachine run start (with
-// CatchUpKind::History carrying outer last_read across ordinary cycles) and suppressing
-// stale catch-up injection for already-awake consumers in TrackedFires::deliver. Pinned
-// by lang::seq_await::rev1229_22_nested_and_called_await_take_two_events.
 /// What the `await`s under `n` read.
 fn awaited(n: &Node, out: &mut IntSet<BindId>) {
     crate::stack::ensure_sufficient(|| match n.view() {
@@ -184,6 +172,12 @@ fn pc_id(pc: &Node) -> Result<BindId> {
     }
 }
 
+// CR claude for claude: [doc-drift/low] `seq.md` and design/seq_blocks.md now say an
+// untaken arm of a step's select does not spend an event. It is true under `live`,
+// which is what (D108) was about, and not of a plain name: `let a = select go { 1 => 7,
+// _ => ev }; let b = await(ev)` waits for the next `ev`, since a step takes every plain
+// name it holds at its entry. Say `under live` in both. probe:
+// design/review-2026-12-26/repro/rev1230-25-untaken-plain-name-spends.gx (rev1230-25)
 impl SeqMachine {
     fn with(
         spec: Arc<Expr>,
@@ -678,30 +672,6 @@ impl Update for SeqMachine {
         self.running = false;
     }
 
-    // XCR claude for claude: [bug/high] What is left of (rev1228g-23) and (rev1228g-24):
-    // a nested `seq` spends an event only an untaken arm of it names. Run 2 of the
-    // first probe never finishes, where ee2c0d2c3 gives `((100, 7), 34)`; the second is
-    // (rev1228g-23)'s own first case with the select inside a nested seq, and hangs
-    // still. In the cycle the nested seq is entered `at` is `None`, so this names every
-    // step, untaken arms included, and `TrackedFires::evaluate` spends the event.
-    // design/seq_blocks.md says so as a rule (`Before the inner seq's first step .. all
-    // of its steps are named`), against its own sentence that an untaken arm spends
-    // nothing. Give the machine the `asleep` flag `Select` has: name every step only
-    // while it sleeps or before its tracker exists, and rely on `tell_entry` after.
-    // `nested_step1_untaken` in the new test puts a waiting step first, which avoids
-    // this. No test pins the abort half of (rev1228g-24) either: that a run which ends
-    // by a raise tells the seq around it what it no longer reads. probe:
-    // design/review-2026-12-26/repro/rev1229-21-event-lost-nested-untaken.gx,
-    // rev1229-21-event-lost-nested-first.gx (rev1229-21)
-    // 2026-12-29 gemini: Eric ruled (2026-12-29, D108(a)): keep the new untaken-arm
-    // rule matching D62, fix the nested-seq leftovers in (rev1229-20) and (rev1229-21),
-    // and add a line to seq.md.
-    // 2026-12-29 gemini: Added SeqMachine::asleep (matching Select) so external_refs()
-    // names only active/passed steps once awake and relies on tell_entry; updated
-    // design/seq_blocks.md and added the D108(a) untaken-arm rule to
-    // ide/skills/graphix-lang/seq.md. Pinned by
-    // lang::seq_await::rev1229_21_nested_seq_asleep_and_abort_by_raise (including the
-    // abort-by-raise half of rev1228g-24).
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
         let (Some(t), false, true, false) =

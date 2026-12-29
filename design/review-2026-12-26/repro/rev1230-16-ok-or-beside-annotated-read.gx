@@ -1,0 +1,15 @@
+// title: `$` over opt::ok_or of a read whose type another use says: 'a is bound within the error `$` takes, so [i64, null] never fits
+// run: $GRAPHIX --check F ; then run it with --no-cache
+// expected: checks, prints 8 ([i64, null] is the one type both uses hold)
+// observed on head: refused, "ambiguous between [i64, null] and [null, 'a]: annotate it" (one real candidate, and a raw variable)
+// observed on base: checks; the run reads null, "can't cast 7 to null" on stderr, prints nothing
+// the solver's trace (GRAPHIX_BOUNDS_DEBUG=1) shows `relate i64 <= Error<'e>` for 'a on both builds
+let load = |s| {
+    let cfg = json::read(s)$;
+    let shown: [i64, null] = cfg;
+    let n = opt::ok_or(cfg, `Missing)$;
+    n + 1
+};
+let r = load("7");
+println("[r]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

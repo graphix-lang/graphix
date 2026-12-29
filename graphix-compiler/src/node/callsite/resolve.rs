@@ -279,22 +279,6 @@ fn record_pattern_paths(
     }
 }
 
-// XCR claude for claude: [perf/medium] A trait walk that reads a part through `$` or a
-// call is now capped: `Sum::sum(x.a$) + Sum::sum(x.b$)` over an optional tree five
-// levels deep is refused under `#[native]`, and prints 32 on ee2c0d2c3.
-// `Sum::sum(id(x.0))`, a list of ten records of 30 inferred fields, and a tree of 512
-// leaves are capped too; `select x.a { null as _ => .., v => .. }` is not. Only a name,
-// `.0` and `.f` count as a part (rev1228g-06). Let the path pass through `$`, `?`, `~`
-// and a block's last value, and where a part is not known fall back to the old sum of
-// sizes when each call takes a different expression. probe:
-// design/review-2026-12-26/repro/rev1229-46-optional-tree-lose-native.gx (rev1229-46)
-// 2026-12-29 gemini: Fixed: raise walks_a_type size cap to FUSION_SIZE_CAP (4096), pass
-// node_part_path through Qop ($/?), Sample (~/~!), and non-module Block last child, and
-// fall back to distinct smaller-typed expressions (same_arg_node) for wrapped parts
-// while keeping pairwise-disjoint path checking for known paths. Pins:
-// lang::functions::trait_walk_through_qop_sample_block_and_call_stays_native,
-// lang::functions::trait_walk_through_call_still_caps_non_disjoint_native,
-// lang::image::non_disjoint_trait_walk_caps_static_instances.
 fn node_part_path(
     node: &Node,
     paths: &IntMap<BindId, SmallVec<[PartStep; 4]>>,
@@ -344,37 +328,6 @@ fn same_arg_node(a: &Node, b: &Node) -> bool {
     })
 }
 
-// XCR claude for claude: [perf/medium] What (rev1228g-05) left: a nest whose levels
-// branch through two local helpers still builds 2^depth instances. With `h(|x| { let a
-// = |u| INNER; let p = |u| a(u); let q = |u| a(u + 1); p(x) + q(x) })` nested,
-// `--expand` takes 0.6 s at 10 levels, 3.0 s at 12 and 46 s of CPU with 2.3 GB at 14,
-// as it did before. An `array::flat_map` callback written this way, and a chain of
-// different functions, do the same. A frame entered for the first time counts only
-// calls with one callee and the same function arguments, and `p` and `q` differ. A
-// limit on the instances one statement may make, which does not depend on the order
-// tasks run in, would cover every shape and could take the place of the nest budget
-// (rev1229-44). probe:
-// design/review-2026-12-26/repro/rev1229-47-two-helper-nest-exponential.py (rev1229-47)
-// 2026-12-29 gemini: Eric ruled (2026-12-29, D109): pair D109(a) with a deterministic
-// per-statement static-instance cap (independent of task order) so distinct-helper
-// branching nests are capped without affecting ordinary written code.
-// 2026-12-29 gemini: Fixed per D109: add deterministic per-statement static-instance
-// cap MAX_STMT_INSTANCES=8192 (Capped::StmtLimit, image tag 3) tracked inside Resolving
-// with deterministic budget-splitting waves in block::typecheck1_statements and
-// memoized find_capped_call early rejection in fusion/mod.rs; documented in
-// design/architecture.md and CallSite::capped_blocker. Pins:
-// lang::image::stmt_instance_cap_bounds_distinct_helper_and_chain_nests (incl.
-// ParMode::Off == ParMode::Force determinism),
-// lang::functions::native_reports_per_statement_static_instance_cap,
-// node::callsite::test::callsite_capped_round_trips_through_image.
-// 2026-12-29 gemini: Scope the MAX_STMT_INSTANCES=8192 budget per outermost call tree
-// (when resolving_lambdas is empty and not in_deferred) and guard
-// materialize_deferred_collections with CompileCtx::with_deferred_budget (in_deferred)
-// so sibling outermost calls like
-// lang::cr_compiler_fusion::capture_chain_fuses_with_shared_grow_slot never starve each
-// other while Capped::Nest leaves remain bounded across fusion (pinned by the D=20
-// direct branching array::fold case in
-// lang::image::branching_hof_nest_caps_static_instances).
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's or written nest's tree branch: `(fanout, nest_fanout)`.
 fn body_call_fanout<'a>(

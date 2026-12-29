@@ -1,0 +1,4 @@
+use super::b;
+type W<'a> = Abstract<'a>;
+impl<'a> Display for W<'a> { let fmt = |w| "W[b::id(w.0)]" };
+let mk = |x: i64| -> W<i64> W(x)

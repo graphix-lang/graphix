@@ -1,0 +1,13 @@
+// title: the check never returns and eats all memory: a typed read written to a state that a select matches on beside an event
+// command: $GRAPHIX --check F      (killed at the 8 GB cap after about 2 s)
+// expected: checks, prints a record twice
+// observed on head and on base: no answer, 8 GB, killed (older)
+let f = |p, t: string| {
+    let mut n = 0;
+    let label = select (n, p) { (0, `Reset) => "none", _ => "some" };
+    n <- str::parse(t)$;
+    {label, n}
+};
+let q: {label: string, n: i64} = f(`Load, "3");
+println("[q]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

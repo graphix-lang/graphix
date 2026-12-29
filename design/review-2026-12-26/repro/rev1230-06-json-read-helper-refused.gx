@@ -1,0 +1,9 @@
+// title: passing a typed read to a selecting helper from a function is refused where base accepts (the helper reads by arms and adds)
+// command: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints 5
+// observed on head: refused, "the type 'b must be known here ..."
+// observed on base: checks, prints 5 (the direct call `inc(json::read("4")$)` at the top level is refused on both: older)
+let inc = |s| select s { null as _ => 0, i64 as v => v + 1 };
+let f = |txt| inc(json::read(txt)$);
+println("[f("4")]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

@@ -1,0 +1,27 @@
+// F1: a lambda that left its `on` block loses a call made by the block's own event
+// command: gx-head --no-cache f1-escaped-call-lost.gx (the same with --no-fusion), then gx-base
+// expected: load has 3 entries, (2,"b") (9,"c") (16,"c"); save equals plain
+// head: load [(2,"b"),(9,"c")]; save has no (9,"b"): [(5,"a"),(8,"b"),(12,"b"),(15,"c")]
+// base: load [(2,"b"),(9,"c"),(16,"c")]; save [(5,"a"),(8,"b"),(9,"b"),(12,"b"),(15,"c")] = plain
+{
+    let mut step = 0;
+    step <- select step { n if n < 24 => n + 1, _ => never() };
+    let open = select step { 2 => 1, 9 => 2, 16 => 3, _ => never() };
+    let click = select step { 5 => 1, 9 => 2, 12 => 3, _ => never() };
+    let mut text = "a";
+    text <- select step { 7 => "b", 14 => "c", _ => never() };
+    let mut log1 = [];
+    let mut log2 = [];
+    let mut log3 = [];
+    let load = on open { |doc: &string| log1 <- *doc ~ array::push(log1, (step, *doc)) };
+    load(open ~ &text);
+    let save = once(on open { |doc: &string| *doc });
+    let got = save(click ~ &text);
+    log2 <- got ~ array::push(log2, (step, got));
+    let plain = |doc: &string| *doc;
+    let want = plain(click ~ &text);
+    log3 <- want ~ array::push(log3, (step, want));
+    let done_ = select step { 23 => null, _ => never() };
+    println(done_ ~ "load  [log1]\nsave  [log2]\nplain [log3]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

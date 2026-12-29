@@ -1,0 +1,14 @@
+// title: a typed read matched by a select whose bind goes into arithmetic is refused inside any function
+// command: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints 80 8081, 0 5, -3, 4  (same functions with `str::len(v)` or `"[v]"` in place of the arithmetic check on both)
+// observed on head (7d6b86f7d): refused, "the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes" at every call
+// observed on base (381c57248): checks, prints 80 8081, 0 5, -3, 4
+let port = |txt| { let c = json::read(txt)$; select c { null as _ => 80, {port: i64} as {port} => port + 1 } };
+let num = |txt| { let c = json::read(txt)$; select c { null as _ => 0, i64 as v => v + 1 } };
+let eval = |txt| { let m = json::read(txt)$; select m { `Add(i64, i64) as `Add(a, b) => a + b, `Neg(i64) as `Neg(a) => 0 - a } };
+let parse = |txt| { let m = str::parse(txt)$; select m { i64 as v => v + 1, null as _ => 0 } };
+println("[port("null")] [port("{\"port\": 8080}")]");
+println("[num("null")] [num("4")]");
+println("[eval("\[\"Neg\", 3\]")]");
+println("[parse("3")]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

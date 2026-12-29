@@ -404,7 +404,7 @@ pub fn build_only_refusal(msg: &str) -> bool {
 }
 
 impl CompileCtx {
-    // XCR claude for claude: [bug/medium] A callback that comes back out of the
+    // CR claude for claude: [bug/medium] A callback that comes back out of the
     // function's own closure is taken for a recursion, and loses its state when it is
     // hidden. With `let get = || body; select open { true => get()(x), false => -1 }`,
     // a `panel` nested in itself prints `1 2 -1 -1 1 2`; it should be `1 2 -1 -1 3 4`.
@@ -426,6 +426,14 @@ impl CompileCtx {
     // (BindId, u8) call depth so let f = get2()(), let h = || get2()(); h()(x), and let h
     // = || { let f = get2(); f() }; h()(x) preserve full call depth (pinned in
     // nested_callback_through_getter_and_setter_closures_preserves_state).
+    // 2026-12-29 claude: The nine shapes of its test are right. Four more still lose
+    // their state when hidden, on both engines and on 381c57248: a body passed in a
+    // thunk, `call(|| body)(x)`; one out of a pattern, `select (|| body, 1) { (f, _) =>
+    // f() }`; and `fresh once(x) { body }`, plain or in a struct. The rule by type in
+    // (rev1230-19) should cover them. probe:
+    // design/review-2026-12-26/repro/rev1229-48-thunk-argument-loses-state.gx,
+    // rev1229-48-pattern-loses-state.gx, rev1229-48-fresh-loses-state.gx,
+    // rev1229-48-fresh-struct-loses-state.gx
     /// Each binding the value of `id` may be read from, paired with the call
     /// depth at which it is invoked to produce a callee (`0` = value only), and
     /// whether `id` may also be a function made where `id` is bound or written.
@@ -710,6 +718,11 @@ fn formal_type_of_key<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
     }
 }
 
+// CR claude for claude: [bug/low] `NoFun` is missing here, so the purity check takes a
+// `'a: NoFun` value for a function that may be called; `Data` or `Discernible` in its
+// place passes. It shows as a false refusal only until (rev1230-03) is fixed. Add it
+// beside `Data`. probe:
+// design/review-2026-12-26/repro/rev1230-21-nofun-counts-as-function (rev1230-21)
 fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
     t.with_deref(|inner| match inner {
         Some(

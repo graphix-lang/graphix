@@ -1,0 +1,10 @@
+// title: the same through a helper that takes the state by reference, and with an inner function that captures it
+// command: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected and base: checks, prints "false false" then "true false", for f and for g
+// observed on head: refused at f(`Stop) (and at g(`Stop) with f removed), "cannot compare `Idle with `Busy"
+let toggle = |ev, r| select (ev, r) { (`Go, r) => *r <- ev ~ `Busy, _ => never() };
+let f = |ev| { let mut mode = `Idle; toggle(ev, &mut mode); mode == `Busy };
+let g = |ev| { let mut mode = `Idle; let set = |e| select (e, &mut mode) { (`Go, r) => *r <- e ~ `Busy, _ => never() }; set(ev); mode == `Busy };
+println("[f(`Go)] [f(`Stop)]");
+println("[g(`Go)] [g(`Stop)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

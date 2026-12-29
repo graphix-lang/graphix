@@ -584,23 +584,6 @@ impl<'a> Machine<'a> {
         Resolve::new(self.env, self.scope_path)
     }
 
-    // XCR claude for claude: [bug/medium] In a `seq`, a step's `let x` is read in place
-    // of the outer `x` a later lambda imports. `seq ev { let x = 77; let f = |q| { use
-    // package::a::x; x }; let v = f(0); v }` with `use a::x` outside gives 77;
-    // ee2c0d2c3, `seqq` and a plain block give 4. A glob import, and `{ use self::y as
-    // z; (y, z) }` beside an outer `y`, are wrong the same way, and where the two types
-    // differ a right program is refused. Both engines agree on the wrong answer. A
-    // step's local becomes `EntryBase::Source` in the snapshot, which loses that the
-    // name is the step's own, and `EnvRewriter::new` then finds the outer item of that
-    // name and maps it to the step's cell. Give `EntryBase` a case for a local, and
-    // have `EnvRewriter::new` leave it out of the outer lookup. probe:
-    // design/review-2026-12-26/repro/rev1229-38-seq-step-let-shadows-import/main.gx,
-    // rev1229-38-seq-step-let-shadows-import/refused.gx (rev1229-38)
-    // 2026-12-29 gemini: Added EntryBase::Local for seq step locals in
-    // Machine::snapshot and treated Entry(_, EntryBase::Local) as local in
-    // EnvRewriter::new so outer imports of the same name are not hijacked. Pinned by
-    // lang::modules::rev1229_38_seq_step_let_does_not_shadow_later_lambda_import and
-    // expr::seq::test::rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
     /// The step's entry snapshot of `e`'s external variables and completed
     /// local lets, `live` aside (`design/seq_blocks.md` §5). Each read goes
     /// to a cell filled at the

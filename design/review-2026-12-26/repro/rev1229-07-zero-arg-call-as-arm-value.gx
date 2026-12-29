@@ -1,0 +1,25 @@
+// F5 (older): a no-argument call that is the VALUE of an arm still runs away; the same call written in the arm is fixed
+// command: gx-head --no-cache f5-zero-arg-arm-value.gx (the same with --no-fusion), then gx-base
+// expected: "value of the arm" as "write in the arm": 1
+// head: write in the arm 1, value of the arm 17, call beside a variable 37
+// base: 17, 17, 37
+{
+    let mut step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let key = select step { 2 => `Inc, 10 => `Dec, 20 => `Inc, _ => never() };
+    let by = 1;
+    let mut a = 0;
+    let na = || a + 1;
+    let pa = || a - 1;
+    on key { select key { `Inc => a <- na(), `Dec => a <- pa() } };
+    let mut b = 0;
+    let nb = || b + 1;
+    let pb = || b - 1;
+    on key { b <- select key { `Inc => nb(), `Dec => pb() } };
+    let mut c = 0;
+    let nc = || c;
+    on key { c <- nc() + by };
+    let done_ = select step { 39 => null, _ => never() };
+    println(done_ ~ "write in the arm [a]\nvalue of the arm [b]\ncall beside a variable [c]");
+    sys::exit(done_ ~ 0)
+}

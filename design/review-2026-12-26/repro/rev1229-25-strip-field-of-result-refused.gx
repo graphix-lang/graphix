@@ -1,0 +1,11 @@
+// title: `$` on a field of what a user function returns, over opt::or of its parameters, is newly refused (CR 25's fix)
+// command: $GRAPHIX --no-cache F
+// expected: checks, prints h (tvar_constraints.md row 171: "a variable of a called function's signature as itself";
+//   skill, Operators: "so is a call's result by the callee's signature")
+// observed on head: refused, "the type of the operand of ? or $ is not known here: annotate it"
+//   (the same for (opt::or(a, b), 1).0, `let (h, n) = pick(a, b); h$`, a variant payload, an array element, *ref)
+// observed on base: checks, prints h
+let pick = |a, b| {host: opt::or(a, b), n: 1};
+let f = |a, b| pick(a, b).host$;
+println(f(null, "h"));
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

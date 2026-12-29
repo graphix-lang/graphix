@@ -21100,14 +21100,6 @@ run!(
     FuseExpect::None
 );
 
-// XCR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, without the fix it
-// is for: it allows 5 s, and the slow check took less. It is also a timer under the
-// whole suite's load, which can fail for no fault of the code. Count the solver's steps
-// at two sizes, as `rev1228g_31_..` does. (rev1229-36)
-// 2026-12-29 gemini: Replaced the 5s wall-clock timer in
-// rev1228g_50_doubled_call_chain_contracts_linearly with deterministic solver step
-// counting (begin_step_count/end_step_count) comparing N=50 and N=200 (fails at 14.95x
-// on ee2c0d2c3 contraction logic, passes linearly after fix).
 #[tokio::test(flavor = "current_thread")]
 async fn rev1228g_50_doubled_call_chain_contracts_linearly() -> Result<()> {
     use arcstr::ArcStr;

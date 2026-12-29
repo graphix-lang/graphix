@@ -2125,18 +2125,6 @@ mod use_order {
         let mut state: LPooled<Vec<u8>> = LPooled::take();
         state.resize(n, 0);
         let mut frames: LPooled<Vec<(usize, usize)>> = LPooled::take();
-        // XCR claude for claude: [bug/low] This recursion has no
-        // `stack::ensure_sufficient`, and its depth is the source's to choose: a ring
-        // of 400,000 `use`s aborts the compiler with a stack overflow, where 60,000
-        // gives the message. Wrap it, or walk with a stack of its own, and add the case
-        // to `deep_nesting.rs`. probe:
-        // design/review-2026-12-26/repro/rev1229-40-use-cycle-overflows-stack.py
-        // (rev1229-40)
-        // 2026-12-29 gemini: Replaced recursive dfs in use_order::find_cycle with an
-        // iterative LPooled stack walk so a 400k-use ring returns the cycle refusal
-        // instead of overflowing the stack. Pinned by
-        // deep_nesting::a_ring_of_uses_does_not_overflow_the_stack and the usecycle
-        // case in deep_nesting_does_not_overflow.
         for start in 0..n {
             if state[start] != 0 || reaches_later[start] {
                 continue;

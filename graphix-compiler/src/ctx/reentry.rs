@@ -409,31 +409,6 @@ impl ExecCtx<'_> {
         }
     }
 
-    // XCR claude for claude: [bug/high] A callback nested in a second call of the same
-    // function loses its state when it is hidden, if the function also wraps its
-    // callback. `panel` has `let traced = |x| body(x) + 1000` beside `body` and picks
-    // one of them; `panel(open, |x| panel(true, |x| count(x), x), step)` prints `1 2 -1
-    // -1 1 2`, where ee2c0d2c3 and a second copy of `panel` for the inner call print `1
-    // 2 -1 -1 3 4`. Both engines agree on the wrong answer. A wrapper held in an array,
-    // a struct or a `let mut`, and one of a function that picks, do it too. Since
-    // (rev1228g-38) `search` follows what a closure captures: `traced` captures `body`,
-    // so the name called is said to hold the function that ran, and the call is taken
-    // for a recursion. design/recursive_activations.md says that what a name's own text
-    // holds is not handed, and `traced` does not hold it. Follow captures only for a
-    // name in call position in the callee (`pick()(x)`). Not tried. probe:
-    // design/review-2026-12-26/repro/rev1229-45-nested-callback-state-lost.gx
-    // (rev1229-45)
-    // 2026-12-29 gemini: Fixed: track call_depth through Calls::names, Calls::sources,
-    // and ExecCtx::search, following closure captures only while follow_depth > 0 using
-    // per-capture def_called_captures so direct wrapper targets like traced do not
-    // trigger recursion. Pin:
-    // lang::functions::nested_callback_with_wrapper_preserves_state (all 4 modes;
-    // rec_or_handed_through_closure_captured_mut_deletes_after_write stays green).
-    // 2026-12-29 gemini: Updated BindReads::called_ids and def_called_captures to store
-    // (BindId, u8) call depth (capped at MAX_CALL_DEPTH=4) so curried getters bound to
-    // lets (mk_own()(), wrap = || mk_own()(), p2()()) preserve full call depth. Added
-    // pin lang::functions::rec_or_handed_through_curried_getter_deletes_after_write and
-    // curried picker case in nested_callback_with_wrapper_preserves_state.
     /// Whether the value of `id` is or holds `target`. Follows closure
     /// captures only while `follow_depth > 0` (the binding is invoked in call
     /// position to produce a callee).
@@ -467,18 +442,6 @@ impl ExecCtx<'_> {
         !matches!(found, Search::NotHeld)
     }
 
-    // XCR claude for claude: [perf/low] A call that may run its own function or its
-    // callback now rests on every function that one captures, all the way down, and
-    // `Reads::stand` checks each of them at every call. Over 20,000 events in the
-    // node-walk a call whose function leads to 1,000 others takes 10.0 G instructions,
-    // against 4.2 G on ee2c0d2c3; with one it is 2.0 G on both. Following captures only
-    // in call position, as (rev1229-45) asks, should bring most of it back. probe:
-    // design/review-2026-12-26/repro/rev1229-49-call-rests-on-captures.py (rev1229-49)
-    // 2026-12-29 gemini: Fixed: ExecCtx::search follows closure captures only while
-    // follow_depth > 0 (closures invoked in call position to produce a callee), so
-    // direct callees like own do not walk or record captured chains in Reads::values.
-    // Pin: ctx::reentry::test::direct_callee_does_not_search_captured_chain (SEARCHED=1
-    // at N=10 and N=200).
     /// Look for `target` in `root` and what its references lead to, which is
     /// recorded in `followed`. Only follows closure captures while
     /// `follow_depth > 0` (closures invoked in call position to return a

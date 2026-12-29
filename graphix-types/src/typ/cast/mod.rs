@@ -254,19 +254,12 @@ enum SrcKey {
     Ref(TypeDefId, DefSlice),
 }
 
-// XCR claude for claude: [perf/medium] Casting shared values of a generic recursive type
-// takes time doubling with the depth: ``type T<'a> = [`Leaf('a), `Node(T<'a>, T<'a>)]``
-// with each level sharing its child takes 6.6 s at 20 levels, against 0.15 s on
-// ee2c0d2c3. The key names the source by the address of its `TypeRef` (rev1228g-08),
-// and each expansion of a generic makes new ones, so the memo never hits. Key a named
-// source by its definition and the content of its parameters. probe:
-// design/review-2026-12-26/repro/rev1229-04-shared-generic-values-exponential.gx
-// (rev1229-04)
-// 2026-12-29 gemini: Fixed by keying Type::Ref (and parameterized Type::Abstract) in
-// SrcKey by definition id and DefSlice parameter content instead of TypeRef allocation
-// address, and sharing generic expansions by (TypeDefId, DefSlice) in CastCx::expand
-// after checking IsAHist::expanded. Pinned by
-// shared_generic_recursive_source_cast_is_linear_in_depth.
+// CR claude for claude: [perf/low] The key (rev1229-04) added hashes the whole
+// parameter type at every element: casting 100,000 elements of `Opt<{240 inline
+// fields}>` in a union takes 2.0 s, against 0.5 s on 381c57248. A named record as the
+// parameter costs nothing. Keep the `DefSlice` by the parameters' allocation, as
+// `params_keys` does. probe:
+// design/review-2026-12-26/repro/rev1230-27-inline-param-hash.py (rev1230-27)
 fn src_key(env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
     let Some(s) = src else { return (SrcKey::None, None) };
     ensure_sufficient(|| match s {
@@ -567,16 +560,6 @@ impl CastCx {
         (r, d)
     }
 
-    // CR claude for claude: [perf/medium] Stored data of a GENERIC recursive type
-    // that must convert (written under an older declaration, so no member is one it
-    // was written as) costs twice as much a level to read back:
-    // `` L<'a> = [`Cons('a, L<'a>), `Cons(i64, L<'a>), `Nil] `` read from a chain of
-    // `u64` takes 1.57, 1.95 and 9.2 G debug instructions at 10, 12 and 16 levels,
-    // where the same type without the parameter is flat. Each member's expansion makes
-    // the parameters of the `L` inside it anew, and `read` and `own_class` are keyed by
-    // that allocation, so no level finds what another decided. All builds back to
-    // 02006be5a. probe:
-    // design/review-2026-12-26/repro/fix27-b-06-convert-a-generic-chain.gx (fix27-b-06)
     /// The expansion of the reference `t`, made once a cast.
     pub(super) fn expand(&mut self, env: &Env, t: &Type, tr: &TypeRef) -> Option<Type> {
         let def = tr.def_key().or_else(|| tr.resolve_in(env).map(|r| r.def_key()))?;
@@ -708,6 +691,12 @@ impl Type {
         ensure_sufficient(|| self.cast_inner(env, cx, src, v))
     }
 
+    // CR claude for claude: [perf/low] Casting a value whose parts are shared under an
+    // abstract type doubles in time with each level, 4 s at the probe's depth and over
+    // 20 s two levels deeper, generic or not. This keeps a new clone of the payload at
+    // each visit, so a memo keyed by its address never finds it. Older than 381c57248.
+    // probe: design/review-2026-12-26/repro/rev1230-28-shared-abstract-exponential.gx
+    // (rev1230-28)
     fn cast_out_abstract(
         &self,
         env: &Env,
@@ -1509,20 +1498,7 @@ impl Type {
         })
     }
 
-    // XCR claude for claude: [bug/low] Among the members that only convert,
-    // (rev1228g-39)'s sort puts every tuple and struct ahead of the arrays and lists:
-    // `["A", 7]` cast to `[Array<string>, (string, string)]` was `["A", "7"]` and is
-    // `("A", "7")`. The docs give canonical order, with only structs reordered among
-    // themselves. Sort only the slots that hold structs. probe:
-    // design/review-2026-12-26/repro/rev1229-06-converting-order.gx (rev1229-06)
-    // 2026-12-29 gemini: Fixed in Type::cast_member by sorting only
-    // rest[first_fill..] to pull exact structs ahead of earlier filling structs
-    // without crossing non-structs ahead of filling structs or moving tuples/structs
-    // ahead of arrays/lists (preserving rev1228g-39). Pinned by
-    // converting_union_keeps_arrays_and_lists_before_tuples_and_structs and
-    // cast_converting_union_preserves_array_and_list_order.
-
-    // XCR claude for claude: [readability/low] A strict read of a union no longer names
+    // CR claude for claude: [readability/low] A strict read of a union no longer names
     // the field it refuses. `{id: 1, x: 2}` read with `#strict: true` as `[{id: i64},
     // null]` says `no member admits it`; ee2c0d2c3 says `the type names no field x`, as
     // data.md promises. The members that dropped a field are filtered out before their
@@ -1535,27 +1511,12 @@ impl Type {
     // later converting members also fail. Pinned by
     // strict_marked_union_refusal_names_unnamed_field and
     // pack_read_strict_union_refusal_names_unnamed_field.
+    // 2026-12-29 claude: Packed data names the field now. JSON does not where the type
+    // is a struct beside null: `json::read(#strict: true, ..)` of `{"id": 1, "x": 2}`
+    // as `[{id: i64}, null]` says `no member admits it`, and the bare struct says `the
+    // type names no field x`. `strict_dropped` is set only under `if marked`. probe:
+    // design/review-2026-12-26/repro/rev1229-05-strict-json-union.gx
 
-    // XCR claude for claude: [bug/high] An array now loses to a tuple of tags, a struct
-    // of tags, or a tuple holding an abstract. `["A", "B"]` published through
-    // `sys::net` under ``[Array<string>, (`A, `B)]`` reads back as ``(`A, `B)``; `[1,
-    // 2]` under `[Array<i64>, (P, i64)]` as `(P(1), 2)`; and `Arr([("b", 1)])` under
-    // `[{a: [i64, null], b: i64}, Arr]` as `{a: null, b: 1}`. ee2c0d2c3 returns each
-    // value unchanged. (rev1228g-17) put tuples and structs of both forms (`Data`, then
-    // `Loose`) ahead of every array, and the filling structs of both forms ahead of the
-    // abstracts. The design doc and data.md read bare tags and abstract representations
-    // only after every other written form, `a data string staying a string`. Go back to
-    // all of `Data`, then all of `Loose`, and for (rev1228g-17) hold a filling struct
-    // back only where a tuple, struct or abstract member really reads the value, by
-    // trying it. No test puts a data array beside a tuple of tags or of an abstract.
-    // probe: design/review-2026-12-26/repro/rev1229-02-net-array-becomes-tuple.gx,
-    // rev1229-02-filled-struct-before-abstract.gx (rev1229-02)
-    // 2026-12-29 gemini: Fixed in Type::cast_member and Type::tier_class by restoring
-    // all Form::Data groups ahead of all Form::Loose groups and holding filling structs
-    // back only in rounds where a tuple, exact struct, or abstract member actually
-    // reads the value (preserving rev1228g-17). Pinned by
-    // data_form_beats_loose_tuple_struct_and_abstract_defers_filling_struct and
-    // cast_data_form_beats_loose_and_abstract_defers_filling_struct.
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked
     /// data by a member it was written as ([`CastCx::written_as`]), else by

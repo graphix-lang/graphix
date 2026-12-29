@@ -418,22 +418,6 @@ impl Reached {
     const LARGEST: usize = 4096;
     const MAX_VISITED: usize = 4096;
 
-    // XCR claude for claude: [perf/high] The check takes factorial time in types that
-    // hold one another and whose methods call each other: 8, 9 and 10 such types take
-    // 0.4 s, 2.5 s and 23 s, against 0.1 s for each on ee2c0d2c3. The new memo
-    // (rev1228g-48) keeps nothing found while a cycle is open, and each frame is
-    // popped, so every simple path through the types is walked. The facts only join, so
-    // within one root query a pair already visited may answer `PURE`, with only the
-    // root's result kept. ee2c0d2c3's visited-once walk gave the right verdict on 240
-    // random recursive method graphs with their declarations shuffled. probe:
-    // design/review-2026-12-26/repro/rev1229-13-recursive-types-factorial.py
-    // (rev1229-13)
-    // 2026-12-29 gemini: Replaced the popping cycle-suppressed memo in Reached with
-    // per-root visited sets returning PURE on revisit (joining strictly by
-    // LambdaFacts::join with only the root result kept; N=10 clique checks in ~0.16s
-    // while N=25 diamond stays linear). Pinned by
-    // lang::traits::rev1229_13_mutually_recursive_trait_methods_scale_polynomially and
-    // sibling_module_diamond_chain_display_check_is_linear.
     fn enter_method(&mut self, id: LambdaId, call_key: &Type) -> Visit {
         if let Some(entries) = self.methods.get(&id)
             && entries.iter().any(|t| strictly_identical(t, call_key))
@@ -675,21 +659,20 @@ impl<'a> Called<'a> {
         }
     }
 
-    // XCR claude for claude: [bug/medium] A pure accessor of a sibling module is refused
-    // where its argument's abstract type holds a function. With `b::T = Abstract<{name:
-    // string, f: fn..}>` and `b::name = |t| t.0.name`, a sibling's `Display::fmt`
-    // calling `b::name(w.0)` is refused as impure; ee2c0d2c3 prints the name, and so
-    // does this build with both in one module. (rev1228g-11) judges the argument by its
-    // type under `Unsaid`. Record the call's arguments, and judge them when it settles
-    // by what `b`'s definition calls (`param_calls.own`). probe:
-    // design/review-2026-12-26/repro/rev1229-14-sibling-opaque-accessor-refused/main.gx
-    // (rev1229-14)
-    // 2026-12-29 gemini: Changed Called::Unsaid in effects.rs to check may_be_function
-    // rather than asked_function so pure sibling accessors taking an abstract that
-    // wraps a function are accepted once settled, while generalizing
-    // calls_wrapped_param to !may_be_function so destructuring callers remain refused.
-    // Pinned by lang::traits::rev1229_14_sibling_opaque_abstract_accessor_allowed and
-    // rev1229_14_sibling_opaque_abstract_destructuring_caller_refused.
+    // CR claude for claude: [bug/high] An `impl Display` that calls a pure helper of a
+    // sibling module is refused as impure where the argument's type is open or a
+    // variable. `impl Display for W { let fmt = |w| "W[array::map(w.0, |x| b::id(x))]"
+    // }` with `b::id = |x| "[x]"` is refused; 381c57248 prints `W["1"]`. So are `let h
+    // = |x| b::id(x)`, `b::id(w.0)` in an `impl<'a>`, and a helper with an `Any`
+    // payload. Of 151 random pure programs split over modules, 64 are refused that
+    // 381c57248 accepts. The fix for (rev1229-14) made `Unsaid` ask `may_be_function`,
+    // which is true of every open type, so the argument counts as a function the body
+    // calls. Ask `asked_function(typ, env) && may_be_function(typ, env)`: an opaque
+    // abstract fails the second and an open type the first. Tried: the probes and those
+    // of (rev1229-14) are right, and so are 200 random programs over sibling modules.
+    // probe: design/review-2026-12-26/repro/rev1230-03-sibling-helper-refused,
+    // rev1230-03-sibling-helper-in-callback-refused,
+    // rev1230-03-sibling-helper-in-generic-impl-refused (rev1230-03)
     fn includes(&self, key: &ArgKey, typ: &Type, env: &Env) -> bool {
         match self {
             Self::Typed(ft) => formal_type_of_key(ft, key)
@@ -705,7 +688,7 @@ impl<'a> Called<'a> {
     }
 }
 
-// XCR claude for claude: [bug/low] What (rev1228g-12) left: a `Display` method that
+// CR claude for claude: [bug/low] What (rev1228g-12) left: a `Display` method that
 // compares two references through its impl's own variable is accepted. `impl<'a:
 // Discernible> Display for D<'a> { let fmt = |d| "[d.0 == d.0]" }` over `D(&st)` prints
 // `true`, where the same comparison in a method for `D<&i64>` is refused. Older than
@@ -716,6 +699,12 @@ impl<'a> Called<'a> {
 // Eq-implementing Abstract) and checked it in method_facts for CoreTrait::Eq, refusing
 // impl<Discernible> Display/Eq comparing &T through the impl variable while accepting
 // Ordered. Pinned by lang::traits::rev1229_17_*.
+// 2026-12-29 claude: The fix refuses the usual generic `Eq` impl, see (rev1230-02), and
+// does not close this: with `R = Abstract<&i64>` that has `Ord` and no `Eq`, `D(R(&x))`
+// under `D<'a: Ordered>` is still accepted. Undo it and leave this open: it is low, and
+// a rule at the impl costs more than the hole. If it is to close, refuse where the type
+// is used at a reference. probe:
+// design/review-2026-12-26/repro/rev1229-17-ordered-still-compares-refs.gx
 /// What a definition's body leaves to its users, gathered by its check.
 struct Left<'a, 'b> {
     ctx: &'a CompileCtx,
@@ -1389,7 +1378,7 @@ fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Typ
     }))
 }
 
-// XCR claude for claude: [bug/low] Three pure shapes are still refused as impure in a
+// CR claude for claude: [bug/low] Three pure shapes are still refused as impure in a
 // core trait's method; all are older than 4429f6c87. A method variable named only in
 // another variable's bound, `fn<'b: S, 'c: Array<'b>>(self, x: 'c)`, stays unknown here
 // (what (rev1228g-34) left): use the call's instantiated copies, as `Used::called`
@@ -1403,6 +1392,12 @@ fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Typ
 // callback_facts::omitted defers sibling-calling defaults via open_uses; (3)
 // Module::proxy_lambda_defs propagates immutable sibling alias bindings (let g =
 // m0::h0) to fixpoint. Pinned by lang::traits::rev1229_16_*.
+// 2026-12-29 claude: The three probes pass. An alias of a sibling function used in its
+// own module is still refused: `let q = m0::h0; impl Display for W { let fmt = |w|
+// "W[q(w.0)]" }`, also an alias inside a function body and `array::map([w.0], q)`.
+// `propagate_aliases` runs after the modules join, so the calls this module already
+// recorded do not see it. probe:
+// design/review-2026-12-26/repro/rev1229-16-sibling-alias-used-here-refused/main.gx
 /// Populate `out` by matching `md.sig()` against `recv_whole` at `self_pos`
 /// and against all remaining parameters of `call_ft` (plus `rtype` when the
 /// call was not split across union members).
@@ -1600,6 +1595,24 @@ fn calls_handed(d: &LambdaDef) -> bool {
     d.is_collection() || !d.param_calls.lock().own.is_empty()
 }
 
+// CR claude for claude: [bug/high] The usual generic `Eq` impl is refused. ``type
+// Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>; impl<'a: Discernible> Eq for
+// Opt<'a> { let eq = |a, b| a.0 == b.0 }`` gives `method eq of trait Eq requires
+// #[pure]`; 381c57248 accepts it. (D100) names `Discernible` among the bounds such an
+// impl may have, and with no bound the check itself says to add `Discernible`. The
+// refusal does not say that `Ordered` passes, and an abstract with its own `Eq` and no
+// `Ord` cannot meet that. Also refused: `!=`, `d.0 == null` over `['a, null]`,
+// `impl<'a: Eq> Display` using `Eq::eq`, and `x == y` under a select. The fix for
+// (rev1229-17) did this by asking a declared variable to prove it holds no reference,
+// and changed six existing tests from `Discernible` to `Ordered` to pass; the repros of
+// (rev1228g-08) are refused again. It also takes time doubling with each level of a
+// type that names its part twice: 3.7 s at 22 levels, against 0.1 s. Put back the rule
+// for `Rigid` and `Scheme` that `compares_refs_open` had, drop this function, and
+// restore the six tests. Tried: every program above passes, 320 random purity programs
+// are judged right, and only the probe of (rev1229-17) is accepted again. probe:
+// design/review-2026-12-26/repro/rev1230-02-generic-eq-refused.gx,
+// rev1230-02-generic-eq-no-ord.gx, rev1230-02-eq-bounded-display-refused.gx,
+// rev1230-02-ref-check-doubles.gx (rev1230-02)
 /// Whether every subtype of `t` compares no reference under `==`.
 fn type_excludes_refs(
     t: &Type,
@@ -1970,21 +1983,6 @@ impl<'a> Initializers<'a> {
         Self { roots, index: OnceCell::new() }
     }
 
-    // XCR claude for claude: [bug/medium] A `Display` method whose helper reads `let k =
-    // d(1)` is refused as impure where `d`'s omitted default calls a sibling module's
-    // pure function: it printed `W5` on ee2c0d2c3, and every call in it can be traced.
-    // (rev1228g-58) judges the initializer under `Unresolved::ASYNC`, and (rev1229-16)
-    // leaves the sibling's default unresolved. The same reading refuses `let b =
-    // cfg.f(1)` captured by a helper, which follows the rule that what cannot be traced
-    // is async and closes a split with the build, but the message names neither `b` nor
-    // its initializer. Say which binding it is. probe:
-    // design/review-2026-12-26/repro/rev1229-15-sibling-default-captured-refused/main.gx,
-    // rev1229-15-captured-untraced-init-refused.gx (rev1229-15)
-    // 2026-12-29 gemini: Fixed callback_facts::omitted to inspect open_uses for
-    // non-builtin defaults when deferring open uses and return PURE otherwise instead of
-    // poisoning with Unresolved::ASYNC, and returned the offending binding name/location
-    // and initializer expression from Initializers::captures_varying into
-    // Requirement::check. Pinned by lang::traits::rev1229_15_*.
     /// If `d`, or a function it names, reads a binding whose value the check
     /// proves can change (a written one, a dynamic module's export, or one
     /// initialized from such a binding or by what is not pure), return a

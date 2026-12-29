@@ -1,0 +1,19 @@
+// title: a recursion whose own text gets the function by a getter (shape ow-pat) keeps the state of a hidden depth
+// command: $GRAPHIX --no-cache ow-pat.gx (and with --no-fusion)
+// expected: 1 2 3 4 5 6 7 8 9 -1 -1 1 2 3 4 5 (what the program prints with `own` named directly)
+// observed on head: 1 2 3 4 5 6 7 8 9 -1 -1 10 11 12 13 14, both engines
+// observed on base: 1 2 3 4 5 6 7 8 9 -1 -1 1 2 3 4 5, both engines
+type F = fn(x: i64) -> i64;
+let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+let open = select step { 9 | 10 => false, _ => true };
+let mut own: F = |x| x;
+let g = (|| own, 1); let get = || select g { (h, _) => h() };
+let h = |open: bool, body: F, x: i64| -> i64 {
+    let f = select x < 0 { true => get(), false => body };
+    select open { true => f(x), false => -1 }
+};
+let inner = |x: i64| -> i64 h(true, |y| count(y), x);
+own <- select step { 3 => inner, _ => never() };
+let r = h(open, inner, step);
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

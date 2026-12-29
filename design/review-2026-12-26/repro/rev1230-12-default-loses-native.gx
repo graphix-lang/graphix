@@ -1,0 +1,18 @@
+// F3: a call in an `on` block that omits a labeled default containing a call no longer compiles to native code; no reference is involved
+// command: gx-head --no-cache f3-default-loses-native.gx (the same with --no-fusion), then gx-base
+// expected: runs, a [(2,7),(9,8)]
+// head: refused at build, "clocked default runs on call clock"
+// base: runs
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let xs = array::init(10, |i| i);
+    let g = |x: i64| x * 2;
+    let f = |#n = g(3), x: i64| x + n;
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let a = on k { #[native] f(k) };
+    let mut la = []; la <- a ~ array::push(la, (step, a));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "a [la]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

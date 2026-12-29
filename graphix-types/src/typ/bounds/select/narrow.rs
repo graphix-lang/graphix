@@ -189,6 +189,23 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [bug/critical] The check runs out of memory on a small
+    // program. ``let f = |s, c| { let v = str::parse(s)$; let recent = [v]; (select c {
+    // true => opt::ok_or(v, `Missing), false => recent[0] })$ }; f("7", true)`` takes 8
+    // GB in 2 s, where 381c57248 asks for an annotation; about a dozen small variants
+    // do it. The third probe, a typed read written to a state a select has matched on,
+    // does it on 381c57248 too. A variable here can be bounded by a union that holds
+    // the variable itself: `both_in` and `less_in` ask for its bound, meet the variable
+    // again in what they get, and never end. `meet_demands` now reaches `both_in`
+    // through `apart` more often, which is what is new. A bound `v <= [X, v]` says
+    // nothing of `v`, so leave it out. Tried, looking at the union's members with
+    // `members_of`: the first two programs are refused with a place to annotate and the
+    // third runs. Two variables that name each other in their bounds would still go
+    // round, so either keep the variable on `bounds_of` while its bound is being met or
+    // show that cannot happen. Pin all three under a memory limit. probe:
+    // design/review-2026-12-26/repro/rev1230-01-check-eats-memory-default-of-read.gx,
+    // rev1230-01-check-eats-memory-was-accepted.gx,
+    // rev1230-01-check-eats-memory-read-into-state.gx (rev1230-01)
     /// What a declared variable is known to be: its bounds, anything with
     /// none.
     pub(super) fn bound_of(&self, env: &Env, v: &TVar) -> Type {

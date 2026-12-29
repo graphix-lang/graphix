@@ -1,0 +1,32 @@
+// A trait call in a seq step loses an event that only an impl it does not take reads
+// run: gx-head --no-cache dispatch_untaken.gx   (same with --no-fusion)
+// expected: r_trait, r_plain and r_hang take the 100, as r_select does (seq_blocks.md:
+//   "an untaken arm does not spend an enclosing step's or arm's fire"; D108 (a))
+// head: r_trait (2, 200)@31, r_plain (2, 200)@31, r_hang never completes; r_select (2, 100)@22
+// base: all (2, 100)@22
+{
+  let mut step = 0;
+  step <- select step { n if n < 80 => n + 1, _ => never() };
+  let go = select step { 5 => 1, _ => never() };
+  let mut d = never<i64>(); d <- select step { 19 => 1, _ => never() };
+  let mut ev = never<i64>(); ev <- select step { 9 => 100, 29 => 200, _ => never() };
+  let mut once_ev = never<i64>(); once_ev <- select step { 9 => 100, _ => never() };
+  let mut shape: [i64, f64] = 1; shape <- select step { 75 => 2.0, _ => never() };
+  trait Next { val next: fn(self) -> i64; };
+  impl Next for i64 { let next = |self| self + 1 };
+  impl Next for f64 { let next = |self| 5 + ev };
+  trait Next1 { val next1: fn(self) -> i64; };
+  impl Next1 for i64 { let next1 = |self| self + 1 };
+  impl Next1 for f64 { let next1 = |self| 5 + once_ev };
+  let fi = |x: i64| x + 1;
+  let ff = |x: f64| 5 + ev;
+  let r_trait = seq go { let w = await(d); let a = Next::next(live(shape)); let b = await(ev); (a, b) };
+  let r_plain = seq go { let w = await(d); let a = Next::next(shape); let b = await(ev); (a, b) };
+  let r_hang = seq go { let w = await(d); let a = Next1::next1(shape); let b = await(once_ev); (a, b) };
+  let r_select = seq go { let w = await(d); let a = select shape { i64 as i => fi(i), f64 as f => ff(f) }; let b = await(ev); (a, b) };
+  println("r_trait [r_trait]@[r_trait ~ step]");
+  println("r_plain [r_plain]@[r_plain ~ step]");
+  println("r_hang [r_hang]@[r_hang ~ step]");
+  println("r_select [r_select]@[r_select ~ step]");
+  select step { t@ 79 => sys::exit(t ~ 0), _ => never() }
+}

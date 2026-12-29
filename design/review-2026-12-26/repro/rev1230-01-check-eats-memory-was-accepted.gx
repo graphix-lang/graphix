@@ -1,0 +1,11 @@
+// title: as f10, on a program base's check accepts
+// run: $GRAPHIX --check F      UNDER A MEMORY LIMIT
+// expected: checks (v is [i64, null])
+// observed on head: killed at the 8 GB limit
+// observed on base: checks; the run reads v at null ("can't cast 7 to null" on stderr) and gives nothing, which is the silent read CR 32 is about
+let f = |s, c| {
+    let v = json::read(s)$;
+    let w: [i64, null] = v;
+    (select c { true => opt::ok_or(v, `Q), false => map::get({"a" => v}, "a") })$
+};
+f("7", true)

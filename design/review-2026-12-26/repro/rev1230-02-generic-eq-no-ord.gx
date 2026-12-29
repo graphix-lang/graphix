@@ -1,0 +1,12 @@
+// No bound makes this Eq impl pass: P has Eq and no Ord, so it is not Ordered, and a type parameter takes one bound
+// command: gx --no-cache --check F ; gx --no-cache F
+// expected: true
+// observed on head (7d6b86f7d): refused: "method .. requires #[pure]: this function is not a pure function of its arguments .." (with Ordered on Opt: 'P must be Ordered here')
+// observed on base (381c57248): true
+type P = Abstract<{n: i64, f: fn(x: i64) -> i64}>;
+impl Eq for P { let eq = |a, b| a.0.n == b.0.n };
+type Opt<'a: Discernible> = Abstract<['a, null]>;
+impl<'a: Discernible> Eq for Opt<'a> { let eq = |a, b| a.0 == b.0 };
+let p = P({n: 1, f: |x| x});
+println("[Opt(p) == Opt(p)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

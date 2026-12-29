@@ -476,17 +476,6 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     undecided_in(t, &mut seen, out);
 }
 
-// XCR claude for claude: [bug/low] Naming one alias in two arms' tests changes the
-// verdict: with `(At, i64, _)` and `(At, null, _)` the probe is refused, and with a
-// second alias of the same type in the second arm it checks. One memo serves every arm,
-// and `test_defs`, `test_refs` and `test_nodes` are not keyed by the arm, so the second
-// arm's test returns early, its open tag is missed, and the arm counts as
-// unconditional. Clear those maps for each arm. probe:
-// design/review-2026-12-26/repro/rev1229-28-alias-in-two-arms.gx (rev1229-28)
-// 2026-12-29 gemini: Clear test_nodes, test_defs, and test_refs in
-// LookedMemo::clear_test before each arm in looked_unconditionally so shared aliases
-// across arms are each inspected. Pinned by
-// rev1229_28_same_alias_in_two_arms_with_mut_state.
 #[derive(Default)]
 struct LookedMemo {
     form_by_node: LPooled<AHashMap<(usize, NodeKey), (Type, bool)>>,

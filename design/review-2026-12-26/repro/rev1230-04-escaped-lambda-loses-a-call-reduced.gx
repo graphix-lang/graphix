@@ -1,0 +1,27 @@
+// F1, reduced: rd = once(on k { |p| *p }); rd(k ~ r)
+// command: gx-head --no-cache f1b-escaped-formal.gx (the same with --no-fusion), then gx-base
+// expected: esc = plain, esc2 = plain2 (a call at step 9 reads)
+// head: esc and esc2 have no (9,20)
+// base: esc = plain, esc2 = plain2
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let r = &v;
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let rd = once(on k { |p: &i64| *p });
+    let plain = |p: &i64| *p;
+    let a = rd(k ~ r);
+    let b = plain(k ~ r);
+    let k2 = select step { 6 => 1, 11 => 1, _ => never() };
+    let c = rd(any(k, k2) ~ r);
+    let d = plain(any(k, k2) ~ r);
+    let mut la = []; la <- a ~ array::push(la, (step, a));
+    let mut lb = []; lb <- b ~ array::push(lb, (step, b));
+    let mut lc = []; lc <- c ~ array::push(lc, (step, c));
+    let mut ld = []; ld <- d ~ array::push(ld, (step, d));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "esc [la]\nplain [lb]\nesc2 [lc]\nplain2 [ld]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

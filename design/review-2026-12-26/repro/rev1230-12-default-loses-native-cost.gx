@@ -1,0 +1,16 @@
+// F3, cost: a fold over 100k elements at 30 events, whose callback omits `#n = g(3)`
+// command: time gx-head --no-cache f3b-default-cost.gx, then gx-base
+// expected: the same time on both
+// head: about 7.3 s
+// base: about 0.28 s
+{
+    let g = |x: i64| x * 2 + 1;
+    let f = |#n = g(3), x: i64| (x * n) % 1000;
+    let xs = array::init(100000, |i| i);
+    let k = array::iter(array::init(30, |i| i));
+    let mut last = 0;
+    let mut done = 0;
+    on k { last <- array::fold(xs, k, |a, x| a + f(x)); done <- done + 1 };
+    println(select done { 30 => last, _ => never() });
+    sys::exit(select done { 30 => 0, _ => never() })
+}

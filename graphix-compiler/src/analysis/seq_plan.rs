@@ -407,6 +407,20 @@ fn expr_collect_value_captures(
     })
 }
 
+// CR claude for claude: [bug/medium] A recursion that gets its own function through a
+// getter keeps the state of a depth it left: with `let g = (|| own, 1); let get = ||
+// select g { (h, _) => h() }` the probe counts 1 to 9, hides, and goes on at 10, in
+// both engines; 381c57248 starts at 1, and so does naming `own` directly.
+// design/recursive_activations.md says such a function is not one that was handed down.
+// The fix for (rev1229-45) works out which captures are called from the text, by name,
+// and a name a pattern binds, a fold or map callback and a helper in a struct lead
+// nowhere. A rule by type covers them, and (rev1229-48) with them: when a closure is
+// called to make a function, follow each capture that is itself a function returning
+// something that may hold a function, one call deep. It would replace most of
+// `expr_collect_callee_captures`, `expr_collect_value_captures` and this. Not tried.
+// probe: design/review-2026-12-26/repro/rev1230-19-getter-by-pattern-keeps-state.gx,
+// rev1230-19-getter-in-fold-keeps-state.gx, rev1230-19-getter-in-helper-keeps-state.gx
+// (rev1230-19)
 fn walk_def_called_captures(
     e: &Expr,
     cap_by_name: &AHashMap<&str, SmallVec<[BindId; 2]>>,
@@ -478,6 +492,13 @@ fn walk_def_called_captures(
     })
 }
 
+// CR claude for claude: [bug/low] The engines disagree on a callback nested three deep
+// that comes out of an `array::map` and is stored by `*r <- ..` in another map's
+// callback: the interpreter ends `.. 6 7 8`, which is right, and the fused run `.. 1
+// 2`. On 381c57248 both were wrong alike. The cause was not found; with `let r = &mut
+// m; *r <- ..` in place of the map callback both are right. probe:
+// design/review-2026-12-26/repro/rev1230-26-engines-split-nested-callback.gx
+// (rev1230-26)
 /// Collect captured bindings of `def` that `def`'s body invokes in call
 /// position when `def` can return a function, paired with their call depth.
 pub(crate) fn def_called_captures(
@@ -1147,7 +1168,7 @@ fn expand_reads_for_scope(
     super::dedup_called(out_called);
 }
 
-// XCR claude for claude: [perf/low] The build is cubic in a chain of function variables
+// CR claude for claude: [perf/low] The build is cubic in a chain of function variables
 // written through references: `let mut v1 = |x| v0(x) + 1; let r1 = &mut v1; *r1 <- k ~
 // v0` and so on takes 3.2 G instructions at 200 and 18.5 G at 400, where ee2c0d2c3
 // takes 1.05 G and 1.22 G. This repeats a walk of everything reached for each `*r <-`
@@ -1158,6 +1179,12 @@ fn expand_reads_for_scope(
 // record_deref_and_catch_reads with a precomputed WorkItem worklist keyed by a
 // reverse-dependency map, bounding ConnectDeref target walks by byref_chain and
 // may_hold_ref. Pin: analysis::test::deref_fn_chain_records_reads_linearly.
+// 2026-12-29 claude: Its probe is linear now: 1.2 G instructions at 400, from 18.5 G.
+// The same walk now runs for plain `<-` chains, which 381c57248 recorded once: 400 take
+// 12.5 G against 1.4 G, and 800 take 99.5 G against 1.9 G. Each connect expands its
+// whole chain again whenever anything it watched grows. Take them in the order they
+// depend on each other, or pass on only what was added. The test covers only `*r <-`.
+// probe: design/review-2026-12-26/repro/rev1229-50-connect-chain-cubic.py
 #[cfg(test)]
 thread_local! {
     pub(super) static DEREF_WORK_STEPS: std::cell::Cell<usize> =
