@@ -1,5 +1,9 @@
 use super::*;
-use crate::{expr::parser::parse_type, typ::cast::tests::typed};
+use crate::{
+    expr::parser::parse_type,
+    typ::{CastInput, Unnamed, cast::tests::typed},
+};
+use arcstr::literal;
 use netidx_value::{Map, Value};
 use std::time::Duration;
 
@@ -935,9 +939,25 @@ fn identical(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Stored data as a program whose every record has a field more wrote it.
+fn newer_records(v: &Value) -> Value {
+    use crate::rep;
+    let parts = rep::map_parts(v, &mut |v| Ok::<_, ()>(Some(newer_records(v)))).unwrap();
+    let v = parts.unwrap_or_else(|| v.clone());
+    match rep::struct_fields(&v) {
+        Some(fs) => {
+            let more = rep::make_field(literal!("zz"), Value::Bool(true));
+            rep::structure_of_fields(
+                fs.iter().cloned().chain([more]).collect::<Vec<_>>().into_iter(),
+            )
+        }
+        None => v,
+    }
+}
+
 // `PackData` admits a union where every value of it reads back as it was
 // written, in the member it was of, and refuses one where some value does
-// not.
+// not. A field no member names changes nothing of that.
 #[test]
 fn stored_values_read_back_as_the_member_that_wrote_them() {
     use crate::{
@@ -984,8 +1004,23 @@ fn stored_values_read_back_as_the_member_that_wrote_them() {
                 let mut buf = Vec::new();
                 encode_marked_data(&to_marked_data(&v).unwrap(), &mut buf).unwrap();
                 let stored = decode_marked_data(&mut &*buf).unwrap();
+                let newer = newer_records(&stored);
                 let back = t.cast_marked_value(&env, stored);
-                (identical(&v, &back), v, back)
+                let from_newer = t
+                    .cast_with(
+                        &env,
+                        None,
+                        newer,
+                        CastInput::Marked,
+                        true,
+                        Unnamed::Dropped,
+                    )
+                    .unwrap_or_else(|e| e);
+                (
+                    identical(&v, &back) && identical(&v, &from_newer),
+                    v,
+                    (back, from_newer),
+                )
             };
             match t.pack_refusal(&env) {
                 Some(_) => {
@@ -1021,6 +1056,29 @@ fn a_stored_value_of_a_recursive_type_is_placed_in_one_walk() {
     });
     let steps = is_a_steps(|| assert_eq!(t.cast_marked_value(&env, v.clone()), v));
     assert!(steps <= 2 * 200, "{steps} steps for 200 levels");
+
+    // every record of it a newer one, which two members take
+    let (env, t) =
+        typed(&[("T", "[{n: i64, t: T}, {n: i64, t: T, z: [i64, null]}, null]")], "T");
+    let nest = |more: bool| {
+        (0..200).fold(Value::Null, |v, _| {
+            let more = more.then(|| (literal!("x"), Value::Bool(true)));
+            let fields = [(literal!("n"), Value::I64(1)), (literal!("t"), v)];
+            rep::structure(fields.into_iter().chain(more).collect::<Vec<_>>().into_iter())
+        })
+    };
+    let steps = is_a_steps(|| {
+        let back = t.cast_with(
+            &env,
+            None,
+            nest(true),
+            CastInput::Marked,
+            true,
+            Unnamed::Dropped,
+        );
+        assert_eq!(back, Ok(nest(false)))
+    });
+    assert!(steps <= 12 * 200, "{steps} steps for 200 newer levels");
 
     // a member that takes the rest as `Any`, tried first at every level
     let (env, t) = typed(

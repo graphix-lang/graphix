@@ -5,7 +5,7 @@ use crate::{
     typ::{AbstractId, CastInput, FnType, Mutability, TVar, Type, Unnamed},
 };
 use ahash::AHashMap;
-use arcstr::literal;
+use arcstr::{ArcStr, literal};
 use netidx_value::{Map, Typ, Value};
 use std::{borrow::Cow, time::Duration};
 use triomphe::Arc;
@@ -533,6 +533,91 @@ fn a_union_reads_a_struct_whole_before_it_drops_a_field() {
     let doc = object(&[("a", Value::I64(1)), ("b", Value::from("x"))]);
     let whole = read(&env, &both, doc.clone(), Unnamed::Refused).unwrap();
     assert_eq!(read(&env, &t, doc, Unnamed::Dropped), Ok(whole));
+}
+
+// A stored record no member is the type of was written by an older or a newer
+// declaration of one, whose fields it holds as they were written: a field it
+// lacks is null, and one it does not name is dropped. A member that converts
+// comes after that one, but before it where it drops fewer fields.
+#[test]
+fn a_stored_record_reads_as_the_member_whose_declaration_changed() {
+    use crate::{list, rep};
+    let stored = |t: &str, fields: &[(&str, Value)], unnamed| {
+        let (env, t) = typed(&[("A", "{id: i64}")], t);
+        let fields = fields.iter().map(|(n, v)| (ArcStr::from(*n), v.clone()));
+        let v = rep::structure(fields);
+        match t.cast_with(&env, None, v, CastInput::Marked, true, unnamed) {
+            Ok(v) => format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &v }),
+            Err(_) => "refused".into(),
+        }
+    };
+    let int = "{id: i64, v: i64}";
+    let float = "{id: i64, v: f64}";
+    let string = "{id: i64, v: string}";
+    let nullable = "{id: i64, v: string, z: [i64, null]}";
+    let id = ("id", Value::I64(1));
+    let text = [id.clone(), ("v", Value::from("05"))];
+    let more = [id.clone(), text[1].clone(), ("x", Value::Bool(true))];
+    let num = [id.clone(), ("v", Value::I64(2))];
+    let inner = [("r", rep::structure([(literal!("id"), Value::I64(1))]))];
+    for (members, fields, dropped, refused) in [
+        // a field more, a field fewer, and both
+        ([int, string], &more[..], r#"{id: 1, v: "05"}"#, "refused"),
+        ([int, nullable], &text, r#"{id: 1, v: "05", z: null}"#, ""),
+        ([int, nullable], &more, r#"{id: 1, v: "05", z: null}"#, "refused"),
+        // the member that drops the fewest, then the one that fills the fewest
+        (["A", string], &more, r#"{id: 1, v: "05"}"#, "refused"),
+        ([nullable, string], &more, r#"{id: 1, v: "05"}"#, "refused"),
+        (
+            ["{a: [i64, null], id: i64, v: string}", string],
+            &more,
+            r#"{id: 1, v: "05"}"#,
+            "refused",
+        ),
+        // `v` converts before it is dropped
+        ([float, "A"], &num, "{id: 1, v: 2.0}", ""),
+        ([float, "A"], &text, "{id: 1, v: 5.0}", ""),
+        ([float, "A"], &more, "{id: 1, v: 5.0}", "refused"),
+        // a member that shares no field declares some other record
+        (["{a: [i64, null], b: [i64, null]}", float], &num, "{id: 1, v: 2.0}", ""),
+        (["{r: {z: [i64, null]}}", "{r: {id: f64}}"], &inner, "{r: {id: 1.0}}", ""),
+        // a record is no `array`
+        (["array", string], &more, r#"{id: 1, v: "05"}"#, "refused"),
+    ] {
+        let refused = if refused.is_empty() { dropped } else { refused };
+        for [a, b] in [members, [members[1], members[0]]] {
+            let t = format!("[{a}, {b}]");
+            assert_eq!(stored(&t, fields, Unnamed::Dropped), dropped, "{t}");
+            assert_eq!(stored(&t, fields, Unnamed::Refused), refused, "{t}");
+        }
+    }
+    // of two members that convert, the one that drops the fewest
+    let wide = "{id: i64, v: f64, w: f64}";
+    let three = [id.clone(), num[1].clone(), ("w", Value::I64(3))];
+    let t = format!("[A, {float}, {wide}]");
+    assert_eq!(stored(&t, &three, Unnamed::Dropped), "{id: 1, v: 2.0, w: 3.0}");
+    // the record a part of the value holds is counted as the value's own
+    let more = || rep::structure(more.iter().map(|(n, v)| (ArcStr::from(*n), v.clone())));
+    let one = Value::I64(1);
+    for (form, v, read) in [
+        ("(#, i64)", rep::tuple([more(), one]), "(#, 1)"),
+        ("`T(#)", rep::make_variant(literal!("T"), [more()]), "`T(#)"),
+        ("Array<#>", Value::Array([more()].into_iter().collect()), "[#]"),
+        ("List<#>", list::from_iter([more()]), "[<#>]"),
+        (
+            "Map<string, #>",
+            Value::Map(rep::build_map([(Value::from("k"), more())])),
+            r#"{"k" => #}"#,
+        ),
+    ] {
+        let (a, b) = (form.replace('#', "A"), form.replace('#', string));
+        let (env, t) = typed(&[("A", "{id: i64}")], &format!("[{a}, {b}]"));
+        let v = t
+            .cast_with(&env, None, v, CastInput::Marked, true, Unnamed::Dropped)
+            .unwrap();
+        let v = format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &v });
+        assert_eq!(v, read.replace('#', r#"{id: 1, v: "05"}"#), "{t}");
+    }
 }
 
 // A struct member that must fill a field with null comes after every

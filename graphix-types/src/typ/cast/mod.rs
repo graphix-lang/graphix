@@ -11,7 +11,7 @@ use convert::{
     merge_primitives, names_tag, overflowed, own_class, parsed_scalar, refusal,
     strip_abstract_markers, takes_array, takes_scalar, text_scalars, unwrapped,
 };
-use shape::rep_head;
+use shape::{fields_changed, rep_head};
 
 pub use shape::{Indiscernible, Open, ShallowScrutinee};
 
@@ -48,6 +48,10 @@ pub enum IsAFlags {
     /// its type's name: an abstract type holds what carries its tag, and
     /// under `Strict` an open type (`Any`, `array`) holds what has none in it.
     Stored,
+    /// A struct also holds the record an older or a newer declaration of it
+    /// wrote: one that shares a field with it, may have others, and lacks only
+    /// fields that admit null.
+    Changed,
 }
 
 thread_local! {
@@ -1403,8 +1407,10 @@ impl Type {
 
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked
-    /// data by a member it was written as ([`CastCx::written_as`]), and as
-    /// other data only where it was written as none; when `v` is statically
+    /// data by a member it was written as ([`CastCx::written_as`]), else by
+    /// the one that drops the fewest fields where an older or a newer
+    /// declaration of some member wrote it (`IsAFlags::Changed`), and as other
+    /// data only where it was written as none; when `v` is statically
     /// an array (`array`), an array member it inhabits; else a member whose
     /// tag it carries and whose payload it is written as; else the members
     /// it is written as ([`Form`]; for unmarked data a tuple of its length
@@ -1451,19 +1457,9 @@ impl Type {
         }
         let ts = || members.iter().map(|t| &**t);
         let marked = cx.input == CastInput::Marked;
-        // CR claude for claude: [bug/medium] Stored data that is whole as no member goes
-        // by the order of the members' names. A record with a field the reader lacks (a
-        // newer writer) or without one it has (an older one) fits none, so `{id: 1, v:
-        // "05", x: 1}` over `[N1, N2]`, N1 `{id: i64, v: i64}` and N2 `{id: i64, v:
-        // string}`, reads as N1 with v 5, though every field both sides name is a
-        // string's. `pack::read` drops the unnamed field by default, so the change of v
-        // is silent. All builds back to b30e3195f, with an abstract inside or none.
-        // Before the conversions, try the members `is_a` admits with the fields only one
-        // side has left out (a filled one admitting null). probe:
-        // design/review-2026-12-26/repro/fix27-b-07-newer-record-other-member.gx
-        // (fix27-b-07)
         if marked {
-            for flags in [IsAFlags::Strict.into(), BitFlags::empty()] {
+            let strict = BitFlags::from(IsAFlags::Strict);
+            for flags in [strict, BitFlags::empty()] {
                 let mut written = false;
                 let mut refused = None;
                 for t in ts() {
@@ -1481,6 +1477,47 @@ impl Type {
                     return Err(refused
                         .unwrap_or_else(|| self.cast_fail("no member admits it", v)));
                 }
+            }
+            let changed = BitFlags::from(IsAFlags::Changed);
+            let (as_changed, others): (SmallVec<[&Type; 4]>, SmallVec<[&Type; 4]>) =
+                ts().partition(|t| cx.written_as(env, t, v, changed));
+            if !as_changed.is_empty() {
+                let mut as_changed: SmallVec<[_; 4]> = as_changed
+                    .into_iter()
+                    .map(|t| {
+                        let (dropped, filled) =
+                            fields_changed(env, t, v).unwrap_or_default();
+                        let loose = !cx.written_as(env, t, v, strict | changed);
+                        ((dropped, loose, filled), t)
+                    })
+                    .collect();
+                as_changed.sort_by_key(|(k, _)| *k);
+                let fewest = as_changed[0].0.0;
+                let mut others: SmallVec<[_; 4]> = others
+                    .into_iter()
+                    .filter_map(|t| Some((fields_changed(env, t, v)?.0, t)))
+                    .filter(|(dropped, _)| *dropped < fewest)
+                    .collect();
+                others.sort_by_key(|(dropped, _)| *dropped);
+                for even in others.chunk_by(|a, b| a.0 == b.0) {
+                    let even: SmallVec<[Type; 4]> =
+                        even.iter().map(|(_, t)| (*t).clone()).collect();
+                    let r = self.cast_member(env, cx, src, v, &even, array, converts);
+                    if r.is_ok() {
+                        return r;
+                    }
+                }
+                let mut refused = None;
+                for (_, t) in as_changed {
+                    let one = SmallVec::from_iter([t]);
+                    match self.tier(env, cx, src, v, &[&one], true, &Holds::ALL) {
+                        Ok(r) => return Ok(r),
+                        Err(e) => deepest(&mut refused, e),
+                    }
+                }
+                return Err(
+                    refused.unwrap_or_else(|| self.cast_fail("no member admits it", v))
+                );
             }
         }
         let arrays: SmallVec<[&Type; 4]> = match array {
@@ -1966,15 +2003,24 @@ impl Type {
             },
             Type::Struct(ts) => match rep::struct_fields(v) {
                 Some(elts) => {
-                    elts.len() == ts.len()
-                        && ts.iter().zip(elts.iter()).all(|((n, t, _), v)| {
-                            match rep::field(v) {
-                                Some((key, v)) => {
-                                    n == key && t.is_a_int(env, hist, flags, v)
-                                }
-                                None => false,
+                    static NULL: Value = Value::Null;
+                    let changed = flags.contains(IsAFlags::Changed);
+                    let mut have = elts.iter().map(rep::field).peekable();
+                    let mut more = 0;
+                    let mut shared = 0;
+                    ts.iter().all(|(n, t, _)| {
+                        while have.next_if(|f| f.is_some_and(|(k, _)| k < n)).is_some() {
+                            more += 1
+                        }
+                        match have.next_if(|f| f.is_some_and(|(k, _)| k == n)) {
+                            Some(Some((_, v))) => {
+                                shared += 1;
+                                t.is_a_int(env, hist, flags, v)
                             }
-                        })
+                            _ => changed && t.is_a_int(env, hist, flags, &NULL),
+                        }
+                    }) && (changed || more + have.count() == 0)
+                        && (shared > 0 || ts.is_empty())
                 }
                 _ => false,
             },

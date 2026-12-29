@@ -172,9 +172,10 @@ type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `E
 /// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
-/// `#strict: true`. A union reads a value as the member that wrote it, and
-/// converts it only when no member could have. The target must satisfy
-/// `PackData` ([write_bytes]).
+/// `#strict: true`. A union reads a value as the member that wrote it, or
+/// as the one whose fields a record holds as they were written where a
+/// field was added or taken away since, and converts it only when no member
+/// could have. The target must satisfy `PackData` ([write_bytes]).
 val read: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
@@ -227,15 +228,21 @@ variant, list, and abstract kinds are preserved (using compact 1-byte
 kind framing), and an abstract value carries its bare type name beside its
 <code>Cast</code> data, so a value in a union reads back as the member that wrote it:
 <code>[Meters, Feet]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> and
-<code>[`Put({id: B, n: i64}), `Put({id: B, n: string})]</code> all round-trip. It is
-converted only when no member could have written it, as when the type has
-changed since. A part of type <code>Any</code> reads an abstract value as its <code>Cast</code>
-data. Because the tag is the bare type name, <code>pack</code> requires
-<code>PackData</code>, which refuses a union where two members could store the same
-value and mean different abstract types of one name by it (such as
-<code>[Id&lt;`User&gt;, Id&lt;`Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap such members in
-distinct variants. <code>[(Id&lt;`User&gt;, i64), (Id&lt;`Order&gt;, string)]</code> is
-accepted: the other part tells them apart.</p>
+<code>[`Put({id: B, n: i64}), `Put({id: B, n: string})]</code> all round-trip.</p>
+<p>When a type has changed since a value was written, a record reads as the
+member whose fields it holds as they were written: a field it lacks reads as
+null, where that field may be null, and a field no member names is dropped
+(refused under <code>#strict: true</code>). <code>{id: 1, v: "05", x: true}</code> read as
+<code>[{id: i64, v: i64}, {id: i64, v: string}]</code> is <code>{id: 1, v: "05"}</code>. A member
+that would drop more fields comes after one that takes them, even by
+converting one. Any other value is converted.</p>
+<p>A part of type <code>Any</code> reads an abstract value as its <code>Cast</code> data. Because
+the tag is the bare type name, <code>pack</code> requires <code>PackData</code>, which refuses
+a union where two members could store the same value and mean different
+abstract types of one name by it (such as <code>[Id&lt;`User&gt;, Id&lt;`Order&gt;]</code> or
+<code>[ma::Id, mb::Id]</code>); wrap such members in distinct variants.
+<code>[(Id&lt;`User&gt;, i64), (Id&lt;`Order&gt;, string)]</code> is accepted: the other part
+tells them apart.</p>
 <p>The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union
 target; rewrite such values from a source that still knows their original

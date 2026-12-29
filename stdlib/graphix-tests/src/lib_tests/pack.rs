@@ -966,6 +966,31 @@ run!(
     FuseExpect::Jit
 );
 
+// A record a program with other declarations of these types wrote reads as the
+// member that holds its fields as they were written, one it lacks null and one
+// no member takes dropped. A field a member converts is not dropped for one that
+// need not.
+run!(
+    pack_reads_a_record_of_another_declaration,
+    r#"{
+    type N1 = {id: i64, v: i64};
+    type N2 = {id: i64, v: string};
+    type N3 = {id: i64, v: string, z: [i64, null]};
+    let more: [N1, N2] = pack::read(pack::write_bytes({id: 1, v: "05", x: true})$)$;
+    type I = {k: i64};
+    let inside: [{i: I, v: i64}, {i: I, v: string}] =
+        pack::read(pack::write_bytes({i: {k: 1, x: 2}, v: "05"})$)$;
+    let fewer: [N1, N3] = pack::read(pack::write_bytes({id: 1, v: "05"})$)$;
+    let tagged: Array<[`A({id: i64}), `A(N1), `A(N2), `B]> =
+        pack::read(pack::write_bytes([`A({id: 1, v: "05", x: true}), `B])$)$;
+    let widened: [{id: i64, v: f64}, {id: i64}] =
+        pack::read(pack::write_bytes({id: 1, v: 2})$)$;
+    "[more] [inside] [fewer] [tagged] [widened]"
+}"#,
+    prints(r#""{id: 1, v: \"05\"} {i: {k: 1}, v: \"05\"} {id: 1, v: \"05\", z: null} [`A({id: 1, v: \"05\"}), `B] {id: 1, v: 2.0}""#);
+    FuseExpect::Jit
+);
+
 // A type that takes any value reads an abstract as its data, so a member that
 // names the abstract is the one it is read as.
 run!(

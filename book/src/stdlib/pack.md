@@ -34,15 +34,23 @@ variant, list, and abstract kinds are preserved (using compact 1-byte
 kind framing), and an abstract value carries its bare type name beside its
 `Cast` data, so a value in a union reads back as the member that wrote it:
 `[Meters, Feet]`, `[Array<B>, Array<i64>]` and
-``[`Put({id: B, n: i64}), `Put({id: B, n: string})]`` all round-trip. It is
-converted only when no member could have written it, as when the type has
-changed since. A part of type `Any` reads an abstract value as its `Cast`
-data. Because the tag is the bare type name, `pack` requires
-`PackData`, which refuses a union where two members could store the same
-value and mean different abstract types of one name by it (such as
-``[Id<`User>, Id<`Order>]`` or `[ma::Id, mb::Id]`); wrap such members in
-distinct variants. ``[(Id<`User>, i64), (Id<`Order>, string)]`` is
-accepted: the other part tells them apart.
+``[`Put({id: B, n: i64}), `Put({id: B, n: string})]`` all round-trip.
+
+When a type has changed since a value was written, a record reads as the
+member whose fields it holds as they were written: a field it lacks reads as
+null, where that field may be null, and a field no member names is dropped
+(refused under `#strict: true`). `{id: 1, v: "05", x: true}` read as
+`[{id: i64, v: i64}, {id: i64, v: string}]` is `{id: 1, v: "05"}`. A member
+that would drop more fields comes after one that takes them, even by
+converting one. Any other value is converted.
+
+A part of type `Any` reads an abstract value as its `Cast` data. Because
+the tag is the bare type name, `pack` requires `PackData`, which refuses
+a union where two members could store the same value and mean different
+abstract types of one name by it (such as ``[Id<`User>, Id<`Order>]`` or
+`[ma::Id, mb::Id]`); wrap such members in distinct variants.
+``[(Id<`User>, i64), (Id<`Order>, string)]`` is accepted: the other part
+tells them apart.
 
 The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union

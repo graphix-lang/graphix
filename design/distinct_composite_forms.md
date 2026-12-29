@@ -124,9 +124,20 @@ type holding what carries its tag (`CastCx::written_as`, `is_a` under
 primitive `array`, `map` or `error`) reads an abstract as its data, so a
 member that reads the whole value back comes before one with an abstract
 under such a part. A member it was written as that refuses it (a
-`from_value`'s error) is the answer, never another member. Only a value
-written as no member (by an older or newer declaration) converts, as all
-other data does.
+`from_value`'s error) is the answer, never another member.
+
+A record written as no member was written by an older or a newer
+declaration of one (`IsAFlags::Changed`): a member that shares a
+field with it, whose fields the record holds as they were written, at every
+depth. A field the record lacks must admit null, and one the member does not
+name is dropped, where the reader drops them (`Unnamed::Dropped`). Where
+there is such a member, the one that drops the fewest fields reads the
+record, counted in the outermost record of the value (`fields_changed`): of
+those one that holds the rest as they were written before one that converts
+them, then the one that fills the fewest. So `{id: 1, v: "05",
+x: true}` over `[{id: i64, v: i64}, {id: i64, v: string}]` keeps its string,
+and `{id: 1, v: 2, x: true}` over `[{id: i64, v: f64}, {id: i64}]` its `v`.
+Any other value converts, as all other data does.
 
 For other data, a union target tries the members of the value's own class
 first. A marked value's own class is its kind. Unmarked data is in the

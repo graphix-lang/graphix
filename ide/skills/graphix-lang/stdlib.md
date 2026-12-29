@@ -102,8 +102,10 @@ abandons its rpc calls in flight. `sys::fs`, `sys::tcp`, `sys::tls`, `sys::proce
 `read(string | bytes)` (async), `write_str` and `write_bytes` (pure);
 `pack`: `read(bytes)` (async) and `write_bytes`. Pack and db values preserve
 composite kinds (tuple, struct, variant, list, array and map), including
-union members; abstract values still cross through `Cast`. Older unmarked
-data remains readable but cannot recover a kind that was erased.
+union members; abstract values still cross through `Cast`. A record written
+before its type gained a nullable field reads it as null, and `pack::read`
+drops a field the type no longer names (`#strict: true` refuses it). Older
+unmarked data remains readable but cannot recover a kind that was erased.
 
 A sync variadic builtin called with no positional argument is a compile
 error (`str::concat()`); it could never fire.

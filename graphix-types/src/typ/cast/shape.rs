@@ -1,10 +1,10 @@
-use super::ref_key;
 #[cfg(test)]
 use super::{SHAPE_STEPS, WRITTEN_HOLDS};
+use super::{convert::names_tag, ref_key};
 use crate::{
     PrintFlag, TypSlice,
     env::Env,
-    format_with_flags,
+    format_with_flags, list, rep,
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, CoreTrait, RefHist, RefKey, TVar, Type, Unfolded,
@@ -16,7 +16,7 @@ use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::{BitFlags, make_bitflags};
-use netidx_value::Typ;
+use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -582,6 +582,51 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
         Type::Ref(_) => t.lookup_ref(env).ok().and_then(owned),
         Type::Rigid(_) | Type::Scheme(_) | Type::Hole | Type::Bound(_) => None,
         t => Some(Cow::Borrowed(t)),
+    })
+}
+
+/// How many fields the outermost records of the marked data `v` hold that `t`
+/// does not name, and how many it names that they lack; `None` where `t` is of
+/// another form. A union in `t` chooses for its own part.
+pub(super) fn fields_changed(env: &Env, t: &Type, v: &Value) -> Option<(usize, usize)> {
+    let of = |(dropped, filled), (t, v): (&Type, &Value)| {
+        let (d, f) = fields_changed(env, t, v)?;
+        Some((dropped + d, filled + f))
+    };
+    let none = (0, 0);
+    ensure_sufficient(|| match resolved_head(env, t).as_deref() {
+        Some(Type::Struct(ts)) => {
+            let have = rep::struct_fields(v)?;
+            let shared =
+                ts.iter().filter(|(n, _, _)| rep::field_named(have, n).is_some()).count();
+            Some((have.len() - shared, ts.len() - shared))
+        }
+        Some(Type::Tuple(ts)) => {
+            let es = rep::tuple_elems(v).filter(|es| es.len() == ts.len())?;
+            ts.iter().zip(es).try_fold(none, of)
+        }
+        Some(Type::Variant(tag, ts, _)) => {
+            let (_, es) =
+                rep::variant(v).filter(|(t, es)| *t == tag && es.len() == ts.len())?;
+            ts.iter().zip(es).try_fold(none, of)
+        }
+        Some(Type::Array(t)) => {
+            rep::array_elems(v)?.iter().map(|v| (&**t, v)).try_fold(none, of)
+        }
+        Some(Type::List(t)) => {
+            list::is_list(v).then_some(())?;
+            std::iter::successors(list::split(v), |(_, rest)| list::split(rest))
+                .map(|(head, _)| (&**t, head))
+                .try_fold(none, of)
+        }
+        Some(Type::Map(m)) => match v {
+            Value::Map(vs) => {
+                vs.into_iter().map(|(_, v)| (&m.value, v)).try_fold(none, of)
+            }
+            _ => None,
+        },
+        Some(Type::Abstract { id, .. }) if !names_tag(env, id, v) => None,
+        _ => Some(none),
     })
 }
 
