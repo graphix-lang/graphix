@@ -21518,3 +21518,36 @@ run!(
     prints("[[], []]");
     FuseExpect::Jit
 );
+
+run!(
+    rev1229_35_cyclic_read_one_sided_exit_order_independent,
+    r#"{
+    let g_str = |x: ['a, string]| -> 'a select x { string as _ => never(), v => v };
+    let g_bool = |x: ['b, bool]| -> 'b select x { bool as _ => never(), v => v };
+    let order_a = {
+        let v = str::parse("7")$;
+        let mut a = v;
+        let mut b = v;
+        let a_out = g_str(a);
+        let b_out = g_bool(b);
+        a <- once(b_out);
+        b <- once(a_out);
+        let r: i64 = a_out;
+        r
+    };
+    let order_b = {
+        let v = str::parse("7")$;
+        let mut b = v;
+        let mut a = v;
+        let b_out = g_bool(b);
+        let a_out = g_str(a);
+        b <- once(a_out);
+        a <- once(b_out);
+        let r: i64 = a_out;
+        r
+    };
+    (order_a, order_b)
+}"#,
+    prints("[i64:7, i64:7]");
+    FuseExpect::Jit
+);

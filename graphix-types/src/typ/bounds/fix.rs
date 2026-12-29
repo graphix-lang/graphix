@@ -46,22 +46,71 @@ fn fed_by(
         })
 }
 
+/// Cached result of an `explicit_only` [`Solving::upper_demand`] probe.
+enum CachedAnswer {
+    Some(Type),
+    ClosedNone,
+    /// `None` cached while a frame on `Asking::cells` was skipped; carries
+    /// the frame id that owns this result's ancestor dependency.
+    CycleNone(usize),
+}
+
+#[derive(Clone, Copy)]
+enum FrameState {
+    Active(usize),
+    Depends(usize),
+    Closed,
+}
+
+fn min_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
 /// One walk of [`Solving::upper_demand`].
 #[derive(Default)]
 struct Asking {
-    /// The cells being asked, each for the one before it.
-    cells: SmallVec<[usize; 4]>,
+    /// Active `(cell_addr, frame_id)` frames, outermost first.
+    cells: SmallVec<[(usize, usize); 4]>,
     /// What each cell answered, by whether an argument beside it was asked too: a
     /// cell is asked once a walk, as the ways to one double at each call.
-    answers: LPooled<AHashMap<(usize, bool), Option<Type>>>,
-    /// Set when a recursive probe skipped a cell already on `cells` or in
-    /// `Solving::fixing`, so cycle-dependent partial answers are not cached.
-    hit_cycle: bool,
+    answers: LPooled<AHashMap<(usize, bool), CachedAnswer>>,
+    /// Per-frame dependency state for `CycleNone` cache entries.
+    frame_state: LPooled<Vec<FrameState>>,
+    /// Shallowest active stack index (`> 0`) hit in the current frame's subtree.
+    min_dep: Option<usize>,
+    /// Keys cached as `CycleNone` inside open SCCs, evicted if an ancestor
+    /// resolves `Some(_)`.
+    cycle_nones: LPooled<Vec<(usize, bool)>>,
 }
 
 impl Asking {
     fn holds(&self, v: &TVar) -> bool {
-        self.cells.contains(&v.cell_addr())
+        let addr = v.cell_addr();
+        self.cells.iter().any(|&(c, _)| c == addr)
+    }
+
+    fn active_dep(&mut self, start: usize) -> Option<usize> {
+        let mut cur = start;
+        let res = loop {
+            match self.frame_state[cur] {
+                FrameState::Active(idx) => break Some(idx),
+                FrameState::Closed => break None,
+                FrameState::Depends(parent) => cur = parent,
+            }
+        };
+        let target = match res {
+            Some(idx) => FrameState::Depends(self.cells[idx].1),
+            None => FrameState::Closed,
+        };
+        let mut cur = start;
+        while let FrameState::Depends(parent) = self.frame_state[cur] {
+            self.frame_state[cur] = target;
+            cur = parent;
+        }
+        res
     }
 }
 
@@ -3367,6 +3416,11 @@ impl Solving {
     // explicit_only walks, avoid skipping active asking cells in unasked, and track
     // Asking::hit_cycle so cycle-dependent partial answers are not cached across write
     // orders. Pinned by rev1229_35_cyclic_read_write_order_independent.
+    // 2026-12-29 gemini: Replace Asking::hit_cycle with per-frame dependency tracking
+    // (CachedAnswer::CycleNone, FrameState, Asking::min_dep, cycle_nones) so intra-walk
+    // cycles evict only cycle-dependent Nones when an ancestor resolves Some(_) while
+    // keeping readloop (deep_nesting::a_read_through_a_loop_of_calls_checks_at_once)
+    // linear; also pinned by rev1229_35_cyclic_read_one_sided_exit_order_independent.
 
     // XCR claude for claude: [bug/low] (rev1228g-42) refuses demands that share a usable
     // member: with `let h = |x: ['a, i64], y: 'a| x`, `(h(v, null), h(v, "s"))` over a
@@ -3422,17 +3476,39 @@ impl Solving {
         let addr = v.cell_addr();
         let asked = (addr, ask_beside);
         if explicit_only {
-            if asking.holds(v) || self.fixing.contains(&addr) {
-                asking.hit_cycle = true;
+            if let Some(pos) = asking.cells.iter().position(|&(c, _)| c == addr) {
+                if pos > 0 {
+                    asking.min_dep = min_opt(asking.min_dep, Some(pos));
+                }
                 return Ok(None);
             }
-            if let Some(t) = asking.answers.get(&asked) {
-                return Ok(t.clone());
+            if self.fixing.contains(&addr) {
+                return Ok(None);
+            }
+            match asking.answers.get(&asked) {
+                Some(CachedAnswer::Some(t)) => return Ok(Some(t.clone())),
+                Some(CachedAnswer::ClosedNone) => return Ok(None),
+                Some(CachedAnswer::CycleNone(fid)) => {
+                    let fid = *fid;
+                    match asking.active_dep(fid) {
+                        Some(dep_idx) => {
+                            asking.min_dep = min_opt(asking.min_dep, Some(dep_idx));
+                        }
+                        None => {
+                            asking.answers.insert(asked, CachedAnswer::ClosedNone);
+                        }
+                    }
+                    return Ok(None);
+                }
+                None => (),
             }
         }
-        let prev_cycle = asking.hit_cycle;
-        asking.hit_cycle = false;
-        asking.cells.push(addr);
+        let my_idx = asking.cells.len();
+        let my_fid = asking.frame_state.len();
+        asking.frame_state.push(FrameState::Active(my_idx));
+        let prev_min = asking.min_dep.take();
+        let nones_mark = asking.cycle_nones.len();
+        asking.cells.push((addr, my_fid));
         let res = (|| -> Result<Option<Type>> {
             let says = |env: &Env, u: &Type| {
                 !matches!(
@@ -3765,13 +3841,38 @@ impl Solving {
             Ok(Some(t))
         })();
         asking.cells.pop();
-        let hit_cycle = asking.hit_cycle;
-        asking.hit_cycle = prev_cycle || hit_cycle;
-        if explicit_only
-            && !hit_cycle
-            && let Ok(t) = &res
-        {
-            asking.answers.insert(asked, t.clone());
+        let sub_min = asking.min_dep.take();
+        let depends_above = sub_min.is_some_and(|d| d < my_idx);
+        match (explicit_only, &res) {
+            (true, Ok(Some(t))) => {
+                asking.frame_state[my_fid] = FrameState::Closed;
+                asking.answers.insert(asked, CachedAnswer::Some(t.clone()));
+                for key in asking.cycle_nones.drain(nones_mark..) {
+                    asking.answers.remove(&key);
+                }
+                asking.min_dep = prev_min;
+            }
+            (true, Ok(None)) if depends_above => {
+                let dep_idx = sub_min.unwrap();
+                let dep_fid = asking.cells[dep_idx].1;
+                asking.frame_state[my_fid] = FrameState::Depends(dep_fid);
+                asking.answers.insert(asked, CachedAnswer::CycleNone(my_fid));
+                asking.cycle_nones.push(asked);
+                asking.min_dep = min_opt(prev_min, Some(dep_idx));
+            }
+            (true, Ok(None)) => {
+                asking.frame_state[my_fid] = FrameState::Closed;
+                asking.answers.insert(asked, CachedAnswer::ClosedNone);
+                asking.cycle_nones.truncate(nones_mark);
+                asking.min_dep = prev_min;
+            }
+            _ => {
+                asking.frame_state[my_fid] = FrameState::Closed;
+                for key in asking.cycle_nones.drain(nones_mark..) {
+                    asking.answers.remove(&key);
+                }
+                asking.min_dep = prev_min;
+            }
         }
         res
     }
