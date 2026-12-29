@@ -777,6 +777,15 @@ impl CallSite {
         let decoded = mem::take(&mut self.decoded);
         let absent = self.absent.take();
         let returned = absent.is_some();
+        // a call born again with its step or waking in a fresh frame is
+        // written no function: the one it holds stays, and its body says what
+        // fires
+        let is_static = static_callee || matches!(self.callee, Callee::Static { .. });
+        let written =
+            !is_static && fnode_tag.is_fired() && (bound || !(reborn || quiet_wake));
+        let fire_back = returned && fnode_tag.triggers();
+        let force_fresh = fire_back || written;
+        let reinvoke = (!bound && force_fresh).then_some(fnode_tag.firing());
         let prev_learned = mem::take(&mut ctx.event.learned);
         let dynamic = !self.bound_statically();
         let runtime_recursive = &self.runtime_recursive;
@@ -853,6 +862,7 @@ impl CallSite {
                             &mut self.not_recursion,
                             &self.args,
                             &self.fnode,
+                            reinvoke,
                             |ctx| {
                                 dispatch(
                                     ctx,
@@ -887,6 +897,7 @@ impl CallSite {
                         &mut self.not_recursion,
                         &self.args,
                         &self.fnode,
+                        reinvoke,
                         |ctx| {
                             dispatch(
                                 ctx,
@@ -939,14 +950,6 @@ impl CallSite {
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        // a call born again with its step or waking in a fresh frame is
-        // written no function: the one it holds stays, and its body says what
-        // fires
-        let is_static = static_callee || matches!(self.callee, Callee::Static { .. });
-        let written =
-            !is_static && fnode_tag.is_fired() && (bound || !(reborn || quiet_wake));
-        let fire_back = returned && fnode_tag.triggers();
-        let force_fresh = fire_back || written;
         if self.step_due
             && res.as_ref().is_some_and(|tv| {
                 !tv.tag().is_bottom() && (tv.tag().triggers() || force_fresh)

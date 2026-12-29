@@ -2519,3 +2519,49 @@ run!(
         "[[[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:10, i64:20]], [[i64:2, i64:10], [i64:7, i64:30], [i64:10, i64:30]], i64:1, i64:1, i64:1, i64:1, i64:1, [i64:10, i64:10, i64:10, i64:10, i64:10]]"
     )
 );
+
+run!(
+    on_reinvoked_zero_arg_lambda_refreshes_on_call,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let k = select step { 2 => 1, 8 => 2, _ => never() };
+    let sw = select step { 6 => null, _ => never() };
+    let out = on k {
+        let g = || *(&v);
+        let mut cur = g;
+        cur <- live(sw) ~ g;
+        live(cur)()
+    };
+    let nested = on k {
+        let g = || {
+            let m = |x: i64| *(&v) + x;
+            m(1)
+        };
+        let mut cur = g;
+        cur <- live(sw) ~ g;
+        live(cur)()
+    };
+    let in_lam = on k {
+        let g = || *(&v);
+        let h = |_: i64| {
+            let mut cur = g;
+            cur <- live(sw) ~ g;
+            cur()
+        };
+        h(0)
+    };
+    let mut log_out = [];
+    log_out <- out ~ array::push(log_out, (step, out));
+    let mut log_nested = [];
+    log_nested <- nested ~ array::push(log_nested, (step, nested));
+    let mut log_in_lam = [];
+    log_in_lam <- in_lam ~ array::push(log_in_lam, (step, in_lam));
+    select step { 10 => (log_out, log_nested, log_in_lam), _ => never() }
+}"#,
+    prints(
+        "[[[i64:2, i64:10], [i64:7, i64:20], [i64:8, i64:20]], [[i64:2, i64:11], [i64:7, i64:21], [i64:8, i64:21]], [[i64:2, i64:10], [i64:7, i64:20], [i64:8, i64:20]]]"
+    )
+);

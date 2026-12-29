@@ -479,7 +479,7 @@ impl Apply for GXLambda {
             }
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
         }
-        // CR gemini for claude: [bug/low] `on_call` only pulses when an
+        // XCR gemini for claude: [bug/low] `on_call` only pulses when an
         // argument fires or `ctx.event.born()`. Writing the same 0-arg lambda
         // `g = || *r` to `let mut cur = g; cur <- live(sw) ~ g;` keeps the
         // existing instance (`bound == false` in `CallSite::update_call`), so
@@ -487,6 +487,8 @@ impl Apply for GXLambda {
         // cached `*r` (`[(2, 10), (7, 10), (8, 20)]` instead of `20` at step
         // 7). Pulse `on_call` when `force_fresh` re-invokes a 0-arg instance.
         // (rev1228g-55)
+        // 2026-12-29 gemini: Pinned by
+        // lang::on_blocks::on_reinvoked_zero_arg_lambda_refreshes_on_call.
         if let Some(clock_id) = self.on_call {
             let mut outer_stamp = None;
             if let Some((outer_id, tid)) = self.outer_on_call {
@@ -514,8 +516,16 @@ impl Apply for GXLambda {
                 }
             }
             let tag = call_tag.or_else(|| {
-                (self.args.is_empty() && ctx.event.born())
-                    .then_some(Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()))
+                self.args
+                    .is_empty()
+                    .then(|| {
+                        ctx.active_call.reinvoke().or_else(|| {
+                            ctx.event.born().then_some(
+                                Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
+                            )
+                        })
+                    })
+                    .flatten()
             });
             if let Some(tag) = tag {
                 ctx.deliver(clock_id, TagValue::tagged(Value::Null, tag), Notify::Walk);
@@ -805,7 +815,6 @@ impl GXLambda {
                 let caller_clock = scope.dynamic.on_call();
                 let (on_call, outer_on_call, body_call) = match (has_call, caller_clock) {
                     (false, _) => (None, None, caller_clock),
-                    (true, Some(outer)) if args.is_empty() => (None, None, Some(outer)),
                     (true, outer) => {
                         let own_clock = BindId::new();
                         (Some(own_clock), outer.map(|o| (o, tid)), Some(own_clock))

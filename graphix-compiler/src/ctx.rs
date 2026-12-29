@@ -3,7 +3,8 @@ use crate::{
     BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
     Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode,
-    StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    StaticCallees, Tag, TagValue, View, WriteTarget, abstract_value, analysis, arg,
+    branch,
     effects::LambdaFacts,
     env::{Env, ImplDef, Lexical, TraitDef, TraitMethodRef},
     expr::{Expr, ExprId, ModPath},
@@ -957,6 +958,7 @@ struct ActiveCall {
     dyn_count: u32,
     args: *const node::callsite::ArgMap,
     fnode: *const Node,
+    reinvoke: Option<Tag>,
 }
 
 /// Pointer to the head of the active lambda call chain on the current stack.
@@ -968,6 +970,12 @@ struct ActiveCall {
 /// `CallSite::runtime_recursive`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CallChain(Option<FramePtr>);
+
+impl CallChain {
+    pub(crate) fn reinvoke(&self) -> Option<Tag> {
+        self.0.and_then(|p| unsafe { (*p.0).reinvoke })
+    }
+}
 
 static CALL_INDEX_POOL: LazyLock<Pool<IntMap<LambdaId, FramePtr>>> =
     LazyLock::new(|| Pool::new(64, 1024));
@@ -2116,6 +2124,7 @@ impl<'a> ExecCtx<'a> {
 
     /// Run `f` with a lambda invocation recorded on the active call chain.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_active_call<T>(
         &mut self,
         lambda: LambdaId,
@@ -2125,6 +2134,7 @@ impl<'a> ExecCtx<'a> {
         not_recursion: &mut NotRecursion,
         args: &node::callsite::ArgMap,
         fnode: &Node,
+        reinvoke: Option<Tag>,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let prev_head = self.active_call.0;
@@ -2156,6 +2166,7 @@ impl<'a> ExecCtx<'a> {
             dyn_count,
             args: args as *const _,
             fnode: fnode as *const _,
+            reinvoke,
         };
         let frame_ptr = FramePtr(&frame as *const ActiveCall);
         let prev_in_seg = self.call_index.push(lambda, frame_ptr);
