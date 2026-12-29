@@ -19,15 +19,20 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use netidx_value::{Typ, ValArray, Value};
-use nohash::IntSet;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{borrow::Cow, cell::RefCell, convert::Infallible, mem};
+use std::{borrow::Cow, convert::Infallible, mem};
 
-/// A type reference as a walk deciding a property that composes over a
-/// type's parts keys it: its definition and whether each parameter has
-/// the property: exact, and one of finitely many per definition.
-type ShapeKey = (crate::typ::TypeDefId, SmallVec<[bool; 4]>);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShapeDef {
+    Ref(crate::typ::TypeDefId),
+    Abstract(AbstractId),
+}
+
+/// A type reference or abstract definition as a walk deciding a property that
+/// composes over a type's parts keys it: its definition and whether each
+/// parameter has the property: exact, and one of finitely many per definition.
+type ShapeKey = (ShapeDef, SmallVec<[bool; 4]>);
 
 /// What a walk knows of one application: it is being decided, at its
 /// depth in the walk, what was decided, or a verdict that holds if the
@@ -227,7 +232,7 @@ impl Type {
                     .iter()
                     .map(|p| p.check_cast_int(env, seen).is_ok())
                     .collect();
-                let Some(k) = tr.def_key().map(|k| (k, shape)) else {
+                let Some(k) = tr.def_key().map(|k| (ShapeDef::Ref(k), shape)) else {
                     return t.check_cast_int(env, seen);
                 };
                 let refused = decide_once(seen, k, None, |seen| {
@@ -592,17 +597,7 @@ impl Type {
     /// abstract type's payload included.
     #[doc(hidden)]
     pub fn may_hold_fn(&self, env: &Env) -> bool {
-        self.may_hold_fn_in(env, &RefCell::new(LPooled::take()))
-    }
-
-    /// `reps` holds each abstract type whose payload was walked: what one of
-    /// its instances holds beyond that is in its parameters.
-    fn may_hold_fn_in(
-        &self,
-        env: &Env,
-        reps: &RefCell<LPooled<IntSet<AbstractId>>>,
-    ) -> bool {
-        self.holds(env, &mut Verdicts::new(), &|t| match t {
+        self.holds_in(env, &mut Verdicts::new(), true, &|t| match t {
             Type::Fn(_)
             | Type::Any
             | Type::Hole
@@ -624,16 +619,6 @@ impl Type {
                 | Bound::NoError
                 | Bound::Discernible => true,
             }),
-            Type::Abstract { id, params } => {
-                let held = |t: &Type| t.may_hold_fn_in(env, reps);
-                Some(
-                    params.iter().any(held)
-                        || env.abstract_reps.get(id).is_some_and(|rep| {
-                            let first = reps.borrow_mut().insert(*id);
-                            first && held(&rep.instantiate_with(params))
-                        }),
-                )
-            }
             _ => None,
         })
     }
@@ -760,6 +745,16 @@ impl Type {
         seen: &mut Verdicts<bool>,
         leaf: &dyn Fn(&Type) -> Option<bool>,
     ) -> bool {
+        self.holds_in(env, seen, false, leaf)
+    }
+
+    fn holds_in(
+        &self,
+        env: &Env,
+        seen: &mut Verdicts<bool>,
+        walk_reps: bool,
+        leaf: &dyn Fn(&Type) -> Option<bool>,
+    ) -> bool {
         ensure_sufficient(|| {
             #[cfg(test)]
             HOLDS_STEPS.with(|n| n.set(n.get() + 1));
@@ -774,7 +769,7 @@ impl Type {
                         && let Some(j) = seen.judgment
                         && let Some(found) = tv.ground_holds(j, |b| {
                             let outer = mem::replace(&mut seen.looked_up, false);
-                            let found = b.holds(env, seen, leaf);
+                            let found = b.holds_in(env, seen, walk_reps, leaf);
                             let keep = !seen.looked_up;
                             seen.looked_up |= outer;
                             (found, keep)
@@ -784,15 +779,17 @@ impl Type {
                 }
                 // an open cell will hold what bounds it from below
                 Type::TVar(tv) => match self.deref_cloned() {
-                    Some(t) => t.holds(env, seen, leaf),
+                    Some(t) => t.holds_in(env, seen, walk_reps, leaf),
                     None => tv.open_cell().is_some_and(|c| {
                         let addr = c.cell_addr();
                         if seen.beneath.contains(&addr) {
                             return false;
                         }
                         seen.beneath.push(addr);
-                        let found =
-                            c.cell_lower().iter().any(|l| l.holds(env, seen, leaf));
+                        let found = c
+                            .cell_lower()
+                            .iter()
+                            .any(|l| l.holds_in(env, seen, walk_reps, leaf));
                         seen.beneath.pop();
                         found
                     }),
@@ -803,7 +800,8 @@ impl Type {
                         return false;
                     }
                     seen.beneath.push(addr);
-                    let found = r.lower().iter().any(|l| l.holds(env, seen, leaf));
+                    let found =
+                        r.lower().iter().any(|l| l.holds_in(env, seen, walk_reps, leaf));
                     seen.beneath.pop();
                     found
                 }
@@ -813,32 +811,63 @@ impl Type {
                         return false;
                     }
                     seen.beneath.push(addr);
-                    let found = sr.lower().iter().any(|l| l.holds(env, seen, leaf));
+                    let found =
+                        sr.lower().iter().any(|l| l.holds_in(env, seen, walk_reps, leaf));
                     seen.beneath.pop();
                     found
                 }
                 // an open constructor is unknown like an open cell: its
                 // argument decides
                 Type::App(c, a) => match Type::app_filled(c, a) {
-                    Some(f) => f.holds(env, seen, leaf),
-                    None => a.holds(env, seen, leaf),
+                    Some(f) => f.holds_in(env, seen, walk_reps, leaf),
+                    None => a.holds_in(env, seen, walk_reps, leaf),
                 },
+                Type::Abstract { id, params } if walk_reps => {
+                    seen.search_once(self, |seen| {
+                        if params.iter().any(|p| p.holds_in(env, seen, true, leaf)) {
+                            return true;
+                        }
+                        let Some(rep) = env.abstract_reps.get(id) else {
+                            return false;
+                        };
+                        seen.looked_up = true;
+                        decide_once(
+                            seen,
+                            (ShapeDef::Abstract(*id), SmallVec::new()),
+                            false,
+                            |seen| {
+                                rep.instantiate_with(params)
+                                    .holds_in(env, seen, true, leaf)
+                            },
+                        )
+                    })
+                }
                 Type::Ref(tr) => seen.search_once(self, |seen| {
                     seen.looked_up = true;
                     let Some(resolved) = tr.resolve_in(env) else { return false };
                     if tr.params.len() != resolved.params().len() {
                         return false;
                     }
-                    let shape =
-                        tr.params.iter().map(|p| p.holds(env, seen, leaf)).collect();
-                    decide_once(seen, (resolved.def_key(), shape), false, |seen| {
-                        let Ok(t) = self.lookup_ref(env) else { return false };
-                        t.holds(env, seen, leaf)
-                    })
+                    let shape = tr
+                        .params
+                        .iter()
+                        .map(|p| p.holds_in(env, seen, walk_reps, leaf))
+                        .collect();
+                    decide_once(
+                        seen,
+                        (ShapeDef::Ref(resolved.def_key()), shape),
+                        false,
+                        |seen| {
+                            let Ok(t) = self.lookup_ref(env) else { return false };
+                            t.holds_in(env, seen, walk_reps, leaf)
+                        },
+                    )
                 }),
                 t => seen.search_once(t, |seen| {
                     let mut r = false;
-                    t.for_each_child(&mut |c| r = r || c.holds(env, seen, leaf));
+                    t.for_each_child(&mut |c| {
+                        r = r || c.holds_in(env, seen, walk_reps, leaf)
+                    });
                     r
                 }),
             }

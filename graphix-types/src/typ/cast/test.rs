@@ -71,6 +71,13 @@ fn a_type_may_hold_a_function_it_names_or_carries() {
         ("Bx<'a>", "Abstract<['a, null]>"),
         ("Tree", "Abstract<[Array<Tree>, i64]>"),
         ("Fs", "Abstract<[Array<Fs>, F]>"),
+        ("RecBx", "[`Some(Bx<RecBx>), `None]"),
+        ("RecBxFn", "[`Some(Bx<RecBxFn>), `Fn(F)]"),
+        ("MutA", "Abstract<(MutB, F)>"),
+        ("MutB", "Abstract<MutA>"),
+        ("MutCleanA", "Abstract<MutCleanB>"),
+        ("MutCleanB", "Abstract<MutCleanA>"),
+        ("RecAbs<'a>", "Abstract<[`Val('a), `Next(RecAbs<'a>)]>"),
         ("A0<'x>", "{x: 'x}"),
     ]
     .map(|(n, d)| (n.to_string(), d.to_string()))
@@ -91,6 +98,14 @@ fn a_type_may_hold_a_function_it_names_or_carries() {
         ("(Bx<i64>, Bx<F>)", true),
         ("Tree", false),
         ("Fs", true),
+        ("RecBx", false),
+        ("RecBxFn", true),
+        ("MutA", true),
+        ("MutB", true),
+        ("MutCleanA", false),
+        ("MutCleanB", false),
+        ("RecAbs<i64>", false),
+        ("RecAbs<F>", true),
         ("A20<i64>", false),
         ("A20<F>", true),
     ] {
