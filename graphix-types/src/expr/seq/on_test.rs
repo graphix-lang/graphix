@@ -25,11 +25,13 @@ fn lowered(src: &str) -> String {
         &ModPath::root(),
     )
     .unwrap_or_else(|e| panic!("{src}: {e:#}"));
-    // the clock and the fired constants without the block's id
+    // the clock, pulse and fired constants without the block's id
     let clock = format_compact!("{CLOCK}{}", e.id.inner());
+    let pulse = format_compact!("{PULSE}{}", e.id.inner());
     let fired = format_compact!("{FIRED}{}", e.id.inner());
     crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
         .replace(clock.as_str(), CLOCK)
+        .replace(pulse.as_str(), PULSE)
         .replace(fired.as_str(), FIRED)
 }
 
@@ -110,11 +112,11 @@ fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
     );
     assert!(l.contains("let #onc_0 = #onk ~! 42;"), "{l}");
     assert!(!l.contains("#onc_1"), "only pure constant 42 may hoist: {l}");
-    assert!(l.contains("let a = #onk ~! boom()"), "{l}");
-    assert!(l.contains(r#"let b = #onk ~! cast<i64>("bad")?"#), "{l}");
-    assert!(l.contains("let c = #onk ~! [1][5]?"), "{l}");
-    assert!(l.contains("let d = #onk ~! 1 / 0"), "{l}");
-    assert!(l.contains("let r = #onk ~! &mut 0"), "{l}");
+    assert!(l.contains("let a = select #onh { _ => boom() }"), "{l}");
+    assert!(l.contains(r#"let b = select #onh { _ => cast<i64>("bad")? }"#), "{l}");
+    assert!(l.contains("let c = select #onh { _ => [1][5]? }"), "{l}");
+    assert!(l.contains("let d = select #onh { _ => 1 / 0 }"), "{l}");
+    assert!(l.contains("let r = select #onh { _ => &mut 0 }"), "{l}");
     let l = lowered(
         "on k { select live(y) { 1 => a <- 5 % 3, 2 => a <- 10 / 2, \
              3 => a <- 10 % -3, 4 => a <- 1 / -1, _ => a <- 1 % 0 } }",
@@ -123,8 +125,8 @@ fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
     assert!(l.contains("let #onc_1 = #onk ~! 10 / 2;"), "{l}");
     assert!(l.contains("let #onc_2 = #onk ~! 10 % -3;"), "{l}");
     assert!(!l.contains("#onc_3"), "fallible div/mod must stay inline: {l}");
-    assert!(l.contains("a <- #onk ~! 1 / -1"), "{l}");
-    assert!(l.contains("a <- #onk ~! 1 % 0"), "{l}");
+    assert!(l.contains("a <- select #onh { _ => 1 / -1 }"), "{l}");
+    assert!(l.contains("a <- select #onh { _ => 1 % 0 }"), "{l}");
 }
 
 /// A call none of whose arguments fires is issued by the event: each
@@ -235,6 +237,10 @@ fn on_clocks_any_fn_ref_and_preserves_byref_places() {
     assert!(l.contains("let f = |x: i64| x + 1;"), "{l}");
     assert!(l.contains("bump(#onk ~! f)"), "{l}");
     assert!(l.contains("cb <- #onk ~! f"), "{l}");
+    // A `let mut` lambda binding is mutable state, not a standing constant.
+    let l = lowered("on k { let mut f = |x: i64| x + 1; cb <- f }");
+    assert!(l.contains("let #onc_0 = #onk ~! |x: i64| x + 1;"), "{l}");
+    assert!(l.contains("let mut f = #onc_0; cb <- f"), "{l}");
     // x-check-build-02: ByRef place roots through deref are NOT rewritten to #ond value copies
     let mut env = Env::default();
     let root = ModPath::root();
@@ -343,12 +349,15 @@ fn derefs_are_clocked_by_where_they_stand() {
         ("on k { a <- array::map([r], |p| live(*p)) }", 0, 0, 1, 0, 0),
         (
             "on k { array::map([r], |p| { let s = &mut (*p)[0]; *s <- 5; 0 }) }",
-            0,
+            1,
             0,
             1,
             0,
             0,
         ),
+        ("on k { let read = |p: &i64| *p; read(&(*r).x) }", 1, 1, 1, 0, 0),
+        ("on k { let f = |#d = *r, x: i64| d + x; a <- f(1) }", 0, 1, 1, 0, 0),
+        ("on k { let f = |#d = |_: i64| *r, x: i64| d(x); a <- f(1) }", 1, 0, 1, 0, 0),
     ] {
         let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
         let l = crate::expr::seq::desugar(&e, &env, &root)
@@ -366,6 +375,63 @@ fn derefs_are_clocked_by_where_they_stand() {
             text.matches("#onk ~! *").count() - in_cells,
         );
         assert_eq!(found, (lambda, arm, pulses, cells, placed), "{src}: {text}");
+        assert!(!text.contains("#on-"), "a mark is printed: {text}");
+    }
+}
+
+#[test]
+fn deref_clock_block_tracks_block_vs_formal_provenance() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    for name in ["r", "rows", "idx", "fields", "v"] {
+        env.bind_variable(&root, name, Type::Bottom, Default::default(), ori.clone());
+    }
+    let collect_tags = |e: &Expr| -> Vec<Option<(u64, bool)>> {
+        let mut out = Vec::new();
+        e.fold((), &mut |(), x| {
+            if let Some(dec) = &x.dec {
+                for a in dec.attrs.iter() {
+                    if a.name == ON_DEREF || a.name == ON_ARM_DEREF {
+                        let tag = match a.args.first().map(|e| &e.kind) {
+                            Some(ExprKind::Constant(Value::U64(id))) => Some((
+                                *id,
+                                matches!(
+                                    a.args.get(1).map(|e| &e.kind),
+                                    Some(ExprKind::Constant(Value::Bool(true)))
+                                ),
+                            )),
+                            _ => None,
+                        };
+                        out.push(tag);
+                    }
+                }
+            }
+        });
+        out
+    };
+    for (src, expect) in [
+        ("on k { |_| *r }", Some(false)),
+        ("on k { let q = r; |_| *q }", Some(false)),
+        ("on k { |_| { let q = r; *q } }", Some(false)),
+        ("on k { let p = &rows[idx]; |_| *p }", Some(false)),
+        ("on k { |_| { let p = &rows[idx]; *p } }", Some(false)),
+        ("on k { let q = r; |#d = *q, x: i64| d + x }", Some(false)),
+        ("on k { |i| *(fields[i]$) }", Some(true)),
+        ("on k { let fs = fields; |i| *(fs[i]$) }", Some(true)),
+        ("on k { |p| *p }", None),
+        ("on k { |p| { let q = p; *q } }", None),
+        ("on k { |p, b| { let q = select b { true => p, false => &v }; *q } }", None),
+        ("on k { let lr = live(r); |_| *lr }", None),
+        ("on k { let mut q = r; |_| *q }", None),
+    ] {
+        let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let bid = e.id.inner();
+        let l = crate::expr::seq::desugar(&e, &env, &root)
+            .unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let tags = collect_tags(&l);
+        assert_eq!(tags, vec![expect.map(|f| (bid, f))], "{src}");
+        let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
         assert!(!text.contains("#on-"), "a mark is printed: {text}");
     }
 }

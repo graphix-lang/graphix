@@ -112,7 +112,7 @@ pub struct GXLambda {
     outer_on_call: Option<(BindId, ExprId)>,
 }
 
-// CR gemini for claude: [bug/high] `GXLambda::new` allocates `on_call` only
+// XCR gemini for claude: [bug/high] `GXLambda::new` allocates `on_call` only
 // when syntactic `call_clocked(&body)` sees a literal `ON_DEREF` in `body` (and
 // never for a helper defined outside `on`). Merely naming `let get = |p: &i64|
 // *p;` inside `on k` makes `call_clocked` return `false` on `|_| get(&v)` and
@@ -122,26 +122,118 @@ pub struct GXLambda {
 // (10, ...)]`, missing step 6). Propagate `on_call` whenever an `on`-scope
 // lambda or HOF may invoke a clocked deref (not just syntactic `ON_DEREF` in
 // the immediate body). (rev1228g-20)
-/// Whether `e`, a lambda's body, reads through a reference on a call clock
-/// (`ON_DEREF`), in a lambda it makes too, which a call of this one may run.
+// 2026-12-28 gemini: Pinned by
+// on_call_clock_propagates_through_named_helpers_and_external_hofs.
+/// Whether `e`, a lambda's body, may run a clocked deref on a call clock:
+/// a marked deref directly, a call (which may invoke a helper or callback
+/// that reads through a reference), or a nested block whose trigger does.
 fn call_clocked(e: &Expr) -> bool {
-    crate::stack::ensure_sufficient(|| {
-        if matches!(
-            e.kind,
-            expr::ExprKind::Seq(_)
-                | expr::ExprKind::Module { .. }
-                | expr::ExprKind::Live(_)
-        ) {
-            return false;
+    crate::stack::ensure_sufficient(|| match &e.kind {
+        expr::ExprKind::Module { .. } | expr::ExprKind::Live(_) => false,
+        expr::ExprKind::Seq(s) => {
+            s.trigger.as_ref().is_some_and(|t| call_clocked(t.expr()))
         }
-        let marked = |d: &Arc<expr::Decorations>| {
-            d.attrs.iter().any(|a| a.name == expr::seq::ON_DEREF)
-        };
-        let mut found = matches!(e.kind, expr::ExprKind::Deref(_))
-            && e.dec.as_ref().is_some_and(marked);
-        e.for_each_child(&mut |c| found = found || call_clocked(c));
-        found
+        expr::ExprKind::Apply(_) => true,
+        expr::ExprKind::Deref(_)
+            if e.dec.as_ref().is_some_and(|d| {
+                d.attrs.iter().any(|a| {
+                    a.name == expr::seq::ON_DEREF || a.name == expr::seq::ON_ARM_DEREF
+                })
+            }) =>
+        {
+            true
+        }
+        _ => {
+            let mut found = false;
+            e.for_each_child(&mut |c| found = found || call_clocked(c));
+            found
+        }
     })
+}
+
+/// Whether `t` mentions a function type anywhere in its visible structure
+/// (expanding `Type::Ref` without mutating resolution cells).
+fn type_mentions_fn(env: &crate::env::Env, t: &Type, depth: usize) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    crate::stack::ensure_sufficient(|| {
+        t.with_deref(|inner| match inner {
+            Some(Type::Fn(_)) => true,
+            Some(Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _)) => {
+                ts.iter().any(|t| type_mentions_fn(env, t, depth - 1))
+            }
+            Some(Type::Struct(fs)) => {
+                fs.iter().any(|(_, t, _)| type_mentions_fn(env, t, depth - 1))
+            }
+            Some(Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t)) => {
+                type_mentions_fn(env, t, depth - 1)
+            }
+            Some(Type::Map(m)) => {
+                type_mentions_fn(env, &m.key, depth - 1)
+                    || type_mentions_fn(env, &m.value, depth - 1)
+            }
+            Some(r @ Type::Ref(_)) => match r.lookup_ref_peek(env) {
+                Ok(expanded) => type_mentions_fn(env, &expanded, depth - 1),
+                Err(_) => true,
+            },
+            Some(Type::Abstract { params, .. }) => {
+                params.iter().any(|t| type_mentions_fn(env, t, depth - 1))
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Whether `body` reads `clock` directly (through a deref or statically bound
+/// callee) or holds a deferred call that may bind a clocked callback at runtime.
+fn keeps_call_clock(env: &crate::env::Env, body: &Node, clock: BindId) -> bool {
+    let mut refs = Refs::default();
+    body.refs(&mut refs);
+    let mut used = false;
+    refs.with_refs(|id| used |= id == clock);
+    if used {
+        return true;
+    }
+    fn has_deferred_call(env: &crate::env::Env, n: &Node) -> bool {
+        crate::stack::ensure_sufficient(|| match n.view() {
+            NodeView::CallSite(cs) => {
+                if !cs.bound_statically() || cs.is_runtime_recursive() {
+                    return true;
+                }
+                match cs.callee.apply().map(|a| (a.view(), a)) {
+                    Some((ApplyView::Lambda(gxl), _))
+                        if matches!(
+                            gxl.body.view(),
+                            NodeView::MapQ(_) | NodeView::FoldQ(_)
+                        ) && loop_callback(&gxl.body).is_none() =>
+                    {
+                        return true;
+                    }
+                    Some((ApplyView::Opaque, _)) => return true,
+                    Some((ApplyView::BuiltIn(_), a))
+                        if a.typ()
+                            .args
+                            .iter()
+                            .any(|arg| type_mentions_fn(env, &arg.typ, 16)) =>
+                    {
+                        return true;
+                    }
+                    _ => (),
+                }
+                let mut found = false;
+                n.for_each_child(&mut |c| found = found || has_deferred_call(env, c));
+                found
+            }
+            NodeView::Lambda(_) => false,
+            _ => {
+                let mut found = false;
+                n.for_each_child(&mut |c| found = found || has_deferred_call(env, c));
+                found
+            }
+        })
+    }
+    has_deferred_call(env, body)
 }
 
 impl GXLambda {
@@ -702,12 +794,13 @@ impl GXLambda {
             .and_then(|v| v.downcast_ref::<LambdaDef>())
             .and_then(|d| d.scope.dynamic.on_scope())
             .cloned();
-        let (on_call, outer_on_call, body_scope) = match (&typing, def_on_raw) {
+        let in_on = match def_on_raw {
+            None => scope.dynamic.on_scope().is_some(),
+            Some(os) => scope.dynamic.has_on_scope(&os),
+        };
+        let (on_call, outer_on_call, body_scope) = match (&typing, in_on) {
             (Typing::Definition, _) => (None, None, scope.with_on_call(None)),
-            // A helper defined outside every `on` block passes the caller's
-            // active `on` clocks through to callbacks it invokes.
-            (_, None) => (None, None, scope.clone()),
-            (_, Some(os)) if scope.dynamic.has_on_scope(&os) => {
+            (_, true) => {
                 let has_call = call_clocked(&body);
                 let caller_clock = scope.dynamic.on_call();
                 let (on_call, outer_on_call, body_call) = match (has_call, caller_clock) {
@@ -720,7 +813,7 @@ impl GXLambda {
                 };
                 (on_call, outer_on_call, scope.with_on_call(body_call))
             }
-            (_, Some(_)) => (None, None, scope.with_on_call(None)),
+            (_, false) => (None, None, scope.with_on_call(None)),
         };
         let build = |ctx: &mut CompileCtx, _argpats: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {
@@ -759,6 +852,12 @@ impl GXLambda {
             outer_on_call,
             build,
         )?;
+        if let Some(clock) = instance.on_call
+            && !keeps_call_clock(&ctx.env, &instance.body, clock)
+        {
+            instance.on_call = None;
+            instance.outer_on_call = None;
+        }
         if let Some((id, reader)) = instance.outer_clock_reader() {
             ctx.record_reader(id, reader);
         }
@@ -938,7 +1037,7 @@ impl GXLambda {
             outer_on_call,
         );
         if let Some((id, reader)) = instance.outer_clock_reader() {
-            ctx.ref_reader(id, reader);
+            ctx.record_reader(id, reader);
         }
         Ok(instance)
     }

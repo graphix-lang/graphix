@@ -92,6 +92,12 @@ impl Scope {
         Self { dynamic: self.dynamic.with_on_call(on_call), ..self.clone() }
     }
 
+    /// This scope detached from any enclosing `on` block or call clock, keeping
+    /// its error handlers.
+    pub(crate) fn without_on(&self) -> Self {
+        Self { dynamic: self.dynamic.without_on(), ..self.clone() }
+    }
+
     pub fn root() -> Self {
         Self {
             lexical: ModPath::root(),
@@ -103,10 +109,12 @@ impl Scope {
 
 /// One compiled `on` block's dynamic scope identity, chained to any
 /// enclosing `on` block so nested `on` blocks match outer definitions too,
-/// together with its latched event pulse binding (`#onh`) when present.
+/// together with its latched event pulse binding (`#onh`) when present and the
+/// enclosing call clock saved across the block's trigger.
 struct OnNode {
     parent: Option<OnScope>,
     clock: OnceLock<BindId>,
+    outer_call: Option<BindId>,
 }
 
 impl Drop for OnNode {
@@ -125,8 +133,8 @@ impl Drop for OnNode {
 pub(crate) struct OnScope(Arc<OnNode>);
 
 impl OnScope {
-    pub(crate) fn new(parent: Option<OnScope>) -> Self {
-        Self(Arc::new(OnNode { parent, clock: OnceLock::new() }))
+    pub(crate) fn new(parent: Option<OnScope>, outer_call: Option<BindId>) -> Self {
+        Self(Arc::new(OnNode { parent, clock: OnceLock::new(), outer_call }))
     }
 
     pub(crate) fn with_clock(parent: Option<OnScope>, clock: Option<BindId>) -> Self {
@@ -134,7 +142,7 @@ impl OnScope {
         if let Some(id) = clock {
             let _ = cell.set(id);
         }
-        Self(Arc::new(OnNode { parent, clock: cell }))
+        Self(Arc::new(OnNode { parent, clock: cell, outer_call: None }))
     }
 
     pub(crate) fn set_clock(&self, id: BindId) {
@@ -143,6 +151,10 @@ impl OnScope {
 
     pub(crate) fn clock(&self) -> Option<BindId> {
         self.0.clock.get().copied()
+    }
+
+    pub(crate) fn outer_call(&self) -> Option<BindId> {
+        self.0.outer_call
     }
 
     pub(crate) fn identity(&self) -> usize {
@@ -515,7 +527,7 @@ impl DynScope {
         }
     }
 
-    // CR gemini for claude: [bug/medium] `DynScope::with_on` resets `on_call`
+    // XCR gemini for claude: [bug/medium] `DynScope::with_on` resets `on_call`
     // to `None` without saving it on `OnScope`, and `outside_on` (used to
     // compile `#on-trigger`) hardcodes `on_call: None`. Inside an `on`-block
     // lambda, a nested `on let x = read(0) { ... }` compiles its trigger with
@@ -523,17 +535,26 @@ impl DynScope {
     // (8, 20)]`, missing step 6; whereas `let trig = read(0); on let x = trig`
     // works). Save the enclosing `on_call` on `OnScope` and restore it in
     // `outside_on`. (rev1228g-43)
+    // 2026-12-28 gemini: Pinned by
+    // on_nested_trigger_in_lambda_preserves_call_clock.
     pub(crate) fn with_on(&self) -> Self {
         Self {
             handler: self.handler.clone(),
-            on: Some(OnScope::new(self.on.clone())),
+            on: Some(OnScope::new(self.on.clone(), self.on_call)),
             on_call: None,
         }
     }
 
     pub(crate) fn outside_on(&self) -> Self {
-        let on = self.on.as_ref().and_then(OnScope::parent);
-        Self::from_parts(self.handler.clone(), on, None)
+        let (on, on_call) = match &self.on {
+            Some(cur) => (cur.parent(), cur.outer_call()),
+            None => (None, self.on_call),
+        };
+        Self::from_parts(self.handler.clone(), on, on_call)
+    }
+
+    pub(crate) fn without_on(&self) -> Self {
+        Self::from_parts(self.handler.clone(), None, None)
     }
 
     pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {

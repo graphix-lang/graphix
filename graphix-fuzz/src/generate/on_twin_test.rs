@@ -33,6 +33,89 @@ fn on_twin_shapes_are_drawn() {
     for (i, n) in seen.iter().enumerate() {
         assert!(n * 100 / N >= 10, "shape {i} in only {n}/{N}")
     }
+    // Independent `Hand` oracle shapes: waking-arm derefs/borrows/0-arg/byref-deref/
+    // defaults, nested `on` calls to outer lambdas, select inside lambdas,
+    // external HOFs, nested `on` trigger in lambdas, and `fresh` inside `on`.
+    let mut rng = Rng::new(19);
+    let mut new_seen = [0usize; 11];
+    for _ in 0..N {
+        let p = gen_on_twin(&mut rng);
+        let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
+        let hand = p.lines().find(|l| l.starts_with("  let vb = ")).unwrap();
+        if hand.contains("let rr = r") {
+            continue;
+        }
+        let marks = [
+            hand.contains("uniq(aw"),
+            on.contains("{ let p = &x; *p }"),
+            on.contains("array::map([&x]"),
+            on.contains("&(*rs).v"),
+            on.contains("(*rq).v"),
+            on.contains(" = || "),
+            on.contains("|#d = "),
+            on.contains("hof_a("),
+            on.contains("on let tv = rd_t(0)"),
+            on.contains("fresh j { rd_f(&x) }"),
+            on.contains("|q") && on.contains("select (q"),
+        ];
+        for (n, m) in new_seen.iter_mut().zip(marks) {
+            *n += m as usize;
+        }
+    }
+    for (i, n) in new_seen.iter().enumerate() {
+        assert!(*n >= 20, "independent oracle shape {i} in only {n}/{N}");
+    }
+}
+
+/// Independent `Hand` oracle holds on waking-arm derefs/borrows/0-arg/defaults,
+/// nested `on` blocks calling outer deref lambdas, HOFs, nested triggers, and
+/// `fresh` inside `on`, and catches `Fault::StaleWake` and `Fault::OuterClock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_twin_independent_oracle_covers_wakes_and_nested_clocks() {
+    use crate::{Pair, check};
+    use std::time::Duration;
+
+    let timeout = Duration::from_secs(60);
+    let mut rng = Rng::new(0x045f);
+    for _ in 0..80 {
+        let p = gen_on_twin(&mut rng);
+        let d = check(&p, timeout).await;
+        assert!(d.is_none(), "on twin diverged: {d:?}\n{p}");
+    }
+    for (fault, least) in [(Fault::StaleWake, 8), (Fault::OuterClock, 4)] {
+        let mut rng = Rng::new(0x0460);
+        let mut caught = 0;
+        for _ in 0..48 {
+            let p = gen_on_twin_faulty(&mut rng, fault);
+            if matches!(check(&p, timeout).await, Some(d) if d.pair == Pair::Twin) {
+                caught += 1;
+            }
+        }
+        assert!(caught >= least, "{fault:?} caught in only {caught}/48");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn on_twin_soak_300_seeds() {
+    use crate::check;
+    use std::time::Duration;
+
+    let timeout = Duration::from_secs(60);
+    let mut rng = Rng::new(0x1228_0450);
+    let mut set = tokio::task::JoinSet::new();
+    for seed in 0..300usize {
+        let p = gen_on_twin(&mut rng);
+        set.spawn(async move { (seed, check(&p, timeout).await, p) });
+        if set.len() >= 4 {
+            let (seed, d, p) = set.join_next().await.unwrap().unwrap();
+            assert!(d.is_none(), "on twin seed {seed} diverged: {d:?}\n{p}");
+        }
+    }
+    while let Some(res) = set.join_next().await {
+        let (seed, d, p) = res.unwrap();
+        assert!(d.is_none(), "on twin seed {seed} diverged: {d:?}\n{p}");
+    }
 }
 
 /// Untaken select arms holding 0-arg calls, `?`, `1/0`, and `&mut <const>`

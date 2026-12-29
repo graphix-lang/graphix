@@ -61,11 +61,12 @@ pub(super) fn checked_default(
     let restored = f.restore_captures(&mut ctx.env);
     let mut env = f.env.called_in(&scope.load);
     kept.apply(ctx, &mut env);
-    let local_scope = Scope {
-        dynamic: scope.dynamic.clone(),
-        lexical: f.scope.lexical.clone(),
-        load: env.load.clone(),
+    let dynamic = match f.scope.dynamic.on_scope() {
+        Some(os) if !scope.dynamic.has_on_scope(os) => scope.dynamic.without_on(),
+        _ => scope.dynamic.clone(),
     };
+    let local_scope =
+        Scope { dynamic, lexical: f.scope.lexical.clone(), load: env.load.clone() };
     let compiled = bounds::scoped(|| {
         let zmark = crate::ZonkMark::begin(ctx);
         let out = ctx.with_restored(env, |ctx| {

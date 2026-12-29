@@ -192,3 +192,140 @@ fn chainless_mut_never_resets_cell_to_bottom_on_birth_and_step() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
+    use crate::{
+        Apply, LambdaId, LambdaInstanceId,
+        image::{DecodeImage, EncodeImage, ImageBuf, ImageDecoder, ImageEncoder},
+        node::{Nop, lambda::GXLambda},
+    };
+    let count_readers = |state: &crate::ExecState, id: BindId| -> usize {
+        let mut n = 0;
+        let var = state.rt.var_of(id);
+        state.rt.readers(var, &mut |_| n += 1);
+        n
+    };
+    // 1. Deref::image_decode with an OnClock
+    let clock_id = BindId::new();
+    let spec = Arc::new(crate::expr::parser::parse_one("*r")?);
+    let deref = Deref::with(
+        spec,
+        Type::Bottom,
+        Nop::new(Type::Bottom),
+        ExprId::new(),
+        None,
+        ReadStamp::default(),
+        Some(OnClock::Event(clock_id)),
+        AddrTrigger::Always,
+    );
+    let mut enc = ImageEncoder::new();
+    let mut buf = ImageBuf::default();
+    EncodeImage::with(&mut enc, || deref.image_encode(&mut buf)).unwrap();
+    let body_len = buf.len();
+    let counts = enc.counts();
+    let offsets = enc.finish(&mut buf);
+    let bytes = buf.freeze();
+    let shared = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap().share();
+    let mut state = crate::rt::GXRt::new_state()?;
+    let decoded_clock_id = {
+        let mut dec = shared.lock();
+        let mut ctx = state.view();
+        let node = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            crate::image::nodes::decode_node(&mut ctx, &mut slice).unwrap()
+        });
+        ctx.drop_deferred();
+        let mut refs = crate::Refs::default();
+        node.refs(&mut refs);
+        let mut found = None;
+        refs.with_refs(|id| found = Some(id));
+        found.expect("decoded on_clock ref")
+    };
+    assert_eq!(
+        count_readers(&state, decoded_clock_id),
+        0,
+        "Deref::image_decode leaked reader after drop_deferred"
+    );
+    let decoded_clock_id2 = {
+        let mut dec = shared.lock();
+        let mut ctx = state.view();
+        let node = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            crate::image::nodes::decode_node(&mut ctx, &mut slice).unwrap()
+        });
+        ctx.apply_deferred();
+        let mut refs = crate::Refs::default();
+        node.refs(&mut refs);
+        let mut found = None;
+        refs.with_refs(|id| found = Some(id));
+        found.expect("decoded on_clock ref")
+    };
+    assert_eq!(count_readers(&state, decoded_clock_id2), 1);
+
+    // 2. GXLambda::image_decode with outer_on_call
+    let outer_id = BindId::new();
+    let on_call_id = BindId::new();
+    let ftype = TypArc::new(crate::typ::FnType::default());
+    let mut enc = ImageEncoder::new();
+    let mut buf = ImageBuf::default();
+    EncodeImage::with(&mut enc, || -> Result<(), PackError> {
+        LambdaId::new().encode(&mut buf)?;
+        LambdaInstanceId::new().encode(&mut buf)?;
+        crate::image::slice_encode::<crate::node::pattern::StructPatternNode>(
+            &[],
+            &mut buf,
+        )?;
+        ftype.encode(&mut buf)?;
+        Nop::new(Type::Bottom).image_encode(&mut buf)?;
+        Option::<crate::node::lambda::SelfCall>::None.encode(&mut buf)?;
+        crate::image::lexical_encode(&crate::env::Lexical::default(), &mut buf)?;
+        Some(on_call_id).encode(&mut buf)?;
+        Some((outer_id, ExprId::new())).encode(&mut buf)
+    })
+    .unwrap();
+    let body_len = buf.len();
+    let counts = enc.counts();
+    let offsets = enc.finish(&mut buf);
+    let bytes = buf.freeze();
+    let shared = ImageDecoder::new(counts, bytes.clone(), offsets).unwrap().share();
+    let mut state = crate::rt::GXRt::new_state()?;
+    let first_ref = |refs: &crate::Refs| -> BindId {
+        let mut found = None;
+        refs.with_refs(|id| found = Some(id));
+        found.expect("decoded reader ref")
+    };
+    let decoded_outer_id = {
+        let mut dec = shared.lock();
+        let mut ctx = state.view();
+        let gxl = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            GXLambda::image_decode(&mut ctx, &mut slice).unwrap()
+        });
+        ctx.drop_deferred();
+        let mut refs = crate::Refs::default();
+        gxl.refs(&mut refs);
+        first_ref(&refs)
+    };
+    assert_eq!(
+        count_readers(&state, decoded_outer_id),
+        0,
+        "GXLambda::image_decode leaked reader after drop_deferred"
+    );
+    let decoded_outer_id2 = {
+        let mut dec = shared.lock();
+        let mut ctx = state.view();
+        let mut gxl = DecodeImage::with(&mut dec, || {
+            let mut slice = &bytes[..body_len];
+            GXLambda::image_decode(&mut ctx, &mut slice).unwrap()
+        });
+        let mut refs = crate::Refs::default();
+        gxl.refs(&mut refs);
+        let id = first_ref(&refs);
+        ctx.apply_deferred();
+        gxl.delete(&mut ctx);
+        id
+    };
+    assert_eq!(count_readers(&state, decoded_outer_id2), 0);
+    Ok(())
+}

@@ -246,3 +246,28 @@ run!(
 }"#,
     prints("[[i64:2, i64:0], [i64:3, i64:0]]")
 );
+
+run!(
+    fresh_inside_on_detaches_on_scope,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, 8 => 30, _ => never() };
+    let go = select step { 2 => 1, _ => never() };
+    let k = select step { 6 => 1, 10 => 2, _ => never() };
+    let mut caught = 0;
+    catch(e) caught <- e ~ caught + 1;
+    let out = on k {
+        let f = |p: &i64| *p;
+        fresh go { f(&v) }
+    };
+    let _ = on k {
+        fresh go { error(`Bad)? }
+    };
+    let mut log = [];
+    log <- out ~ array::push(log, (step, out));
+    select step { 13 => (log, caught), _ => never() }
+}"#,
+    prints("[[[i64:2, i64:10], [i64:5, i64:20], [i64:9, i64:30]], i64:1]")
+);

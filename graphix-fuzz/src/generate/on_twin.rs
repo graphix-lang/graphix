@@ -9,18 +9,24 @@
 //! which are taken at the event, and the program compares the two: each
 //! state variable's writes and each block's value, cycle by cycle.
 //!
-//! A read through a reference is made again when the arm it is in wakes, which
-//! nothing written out by hand does without firing. So the hand-written form has
-//! none in an arm that can wake between two events, and one program in four is a
-//! naming twin instead: the block beside itself with every `*r` made through a
-//! `let` of `r`, in any arm. What a reference is called changes nothing.
+//! The independent hand-written oracle models event-clocked reads, waking-arm
+//! value selects (tracking arm transitions via `uniq` of the arm index so
+//! waking arms read `*r`, borrows, `&(*rs).v`, 0-arg lambdas, and labeled
+//! defaults on events and genuine arm wakes), nested `on` blocks calling outer
+//! deref-bearing lambdas (passing the calling block's pulse into hand-written
+//! lambdas), external HOFs, nested `on` triggers inside lambdas, and `fresh`
+//! blocks inside `on`. One program in four is a naming twin instead: the block
+//! beside itself with every `*r` made through a `let` of `r`, in any arm.
 //!
 //! Not drawn: a glob `use` in the block (not modeled by the twin's
 //! syntax tree), `catch` and dynamic modules (refused), a nested `seq`.
 
 use super::chance;
 use crate::{mutate::Rng, schedule::Schedule};
-use std::{collections::BTreeSet, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 const STATES: usize = 3;
 
@@ -46,6 +52,10 @@ pub(crate) enum Fault {
     HoistUntaken,
     /// The other side of a naming twin reads its reference live.
     LiveNamed,
+    /// Waking-arm derefs in the hand-written oracle omit arm wakes.
+    StaleWake,
+    /// Calls to outer lambdas inside nested `on` blocks use the outer pulse.
+    OuterClock,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +64,17 @@ enum UntakenKind {
     QopCast,
     DivZero,
     MutConst,
+}
+
+#[derive(Clone)]
+enum WakeArm {
+    Deref,
+    Borrow,
+    CallBorrow,
+    MapBorrow,
+    ByRefDeref,
+    ZeroLam(String),
+    DefaultCall(String, i64),
 }
 
 #[derive(Clone)]
@@ -69,9 +90,19 @@ enum E {
     Live(String),
     /// `*r`, where `r` is a reference to `x` made outside the block.
     Deref,
+    /// Read through `&(*rs).v`, where `rs = &rows[c % 2]` moves every cycle.
+    ByRefDeref,
+    /// Read `(*rq).v` through an outer-block alias `let rq = rs;` of moving `rs`.
+    MovingAlias,
     Bin(Box<E>, &'static str, Box<E>),
     /// A call by name: of `h`, defined outside, or a lambda the block made.
     Call(String, Box<E>),
+    /// A call of a 0-arg lambda made in an `on` block.
+    Call0(String),
+    /// A call of a labeled-default lambda (`|#d = *r, q: i64| ...`), omitting `#d`.
+    CallDef(String, Box<E>),
+    /// A call of an `on`-block lambda through an external HOF.
+    Hof(String, Box<E>),
     /// A call of `h2`, defined outside, which counts the fires of its
     /// second argument: every argument a call takes is the event's.
     Call2(Box<E>, Box<E>),
@@ -92,11 +123,22 @@ enum S {
     Let(String, E),
     /// `let g = |q: i64| e`
     Lam(String, String, E),
+    /// `let z = || e`
+    Lam0(String, E),
+    /// `let gd = |#d = *r, q: i64| d + e`
+    LamDef(String, String, E),
     /// `let w = |q: i64| s <- e`
     Writer(String, String, usize, E),
     /// `w(e)`, for its write.
     Do(String, E),
     Sel(E, Vec<(Pat, Option<E>, Vec<S>)>),
+    /// Value select over `live(y) % 3` testing waking-arm derefs, borrows,
+    /// 0-arg lambdas, `&(*rs).v`, and labeled defaults in the independent oracle.
+    WakeVal(usize, [WakeArm; 3]),
+    /// Nested `on` with a call-clocked trigger inside a lambda.
+    NestedTrig(usize),
+    /// `fresh j` inside `on` calling an `on`-block lambda.
+    FreshInOn(usize),
     /// `on .. { .. }` in a block, bound to a name or not.
     On(Option<String>, Box<Block>),
     /// An untaken `select flg { true => <non-hoistable>, false => state <- e }`.
@@ -114,6 +156,8 @@ enum Clock {
 
 struct Block {
     clock: Clock,
+    /// Emit `let rq = rs;` at the start of the top-level `on` block.
+    alias_rs: bool,
     body: Vec<S>,
     tail: E,
 }
@@ -124,6 +168,8 @@ struct Scope {
     own: Vec<String>,
     outer: Vec<String>,
     lams: Vec<String>,
+    lams0: Vec<String>,
+    lamdefs: Vec<String>,
     writers: Vec<String>,
     /// The values and functions here that can fire between two events.
     moving: Vec<String>,
@@ -131,16 +177,31 @@ struct Scope {
     through: Vec<String>,
     /// Whether this is in an arm that can wake between two events.
     wakes: bool,
+    /// Whether the top-level `x`, `y`, and `j` bindings remain unshadowed.
+    x_live: bool,
+    y_live: bool,
+    j_live: bool,
+    /// Whether this scope is the top-level `on` block (where `let rq = rs;` lives).
+    has_rq: bool,
 }
 
 impl Scope {
     fn moves(&self, e: &E) -> bool {
         match e {
-            E::Lit(_) | E::Outer(_) | E::State(_) | E::Deref => false,
+            E::Lit(_)
+            | E::Outer(_)
+            | E::State(_)
+            | E::Deref
+            | E::ByRefDeref
+            | E::MovingAlias => false,
             E::Live(_) => true,
             E::Own(n) => self.moving.contains(n),
             E::Bin(a, _, b) | E::Call2(a, b) => self.moves(a) || self.moves(b),
             E::Call(f, a) => f == "h" || self.moving.contains(f) || self.moves(a),
+            E::Call0(z) => self.moving.contains(z),
+            E::CallDef(gd, a) | E::Hof(gd, a) => {
+                self.moving.contains(gd) || self.moves(a)
+            }
             E::Sel(s, arms) => {
                 self.moves(s)
                     || arms.iter().any(|(_, g, x)| {
@@ -165,22 +226,33 @@ impl Scope {
         if self.moves(body) {
             self.moving.push(f.to_string())
         }
-        if derefs(body) {
+        if derefs(body, &self.through) {
             self.through.push(f.to_string())
         }
     }
 
-    /// Without the functions that read through `r`, where a call of one has no
-    /// hand-written form.
+    /// Without the functions that read through `r`, where a statement select
+    /// arm waking between two events must not fire writes.
     fn reads_nothing_through(&mut self) {
         let through = &self.through;
         self.lams.retain(|l| !through.contains(l));
+        self.lams0.retain(|l| !through.contains(l));
+        self.lamdefs.retain(|l| !through.contains(l));
         self.writers.retain(|w| !through.contains(w));
     }
 
     fn with_own(&self, n: &str) -> Scope {
         let mut sc = self.clone();
         sc.outer.retain(|o| o != n);
+        if n == "x" {
+            sc.x_live = false;
+        }
+        if n == "y" {
+            sc.y_live = false;
+        }
+        if n == "j" {
+            sc.j_live = false;
+        }
         if !sc.own.iter().any(|o| o == n) {
             sc.own.push(n.to_string())
         }
@@ -188,20 +260,23 @@ impl Scope {
     }
 }
 
-/// Whether `e` reads through `r`.
-fn derefs(e: &E) -> bool {
+/// Whether `e` reads through `r` or `rs`, directly or via a known deref lambda.
+fn derefs(e: &E, through: &[String]) -> bool {
     match e {
-        E::Deref => true,
+        E::Deref | E::ByRefDeref | E::MovingAlias | E::CallDef(..) => true,
         E::Lit(_) | E::Outer(_) | E::State(_) | E::Own(_) | E::Live(_) => false,
-        E::Bin(a, _, b) | E::Call2(a, b) => derefs(a) || derefs(b),
-        E::Call(_, a) => derefs(a),
-        E::Sel(s, arms) => {
-            derefs(s)
-                || arms
-                    .iter()
-                    .any(|(_, g, x)| g.as_ref().is_some_and(derefs) || derefs(x))
+        E::Bin(a, _, b) | E::Call2(a, b) => derefs(a, through) || derefs(b, through),
+        E::Call(f, a) | E::Hof(f, a) => {
+            through.iter().any(|t| t == f) || derefs(a, through)
         }
-        E::Blk(_, v, x) => derefs(v) || derefs(x),
+        E::Call0(z) => through.iter().any(|t| t == z),
+        E::Sel(s, arms) => {
+            derefs(s, through)
+                || arms.iter().any(|(_, g, x)| {
+                    g.as_ref().is_some_and(|g| derefs(g, through)) || derefs(x, through)
+                })
+        }
+        E::Blk(_, v, x) => derefs(v, through) || derefs(x, through),
     }
 }
 
@@ -240,7 +315,7 @@ impl Gen<'_> {
                     false => self.lit(),
                 }
             }
-            // CR gemini for claude: [test-gap/medium] In the 75% `naming ==
+            // XCR gemini for claude: [test-gap/medium] In the 75% `naming ==
             // false` (`On` vs independent `Hand`) twin, `E::Deref` and
             // deref-bearing lambdas are banned from waking arms (`!sc.wakes`,
             // `sc.reads_nothing_through()`) and all nested `on` blocks, while
@@ -253,7 +328,16 @@ impl Gen<'_> {
             // from the soak. Model waking-arm derefs, nested `on` blocks, and
             // call-clocked lambdas in the independent `Hand` oracle.
             // (rev1228g-45)
-            11 if self.naming || !sc.wakes => E::Deref,
+            // 2026-12-28 gemini: Pinned by on_twin_shapes_are_drawn,
+            // on_twin_independent_oracle_covers_wakes_and_nested_clocks, and
+            // on_twin_soak_300_seeds.
+            11 if self.naming || !sc.wakes => {
+                if chance(self.rng, 0.25) {
+                    E::ByRefDeref
+                } else {
+                    E::Deref
+                }
+            }
             _ => self.lit(),
         }
     }
@@ -266,17 +350,21 @@ impl Gen<'_> {
         if depth == 0 || chance(self.rng, 0.3) {
             return self.leaf(sc);
         }
-        match self.rng.below(10) {
+        match self.rng.below(12) {
             0..=4 => {
                 let (a, b) = (self.expr(sc, depth - 1), self.expr(sc, depth - 1));
                 self.bin(a, b)
             }
             5 => {
-                let f = match sc.lams.is_empty() || chance(self.rng, 0.5) {
+                let f = match sc.lams.is_empty() || chance(self.rng, 0.3) {
                     true => "h".to_string(),
                     false => self.pick(&sc.lams),
                 };
-                E::Call(f, Box::new(self.value(sc, depth - 1)))
+                if f != "h" && chance(self.rng, 0.55) {
+                    E::Hof(f, Box::new(self.value(sc, depth - 1)))
+                } else {
+                    E::Call(f, Box::new(self.value(sc, depth - 1)))
+                }
             }
             6 => {
                 let a = self.value(sc, depth - 1);
@@ -290,6 +378,10 @@ impl Gen<'_> {
                 let scrutinee = self.scrutinee(sc, depth - 1);
                 let arms = self.arms(sc, &scrutinee, |g, sc, _| g.expr(sc, depth - 1));
                 E::Sel(Box::new(scrutinee), arms)
+            }
+            9 if !sc.lams0.is_empty() => E::Call0(self.pick(&sc.lams0)),
+            10 if !sc.lamdefs.is_empty() => {
+                E::CallDef(self.pick(&sc.lamdefs), Box::new(self.value(sc, depth - 1)))
             }
             _ => {
                 let n = self.fresh("t");
@@ -306,7 +398,7 @@ impl Gen<'_> {
 
     /// A binder: a new name, or one that shadows a value outside the block.
     fn binder(&mut self, sc: &Scope, prefix: &str) -> String {
-        match !sc.outer.is_empty() && chance(self.rng, 0.25) {
+        match !sc.outer.is_empty() && chance(self.rng, 0.35) {
             true => self.pick(&sc.outer),
             false => self.fresh(prefix),
         }
@@ -393,26 +485,101 @@ impl Gen<'_> {
         S::Sel(scrutinee, arms)
     }
 
-    /// A lambda's body: reads and arithmetic, which the event fires
-    /// nothing in.
-    fn lambda_body(&mut self, sc: &Scope, q: &str, depth: usize) -> E {
+    /// A lambda's body: reads, arithmetic, calls (including named `on` helpers
+    /// and HOFs), and selects over `q`, which the event fires nothing in.
+    fn lambda_body(&mut self, sc: &Scope, q: Option<&str>, depth: usize) -> E {
         if depth == 0 || chance(self.rng, 0.3) {
-            return match self.rng.below(8) {
-                0 | 1 => E::Own(q.to_string()),
+            return match self.rng.below(9) {
+                0 | 1 if q.is_some() => E::Own(q.unwrap().to_string()),
                 2 => self.lit(),
                 3 | 4 => E::State(self.rng.below(STATES)),
                 5 | 6 if !sc.outer.is_empty() => E::Outer(self.pick(&sc.outer)),
+                7 => {
+                    if sc.has_rq && chance(self.rng, 0.5) {
+                        E::MovingAlias
+                    } else {
+                        E::ByRefDeref
+                    }
+                }
                 _ => E::Deref,
             };
         }
-        let a = self.lambda_body(sc, q, depth - 1);
-        match self.rng.below(4) {
-            0 => E::Call("h".to_string(), Box::new(a)),
+        match self.rng.below(6) {
+            0 => {
+                let a = self.lambda_body(sc, q, depth - 1);
+                E::Call("h".to_string(), Box::new(a))
+            }
+            1 if !sc.lams.is_empty() => {
+                let f = self.pick(&sc.lams);
+                let arg = if chance(self.rng, 0.5) {
+                    self.lit()
+                } else {
+                    self.lambda_body(sc, q, depth - 1)
+                };
+                if chance(self.rng, 0.4) {
+                    E::Hof(f, Box::new(arg))
+                } else {
+                    E::Call(f, Box::new(arg))
+                }
+            }
+            2 if !sc.lamdefs.is_empty() => {
+                let gd = self.pick(&sc.lamdefs);
+                let arg = q.map(|q| E::Own(q.to_string())).unwrap_or_else(|| self.lit());
+                E::CallDef(gd, Box::new(arg))
+            }
+            3 if q.is_some() => {
+                let qn = q.unwrap().to_string();
+                let scr = E::Bin(Box::new(E::Own(qn)), "%", Box::new(E::Lit(3)));
+                let a0 = self.lambda_body(sc, q, depth - 1);
+                let a1 = self.lambda_body(sc, q, depth - 1);
+                let a2 = self.lambda_body(sc, q, depth - 1);
+                E::Sel(
+                    Box::new(scr),
+                    vec![
+                        (Pat::Lit(0), None, a0),
+                        (Pat::Lit(1), None, a1),
+                        (Pat::Wild, None, a2),
+                    ],
+                )
+            }
             _ => {
+                let a = self.lambda_body(sc, q, depth - 1);
                 let b = self.lambda_body(sc, q, depth - 1);
                 self.bin(a, b)
             }
         }
+    }
+
+    fn wake_arm(&mut self, sc: &Scope) -> WakeArm {
+        let can_borrow = sc.x_live;
+        match self.rng.below(7) {
+            0 => WakeArm::Deref,
+            1 if can_borrow => WakeArm::Borrow,
+            2 if can_borrow => WakeArm::CallBorrow,
+            3 if can_borrow => WakeArm::MapBorrow,
+            4 => WakeArm::ByRefDeref,
+            5 if !sc.lams0.is_empty() => WakeArm::ZeroLam(self.pick(&sc.lams0)),
+            6 if !sc.lamdefs.is_empty() => {
+                WakeArm::DefaultCall(self.pick(&sc.lamdefs), self.rng.below(6) as i64)
+            }
+            _ if can_borrow => WakeArm::Borrow,
+            _ => WakeArm::Deref,
+        }
+    }
+
+    fn wake_val(&mut self, sc: &Scope) -> Option<S> {
+        sc.y_live.then(|| {
+            let arms = [self.wake_arm(sc), self.wake_arm(sc), self.wake_arm(sc)];
+            S::WakeVal(self.rng.below(STATES), arms)
+        })
+    }
+
+    fn nested_trig(&mut self, sc: &Scope) -> Option<S> {
+        sc.y_live.then(|| S::NestedTrig(self.rng.below(STATES)))
+    }
+
+    fn fresh_in_on(&mut self, sc: &Scope) -> Option<S> {
+        (sc.x_live && sc.j_live).then(|| S::FreshInOn(self.rng.below(STATES)))
     }
 
     fn untaken(&mut self, sc: &Scope) -> S {
@@ -426,7 +593,7 @@ impl Gen<'_> {
     }
 
     fn stmt(&mut self, sc: &mut Scope, depth: usize, out: &mut Vec<S>) {
-        match self.rng.below(14) {
+        match self.rng.below(16) {
             3 | 4 => {
                 let v = ["x", "y"][self.rng.below(2)];
                 out.push(self.woken(sc, v))
@@ -439,15 +606,28 @@ impl Gen<'_> {
             }
             7 => {
                 let (g, q) = (self.fresh("g"), self.fresh("q"));
-                let read = self.lambda_body(sc, &q, 1);
+                let read = self.lambda_body(sc, Some(&q), 1);
                 let body = self.bin(E::Own(q.clone()), read);
                 sc.made(&g, &body);
                 out.push(S::Lam(g.clone(), q, body));
-                sc.lams.push(g)
+                sc.lams.push(g.clone());
+                if chance(self.rng, 0.5) {
+                    let arg = if sc.y_live && chance(self.rng, 0.5) {
+                        E::Live("y".to_string())
+                    } else {
+                        self.value(sc, 1)
+                    };
+                    let call = if chance(self.rng, 0.5) {
+                        E::Hof(g, Box::new(arg))
+                    } else {
+                        E::Call(g, Box::new(arg))
+                    };
+                    out.push(S::Write(self.rng.below(STATES), call));
+                }
             }
             8 => {
                 let (w, q) = (self.fresh("w"), self.fresh("q"));
-                let read = self.lambda_body(sc, &q, 1);
+                let read = self.lambda_body(sc, Some(&q), 1);
                 let body = E::Bin(Box::new(E::Own(q.clone())), "+", Box::new(read));
                 sc.made(&w, &body);
                 out.push(S::Writer(w.clone(), q, self.rng.below(STATES), body));
@@ -473,6 +653,22 @@ impl Gen<'_> {
                     sc.moving.push(n.clone())
                 }
                 out.push(S::On(bind, Box::new(inner)))
+            }
+            14 => {
+                let z = self.fresh("z");
+                let lit = self.lit();
+                let body = self.bin(E::Deref, lit);
+                sc.made(&z, &body);
+                out.push(S::Lam0(z.clone(), body));
+                sc.lams0.push(z);
+            }
+            15 => {
+                let (gd, q) = (self.fresh("d"), self.fresh("q"));
+                let lit = self.lit();
+                let rhs = self.bin(E::Own(q.clone()), lit);
+                sc.through.push(gd.clone());
+                out.push(S::LamDef(gd.clone(), q, rhs));
+                sc.lamdefs.push(gd);
             }
             _ => out.push(self.write(sc)),
         }
@@ -510,26 +706,67 @@ impl Gen<'_> {
             own,
             outer,
             lams: parent.map(|p| p.lams.clone()).unwrap_or_default(),
+            lams0: parent.map(|p| p.lams0.clone()).unwrap_or_default(),
+            lamdefs: parent.map(|p| p.lamdefs.clone()).unwrap_or_default(),
             writers: parent.map(|p| p.writers.clone()).unwrap_or_default(),
             moving: parent.map(|p| p.moving.clone()).unwrap_or_default(),
             through: parent.map(|p| p.through.clone()).unwrap_or_default(),
             wakes: false,
+            x_live: parent.map_or(true, |p| p.x_live),
+            y_live: parent.map_or(true, |p| p.y_live),
+            j_live: parent.map_or(true, |p| p.j_live),
+            has_rq: parent.is_none(),
         };
         // the names of the block around it are its samples, and its functions
         // are still functions
-        sc.moving.retain(|m| sc.lams.contains(m));
-        if !self.naming {
-            sc.reads_nothing_through()
-        }
+        sc.moving.retain(|m| {
+            sc.lams.contains(m) || sc.lams0.contains(m) || sc.lamdefs.contains(m)
+        });
         let mut body = Vec::new();
+        if parent.is_none() && chance(self.rng, 0.4) {
+            let (g, q) = (self.fresh("g"), self.fresh("q"));
+            let read = self.lambda_body(&sc, Some(&q), 1);
+            let deref = if chance(self.rng, 0.5) { E::MovingAlias } else { E::Deref };
+            let lam_body =
+                self.bin(E::Own(q.clone()), E::Bin(Box::new(deref), "+", Box::new(read)));
+            sc.made(&g, &lam_body);
+            body.push(S::Lam(g.clone(), q, lam_body));
+            sc.lams.push(g);
+        }
         for _ in 0..2 + self.rng.below(4) {
             self.stmt(&mut sc, depth, &mut body)
         }
-        if parent.is_none() && chance(self.rng, 0.5) {
+        if parent.is_none() && chance(self.rng, 0.6) {
             body.push(self.untaken(&sc));
         }
+        if parent.is_some() && !sc.through.is_empty() && chance(self.rng, 0.75) {
+            let outer_lams: Vec<String> =
+                sc.lams.iter().filter(|l| sc.through.contains(l)).cloned().collect();
+            if !outer_lams.is_empty() {
+                let f = self.pick(&outer_lams);
+                let arg = self.lit();
+                body.push(S::Write(self.rng.below(STATES), E::Call(f, Box::new(arg))));
+            }
+        }
+        if chance(self.rng, 0.55)
+            && let Some(w) = self.wake_val(&sc)
+        {
+            body.push(w);
+        }
+        if parent.is_none() {
+            if chance(self.rng, 0.35)
+                && let Some(nt) = self.nested_trig(&sc)
+            {
+                body.push(nt);
+            }
+            if chance(self.rng, 0.3)
+                && let Some(fr) = self.fresh_in_on(&sc)
+            {
+                body.push(fr);
+            }
+        }
         let tail = self.value(&sc, 2);
-        Block { clock, body, tail }
+        Block { clock, alias_rs: parent.is_none(), body, tail }
     }
 }
 
@@ -565,6 +802,18 @@ struct On {
 }
 
 impl On {
+    fn wake_arm(self, w: &WakeArm) -> String {
+        match w {
+            WakeArm::Deref => self.deref.to_string(),
+            WakeArm::Borrow => "{ let p = &x; *p }".to_string(),
+            WakeArm::CallBorrow => "{ let rd = |p: &i64| *p; rd(&x) }".to_string(),
+            WakeArm::MapBorrow => "array::map([&x], |p| *p)[0]$".to_string(),
+            WakeArm::ByRefDeref => "{ let rd = |p: &i64| *p; rd(&(*rs).v) }".to_string(),
+            WakeArm::ZeroLam(z) => format!("{{ let u = {z}(); u }}"),
+            WakeArm::DefaultCall(gd, lit) => format!("{gd}({lit})"),
+        }
+    }
+
     fn e(self, e: &E) -> String {
         match e {
             E::Lit(n) => n.to_string(),
@@ -572,8 +821,13 @@ impl On {
             E::State(i) => format!("{}{i}", self.side),
             E::Live(v) => format!("live({v})"),
             E::Deref => self.deref.to_string(),
+            E::ByRefDeref => "{ let rd = |p: &i64| *p; rd(&(*rs).v) }".to_string(),
+            E::MovingAlias => "(*rq).v".to_string(),
             E::Bin(a, op, b) => format!("({} {op} {})", self.e(a), self.e(b)),
             E::Call(f, a) => format!("{f}({})", self.e(a)),
+            E::Call0(z) => format!("{z}()"),
+            E::CallDef(gd, a) => format!("{gd}({})", self.e(a)),
+            E::Hof(f, a) => format!("hof_a({f}, {})", self.e(a)),
             E::Call2(a, b) => format!("h2({}, {})", self.e(a), self.e(b)),
             E::Sel(s, arms) => {
                 let arms: Vec<String> = arms
@@ -592,6 +846,10 @@ impl On {
             S::Write(i, e) => format!("{a}{i} <- {}", self.e(e)),
             S::Let(n, e) => format!("let {n} = {}", self.e(e)),
             S::Lam(g, q, e) => format!("let {g} = |{q}: i64| {}", self.e(e)),
+            S::Lam0(z, e) => format!("let {z} = || {}", self.e(e)),
+            S::LamDef(gd, q, e) => {
+                format!("let {gd} = |#d = {}, {q}: i64| (d + {})", self.deref, self.e(e))
+            }
             S::Writer(w, q, i, e) => {
                 format!("let {w} = |{q}: i64| {a}{i} <- {}", self.e(e))
             }
@@ -605,6 +863,20 @@ impl On {
                     })
                     .collect();
                 format!("select {} {{ {} }}", self.e(sc), arms.join(", "))
+            }
+            S::WakeVal(i, arms) => format!(
+                "{a}{i} <- select (live(y) % 3) {{ 0 => {}, 1 => {}, _ => {} }}",
+                self.wake_arm(&arms[0]),
+                self.wake_arm(&arms[1]),
+                self.wake_arm(&arms[2]),
+            ),
+            S::NestedTrig(i) => format!(
+                "{a}{i} <- {{ let rd_t = |_: i64| {}; \
+                 let ft = |_: i64| on let tv = rd_t(0) {{ tv }}; ft(live(y)) }}",
+                self.deref,
+            ),
+            S::FreshInOn(i) => {
+                format!("{a}{i} <- {{ let rd_f = |p: &i64| *p; fresh j {{ rd_f(&x) }} }}")
             }
             S::On(None, b) => self.block(b),
             S::On(Some(n), b) => format!("let {n} = {}", self.block(b)),
@@ -635,7 +907,12 @@ impl On {
             Clock::Expr(e) => e.clone(),
             Clock::Let(p, e) => format!("let {p} = {e}"),
         };
-        let body: Vec<String> = b.body.iter().map(|s| self.s(s)).collect();
+        let mut body: Vec<String> =
+            Vec::with_capacity(b.body.len() + usize::from(b.alias_rs));
+        if b.alias_rs {
+            body.push("let rq = rs".to_string());
+        }
+        body.extend(b.body.iter().map(|s| self.s(s)));
         format!("on {head} {{ {}; {} }}", body.join("; "), self.e(&b.tail))
     }
 }
@@ -650,6 +927,28 @@ fn fires(e: &E) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LamCtx<'a> {
+    One(&'a str, &'a str),
+    Zero(&'a str),
+}
+
+impl LamCtx<'_> {
+    fn trigger(self) -> String {
+        match self {
+            Self::One(q, cp) => format!("({q}, {cp})"),
+            Self::Zero(cp) => cp.to_string(),
+        }
+    }
+
+    fn pulse(self) -> String {
+        match self {
+            Self::One(q, cp) => format!("(({q}, {cp}) ~! null)"),
+            Self::Zero(cp) => cp.to_string(),
+        }
+    }
+}
+
 /// One block as its rule says it stands: a clock, a strict sample of
 /// every outer binding its text reads and of every constant the event
 /// fires, and the body over those.
@@ -659,6 +958,14 @@ struct Hand<'a> {
     samples: Vec<(String, String)>,
     fault: Fault,
     ids: &'a mut usize,
+    /// Defining block's `r_at<id>` for each `LamDef` in scope.
+    def_r: BTreeMap<String, String>,
+    /// Lambdas defined in an enclosing block (for `Fault::OuterClock`).
+    outer_fns: BTreeSet<String>,
+    /// Enclosing block's pulse (for `Fault::OuterClock`).
+    outer_pulse: Option<String>,
+    /// Counter for unique waking-arm locals.
+    wakes: usize,
 }
 
 impl Hand<'_> {
@@ -667,6 +974,20 @@ impl Hand<'_> {
             self.samples.push((name.clone(), of))
         }
         name
+    }
+
+    fn pulse(&mut self) -> String {
+        self.sample(format!("p_at{}", self.id), "null".into())
+    }
+
+    fn call_pulse(&mut self, callee: &str) -> String {
+        if self.fault == Fault::OuterClock
+            && self.outer_fns.contains(callee)
+            && let Some(op) = &self.outer_pulse
+        {
+            return op.clone();
+        }
+        self.pulse()
     }
 
     fn at(&mut self, v: &str) -> String {
@@ -688,15 +1009,68 @@ impl Hand<'_> {
         self.fired(e, s)
     }
 
-    fn call(&mut self, f: &str, arg: &E, param: Option<&str>) -> String {
+    fn call(&mut self, f: &str, arg: &E, param: Option<LamCtx<'_>>) -> String {
         let s = self.e(arg, param);
+        if f == "h" {
+            return match param {
+                Some(_) => format!("{f}({s})"),
+                None => format!("{f}({})", self.fired(arg, s)),
+            };
+        }
         match param {
-            Some(_) => format!("{f}({s})"),
-            None => format!("{f}({})", self.fired(arg, s)),
+            Some(ctx) => format!("{f}({}, {s})", ctx.pulse()),
+            None => {
+                let p = self.call_pulse(f);
+                format!("{f}({p}, {})", self.fired(arg, s))
+            }
         }
     }
 
-    fn e(&mut self, e: &E, param: Option<&str>) -> String {
+    fn wake_arm(&mut self, w: &WakeArm, wp: &str) -> String {
+        match w {
+            WakeArm::Deref
+            | WakeArm::Borrow
+            | WakeArm::CallBorrow
+            | WakeArm::MapBorrow => {
+                if self.fault == Fault::LiveOuter {
+                    "*r".to_string()
+                } else {
+                    let r = self.at("r");
+                    format!("({wp} ~! *{r})")
+                }
+            }
+            WakeArm::ByRefDeref => {
+                if self.fault == Fault::LiveOuter {
+                    "(*rs).v".to_string()
+                } else {
+                    let rs = self.at("rs");
+                    format!("({wp} ~! (*{rs}).v)")
+                }
+            }
+            WakeArm::ZeroLam(z) => {
+                if self.fault == Fault::OuterClock
+                    && self.outer_fns.contains(z)
+                    && let Some(op) = &self.outer_pulse
+                {
+                    format!("{z}({op})")
+                } else {
+                    format!("{z}(({wp} ~! null))")
+                }
+            }
+            WakeArm::DefaultCall(gd, lit) => {
+                let arg = self.fired(&E::Lit(*lit), lit.to_string());
+                if self.fault == Fault::LiveOuter {
+                    format!("{gd}(#d: *r, {arg})")
+                } else {
+                    let r_def =
+                        self.def_r.get(gd).cloned().unwrap_or_else(|| self.at("r"));
+                    format!("{gd}(#d: ({wp} ~! *{r_def}), {arg})")
+                }
+            }
+        }
+    }
+
+    fn e(&mut self, e: &E, param: Option<LamCtx<'_>>) -> String {
         match e {
             E::Lit(n) => n.to_string(),
             E::Outer(v) if self.fault == Fault::LiveOuter => v.clone(),
@@ -707,18 +1081,66 @@ impl Hand<'_> {
             E::Deref => {
                 let r = self.at("r");
                 match param {
-                    // the event may be bottom between its fires, and this stands
-                    Some(q) => {
-                        let p = self.sample(format!("p_at{}", self.id), "null".into());
-                        format!("(({q}, {p}) ~! *{r})")
-                    }
+                    Some(ctx) => format!("({} ~! *{r})", ctx.trigger()),
                     None => self.sample(format!("rd_at{}", self.id), format!("*{r}")),
+                }
+            }
+            E::ByRefDeref | E::MovingAlias if self.fault == Fault::LiveOuter => {
+                "(*rs).v".to_string()
+            }
+            E::ByRefDeref | E::MovingAlias => {
+                let rs = self.at("rs");
+                match param {
+                    Some(ctx) => format!("({} ~! (*{rs}).v)", ctx.trigger()),
+                    None => {
+                        self.sample(format!("rsd_at{}", self.id), format!("(*{rs}).v"))
+                    }
                 }
             }
             E::Bin(a, op, b) => {
                 format!("({} {op} {})", self.e(a, param), self.e(b, param))
             }
             E::Call(f, a) => self.call(f, a, param),
+            E::Call0(z) => match param {
+                Some(ctx) => format!("{z}({})", ctx.pulse()),
+                None => {
+                    let p = self.call_pulse(z);
+                    format!("{z}({p})")
+                }
+            },
+            E::CallDef(gd, a) => {
+                let r_def = self.def_r.get(gd).cloned().unwrap_or_else(|| self.at("r"));
+                let sa = self.e(a, param);
+                match param {
+                    Some(ctx) => {
+                        let d = if self.fault == Fault::LiveOuter {
+                            "*r".to_string()
+                        } else {
+                            format!("({} ~! *{r_def})", ctx.trigger())
+                        };
+                        format!("{gd}(#d: {d}, {sa})")
+                    }
+                    None => {
+                        let d = if self.fault == Fault::LiveOuter {
+                            "*r".to_string()
+                        } else {
+                            let p = self.call_pulse(gd);
+                            format!("({p} ~! *{r_def})")
+                        };
+                        format!("{gd}(#d: {d}, {})", self.fired(a, sa))
+                    }
+                }
+            }
+            E::Hof(f, a) => {
+                let sa = self.e(a, param);
+                match param {
+                    Some(ctx) => format!("hof_b({}, {f}, {sa})", ctx.pulse()),
+                    None => {
+                        let p = self.call_pulse(f);
+                        format!("hof_b({p}, {f}, {})", self.fired(a, sa))
+                    }
+                }
+            }
             E::Call2(a, b) => {
                 let (sa, sb) = (self.e(a, param), self.e(b, param));
                 // the fault leaves a constant bare beside an argument that fires
@@ -732,19 +1154,25 @@ impl Hand<'_> {
                 }
             }
             E::Sel(s, arms) => {
-                let s = self.root(s);
+                let s = match param {
+                    Some(_) => self.e(s, param),
+                    None => self.root(s),
+                };
                 let arms: Vec<String> = arms
                     .iter()
                     .map(|(p, g, x)| {
-                        let g = g.as_ref().map(|g| self.e(g, None));
-                        arm(p, g, self.e(x, None))
+                        let g = g.as_ref().map(|g| self.e(g, param));
+                        arm(p, g, self.e(x, param))
                     })
                     .collect();
                 format!("select {s} {{ {} }}", arms.join(", "))
             }
-            E::Blk(n, v, x) => {
-                format!("{{ let {n} = {}; {} }}", self.root(v), self.root(x))
-            }
+            E::Blk(n, v, x) => match param {
+                Some(_) => {
+                    format!("{{ let {n} = {}; {} }}", self.e(v, param), self.e(x, param))
+                }
+                None => format!("{{ let {n} = {}; {} }}", self.root(v), self.root(x)),
+            },
         }
     }
 
@@ -752,9 +1180,32 @@ impl Hand<'_> {
         match s {
             S::Write(i, e) => format!("b{i} <- {}", self.root(e)),
             S::Let(n, e) => format!("let {n} = {}", self.root(e)),
-            S::Lam(g, q, e) => format!("let {g} = |{q}: i64| {}", self.e(e, Some(q))),
+            S::Lam(g, q, e) => {
+                let cp = format!("cp_{g}");
+                format!(
+                    "let {g} = |{cp}: null, {q}: i64| {}",
+                    self.e(e, Some(LamCtx::One(q, &cp)))
+                )
+            }
+            S::Lam0(z, e) => {
+                let cp = format!("cp_{z}");
+                format!("let {z} = |{cp}: null| {}", self.e(e, Some(LamCtx::Zero(&cp))))
+            }
+            S::LamDef(gd, q, e) => {
+                let r = self.at("r");
+                self.def_r.insert(gd.clone(), r);
+                let cp = format!("cp_{gd}");
+                format!(
+                    "let {gd} = |#d: i64 = 0, {q}: i64| (d + {})",
+                    self.e(e, Some(LamCtx::One(q, &cp)))
+                )
+            }
             S::Writer(w, q, i, e) => {
-                format!("let {w} = |{q}: i64| b{i} <- {}", self.e(e, Some(q)))
+                let cp = format!("cp_{w}");
+                format!(
+                    "let {w} = |{cp}: null, {q}: i64| b{i} <- {}",
+                    self.e(e, Some(LamCtx::One(q, &cp)))
+                )
             }
             S::Do(w, e) => self.call(w, e, None),
             S::Sel(sc, arms) => {
@@ -768,9 +1219,64 @@ impl Hand<'_> {
                     .collect();
                 format!("select {sc} {{ {} }}", arms.join(", "))
             }
-            S::On(None, b) => hand_block(b, self.fault, self.ids),
+            S::WakeVal(i, arms) => {
+                self.wakes += 1;
+                let wn = self.wakes;
+                let id = self.id;
+                let p = self.pulse();
+                let ev = self.clock.clone();
+                let woke = format!("wk{id}_{wn}");
+                let wp = if self.fault == Fault::StaleWake {
+                    p
+                } else {
+                    format!("({p}, any({ev}, {woke}))")
+                };
+                let a0 = self.wake_arm(&arms[0], &wp);
+                let a1 = self.wake_arm(&arms[1], &wp);
+                let a2 = self.wake_arm(&arms[2], &wp);
+                format!(
+                    "b{i} <- {{ let sw{id}_{wn} = y % 3; \
+                     let aw{id}_{wn} = select sw{id}_{wn} {{ 0 => 0, 1 => 1, _ => 2 }}; \
+                     let {woke} = uniq(aw{id}_{wn}); \
+                     select sw{id}_{wn} {{ 0 => {a0}, 1 => {a1}, _ => {a2} }} }}"
+                )
+            }
+            S::NestedTrig(i) => {
+                if self.fault == Fault::LiveOuter {
+                    format!("b{i} <- *r")
+                } else {
+                    let p = self.pulse();
+                    let ev = self.clock.clone();
+                    let r = self.at("r");
+                    format!("b{i} <- (({p}, any({ev}, y)) ~! *{r})")
+                }
+            }
+            S::FreshInOn(i) => format!("b{i} <- fresh j {{ *(&x) }}"),
+            S::On(None, b) => {
+                let mut outer_fns = self.outer_fns.clone();
+                for name in self.def_r.keys() {
+                    outer_fns.insert(name.clone());
+                }
+                let op = self.pulse();
+                hand_block(b, self.fault, self.ids, &self.def_r, &outer_fns, Some(op))
+            }
             S::On(Some(n), b) => {
-                format!("let {n} = {}", hand_block(b, self.fault, self.ids))
+                let mut outer_fns = self.outer_fns.clone();
+                for name in self.def_r.keys() {
+                    outer_fns.insert(name.clone());
+                }
+                let op = self.pulse();
+                format!(
+                    "let {n} = {}",
+                    hand_block(
+                        b,
+                        self.fault,
+                        self.ids,
+                        &self.def_r,
+                        &outer_fns,
+                        Some(op)
+                    )
+                )
             }
             S::Untaken(kind, i, e) => {
                 let flg = self.at("flg");
@@ -821,12 +1327,51 @@ impl Hand<'_> {
     }
 }
 
-fn hand_block(b: &Block, fault: Fault, ids: &mut usize) -> String {
+fn hand_block(
+    b: &Block,
+    fault: Fault,
+    ids: &mut usize,
+    def_r: &BTreeMap<String, String>,
+    outer_fns: &BTreeSet<String>,
+    outer_pulse: Option<String>,
+) -> String {
     *ids += 1;
     let id = *ids;
     let clock = format!("ev{id}");
-    let mut h = Hand { clock: clock.clone(), id, samples: Vec::new(), fault, ids };
-    let body: Vec<String> = b.body.iter().map(|s| h.s(s)).collect();
+    let mut outer_fns = outer_fns.clone();
+    let mut h = Hand {
+        clock: clock.clone(),
+        id,
+        samples: Vec::new(),
+        fault,
+        ids,
+        def_r: def_r.clone(),
+        outer_fns: outer_fns.clone(),
+        outer_pulse,
+        wakes: 0,
+    };
+    let mut body = Vec::with_capacity(b.body.len());
+    for stmt in &b.body {
+        match stmt {
+            S::Lam(n, ..) | S::Lam0(n, ..) | S::LamDef(n, ..) | S::Writer(n, ..) => {
+                outer_fns.insert(n.clone());
+            }
+            _ => (),
+        }
+        let s = match stmt {
+            S::On(bind, inner) => {
+                let op = h.pulse();
+                let rendered =
+                    hand_block(inner, h.fault, h.ids, &h.def_r, &outer_fns, Some(op));
+                match bind {
+                    Some(n) => format!("let {n} = {rendered}"),
+                    None => rendered,
+                }
+            }
+            _ => h.s(stmt),
+        };
+        body.push(s);
+    }
     let tail = h.root(&b.tail);
     let mut out = String::from("{ ");
     let _ = match &b.clock {
@@ -876,7 +1421,9 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     let block = Gen { rng, next: 0, naming }.block(None, 1);
     let on = On { side: 'a', deref: "*r" }.block(&block);
     let hand = match (naming, fault) {
-        (false, _) => hand_block(&block, fault, &mut 0),
+        (false, _) => {
+            hand_block(&block, fault, &mut 0, &BTreeMap::new(), &BTreeSet::new(), None)
+        }
         (true, Fault::LiveNamed) => On { side: 'b', deref: "live(*r)" }.block(&block),
         (true, _) => On { side: 'b', deref: "{ let rr = r; *rr }" }.block(&block),
     };
@@ -891,8 +1438,12 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   y <- select c % 4 {{ 0 => c, _ => never() }};
   let late = select c >= {late} {{ true => c - {late}, false => never() }};
   let r = &x;
+  let rows = [{{ v: x }}, {{ v: x + 1 }}];
+  let rs = &rows[c % 2];
   let h = |q: i64| q * 2 + y;
   let h2 = |p: i64, q: i64| p + count(q);
+  let hof_a = |cb: fn(i64) -> i64, q: i64| cb(q);
+  let hof_b = |cp: null, cb: fn(null, i64) -> i64, q: i64| cb((q, cp) ~! null, q);
   let flg = false;
   let mut ha = 0;
   let mut hb = 0;
