@@ -1,5 +1,7 @@
 use super::super::{
-    ScopeMark, Solving, alike, deep, fix::positive_open_cells, map_cells, rep, union_of,
+    ScopeMark, Solving, alike, deep,
+    fix::{negative_open_vars_in, positive_open_cells},
+    map_cells, rep, shallow, strict_hash_in, union_of,
 };
 use super::{Pat, SelectUndo, admitted, blind, empty, normalize_sets, nothing, rem::Rem};
 use crate::{
@@ -8,11 +10,11 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Mutability, NodeKey, PinnedNodeSet, TVar, TraitId, Type,
-        cast::Indiscernible, setops::strictly_identical,
+        AbstractId, Mutability, NodeKey, PinnedKeySet, PinnedNodeSet, TVar, TraitId,
+        Type, TypeDefId, cast::Indiscernible, setops::strictly_identical,
     },
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use netidx_value::{Typ, Value};
@@ -79,9 +81,15 @@ pub(super) struct RouteMemo {
     /// Structural hits for small `TVar`-free types (catching distinct `Arc`s
     /// of the same `Type::Ref` or small union).
     by_closed: LPooled<AHashMap<(usize, u8, Type), Routed>>,
-    /// Structural hits for small types containing `TVar`s, compared by
-    /// `strictly_identical` (cell identity) so distinct unbound cells never collide.
-    by_open: LPooled<AHashMap<(usize, u8), SmallVec<[(Type, Routed); 2]>>>,
+    /// Exact `TypeDefId` hits for zero-parameter `Type::Ref`s (whose `part_key`
+    /// is `None` and whose structural hash omits the ref name).
+    by_def: LPooled<AHashMap<(usize, u8, TypeDefId), Routed>>,
+    /// Structural hits for small types containing `TVar`s or `Type::Ref`s,
+    /// bucketed by structural hash and compared by `strictly_identical` (cell
+    /// identity) so distinct unbound cells never collide and large alias DAGs
+    /// never exhaust a single bucket.
+    by_open: LPooled<AHashMap<(usize, u8, u64), SmallVec<[(Type, Routed); 2]>>>,
+    hash_memo: LPooled<AHashMap<NodeKey, (u64, Type)>>,
 }
 
 impl RouteMemo {
@@ -89,7 +97,9 @@ impl RouteMemo {
         Self {
             by_addr: LPooled::take(),
             by_closed: LPooled::take(),
+            by_def: LPooled::take(),
             by_open: LPooled::take(),
+            hash_memo: LPooled::take(),
         }
     }
 }
@@ -466,7 +476,31 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     undecided_in(t, &mut seen, out);
 }
 
-// CR gemini for claude: [perf/high] `of_another_form` and `looked` recurse
+#[derive(Default)]
+struct LookedMemo {
+    form_by_node: LPooled<AHashMap<(usize, NodeKey), (Type, bool)>>,
+    form_by_def: LPooled<AHashMap<(usize, TypeDefId), bool>>,
+    form_by_ref: LPooled<AHashMap<(usize, TypeDefId, u64), SmallVec<[(Type, bool); 2]>>>,
+    active_defs: SmallVec<[(usize, TypeDefId); 4]>,
+    active_refs: SmallVec<[(usize, TypeDefId, Type); 4]>,
+    looked_nodes: LPooled<AHashSet<(usize, NodeKey)>>,
+    looked_defs: LPooled<AHashSet<(usize, TypeDefId)>>,
+    looked_refs: LPooled<AHashMap<(usize, TypeDefId, u64), SmallVec<[Type; 2]>>>,
+    test_nodes: LPooled<AHashSet<(NodeKey, NodeKey)>>,
+    test_defs: LPooled<AHashMap<(bool, u64, TypeDefId), SmallVec<[Type; 2]>>>,
+    test_refs:
+        LPooled<AHashMap<(bool, u64, TypeDefId, u64), SmallVec<[(Type, Type); 2]>>>,
+    hash_memo: LPooled<AHashMap<NodeKey, (u64, Type)>>,
+    keep: LPooled<Vec<Type>>,
+}
+
+impl LookedMemo {
+    fn hash_ty(&mut self, env: &Env, t: &Type) -> Option<u64> {
+        strict_hash_in(env, t, &mut self.hash_memo, &mut SmallVec::new())
+    }
+}
+
+// XCR gemini for claude: [perf/high] `of_another_form` and `looked` recurse
 // through `Type::Set` and `Type::Ref` without memoizing visited nodes, giving
 // exponential `O(2^D)` blowup on shared union-alias DAGs (`type M<'a, 'b> =
 // ['a, 'b]; type A_k = M<A_{k-1}, B_{k-1}>; type B_k = M<B_{k-1}, A_{k-1}>;
@@ -477,39 +511,133 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
 // Memoize `(pat, t)` / visited refs and switch to `lookup_ref_probe`. Also fix
 // `parts` arity check (`ps.len() != ts.len() || ...` instead of `== && ...`).
 // (rev1228g-32)
+// 2026-12-29 gemini: Pinned by
+// rev1228g_32_of_another_form_arity_and_probe_purity and
+// rev1228g_32_shared_union_alias_dag_select_scales_linearly.
+// 2026-12-29 gemini: Keyed LookedMemo::test_defs with strictly_identical bucket
+// checks and switched LookedMemo/RouteMemo hashing to env-aware strict_hash_in;
+// pinned by rev1228g_32_looked_test_defs_distinct_zero_param_refs_no_collision
+// and rev1228g_32_looked_test_defs_distinct_zero_param_refs_order_independent.
 /// Whether `pat` takes nothing of `t`, whatever the undecided parts of `t`
 /// turn out to be: something it tests, there or inside, is of another
 /// run-time form.
-fn of_another_form(env: &Env, pat: &Pat, t: &Type) -> bool {
-    let part = |p: &Pat, t: &Type| of_another_form(env, p, t);
-    let parts = |ps: &[Pat], ts: &[Type]| {
-        ps.len() == ts.len() && ps.iter().zip(ts.iter()).any(|(p, t)| part(p, t))
-    };
-    ensure_sufficient(|| match (pat, t) {
+fn of_another_form(
+    env: &Env,
+    pat: &Pat,
+    t: &Type,
+    memo: &mut LookedMemo,
+    hit_cycle: &mut bool,
+) -> bool {
+    let s = shallow(t);
+    let pat_ptr = pat as *const Pat as usize;
+    if let Some(nk) = s.part_key()
+        && let Some((_, res)) = memo.form_by_node.get(&(pat_ptr, nk))
+    {
+        return *res;
+    }
+    let mut sub_cycle = false;
+    let res = ensure_sufficient(|| match (pat, &s) {
         (Pat::Any(_), _) => false,
-        (Pat::Whole(_, p), _) => part(p, t),
-        (Pat::Or(ps), _) => ps.iter().all(|p| part(p, t)),
-        (Pat::Test(test, _) | Pat::Lit(test, _) | Pat::LitVal(test, _), _) => {
-            !test.may_pass_test(env, t)
+        (Pat::Whole(_, p), _) => of_another_form(env, p, &s, memo, &mut sub_cycle),
+        (Pat::Or(ps), _) => {
+            ps.iter().all(|p| of_another_form(env, p, &s, memo, &mut sub_cycle))
         }
-        (Pat::Bool(..), _) => !Type::Primitive(Typ::Bool.into()).may_pass_test(env, t),
-        (_, Type::Set(ms)) => ms.iter().all(|m| part(pat, m)),
-        (_, Type::Ref(_)) => t.lookup_ref(env).is_ok_and(|body| part(pat, &body)),
-        (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _)) => tag != u || parts(ps, ts),
-        (Pat::Tuple(_, ps), Type::Tuple(ts)) => parts(ps, ts),
+        (_, Type::Set(ms)) => {
+            ms.iter().all(|m| of_another_form(env, pat, m, memo, &mut sub_cycle))
+        }
+        (_, Type::Ref(tr)) => {
+            let Some((def_id, body)) = s.lookup_ref_probe(env) else {
+                return false;
+            };
+            if tr.params.is_empty() {
+                if let Some(&res) = memo.form_by_def.get(&(pat_ptr, def_id)) {
+                    return res;
+                }
+                if memo.active_defs.contains(&(pat_ptr, def_id)) {
+                    sub_cycle = true;
+                    return false;
+                }
+                memo.active_defs.push((pat_ptr, def_id));
+                let mut ref_cycle = false;
+                let res = of_another_form(env, pat, &body, memo, &mut ref_cycle);
+                memo.active_defs.pop();
+                if ref_cycle {
+                    sub_cycle = true;
+                } else {
+                    memo.form_by_def.insert((pat_ptr, def_id), res);
+                }
+                res
+            } else {
+                let h = memo.hash_ty(env, &s);
+                if let Some(h) = h
+                    && let Some(bucket) = memo.form_by_ref.get(&(pat_ptr, def_id, h))
+                    && let Some((_, res)) =
+                        bucket.iter().find(|(k, _)| strictly_identical(k, &s))
+                {
+                    return *res;
+                }
+                if memo.active_refs.iter().any(|(p, d, k)| {
+                    *p == pat_ptr && *d == def_id && strictly_identical(k, &s)
+                }) {
+                    sub_cycle = true;
+                    return false;
+                }
+                memo.active_refs.push((pat_ptr, def_id, s.clone()));
+                let mut ref_cycle = false;
+                let res = of_another_form(env, pat, &body, memo, &mut ref_cycle);
+                memo.active_refs.pop();
+                if ref_cycle {
+                    sub_cycle = true;
+                } else if let Some(h) = h {
+                    let bucket =
+                        memo.form_by_ref.entry((pat_ptr, def_id, h)).or_default();
+                    if bucket.len() < 16 {
+                        bucket.push((s.clone(), res));
+                    }
+                }
+                res
+            }
+        }
+        (Pat::Test(test, inner), _) => {
+            !test.may_pass_test(env, &s)
+                || of_another_form(env, inner, &s, memo, &mut sub_cycle)
+        }
+        (Pat::Lit(test, _) | Pat::LitVal(test, _), _) => !test.may_pass_test(env, &s),
+        (Pat::Bool(..), _) => !Type::Primitive(Typ::Bool.into()).may_pass_test(env, &s),
+        (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _)) => {
+            tag != u
+                || ps.len() != ts.len()
+                || ps
+                    .iter()
+                    .zip(ts.iter())
+                    .any(|(p, t)| of_another_form(env, p, t, memo, &mut sub_cycle))
+        }
+        (Pat::Tuple(_, ps), Type::Tuple(ts)) => {
+            ps.len() != ts.len()
+                || ps
+                    .iter()
+                    .zip(ts.iter())
+                    .any(|(p, t)| of_another_form(env, p, t, memo, &mut sub_cycle))
+        }
         (Pat::Struct(_, fs, exhaustive), Type::Struct(ts)) => {
             (*exhaustive && fs.len() != ts.len())
                 || fs.iter().any(|(n, p)| {
-                    ts.iter().find(|(m, ..)| m == n).is_none_or(|(_, t, _)| part(p, t))
+                    ts.iter().find(|(m, ..)| m == n).is_none_or(|(_, t, _)| {
+                        of_another_form(env, p, t, memo, &mut sub_cycle)
+                    })
                 })
         }
         (Pat::Abs(_, id, p), Type::Abstract { id: have, params }) => {
-            id != have || rep(env, have, params).is_none_or(|body| part(p, &body))
+            id != have
+                || rep(env, have, params).is_none_or(|body| {
+                    of_another_form(env, p, &body, memo, &mut sub_cycle)
+                })
         }
         (_, Type::Array(e) | Type::List(e))
             if let Some((_, list, elems, _)) = pat.elems_parts() =>
         {
-            list != matches!(t, Type::List(_)) || elems.iter().any(|p| part(p, e))
+            list != matches!(&s, Type::List(_))
+                || elems.iter().any(|p| of_another_form(env, p, e, memo, &mut sub_cycle))
         }
         (
             _,
@@ -525,42 +653,227 @@ fn of_another_form(env: &Env, pat: &Pat, t: &Type) -> bool {
             | Type::Abstract { .. },
         ) => true,
         _ => false,
+    });
+    if sub_cycle {
+        *hit_cycle = true;
+    } else if let Some(nk) = s.part_key() {
+        memo.form_by_node.insert((pat_ptr, nk), (s, res));
+    }
+    res
+}
+
+/// The open cells of `t` that a runtime type test `test` inspects: a structural
+/// test descends only into tested parts, and an `Any` slot (including one from
+/// an erased pattern variable) inspects only positive open cells, never `&mut`
+/// targets.
+fn looked_test(
+    env: &Env,
+    test: &Type,
+    t: &Type,
+    memo: &mut LookedMemo,
+    out: &mut SmallVec<[TVar; 4]>,
+) {
+    let test = shallow(test);
+    let s = shallow(t);
+    if !s.has_free_in_data() {
+        return;
+    }
+    if matches!(&test, Type::Any) {
+        positive_open_cells(env, &s, out);
+        return;
+    }
+    if let (Some(tk), Some(sk)) = (test.part_key(), s.part_key()) {
+        if !memo.test_nodes.insert((tk, sk)) {
+            return;
+        }
+        memo.keep.push(test.clone());
+        memo.keep.push(s.clone());
+    }
+    ensure_sufficient(|| match (&test, &s) {
+        (Type::Set(ms), _) => {
+            ms.iter().for_each(|m| looked_test(env, m, &s, memo, out));
+        }
+        (_, Type::Set(ms)) => {
+            ms.iter().for_each(|m| looked_test(env, &test, m, memo, out));
+        }
+        (Type::Ref(tr), _) => match test.lookup_ref_probe(env) {
+            Some((def_id, body)) => {
+                let Some(sh) = memo.hash_ty(env, &s) else {
+                    undecided(&s, out);
+                    return;
+                };
+                if tr.params.is_empty() {
+                    let bucket = memo.test_defs.entry((true, sh, def_id)).or_default();
+                    if bucket.iter().any(|ks| strictly_identical(ks, &s)) {
+                        return;
+                    }
+                    bucket.push(s.clone());
+                } else {
+                    let Some(th) = memo.hash_ty(env, &test) else {
+                        undecided(&s, out);
+                        return;
+                    };
+                    let bucket =
+                        memo.test_refs.entry((true, sh, def_id, th)).or_default();
+                    if bucket.iter().any(|(kt, ks)| {
+                        strictly_identical(kt, &test) && strictly_identical(ks, &s)
+                    }) {
+                        return;
+                    }
+                    bucket.push((test.clone(), s.clone()));
+                }
+                looked_test(env, &body, &s, memo, out);
+            }
+            None => undecided(&s, out),
+        },
+        (_, Type::Ref(tr)) => match s.lookup_ref_probe(env) {
+            Some((def_id, body)) => {
+                let Some(th) = memo.hash_ty(env, &test) else {
+                    undecided(&s, out);
+                    return;
+                };
+                if tr.params.is_empty() {
+                    let bucket = memo.test_defs.entry((false, th, def_id)).or_default();
+                    if bucket.iter().any(|kt| strictly_identical(kt, &test)) {
+                        return;
+                    }
+                    bucket.push(test.clone());
+                } else {
+                    let Some(sh) = memo.hash_ty(env, &s) else {
+                        undecided(&s, out);
+                        return;
+                    };
+                    let bucket =
+                        memo.test_refs.entry((false, th, def_id, sh)).or_default();
+                    if bucket.iter().any(|(kt, ks)| {
+                        strictly_identical(kt, &test) && strictly_identical(ks, &s)
+                    }) {
+                        return;
+                    }
+                    bucket.push((test.clone(), s.clone()));
+                }
+                looked_test(env, &test, &body, memo, out);
+            }
+            None => undecided(&s, out),
+        },
+        (_, Type::TVar(_) | Type::App(..)) => undecided(&s, out),
+        _ if !test.may_pass_test(env, &s) => (),
+        (Type::Tuple(ts0), Type::Tuple(ts1)) if ts0.len() == ts1.len() => {
+            ts0.iter()
+                .zip(ts1.iter())
+                .for_each(|(a, b)| looked_test(env, a, b, memo, out));
+        }
+        (Type::Variant(t0, ts0, _), Type::Variant(t1, ts1, _))
+            if t0 == t1 && ts0.len() == ts1.len() =>
+        {
+            ts0.iter()
+                .zip(ts1.iter())
+                .for_each(|(a, b)| looked_test(env, a, b, memo, out));
+        }
+        (Type::Struct(fs0), Type::Struct(fs1)) if fs0.len() == fs1.len() => {
+            for (n, a, _) in fs0.iter() {
+                if let Some((_, b, _)) = fs1.iter().find(|(m, ..)| m == n) {
+                    looked_test(env, a, b, memo, out);
+                }
+            }
+        }
+        (Type::Array(a), Type::Array(b))
+        | (Type::List(a), Type::List(b))
+        | (Type::Error(a), Type::Error(b))
+        | (Type::ByRef(_, a), Type::ByRef(_, b)) => {
+            looked_test(env, a, b, memo, out);
+        }
+        (Type::Map(a), Type::Map(b)) => {
+            looked_test(env, &a.key, &b.key, memo, out);
+            looked_test(env, &a.value, &b.value, memo, out);
+        }
+        (
+            Type::Abstract { id: id0, params: p0 },
+            Type::Abstract { id: id1, params: p1 },
+        ) if id0 == id1 && p0.len() == p1.len() => {
+            p0.iter().zip(p1.iter()).for_each(|(a, b)| looked_test(env, a, b, memo, out));
+        }
+        _ => undecided(&s, out),
     })
 }
 
 /// The cells of `t`, undecided, that `pat` looks into: a name or a
 /// wildcard takes whatever is there, decided or not, and a member of
 /// another tag or kind is not the pattern's, whatever it holds.
+#[cfg(test)]
 pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4]>) {
-    ensure_sufficient(|| match (pat, t) {
+    let mut memo = LookedMemo::default();
+    looked_in(env, pat, t, &mut memo, out);
+}
+
+fn looked_in(
+    env: &Env,
+    pat: &Pat,
+    t: &Type,
+    memo: &mut LookedMemo,
+    out: &mut SmallVec<[TVar; 4]>,
+) {
+    let s = shallow(t);
+    if !s.has_free_in_data() {
+        return;
+    }
+    let pat_ptr = pat as *const Pat as usize;
+    if let Some(nk) = s.part_key() {
+        if !memo.looked_nodes.insert((pat_ptr, nk)) {
+            return;
+        }
+        memo.keep.push(s.clone());
+    }
+    ensure_sufficient(|| match (pat, &s) {
         (Pat::Any(_), _) => (),
-        (Pat::Whole(_, p), _) => looked(env, p, t, out),
-        (Pat::Or(ps), _) => ps.iter().for_each(|p| looked(env, p, t, out)),
-        (_, Type::Set(ms)) => ms.iter().for_each(|m| looked(env, pat, m, out)),
+        (Pat::Whole(_, p), _) => looked_in(env, p, &s, memo, out),
+        (Pat::Or(ps), _) => ps.iter().for_each(|p| looked_in(env, p, &s, memo, out)),
+        (_, Type::Set(ms)) => ms.iter().for_each(|m| looked_in(env, pat, m, memo, out)),
         // a pattern looks into what a typedef's name stands for
-        (_, Type::Ref(_)) => match t.lookup_ref(env) {
-            Ok(body) => looked(env, pat, &body, out),
-            Err(_) => undecided(t, out),
+        (_, Type::Ref(tr)) => match s.lookup_ref_probe(env) {
+            Some((def_id, body)) => {
+                if tr.params.is_empty() {
+                    if !memo.looked_defs.insert((pat_ptr, def_id)) {
+                        return;
+                    }
+                } else {
+                    let Some(h) = memo.hash_ty(env, &s) else {
+                        undecided(&s, out);
+                        return;
+                    };
+                    let bucket =
+                        memo.looked_refs.entry((pat_ptr, def_id, h)).or_default();
+                    if bucket.iter().any(|k| strictly_identical(k, &s)) {
+                        return;
+                    }
+                    bucket.push(s.clone());
+                }
+                looked_in(env, pat, &body, memo, out)
+            }
+            None => undecided(&s, out),
         },
-        (_, Type::TVar(_) | Type::App(..)) => undecided(t, out),
-        _ if of_another_form(env, pat, t) => (),
-        (Pat::Test(..), _) => undecided(t, out),
+        (_, Type::TVar(_) | Type::App(..)) => undecided(&s, out),
+        _ if of_another_form(env, pat, &s, memo, &mut false) => (),
+        (Pat::Test(test, inner), _) => {
+            looked_test(env, test, &s, memo, out);
+            looked_in(env, inner, &s, memo, out);
+        }
         (Pat::Tuple(_, ps), Type::Tuple(ts))
         | (Pat::Variant(_, _, ps), Type::Variant(_, ts, _))
             if ps.len() == ts.len() =>
         {
-            ps.iter().zip(ts.iter()).for_each(|(p, t)| looked(env, p, t, out))
+            ps.iter().zip(ts.iter()).for_each(|(p, t)| looked_in(env, p, t, memo, out))
         }
         (Pat::Struct(_, fs, _), Type::Struct(ts)) => {
             for (n, p) in fs.iter() {
                 if let Some((_, ft, _)) = ts.iter().find(|(m, ..)| m == n) {
-                    looked(env, p, ft, out);
+                    looked_in(env, p, ft, memo, out);
                 }
             }
         }
         (Pat::Abs(_, _, p), Type::Abstract { id, params }) => {
             if let Some(body) = rep(env, id, params) {
-                looked(env, p, &body, out);
+                looked_in(env, p, &body, memo, out);
             }
         }
         (_, Type::Array(e) | Type::List(e))
@@ -570,10 +883,10 @@ pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4
             // element type is inhabited, which what a `&mut` refers to does
             // not change
             positive_open_cells(env, e, out);
-            elems.iter().for_each(|p| looked(env, p, e, out))
+            elems.iter().for_each(|p| looked_in(env, p, e, memo, out))
         }
         (Pat::Tuple(..), Type::Tuple(_)) | (Pat::Variant(..), Type::Variant(..)) => {
-            undecided(t, out)
+            undecided(&s, out)
         }
         _ => (),
     })
@@ -629,24 +942,47 @@ impl Solving {
                     let pat_ptr = pat as *const Pat as usize;
                     let bits = opts.key_bits(self.captures.get() > 0);
                     let addr = t.part_key();
+                    let def_id = match t {
+                        Type::Ref(tr) if tr.params.is_empty() => {
+                            tr.resolve_peek(env).map(|r| r.def_key())
+                        }
+                        _ => None,
+                    };
                     if let Some(a) = addr
                         && let Some((_, hit)) = memo.by_addr.get(&(pat_ptr, bits, a))
                     {
                         Ok(hit.clone())
+                    } else if let Some(d) = def_id
+                        && let Some(hit) = memo.by_def.get(&(pat_ptr, bits, d))
+                    {
+                        Ok(hit.clone())
                     } else {
-                        let kind = small_kind(t);
+                        let kind = if def_id.is_some() {
+                            SmallKind::TooLarge
+                        } else {
+                            small_kind(t)
+                        };
+                        let open_hash = match kind {
+                            SmallKind::Open => strict_hash_in(
+                                env,
+                                t,
+                                &mut memo.hash_memo,
+                                &mut SmallVec::new(),
+                            ),
+                            _ => None,
+                        };
                         let cached = match kind {
                             SmallKind::Closed => {
                                 memo.by_closed.get(&(pat_ptr, bits, t.clone())).cloned()
                             }
-                            SmallKind::Open => {
-                                memo.by_open.get(&(pat_ptr, bits)).and_then(|bucket| {
+                            SmallKind::Open => open_hash.and_then(|h| {
+                                memo.by_open.get(&(pat_ptr, bits, h)).and_then(|bucket| {
                                     bucket
                                         .iter()
                                         .find(|(k, _)| strictly_identical(k, t))
                                         .map(|(_, hit)| hit.clone())
                                 })
-                            }
+                            }),
                             SmallKind::TooLarge => None,
                         };
                         match cached {
@@ -668,6 +1004,10 @@ impl Solving {
                                                 (t.clone(), r.clone()),
                                             );
                                         }
+                                        if let Some(d) = def_id {
+                                            memo.by_def
+                                                .insert((pat_ptr, bits, d), r.clone());
+                                        }
                                         match kind {
                                             SmallKind::Closed => {
                                                 memo.by_closed.insert(
@@ -676,12 +1016,15 @@ impl Solving {
                                                 );
                                             }
                                             SmallKind::Open => {
-                                                let bucket = memo
-                                                    .by_open
-                                                    .entry((pat_ptr, bits))
-                                                    .or_default();
-                                                if bucket.len() < 16 {
-                                                    bucket.push((t.clone(), r.clone()));
+                                                if let Some(h) = open_hash {
+                                                    let bucket = memo
+                                                        .by_open
+                                                        .entry((pat_ptr, bits, h))
+                                                        .or_default();
+                                                    if bucket.len() < 16 {
+                                                        bucket
+                                                            .push((t.clone(), r.clone()));
+                                                    }
                                                 }
                                             }
                                             SmallKind::TooLarge => (),
@@ -1937,7 +2280,12 @@ impl Solving {
             return out;
         }
         let select = &self.selects[id];
-        select.template.arms.iter().for_each(|a| looked(env, &a.pat, t, &mut out));
+        let mut memo = LookedMemo::default();
+        select
+            .template
+            .arms
+            .iter()
+            .for_each(|a| looked_in(env, &a.pat, t, &mut memo, &mut out));
         if !select.residue_cells.is_empty() {
             let mut all = SmallVec::new();
             undecided(t, &mut all);
@@ -1950,6 +2298,50 @@ impl Solving {
             }
         }
         out
+    }
+
+    /// The cells of `written` that some arm of select `id` (or an open residue
+    /// cell) looks into unconditionally on `t` — without also looking into any
+    /// non-`written` open cell that could still eliminate that arm.
+    pub(in crate::typ::bounds) fn looked_unconditionally(
+        &self,
+        env: &Env,
+        id: usize,
+        t: &Type,
+        written: &[TVar],
+        out: &mut SmallVec<[TVar; 4]>,
+    ) {
+        if !t.has_free_in_data() {
+            return;
+        }
+        let select = &self.selects[id];
+        let mut memo = LookedMemo::default();
+        let mut arm_cells: SmallVec<[TVar; 4]> = SmallVec::new();
+        for a in &select.template.arms {
+            arm_cells.clear();
+            looked_in(env, &a.pat, t, &mut memo, &mut arm_cells);
+            if !arm_cells.is_empty()
+                && arm_cells.iter().all(|c| written.iter().any(|w| w.same_cell(c)))
+            {
+                for c in arm_cells.drain(..) {
+                    if !out.iter().any(|u| u.same_cell(&c)) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        if !select.residue_cells.is_empty() {
+            let mut all = SmallVec::new();
+            undecided(t, &mut all);
+            for v in all {
+                if select.residue_cells.iter().any(|r| r.same_cell(&v))
+                    && written.iter().any(|w| w.same_cell(&v))
+                    && !out.iter().any(|u| u.same_cell(&v))
+                {
+                    out.push(v);
+                }
+            }
+        }
     }
 
     /// Route what waited for a cell; true if anything was. A select waits
@@ -1970,9 +2362,20 @@ impl Solving {
                     self.selects[id].waiting.push(t);
                     continue;
                 }
+                let mut written: SmallVec<[TVar; 8]> = SmallVec::new();
+                let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                let mut seen_neg = PinnedKeySet::new();
+                negative_open_vars_in(
+                    env,
+                    &t,
+                    &mut written,
+                    &mut seen_cells,
+                    &mut seen_neg,
+                );
                 // what an arm looks into is fixed; what it only names stays
-                // open for the name's uses to reach. Fixing may show a cell
-                // nothing here fixes (a declared variable): it waits on
+                // open for the name's uses to reach. Non-written cells (e.g. a
+                // discriminant beside `&mut x`) fix first so eliminated arms
+                // do not prematurely fix a written target.
                 let stuck = loop {
                     let cells = self.looked(env, id, &deep(&t));
                     if cells.is_empty() {
@@ -1995,11 +2398,21 @@ impl Solving {
                     // probe:
                     // design/review-2026-12-26/repro/x-engine-collections-state-binder-fixed-early.gx
                     // (x-engine-collections-03)
-                    if cells.iter().any(|v| awaited(id, v)) {
+                    let non_written: SmallVec<[TVar; 4]> = cells
+                        .iter()
+                        .filter(|v| !written.iter().any(|w| w.same_cell(v)))
+                        .cloned()
+                        .collect();
+                    let batch = if non_written.is_empty() {
+                        &cells[..]
+                    } else {
+                        &non_written[..]
+                    };
+                    if batch.iter().any(|v| awaited(id, v)) {
                         break true;
                     }
-                    cells.iter().try_for_each(|v| self.fix(env, v))?;
-                    if !cells.iter().any(|v| v.is_bound()) {
+                    batch.iter().try_for_each(|v| self.fix(env, v))?;
+                    if !batch.iter().any(|v| v.is_bound()) {
                         break true;
                     }
                 };
@@ -2019,5 +2432,104 @@ impl Solving {
             }
         }
         Ok(progress)
+    }
+}
+
+#[cfg(test)]
+mod route_test {
+    use super::*;
+    use crate::typ::{
+        cast::tests::{parsed, typed},
+        tvar::{AtLevel, Level},
+    };
+
+    #[test]
+    fn rev1228g_32_of_another_form_arity_and_probe_purity() {
+        crate::typ::bounds::scoped(|| {
+            let mut defs: Vec<(String, String)> =
+                vec![("M<'a, 'b>".into(), "['a, 'b]".into())];
+            defs.push(("A0".into(), "i64".into()));
+            defs.push(("B0".into(), "string".into()));
+            for k in 1..=26 {
+                defs.push((format!("A{k}"), format!("M<A{}, B{}>", k - 1, k - 1)));
+                defs.push((format!("B{k}"), format!("M<B{}, A{}>", k - 1, k - 1)));
+            }
+            let def_refs: Vec<(&str, &str)> =
+                defs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            let (env, _) = typed(&def_refs, "null");
+
+            // Arity mismatch on Tuple and Variant must report of_another_form = true.
+            let pat_tup2 = Pat::Tuple(None, vec![Pat::Any(None), Pat::Any(None)]);
+            let ty_tup3 = parsed(&env, "(i64, i64, i64)");
+            let mut memo = LookedMemo::default();
+            assert!(of_another_form(&env, &pat_tup2, &ty_tup3, &mut memo, &mut false));
+
+            let pat_var1 =
+                Pat::Variant(None, arcstr::literal!("Tag"), vec![Pat::Any(None)]);
+            let ty_var2 = parsed(&env, "`Tag(i64, i64)");
+            assert!(of_another_form(&env, &pat_var1, &ty_var2, &mut memo, &mut false));
+
+            // Shared union-alias DAG at D=26 must probe in linear time without mutating TypeRef::resolved.
+            let _at = AtLevel::enter(Level::TOP);
+            let u = TVar::empty_named(arcstr::literal!("u"));
+            let dag = crate::expr::parser::parse_type("A26")
+                .unwrap()
+                .scope_refs(&crate::expr::ModPath::root());
+            if let Type::Ref(tr) = &dag {
+                assert!(tr.resolved().is_none());
+            }
+            let scrut = Type::Tuple(TypSlice::from_iter([
+                dag.clone(),
+                Type::ByRef(Mutability::Mut, TypArc::new(Type::TVar(u.clone()))),
+            ]));
+            let pat = Pat::Tuple(
+                None,
+                vec![
+                    Pat::LitVal(Type::Primitive(Typ::I64.into()), Value::I64(1)),
+                    Pat::Any(None),
+                ],
+            );
+            let mut out = SmallVec::new();
+            looked(&env, &pat, &scrut, &mut out);
+            assert!(out.is_empty(), "non-matching tuple arm must not look into &mut u");
+            if let Type::Ref(tr) = &dag {
+                assert!(
+                    tr.resolved().is_none(),
+                    "read-only probe must not commit TypeRef::resolved"
+                );
+            } else {
+                panic!("expected Type::Ref for A26");
+            }
+        });
+    }
+
+    #[test]
+    fn rev1228g_32_looked_test_defs_distinct_zero_param_refs_no_collision() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(
+                &[("A1", "i64"), ("Z2", "string"), ("Want", "(string, i64)")],
+                "null",
+            );
+            let _at = AtLevel::enter(Level::TOP);
+            let v = TVar::empty_named(arcstr::literal!("v"));
+            let a1 = parsed(&env, "A1");
+            let z2 = parsed(&env, "Z2");
+            let want = parsed(&env, "Want");
+            let t_a = Type::Tuple(TypSlice::from_iter([a1, Type::TVar(v.clone())]));
+            let t_z = Type::Tuple(TypSlice::from_iter([z2, Type::TVar(v.clone())]));
+            let pat = Pat::Test(want, Box::new(Pat::Any(None)));
+
+            for order in [
+                Type::Set(TypSlice::from_iter([t_a.clone(), t_z.clone()])),
+                Type::Set(TypSlice::from_iter([t_z, t_a])),
+            ] {
+                let mut out = SmallVec::new();
+                looked(&env, &pat, &order, &mut out);
+                assert!(
+                    out.iter().any(|c| c.same_cell(&v)),
+                    "looked_test must find 'v regardless of Type::Set member order"
+                );
+            }
+        });
     }
 }

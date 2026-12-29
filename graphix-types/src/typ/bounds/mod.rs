@@ -790,6 +790,27 @@ fn strict_hash_with(
     memo: &mut AHashMap<NodeKey, (u64, Type)>,
     active: &mut SmallVec<[usize; 4]>,
 ) -> Option<u64> {
+    strict_hash_in_env(None, t, memo, active)
+}
+
+/// Like [`strict_hash_with`], also hashing each `Type::Ref`'s resolved
+/// definition (or unresolved name) in `env` at every depth so distinct named
+/// aliases do not collide.
+fn strict_hash_in(
+    env: &Env,
+    t: &Type,
+    memo: &mut AHashMap<NodeKey, (u64, Type)>,
+    active: &mut SmallVec<[usize; 4]>,
+) -> Option<u64> {
+    strict_hash_in_env(Some(env), t, memo, active)
+}
+
+fn strict_hash_in_env(
+    env: Option<&Env>,
+    t: &Type,
+    memo: &mut AHashMap<NodeKey, (u64, Type)>,
+    active: &mut SmallVec<[usize; 4]>,
+) -> Option<u64> {
     match t {
         Type::TVar(v) => match v.binding() {
             Some(b) => {
@@ -802,7 +823,7 @@ fn strict_hash_with(
                     return None;
                 }
                 active.push(addr);
-                let h = ensure_sufficient(|| strict_hash_with(&b, memo, active));
+                let h = ensure_sufficient(|| strict_hash_in_env(env, &b, memo, active));
                 active.pop();
                 if let Some(hash) = h {
                     memo.insert(key, (hash, t.clone()));
@@ -816,7 +837,7 @@ fn strict_hash_with(
             if let Some((hash, _)) = memo.get(&key) {
                 return Some(*hash);
             }
-            let h = ensure_sufficient(|| strict_hash_with(&s.typ, memo, active));
+            let h = ensure_sufficient(|| strict_hash_in_env(env, &s.typ, memo, active));
             if let Some(hash) = h {
                 memo.insert(key, (hash, t.clone()));
             }
@@ -832,6 +853,31 @@ fn strict_hash_with(
             (11u8, sr.slot_addr()).hash(&mut h);
             Some(h.finish())
         }
+        Type::Ref(tr) if let Some(env) = env => {
+            let key = t.node_key();
+            if let Some((hash, _)) = key.and_then(|k| memo.get(&k)) {
+                return Some(*hash);
+            }
+            let mut h = AHasher::default();
+            match tr.peek_target(env) {
+                crate::typ::Peeked::Def(d) => (4u8, 0u8, d.def_key()).hash(&mut h),
+                crate::typ::Peeked::Trait(id) => (4u8, 1u8, id).hash(&mut h),
+                crate::typ::Peeked::Dead(id) => (4u8, 2u8, id).hash(&mut h),
+                crate::typ::Peeked::Unresolved => {
+                    (4u8, 3u8, &tr.scope, &tr.name).hash(&mut h)
+                }
+            }
+            tr.params.len().hash(&mut h);
+            for p in tr.params.iter() {
+                ensure_sufficient(|| strict_hash_in_env(Some(env), p, memo, active))?
+                    .hash(&mut h);
+            }
+            let hash = h.finish();
+            if let Some(k) = key {
+                memo.insert(k, (hash, t.clone()));
+            }
+            Some(hash)
+        }
         _ => {
             let key = t.node_key();
             if let Some((hash, _)) = key.and_then(|k| memo.get(&k)) {
@@ -840,7 +886,7 @@ fn strict_hash_with(
             let mut ok = true;
             let hash = ensure_sufficient(|| {
                 node_hash(t, false, false, &mut |part, _| match ok
-                    .then(|| strict_hash_with(part, memo, active))
+                    .then(|| strict_hash_in_env(env, part, memo, active))
                     .flatten()
                 {
                     Some(h) => h,
@@ -1207,14 +1253,28 @@ struct RecordKind {
 #[derive(Default)]
 struct WithShape {
     held: SmallVec<[(RecordKind, Type); 4]>,
+    counts: Option<LPooled<AHashMap<RecordTags, usize>>>,
+    held_index: Option<WithHeldIndex>,
     /// The record that stands for all `held` of a kind; under no tags, the one
     /// that stands for all.
     joined: SmallVec<[(RecordTags, Type); 1]>,
+    joined_all: Option<usize>,
+    joined_by: Option<LPooled<AHashMap<RecordTags, usize>>>,
+    /// Once `held` exceeds `MAX_HELD`, any kind with more than one record joins
+    /// immediately so `out.lower` stays linear in the number of kinds.
+    capped: bool,
+}
+
+struct WithHeldIndex {
+    by_hash: LPooled<AHashMap<u64, SmallVec<[usize; 2]>>>,
+    memo: LPooled<AHashMap<NodeKey, (u64, Type)>>,
+    unhashed: SmallVec<[usize; 2]>,
+    epoch: u64,
 }
 
 enum WithShapeUndo {
-    Held(WithShapeKey),
-    Joined(WithShapeKey),
+    Held(WithShapeKey, RecordTags, Type),
+    Joined(WithShapeKey, Vec<(RecordKind, Type)>, bool),
     Made(NodeKey),
 }
 
@@ -2852,8 +2912,7 @@ impl Solving {
         self.mono_capture_aliases.extend(mono_capture_aliases);
         for (k, v) in with_shapes {
             let shape = self.with_shapes.entry(k).or_default();
-            shape.held.extend(v.held);
-            shape.joined.extend(v.joined);
+            shape.absorb_from(v);
         }
         self.with_made.extend(with_made);
         for (v, k) in kept {
@@ -2960,14 +3019,14 @@ impl Solving {
             }
             for u in self.with_shapes_undo.drain(with_shapes_undo_mark..).rev() {
                 match u {
-                    WithShapeUndo::Held(k) => {
+                    WithShapeUndo::Held(k, tags, r) => {
                         if let Some(s) = self.with_shapes.get_mut(&k) {
-                            s.held.pop();
+                            s.pop_held(&tags, &r);
                         }
                     }
-                    WithShapeUndo::Joined(k) => {
+                    WithShapeUndo::Joined(k, removed, was_capped) => {
                         if let Some(s) = self.with_shapes.get_mut(&k) {
-                            s.joined.pop();
+                            s.pop_joined(removed, was_capped);
                         }
                     }
                     WithShapeUndo::Made(k) => {
@@ -4172,6 +4231,7 @@ impl Solving {
             for t in held.chain(shape.joined.iter_mut().map(|(_, t)| t)) {
                 rw_ty(t, graphs, &mut memo, &mut rewrite);
             }
+            shape.held_index = None;
         }
         let mut renewed: LPooled<Vec<(NodeKey, (RecordKind, Type))>> = LPooled::take();
         self.with_made.retain(|_, (kind, t)| {

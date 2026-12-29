@@ -20720,3 +20720,408 @@ run!(
     refused("a generic function cannot capture `y` whose type is not yet decided");
     FuseExpect::None
 );
+
+run!(
+    rev1228g_02_typed_read_propagation_refuses_met_select,
+    r#"{
+    let v = json::read("1")$;
+    let a: i64 = v;
+    let mut m = v;
+    m <- "hi";
+    (a, select m { x => str::len(x) })
+}"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_02_typed_read_propagation_refuses_met_field,
+    r#"{
+    let v = json::read("1")$;
+    let a: i64 = v;
+    let mut m = v;
+    m <- {a: 1};
+    (a, m.a)
+}"#,
+    refused("i64 has no field a");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_02_typed_read_propagation_refuses_met_call,
+    r#"{
+    let v = json::read("1")$;
+    let a: i64 = v;
+    let mut m = v;
+    m <- |x: i64| x;
+    (a, m(1))
+}"#,
+    refused("i64 is not a function");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_02_typed_read_propagation_refuses_met_select_struct,
+    r#"{
+    let v = json::read("1")$;
+    let a: i64 = v;
+    let mut m = v;
+    m <- {a: 1};
+    (a, select m { {a: x, ..} => x })
+}"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_02_cross_depth_met_field_refused,
+    r#"{
+    let v = json::read("1")$;
+    let a: i64 = v;
+    let f = |z: i64| {
+        let mut m = v;
+        m <- {a: 1};
+        m.a
+    };
+    (a, f(0))
+}"#,
+    refused("i64 has no field a");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_02_typed_read_propagation_valid_select_passes,
+    r#"{
+    let v = json::read("1")$;
+    let a: i64 = v;
+    let b = true;
+    let m = select b { true => v, false => "hi" };
+    (a, select m { i64 as n => n + 1, string as s => str::len(s) })
+}"#,
+    prints("[i64:1, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_03_hold_inner_aliased_union_display_refused,
+    r#"{
+    type U = [Array<i64>, Array<string>];
+    let u: U = [1];
+    Display::fmt(u)
+}"#,
+    refused("a Display call over U tests each member");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_04_waiting_select_mut_ref_not_merged_in_contraction,
+    r#"{
+    let mid = |t| {
+        let mut m = 0;
+        let _ = select (t, &mut m) {
+            (`A, q) => { *q <- q ~ 1; 0 },
+            (`B, q) => { *q <- q ~ "s"; 1 }
+        };
+        m
+    };
+    let f = |t1, t2| (mid(t1), mid(t2));
+    let (a, b) = f(`A, `B);
+    (
+        array::group(a + 1, |n, _| n == 2),
+        array::group(select b { i64 as n => n, string as s => str::len(s) }, |n, _| n == 2)
+    )
+}"#,
+    prints("[[i64:1, i64:2], [i64:0, i64:1]]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_04_waiting_select_mut_ref_dead_arm_refused,
+    r#"{
+    let mid = |t| {
+        let mut m = 0;
+        let _ = select (t, &mut m) {
+            (`A, q) => { *q <- q ~ 1; 0 },
+            (`B, q) => { *q <- q ~ "s"; 1 }
+        };
+        m
+    };
+    let f = |t1, t2| (mid(t1), mid(t2));
+    let (a, b) = f(`A, `B);
+    let _ = b;
+    select a { string as s => str::len(s), i64 as n => n }
+}"#,
+    refused("will never match");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_27_nested_union_upper_bound_not_merged,
+    r#"{
+    type Choice<'a, 'b> = ['a, 'b];
+    let h = |x: (i64, ['a, 'b])| -> (Array<'a>, Array<'b>) ([], []);
+    let h2 = |x: (i64, Choice<'a, 'b>)| -> (Array<'a>, Array<'b>) ([], []);
+    let f = |v| (h(v), h(v));
+    let f2 = |v| (h2(v), h2(v));
+    let r: ((Array<i64>, Array<string>), (Array<string>, Array<i64>)) = f((0, 1));
+    let r2: ((Array<i64>, Array<string>), (Array<string>, Array<i64>)) = f2((0, 1));
+    (array::len(r.0.0), array::len(r2.1.1))
+}"#,
+    prints("[i64:0, i64:0]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_28_select_scrutinee_keeps_explicit_upper_demand,
+    r#"{
+    let g = 'a: i64 |x: 'a| x;
+    let h = |x: i64| x;
+    let f = |s| {
+        let _ = select s { 1 => 1, _ => 0 };
+        (g(s), h(s))
+    };
+    f(str::parse("1")$)
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_28_wrapped_declared_bound_not_promoted_to_reads_type_refused,
+    r#"{
+    let h = 'a: i64 |x: 'a| x;
+    let f = |z: i64| { let r = str::parse("[z]")$; h(r) };
+    f(1)
+}"#,
+    refused("must be known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_set_operand_annotated_index,
+    r#"{
+    let f = |xs: Array<i64>, i: i64| {
+        let a = xs;
+        (a[i]?, a)
+    };
+    f([10, 20], 1)
+}"#,
+    prints("[i64:20, [i64:10, i64:20]]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_29_shaped_stands_expands_result_refused,
+    r#"{
+    let res: Result<i64, `A> = error(`A);
+    let f = |x, b, k| {
+        let u = select k {
+            true => opt::or(x, select b { true => res, false => null }),
+            false => error(`B)
+        };
+        u$
+    };
+    f(1, false, true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_stands_expands_result_null_refused,
+    r#"{
+    let res: Result<i64, `A> = error(`A);
+    let f = |x, b| opt::or(x, select b { true => res, false => null })$;
+    f(1, true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_generic_identity_refused,
+    r#"{
+    let f = |x, k| (select k { true => once(x), false => null })$;
+    f(error(`E), true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_generic_identity_beside_error_refused,
+    r#"{
+    let f = |x, k| (select k { true => once(x), false => error(`B) })$;
+    f(error(`A), true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_unbounded_error_union_callee_refused,
+    r#"{
+    let pair = |x: 'a| -> ['a, Error<`E>] x;
+    let f = |x| pair(x)$;
+    f(error(`A))
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_tuple_proj_beside_null_refused,
+    r#"{
+    let fst = |p: ('a, 'b)| -> 'a p.0;
+    let f = |p, k| (select k { true => fst(p), false => null })$;
+    f((error(`A), 1), true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_null_excluded_composite_sibling_param_refused,
+    r#"{
+    let sneak = |v: ['a, null], b: ('a, i64)| -> 'a b.0;
+    let f = |x, b, k| (select k { true => sneak(x, b), false => null })$;
+    let r = f(null, (null, 1), true);
+    select r { null as _ => "got null" }
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_null_excluded_non_null_union_sibling_param_refused,
+    r#"{
+    let sneak = |v: ['a, null], b: ['a, string]| -> ['a, null] select b {
+        string as _ => v,
+        x => x
+    };
+    let f = |x, b| sneak(x, b)$;
+    let r = f(null, null);
+    select r { null as _ => "got null" }
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_null_excluded_nested_in_same_union_refused,
+    r#"{
+    let sneak = 'a: Primitive |v: ['a, ('a, i64), null]| -> 'a select v {
+        (x, _) => x,
+        null as _ => never(),
+        x => x
+    };
+    let f = |x, k| (select k { true => sneak(x), false => null })$;
+    let r = f((null, 1), true);
+    select r { null as _ => "got null" }
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_null_excluded_held_constraint_refused,
+    r#"{
+    let sneak = |v: ['a, null], p: [('a, i64), ('a, string)]| -> 'a select p {
+        (x, _) => x
+    };
+    let f = |x, b, c, k| (select k { true => sneak(x, (b, c)), false => null })$;
+    let r = f(null, null, 1, true);
+    select r { null as _ => "got null" }
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_29_shaped_null_excluded_pending_strip_into_callee_refused,
+    r#"{
+    let res: [i64, null] = null;
+    let sneak = |v: ['a, null], b: 'a| -> 'a b;
+    let f = |x, k| {
+        let z = (select k { true => res, false => error(`E) })$;
+        (select k { true => sneak(x, z), false => null })$
+    };
+    let r = f(null, true);
+    select r { null as _ => "got null" }
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_41_annotated_rigid_destructure_seals_upper_bound_refused,
+    r#"{
+    let f = 'x: (i64, i64) |p: 'x| {
+        let mut (a, b): 'x = p;
+        a <- "bad";
+        (a, b)
+    };
+    f((1, 2))
+}"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_41_transparent_alias_bare_open_tvar_destructure_widens,
+    r#"{
+    type Id<'p> = 'p;
+    let mut (g, _): Id<'g> = (1, 2);
+    g <- once(g) ~ "w";
+    array::group(g, |n, _| n == 2)
+}"#,
+    prints(r#"[i64:1, "w"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_42_conflicting_sibling_or_default_wrapped_refused,
+    r#"{
+    let w = |x, y| opt::or_default(x, y);
+    let v = json::read("1")$;
+    (w(v, 1), w(v, "hi"))
+}"#,
+    refused("ambiguous between");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_42_conflicting_sibling_or_default_direct_refused,
+    r#"{
+    let v = json::read("1")$;
+    (opt::or_default(v, 1), opt::or_default(v, "hi"))
+}"#,
+    refused("ambiguous between");
+    FuseExpect::None
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1228g_50_doubled_call_chain_contracts_linearly() -> Result<()> {
+    use arcstr::ArcStr;
+    use compact_str::format_compact;
+    use graphix_package_core::testing::init;
+    use std::fmt::Write;
+    let mut body = String::from("{ let f = |g, x| { let a0 = g(x); let b0 = g(x); ");
+    const N: usize = 200;
+    for k in 1..=N {
+        let _ = write!(body, "let a{k} = g(a{}); let b{k} = g(b{}); ", k - 1, k - 1);
+    }
+    let _ = write!(body, "(a{N}, b{N}) }}; f(|v| v + 1, 0) }}");
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let start = std::time::Instant::now();
+    let compiled = ctx.rt.compile(ArcStr::from(body.as_str())).await;
+    let elapsed = start.elapsed();
+    assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "N={N} doubled call chain took {elapsed:?} ({})",
+        format_compact!("{elapsed:?}")
+    );
+    Ok(())
+}

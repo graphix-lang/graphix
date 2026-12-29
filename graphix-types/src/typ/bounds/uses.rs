@@ -1,8 +1,9 @@
 use super::{
     Arg, CallRole, FieldNames, Kept, Polarity, RecordKind, RecordTags, Solving, TypeSeen,
-    Use, WithShape, WithShapeKey, WithShapeUndo, WriteOutcome, copied, deep, flowing,
-    generalize::takes_nothing, inflow_cells, is_predicate, known, open, open_cells,
-    quantified, reads_type, rep, shallow, union_of, use_count, use_outs,
+    Use, WithHeldIndex, WithShape, WithShapeKey, WithShapeUndo, WriteOutcome, copied,
+    deep, feeders, flowing, generalize::takes_nothing, inflow_cells, is_predicate, known,
+    open, open_cells, quantified, reads_type, rep, shallow, strict_hash_with, union_of,
+    use_count, use_outs,
 };
 use crate::{
     TypArc, TypSlice,
@@ -10,10 +11,10 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar, Type,
-        TypeDefId,
+        Bound, FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar,
+        Type, TypeDefId,
         setops::strictly_identical,
-        tvar::{AtLevel, Level, printed_rigid_name},
+        tvar::{AtLevel, Level, bind_epoch, printed_rigid_name},
     },
 };
 use ahash::AHashSet;
@@ -36,9 +37,10 @@ pub(super) fn shaped(
     t: &Type,
     raises: bool,
     given: &AHashSet<usize>,
+    null_excluded: &AHashSet<usize>,
     min: u32,
 ) -> Result<Option<Type>> {
-    // CR gemini for claude: [bug/high] `shaped` has three live bugs: (1)
+    // XCR gemini for claude: [bug/high] `shaped` has three live bugs: (1)
     // `let Some(root) = open(&t)` returns `None` for `Type::Set([etyp,
     // Error<..>])`, so annotated `|xs: Array<i64>, i: i64| { let a = xs;
     // (a[i]?, a) }` is falsely refused (`not known here`) while `let t = a[i];
@@ -53,11 +55,67 @@ pub(super) fn shaped(
     // operands, expand `Type::Ref`/`Type::Set` in `stands`, and only exempt
     // `copied(u)` whose own signature introduces the stripped member.
     // (rev1228g-29)
+    // 2026-12-29 gemini: Pinned by
+    // rev1228g_29_shaped_set_operand_annotated_index,
+    // rev1228g_29_shaped_stands_expands_result_refused,
+    // rev1228g_29_shaped_stands_expands_result_null_refused,
+    // rev1228g_29_shaped_generic_identity_refused,
+    // rev1228g_29_shaped_generic_identity_beside_error_refused,
+    // rev1228g_29_shaped_unbounded_error_union_callee_refused, and
+    // rev1228g_29_shaped_tuple_proj_beside_null_refused.
+    // 2026-12-29 gemini: Disqualified
+    // non-bare/composite/non-null-union/held/strip inflows from null_excluded in
+    // given_by_instances; pinned by
+    // rev1228g_29_shaped_null_excluded_composite_sibling_param_refused,
+    // rev1228g_29_shaped_null_excluded_non_null_union_sibling_param_refused,
+    // rev1228g_29_shaped_null_excluded_nested_in_same_union_refused, and
+    // rev1228g_29_shaped_null_excluded_held_constraint_refused.
     let t = shallow(t);
-    let Some(root) = open(&t) else { return Ok(None) };
+    let mut top_members: SmallVec<[Type; 4]> = SmallVec::new();
+    members_of(env, &t, &mut top_members)?;
+    let mut roots: SmallVec<[TVar; 4]> = SmallVec::new();
+    let mut direct_parts: SmallVec<[Type; 4]> = SmallVec::new();
+    for m in top_members {
+        match open(&m) {
+            Some(v) => {
+                if !roots.iter().any(|r| r.same_cell(v)) {
+                    roots.push(v.clone());
+                }
+            }
+            None => direct_parts.push(m),
+        }
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let cell_parts = |v: &TVar| -> Result<(SmallVec<[TVar; 4]>, SmallVec<[Type; 4]>)> {
+        let mut inflow: SmallVec<[TVar; 4]> = SmallVec::new();
+        let mut non_open: SmallVec<[Type; 4]> = SmallVec::new();
+        let mut ms: SmallVec<[Type; 4]> = SmallVec::new();
+        for l in v.cell_lower() {
+            ms.clear();
+            members_of(env, &l, &mut ms)?;
+            for m in ms.drain(..) {
+                match open(&m) {
+                    Some(u) => {
+                        if !inflow.iter().any(|w| w.same_cell(u)) {
+                            inflow.push(u.clone());
+                        }
+                    }
+                    None => non_open.push(m),
+                }
+            }
+        }
+        for u in feeders(v) {
+            if u.is_open() && !inflow.iter().any(|w| w.same_cell(&u)) {
+                inflow.push(u);
+            }
+        }
+        Ok((inflow, non_open))
+    };
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
     let mut cells: SmallVec<[(TVar, SmallVec<[TVar; 4]>); 4]> = SmallVec::new();
-    let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([root.clone()]);
+    let mut work: SmallVec<[TVar; 4]> = roots.clone();
     while let Some(v) = work.pop() {
         if given.contains(&v.cell_addr()) || !seen.insert(v.cell_addr()) {
             continue;
@@ -70,73 +128,109 @@ pub(super) fn shaped(
         if made || v.level().depth() < min {
             return Ok(None);
         }
-        let mut inflow = SmallVec::new();
-        inflow_cells(&v, false, false, &mut inflow);
-        cells.push((v, inflow));
-    }
-    let mut varies: LPooled<AHashSet<usize>> = LPooled::take();
-    varies.extend(given.iter().copied());
-    loop {
-        let before = varies.len();
-        for (v, inflow) in cells.iter().rev() {
-            if inflow.iter().any(|u| varies.contains(&u.cell_addr()) && !copied(u)) {
-                varies.insert(v.cell_addr());
+        let (inflow, _) = cell_parts(&v)?;
+        for u in &inflow {
+            if !seen.contains(&u.cell_addr()) {
+                work.push(u.clone());
             }
         }
-        if varies.len() == before {
-            break;
+        cells.push((v, inflow));
+    }
+    let exempt_copied = |u: &TVar, strip_errors: bool| -> bool {
+        if !copied(u) || !given.contains(&u.cell_addr()) {
+            return false;
         }
-    }
-    if varies.contains(&root.cell_addr()) {
-        return Ok(None);
-    }
-    let mut parts: SmallVec<[Type; 4]> = SmallVec::new();
-    let mut stands: SmallVec<[Type; 4]> = SmallVec::new();
-    seen.clear();
-    work.push(root.clone());
-    while let Some(v) = work.pop() {
-        if !seen.insert(v.cell_addr()) {
-            continue;
-        }
-        if varies.contains(&v.cell_addr()) {
-            stands.extend(v.cell_lower());
-            parts.push(Type::TVar(v));
-            continue;
-        }
-        parts.extend(v.cell_lower().into_iter().filter(|l| open(&shallow(l)).is_none()));
-        inflow_cells(&v, false, false, &mut work);
-    }
-    if parts.is_empty() {
-        return Ok(None);
-    }
-    let varies = parts.iter().any(|p| open(p).is_some());
-    let shape = union_of(parts);
-    // CR claude for claude: [bug/low] An index passed through a generic function is
-    // refused under a `$` where its elements come from an untyped parameter: `|xs|
-    // id(xs[0])$` and `|a, b| id([a, b][0])$`. The base of the fix of (rev1228-19)
-    // accepts both and runs them right; 02006be5a refuses them too. `xs[0]$`, `id([a,
-    // b])[0]$` and `id(xs[0])$` over `xs: Array<'a>` check, so the refusal's advice
-    // holds. The callee's variable takes the element and the index error together, so
-    // it holds what is taken and cannot stand for itself. The errors are known there,
-    // so what goes is decided: standing the variable's own members in its place would
-    // do, if every flow into it shows in its bounds, which a use's output does not.
-    // No file of the repo or of netidx has the shape. probe:
-    // design/review-2026-12-26/repro/fix27-b-01-strip-of-passed-on-index.gx
-    // (fix27-b-01)
-    // with a variable beside them, the null or the errors must be there to
-    // take, and not in the variable, which would keep them
-    let known = if varies {
-        let mut members: SmallVec<[Type; 4]> = SmallVec::new();
-        members_of(env, &shape, &mut members)?;
-        if holds_errors(&members) {
-            !holds_errors(&stands)
+        if strip_errors {
+            u.cell_above().contains(&Type::Bound(Bound::NoError))
         } else {
-            members.iter().any(holds_null) && !stands.iter().any(holds_null)
+            null_excluded.contains(&u.cell_addr())
         }
-    } else {
-        strippable(env, &shape, raises)?
     };
-    Ok(known.then_some(shape))
+    let try_mode = |strip_errors: bool| -> Result<Option<Type>> {
+        let mut varies: LPooled<AHashSet<usize>> = LPooled::take();
+        varies.extend(given.iter().copied());
+        loop {
+            let before = varies.len();
+            for (v, inflow) in cells.iter().rev() {
+                if inflow.iter().any(|u| {
+                    varies.contains(&u.cell_addr()) && !exempt_copied(u, strip_errors)
+                }) {
+                    varies.insert(v.cell_addr());
+                }
+            }
+            if varies.len() == before {
+                break;
+            }
+        }
+        if roots.iter().any(|r| varies.contains(&r.cell_addr())) {
+            return Ok(None);
+        }
+        let mut parts: SmallVec<[Type; 4]> = direct_parts.clone();
+        let mut stands: SmallVec<[Type; 4]> = SmallVec::new();
+        let mut walk_seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut stand_seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut walk: SmallVec<[TVar; 4]> = roots.clone();
+        while let Some(v) = walk.pop() {
+            if !walk_seen.insert(v.cell_addr()) {
+                continue;
+            }
+            if varies.contains(&v.cell_addr()) {
+                let mut sw: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
+                while let Some(u) = sw.pop() {
+                    if !stand_seen.insert(u.cell_addr()) {
+                        continue;
+                    }
+                    let (u_in, u_parts) = cell_parts(&u)?;
+                    stands.extend(u_parts);
+                    sw.extend(u_in);
+                }
+                parts.push(Type::TVar(v));
+                continue;
+            }
+            let (v_in, v_parts) = cell_parts(&v)?;
+            parts.extend(v_parts);
+            walk.extend(v_in);
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let has_var = parts.iter().any(|p| open(p).is_some());
+        let shape = union_of(parts);
+        // CR claude for claude: [bug/low] An index passed through a generic function is
+        // refused under a `$` where its elements come from an untyped parameter: `|xs|
+        // id(xs[0])$` and `|a, b| id([a, b][0])$`. The base of the fix of (rev1228-19)
+        // accepts both and runs them right; 02006be5a refuses them too. `xs[0]$`, `id([a,
+        // b])[0]$` and `id(xs[0])$` over `xs: Array<'a>` check, so the refusal's advice
+        // holds. The callee's variable takes the element and the index error together, so
+        // it holds what is taken and cannot stand for itself. The errors are known there,
+        // so what goes is decided: standing the variable's own members in its place would
+        // do, if every flow into it shows in its bounds, which a use's output does not.
+        // No file of the repo or of netidx has the shape. probe:
+        // design/review-2026-12-26/repro/fix27-b-01-strip-of-passed-on-index.gx
+        // (fix27-b-01)
+        // with a variable beside them, the null or the errors must be there to
+        // take, and not in the variable, which would keep them
+        let known = if has_var {
+            let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+            members_of(env, &shape, &mut members)?;
+            let err_strip = holds_errors(&members);
+            if strip_errors {
+                err_strip && !holds_errors(&stands)
+            } else {
+                !err_strip
+                    && members.iter().any(holds_null)
+                    && !stands.iter().any(holds_null)
+                    && !holds_errors(&stands)
+            }
+        } else {
+            strippable(env, &shape, raises)?
+        };
+        Ok(known.then_some(shape))
+    };
+    if let Some(shape) = try_mode(true)? {
+        return Ok(Some(shape));
+    }
+    try_mode(false)
 }
 
 /// What a `?` or a `$` takes off its operand. Every instance of a definition
@@ -374,7 +468,7 @@ fn holds_errors(members: &[Type]) -> bool {
     })
 }
 
-fn holds_null(m: &Type) -> bool {
+pub(super) fn holds_null(m: &Type) -> bool {
     matches!(m, Type::Primitive(p) if p.contains(Typ::Null))
 }
 
@@ -480,7 +574,257 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 }
 
 impl WithShape {
-    // CR gemini for claude: [perf/high] `WithShape::to_join` rescans all of
+    const EXACT: usize = 32;
+    const KINDS: usize = 256;
+    const MAX_HELD: usize = Self::KINDS;
+    const HASH_THRESHOLD: usize = 8;
+    const JOINED_INDEX_THRESHOLD: usize = 4;
+
+    fn find_joined(&self, tags: &RecordTags) -> Option<&Type> {
+        if let Some(i) = self.joined_all {
+            return Some(&self.joined[i].1);
+        }
+        if let Some(by) = &self.joined_by {
+            return by.get(tags).map(|&i| &self.joined[i].1);
+        }
+        self.joined.iter().rev().find(|(t, _)| t.is_empty() || t == tags).map(|(_, j)| j)
+    }
+
+    fn has_joined_exact(&self, tags: &RecordTags) -> bool {
+        if tags.is_empty() {
+            return self.joined_all.is_some();
+        }
+        if let Some(by) = &self.joined_by {
+            return by.contains_key(tags);
+        }
+        self.joined.iter().any(|(j, _)| j == tags)
+    }
+
+    fn rebuild_held_index(&mut self, epoch: u64) {
+        let mut by_hash: LPooled<ahash::AHashMap<u64, SmallVec<[usize; 2]>>> =
+            LPooled::take();
+        let mut memo: LPooled<ahash::AHashMap<crate::typ::NodeKey, (u64, Type)>> =
+            LPooled::take();
+        let mut unhashed: SmallVec<[usize; 2]> = SmallVec::new();
+        let mut active = SmallVec::new();
+        for (i, (_, r)) in self.held.iter().enumerate() {
+            match strict_hash_with(r, &mut memo, &mut active) {
+                Some(h) => by_hash.entry(h).or_default().push(i),
+                None => unhashed.push(i),
+            }
+        }
+        self.held_index = Some(WithHeldIndex { by_hash, memo, unhashed, epoch });
+    }
+
+    /// Check whether `updated` is already held: `Some(true)` if already held
+    /// under `tags`, `Some(false)` if held only under another kind, `None` if absent.
+    fn find_same(&mut self, updated: &Type, tags: &RecordTags) -> Option<bool> {
+        let stands_for = |t: &RecordTags| t.is_empty() || t == tags;
+        if self.held.len() <= Self::HASH_THRESHOLD {
+            let mut found = false;
+            for (k, r) in self.held.iter() {
+                if strictly_identical(r, updated) {
+                    if stands_for(&k.tags) {
+                        return Some(true);
+                    }
+                    found = true;
+                }
+            }
+            return found.then_some(false);
+        }
+        let epoch = bind_epoch();
+        if self.held_index.as_ref().is_none_or(|hi| hi.epoch != epoch) {
+            self.rebuild_held_index(epoch);
+        }
+        let hi = self.held_index.as_mut().unwrap();
+        let hash = strict_hash_with(updated, &mut hi.memo, &mut SmallVec::new());
+        let mut found = false;
+        match hash {
+            Some(h) => {
+                if let Some(bucket) = hi.by_hash.get(&h) {
+                    for &i in bucket {
+                        let (k, r) = &self.held[i];
+                        if strictly_identical(r, updated) {
+                            if stands_for(&k.tags) {
+                                return Some(true);
+                            }
+                            found = true;
+                        }
+                    }
+                }
+                for &i in &hi.unhashed {
+                    let (k, r) = &self.held[i];
+                    if strictly_identical(r, updated) {
+                        if stands_for(&k.tags) {
+                            return Some(true);
+                        }
+                        found = true;
+                    }
+                }
+            }
+            None => {
+                for (k, r) in self.held.iter() {
+                    if strictly_identical(r, updated) {
+                        if stands_for(&k.tags) {
+                            return Some(true);
+                        }
+                        found = true;
+                    }
+                }
+            }
+        }
+        found.then_some(false)
+    }
+
+    fn push_held(&mut self, kind: RecordKind, updated: Type) {
+        let idx = self.held.len();
+        let n = if kind.joined { Self::EXACT + 1 } else { 1 };
+        *self
+            .counts
+            .get_or_insert_with(LPooled::take)
+            .entry(kind.tags.clone())
+            .or_insert(0) += n;
+        if let Some(hi) = &mut self.held_index {
+            if hi.epoch == bind_epoch() {
+                match strict_hash_with(&updated, &mut hi.memo, &mut SmallVec::new()) {
+                    Some(h) => hi.by_hash.entry(h).or_default().push(idx),
+                    None => hi.unhashed.push(idx),
+                }
+            } else {
+                self.held_index = None;
+            }
+        }
+        self.held.push((kind, updated));
+    }
+
+    pub(super) fn pop_held(&mut self, tags: &RecordTags, updated: &Type) {
+        let Some(pos) = self
+            .held
+            .iter()
+            .rposition(|(k, r)| k.tags == *tags && strictly_identical(r, updated))
+        else {
+            return;
+        };
+        let (kind, _) = self.held.remove(pos);
+        let n = if kind.joined { Self::EXACT + 1 } else { 1 };
+        if let Some(counts) = &mut self.counts
+            && let Some(c) = counts.get_mut(&kind.tags)
+        {
+            *c = c.saturating_sub(n);
+            if *c == 0 {
+                counts.remove(&kind.tags);
+            }
+        }
+        self.held_index = None;
+    }
+
+    fn push_joined_entry(&mut self, tags: RecordTags, joined: Type) {
+        let idx = self.joined.len();
+        if tags.is_empty() {
+            self.joined_all = Some(idx);
+        } else if let Some(by) = &mut self.joined_by {
+            by.insert(tags.clone(), idx);
+        } else if idx >= Self::JOINED_INDEX_THRESHOLD {
+            let mut by: LPooled<ahash::AHashMap<RecordTags, usize>> = LPooled::take();
+            for (i, (t, _)) in self.joined.iter().enumerate() {
+                if !t.is_empty() {
+                    by.insert(t.clone(), i);
+                }
+            }
+            by.insert(tags.clone(), idx);
+            self.joined_by = Some(by);
+        }
+        self.joined.push((tags, joined));
+    }
+
+    fn take_for_join(
+        &mut self,
+        tags: &RecordTags,
+        joined: Type,
+        record_undo: bool,
+    ) -> (SmallVec<[Type; 8]>, Vec<(RecordKind, Type)>) {
+        let mut held_types: SmallVec<[Type; 8]> = SmallVec::new();
+        let mut removed = Vec::new();
+        if tags.is_empty() {
+            for (k, r) in self.held.drain(..) {
+                held_types.push(r.clone());
+                if record_undo {
+                    removed.push((k, r));
+                }
+            }
+            self.counts = None;
+        } else {
+            let prev = std::mem::take(&mut self.held);
+            for (k, r) in prev {
+                if k.tags == *tags {
+                    held_types.push(r.clone());
+                    if record_undo {
+                        removed.push((k, r));
+                    }
+                } else {
+                    self.held.push((k, r));
+                }
+            }
+            if let Some(counts) = &mut self.counts {
+                counts.remove(tags);
+            }
+        }
+        self.held_index = None;
+        self.push_joined_entry(tags.clone(), joined);
+        (held_types, removed)
+    }
+
+    pub(super) fn pop_joined(
+        &mut self,
+        removed: Vec<(RecordKind, Type)>,
+        was_capped: bool,
+    ) {
+        let Some((tags, _)) = self.joined.pop() else { return };
+        self.capped = was_capped;
+        if tags.is_empty() {
+            self.joined_all = self.joined.iter().rposition(|(t, _)| t.is_empty());
+        } else if let Some(by) = &mut self.joined_by {
+            by.remove(&tags);
+        }
+        for (k, r) in removed {
+            self.push_held(k, r);
+        }
+        self.held_index = None;
+    }
+
+    pub(super) fn absorb_from(&mut self, other: WithShape) {
+        self.capped |= other.capped;
+        for (tags, j) in other.joined {
+            let duplicate = if tags.is_empty() {
+                self.joined_all.is_some()
+            } else {
+                self.has_joined_exact(&tags)
+            };
+            if !duplicate {
+                self.push_joined_entry(tags, j);
+            }
+        }
+        if self.joined_all.is_some() {
+            self.held.clear();
+            self.counts = None;
+        } else if !self.joined.is_empty() && !self.held.is_empty() {
+            let prev = std::mem::take(&mut self.held);
+            self.counts = None;
+            for (k, r) in prev {
+                if self.find_joined(&k.tags).is_none() {
+                    self.push_held(k, r);
+                }
+            }
+        }
+        for (k, r) in other.held {
+            if self.find_joined(&k.tags).is_none() {
+                self.push_held(k, r);
+            }
+        }
+        self.held_index = None;
+    }
+
+    // XCR gemini for claude: [perf/high] `WithShape::to_join` rescans all of
     // `self.held` and linearly searches `kinds` on every arrival in
     // `apply_with_record`, and `join_records` never removes joined records from
     // `self.held`. With `EXACT = 32` and `KINDS = 256`, up to 8,192 records
@@ -488,27 +832,36 @@ impl WithShape {
     // `K=256`; `--check` scales `K=16` 0.11s, `K=32` 0.17s, `K=64` 0.40s,
     // `K=96` 0.81s). Track per-kind counts incrementally in a map, deduplicate
     // `held` by hash, and cap total held records per `WithShape`. (rev1228g-31)
+    // 2026-12-29 gemini: Pinned by
+    // rev1228g_31_with_many_kinds_and_variants_scales_linearly.
     /// The kinds whose records one record is now to stand for; no tags, for all.
-    fn to_join(&self) -> SmallVec<[RecordTags; 1]> {
-        const EXACT: usize = 32;
-        const KINDS: usize = 256;
-
-        let mut kinds: SmallVec<[(&RecordTags, usize); 8]> = SmallVec::new();
-        for (k, _) in self.held.iter() {
-            let n = if k.joined { EXACT + 1 } else { 1 };
-            match kinds.iter_mut().find(|(t, _)| **t == k.tags) {
-                Some((_, m)) => *m += n,
-                None => kinds.push((&k.tags, n)),
-            }
+    fn to_join(&self, arrived: &RecordTags) -> (SmallVec<[RecordTags; 1]>, bool) {
+        if self.joined_all.is_some() {
+            return (SmallVec::new(), false);
         }
-        if kinds.len() > KINDS {
-            return SmallVec::from_iter([RecordTags::new()]);
+        let Some(counts) = &self.counts else {
+            return (SmallVec::new(), false);
+        };
+        let total_kinds = counts.len() + self.joined.len();
+        if total_kinds > Self::KINDS {
+            return (SmallVec::from_iter([RecordTags::new()]), false);
         }
-        kinds
-            .iter()
-            .filter(|(t, n)| *n > EXACT && !self.joined.iter().any(|(j, _)| j == *t))
-            .map(|(t, _)| (*t).clone())
-            .collect()
+        if self.held.len() > Self::MAX_HELD {
+            let mut out: SmallVec<[RecordTags; 1]> = counts
+                .iter()
+                .filter(|(t, n)| **n > 1 && !self.has_joined_exact(t))
+                .map(|(t, _)| t.clone())
+                .collect();
+            out.sort();
+            return (out, true);
+        }
+        let limit = if self.capped { 1 } else { Self::EXACT };
+        if counts.get(arrived).is_some_and(|&n| n > limit)
+            && !self.has_joined_exact(arrived)
+        {
+            return (SmallVec::from_iter([arrived.clone()]), false);
+        }
+        (SmallVec::new(), false)
     }
 }
 
@@ -547,8 +900,16 @@ impl Solving {
     ) -> Result<()> {
         let (left, payloads, taken) = strip(env, shape, raised.is_some())?;
         slot.get_or_init(|| taken);
+        if min > 0 && open_cells(out).iter().any(quantified) {
+            self.quantify(&left, min - 1);
+        }
         self.constrain(env, &left, out)?;
         for to in raised.iter() {
+            if min > 0 && open_cells(to).iter().any(quantified) {
+                for p in &payloads {
+                    self.quantify(p, min - 1);
+                }
+            }
             payloads.iter().try_for_each(|p| self.constrain(env, p, to))?
         }
         if min > 0 {
@@ -1201,26 +1562,36 @@ impl Solving {
         let key: WithShapeKey = (out_v.cell_addr(), names);
         let shape = self.with_shapes.entry(key.clone()).or_default();
         let stands_for = |t: &RecordTags| t.is_empty() || *t == kind.tags;
-        if let Some((_, j)) = shape.joined.iter().rev().find(|(t, _)| stands_for(t)) {
+        if let Some(j) = shape.find_joined(&kind.tags) {
             let j = j.clone();
             return self.constrain(env, &updated, &j);
         }
-        let mut same = shape.held.iter().filter(|(_, r)| strictly_identical(r, &updated));
-        let sent = match same.next() {
+        let sent = match shape.find_same(&updated, &kind.tags) {
+            Some(true) => return Ok(()),
+            Some(false) => true,
             None => false,
-            Some((k, _)) if stands_for(&k.tags) => return Ok(()),
-            Some(_) if same.any(|(k, _)| stands_for(&k.tags)) => return Ok(()),
-            Some(_) => true,
         };
-        shape.held.push((kind.clone(), updated.clone()));
-        let join = shape.to_join();
+        shape.push_held(kind.clone(), updated.clone());
+        let (join, hit_cap) = shape.to_join(&kind.tags);
         if self.attempts > 0 {
-            self.with_shapes_undo.push(WithShapeUndo::Held(key.clone()))
+            self.with_shapes_undo.push(WithShapeUndo::Held(
+                key.clone(),
+                kind.tags.clone(),
+                updated.clone(),
+            ))
         }
         self.made_record(&updated, &kind);
         let alone = !join.iter().any(stands_for);
-        for tags in join {
-            self.join_records(env, &key, tags, fs, out_v.level(), out)?
+        for (idx, tags) in join.into_iter().enumerate() {
+            self.join_records(
+                env,
+                &key,
+                tags,
+                fs,
+                out_v.level(),
+                out,
+                hit_cap && idx == 0,
+            )?
         }
         match alone && !sent {
             true => self.constrain(env, &updated, out),
@@ -1230,6 +1601,7 @@ impl Solving {
 
     /// Give `out` one record that stands for all it holds of the kind `tags`,
     /// or for all it holds where `tags` is empty. `like` has its fields.
+    #[allow(clippy::too_many_arguments)]
     fn join_records(
         &mut self,
         env: &Env,
@@ -1238,6 +1610,7 @@ impl Solving {
         like: &[(ArcStr, Type, WrittenAt)],
         level: Level,
         out: &Type,
+        set_capped: bool,
     ) -> Result<()> {
         let mut cell = || {
             let _at = AtLevel::enter(level);
@@ -1247,16 +1620,19 @@ impl Solving {
         };
         let fs = like.iter().map(|(n, _, at)| (n.clone(), cell(), *at));
         let joined = Type::Struct(TypSlice::from_iter(fs));
+        let record_undo = self.attempts > 0;
         let shape = self.with_shapes.entry(key.clone()).or_default();
-        let held: SmallVec<[Type; 8]> = shape
-            .held
-            .iter()
-            .filter(|(k, _)| tags.is_empty() || k.tags == tags)
-            .map(|(_, r)| r.clone())
-            .collect();
-        shape.joined.push((tags.clone(), joined.clone()));
-        if self.attempts > 0 {
-            self.with_shapes_undo.push(WithShapeUndo::Joined(key.clone()))
+        let was_capped = shape.capped;
+        if set_capped {
+            shape.capped = true;
+        }
+        let (held, removed) = shape.take_for_join(&tags, joined.clone(), record_undo);
+        if record_undo {
+            self.with_shapes_undo.push(WithShapeUndo::Joined(
+                key.clone(),
+                removed,
+                was_capped,
+            ))
         }
         self.made_record(&joined, &RecordKind { tags, joined: true });
         for r in held.iter() {
@@ -1957,5 +2333,114 @@ mod test {
             assert!(first <= limit, "{first} comparisons, {from} to {to}");
             assert!(last <= 1_000_000, "{last} comparisons, {from} to {to}");
         }
+    }
+
+    #[test]
+    fn rev1228g_31_with_many_kinds_and_variants_scales_linearly() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            // 1. Joining a single kind removes its joined records from `held`.
+            {
+                let mut s = Solving::default();
+                let (v_in, t_in) = var("in");
+                let (v_out, t_out) = var("out");
+                s.track(&v_in);
+                s.track(&v_out);
+                s.watch(
+                    &env,
+                    &t_in,
+                    Use::With {
+                        fields: smallvec::smallvec![(
+                            ArcStr::from("x"),
+                            parsed(&env, "i64")
+                        )],
+                        out: t_out.clone(),
+                    },
+                )
+                .unwrap();
+                for k in 0..=(WithShape::EXACT + 2) {
+                    let t = |bit: usize| if (k >> bit) & 1 == 1 { "i64" } else { "null" };
+                    let rec = parsed(
+                        &env,
+                        &format_compact!(
+                            "{{ a: {}, b: {}, c: {}, d: {}, e: {}, f: {}, k: `K0, x: null }}",
+                            t(0),
+                            t(1),
+                            t(2),
+                            t(3),
+                            t(4),
+                            t(5),
+                        ),
+                    );
+                    s.constrain(&env, &rec, &t_in).unwrap();
+                }
+                assert_eq!(s.with_shapes.len(), 1);
+                let shape = s.with_shapes.values().next().unwrap();
+                assert_eq!(
+                    shape.held.len(),
+                    0,
+                    "joined kind's records must be removed from held"
+                );
+                assert_eq!(shape.joined.len(), 1);
+            }
+
+            // 2. 128 distinct tagged kinds passing through 6 conditional updates
+            // (up to 64 variants per kind = 8,192 combinations without capping).
+            let mut s = Solving::default();
+            const KINDS: usize = 128;
+            const UPDATES: usize = 6;
+            let states: SmallVec<[(TVar, Type); UPDATES + 1]> =
+                (0..=UPDATES).map(|_| var("s")).collect();
+            for (v, _) in &states {
+                s.track(v);
+            }
+            for (i, pair) in states.windows(2).enumerate() {
+                let name = ArcStr::from(format_compact!("f{i}").as_str());
+                s.watch(
+                    &env,
+                    &pair[0].1,
+                    Use::With {
+                        fields: smallvec::smallvec![(name, parsed(&env, "i64"))],
+                        out: pair[1].1.clone(),
+                    },
+                )
+                .unwrap();
+                s.constrain(&env, &pair[0].1, &pair[1].1).unwrap();
+            }
+            let start = std::time::Instant::now();
+            for k in 0..KINDS {
+                let t = parsed(
+                    &env,
+                    &format_compact!(
+                        "{{ f0: null, f1: null, f2: null, f3: null, f4: null, f5: null, k: `K{k} }}"
+                    ),
+                );
+                s.constrain(&env, &t, &states[0].1).unwrap();
+            }
+            for shape in s.with_shapes.values() {
+                assert!(
+                    shape.held.len() <= WithShape::MAX_HELD,
+                    "held must stay capped at {}, got {}",
+                    WithShape::MAX_HELD,
+                    shape.held.len()
+                );
+                assert!(
+                    shape.joined_all.is_none(),
+                    "128 distinct kinds must not collapse across tags"
+                );
+            }
+            let max_out_lower = KINDS + UPDATES * (WithShape::MAX_HELD + KINDS * 2);
+            assert!(
+                states[UPDATES].0.cell_lower().len() <= max_out_lower,
+                "final out cell lower bounds must stay bounded by {max_out_lower}, got {}",
+                states[UPDATES].0.cell_lower().len()
+            );
+            s.finish(&env).unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "128 kinds * 6 conditional updates took {elapsed:?}"
+            );
+        });
     }
 }

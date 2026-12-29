@@ -14953,3 +14953,168 @@ run!(
     prints(r#"[i64:5, "5", "hello", "i64", "7", f64:3., f64:3.5]"#);
     FuseExpect::Jit
 );
+
+run!(
+    rev1228g_30_speculative_arm_keeps_written_edge,
+    r#"{
+    let mut x = null;
+    let mut y: [i64, null] = 1;
+    let mut f = null;
+    f <- `B;
+    let flag = f$;
+    let b = 0 == 1;
+    let s = select b {
+        true => (`A, 1, &mut y),
+        false => (flag, x, &mut x)
+    };
+    let _ = select s {
+        (`A, 1, _) => 0,
+        (`B, _, r) => { *r <- r ~ 1; 0 },
+        _ => 0
+    };
+    x$
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_30_speculative_arm_dead_arm_keeps_written_edge,
+    r#"{
+    let mut x = null;
+    let mut f = null;
+    f <- `B;
+    let flag = f$;
+    let _ = select (flag, x, &mut x) {
+        (`A, 1, _) => 0,
+        (`B, _, r) => { *r <- r ~ 1; 0 },
+        _ => 0
+    };
+    x$
+}"#,
+    refused("the value is (`B, [i64, null], &mut [i64, null])");
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_30_speculative_test_any_arm_keeps_written_edge,
+    r#"{
+    let mut x = null;
+    let mut f = null;
+    f <- `B;
+    f <- never() ~ `A;
+    let flag = f$;
+    let _ = select (flag, &mut x) {
+        (`A, Any) as _ => 0,
+        (`B, r) => { *r <- r ~ 1; 0 }
+    };
+    x$
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    rev1228g_30_unstripped_mut_flag_resolves_before_written_target,
+    r#"{
+    let mut x = null;
+    let mut y: [i64, null] = 1;
+    let mut flag = `B;
+    let b = 0 == 1;
+    let s = select b {
+        true => (`A, 1, &mut y),
+        false => (flag, x, &mut x)
+    };
+    let _ = select s {
+        (`A, 1, _) => 0,
+        (`B, _, r) => { *r <- r ~ 1; 0 },
+        _ => 0
+    };
+    x$
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1228g_32_shared_union_alias_dag_select_scales_linearly() -> Result<()> {
+    use graphix_package_core::testing::init;
+    use std::fmt::Write;
+    let mut src =
+        String::from("{ type M<'a, 'b> = ['a, 'b]; type A0 = i64; type B0 = string; ");
+    const D: usize = 28;
+    for k in 1..=D {
+        let _ = write!(
+            src,
+            "type A{k} = M<A{}, B{}>; type B{k} = M<B{}, A{}>; ",
+            k - 1,
+            k - 1,
+            k - 1,
+            k - 1
+        );
+    }
+    let _ = write!(
+        src,
+        "let x: A{D} = 1; let mut u = 0; select (x, &mut u) {{ (1, _) => 0, _ => 1 }} }}"
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let start = std::time::Instant::now();
+    let compiled = ctx.rt.compile(ArcStr::from(src.as_str())).await;
+    let elapsed = start.elapsed();
+    assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "D={D} shared union-alias DAG select took {elapsed:?}"
+    );
+    Ok(())
+}
+
+run!(
+    rev1228g_32_looked_test_defs_distinct_zero_param_refs_order_independent,
+    r#"{
+    let run_a1_z2 = || {
+        type A1 = i64;
+        type Z2 = string;
+        type Want = (string, i64);
+        let a: A1 = 1;
+        let b: Z2 = "hi";
+        let mut f = null;
+        f <- "no";
+        let y = f$;
+        let m: [(A1, 'v), (Z2, 'v)] = (a, y);
+        let mut x = null;
+        let mut dummy: [i64, null] = 1;
+        let mut s = (m, x, &mut x);
+        s <- ((b, 1), 1, &mut dummy);
+        let _ = select s {
+            (Want, i64, Any) as _ => 0,
+            (_, _, r) => { *r <- r ~ 1; 0 }
+        };
+        x$
+    };
+    let run_z1_a2 = || {
+        type Z1 = i64;
+        type A2 = string;
+        type Want = (string, i64);
+        let a: Z1 = 1;
+        let b: A2 = "hi";
+        let mut f = null;
+        f <- "no";
+        let y = f$;
+        let m: [(Z1, 'v), (A2, 'v)] = (a, y);
+        let mut x = null;
+        let mut dummy: [i64, null] = 1;
+        let mut s = (m, x, &mut x);
+        s <- ((b, 1), 1, &mut dummy);
+        let _ = select s {
+            (Want, i64, Any) as _ => 0,
+            (_, _, r) => { *r <- r ~ 1; 0 }
+        };
+        x$
+    };
+    (run_a1_z2(), run_z1_a2())
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);

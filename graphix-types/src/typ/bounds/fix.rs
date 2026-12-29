@@ -312,7 +312,7 @@ pub(super) fn positive_open_cells(env: &Env, t: &Type, out: &mut SmallVec<[TVar;
 /// every lower bound flowing into `t`'s open cells, expanding transparent
 /// `Type::Ref`, filled `Type::App`, and visible `Type::Abstract` reps so
 /// strictly covariant aliases do not create false negative seeds.
-fn negative_open_vars_in(
+pub(super) fn negative_open_vars_in(
     env: &Env,
     t: &Type,
     out: &mut SmallVec<[TVar; 8]>,
@@ -1137,15 +1137,64 @@ impl Solving {
         env: &Env,
         t: &Type,
         mark: ScopeMark,
-    ) -> LPooled<AHashSet<usize>> {
+    ) -> (LPooled<AHashSet<usize>>, LPooled<AHashSet<usize>>) {
         let mut given: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut null_excluded: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut unfiltered_given: LPooled<AHashSet<usize>> = LPooled::take();
         let mut passed_on: LPooled<AHashSet<usize>> = LPooled::take();
         let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
         let mut seen_neg = PinnedKeySet::new();
         let mut direct: SmallVec<[TVar; 8]> = SmallVec::new();
         negative_open_vars_in(env, t, &mut direct, &mut seen_cells, &mut seen_neg);
+        for v in &direct {
+            unfiltered_given.insert(v.cell_addr());
+        }
         let mut selects = self.selects_since(mark);
         selects.retain(|&id| self.select_pending(id));
+        let held_start = mark.held.min(self.held.len());
+        let mut held_idx: SmallVec<[usize; 4]> = (held_start..self.held.len()).collect();
+        let strip_start = mark.strips.min(self.strips.len());
+        let met_unfiltered =
+            |t: &Type,
+             direct: &mut SmallVec<[TVar; 8]>,
+             unfiltered: &mut AHashSet<usize>,
+             seen_cells: &mut AHashSet<usize>,
+             seen_neg: &mut PinnedKeySet<bool>| {
+                let start = direct.len();
+                direct.extend(open_cells(t));
+                negative_open_vars_in(env, t, direct, seen_cells, seen_neg);
+                for w in &direct[start..] {
+                    unfiltered.insert(w.cell_addr());
+                }
+            };
+        let record_target =
+            |u: &Type,
+             direct: &mut SmallVec<[TVar; 8]>,
+             null_excluded: &mut AHashSet<usize>,
+             unfiltered: &mut AHashSet<usize>,
+             seen_cells: &mut AHashSet<usize>,
+             seen_neg: &mut PinnedKeySet<bool>| {
+                let mut ms: SmallVec<[Type; 4]> = SmallVec::new();
+                if super::uses::members_of(env, u, &mut ms).is_ok()
+                    && ms.iter().any(super::uses::holds_null)
+                {
+                    for m in &ms {
+                        if let Some(w) = open(m) {
+                            null_excluded.insert(w.cell_addr());
+                            direct.push(w.clone());
+                            let start = direct.len();
+                            negative_open_vars_in(env, m, direct, seen_cells, seen_neg);
+                            for neg in &direct[start..] {
+                                unfiltered.insert(neg.cell_addr());
+                            }
+                        } else {
+                            met_unfiltered(m, direct, unfiltered, seen_cells, seen_neg);
+                        }
+                    }
+                } else {
+                    met_unfiltered(u, direct, unfiltered, seen_cells, seen_neg);
+                }
+            };
         loop {
             while let Some(v) = direct.pop() {
                 if !v.is_open() || !given.insert(v.cell_addr()) {
@@ -1156,16 +1205,6 @@ impl Solving {
                     if !passed_on.insert(v.cell_addr()) {
                         continue;
                     }
-                    let mut met = |t: &Type, direct: &mut SmallVec<[TVar; 8]>| {
-                        direct.extend(open_cells(t));
-                        negative_open_vars_in(
-                            env,
-                            t,
-                            direct,
-                            &mut seen_cells,
-                            &mut seen_neg,
-                        );
-                    };
                     for u in v.cell_upper().iter() {
                         let shown = |w: &TVar| {
                             let mut into = SmallVec::new();
@@ -1173,14 +1212,38 @@ impl Solving {
                             into.iter().any(|f| f.same_cell(&v))
                         };
                         match open(&shallow(u)) {
-                            Some(w) if shown(w) => flows.push(w.clone()),
-                            _ => met(u, &mut direct),
+                            Some(w) if shown(w) => {
+                                unfiltered_given.insert(w.cell_addr());
+                                flows.push(w.clone());
+                            }
+                            _ => record_target(
+                                u,
+                                &mut direct,
+                                &mut null_excluded,
+                                &mut unfiltered_given,
+                                &mut seen_cells,
+                                &mut seen_neg,
+                            ),
                         }
                     }
-                    direct.extend(known(&v, |k| k.sinks.clone()));
+                    for w in known(&v, |k| k.sinks.clone()) {
+                        unfiltered_given.insert(w.cell_addr());
+                        direct.push(w);
+                    }
                     for (u, _, _) in uses(&v).iter() {
-                        u.each(&mut |t| met(t, &mut direct));
-                        direct.extend(use_outs(u));
+                        u.each(&mut |t| {
+                            met_unfiltered(
+                                t,
+                                &mut direct,
+                                &mut unfiltered_given,
+                                &mut seen_cells,
+                                &mut seen_neg,
+                            )
+                        });
+                        for w in use_outs(u) {
+                            unfiltered_given.insert(w.cell_addr());
+                            direct.push(w);
+                        }
                     }
                 }
             }
@@ -1190,12 +1253,50 @@ impl Solving {
                     open_cells(t).iter().any(|v| passed_on.contains(&v.cell_addr()))
                 });
                 if waits {
-                    direct.extend(self.select_cells(id));
+                    for w in self.select_cells(id) {
+                        unfiltered_given.insert(w.cell_addr());
+                        direct.push(w);
+                    }
+                }
+                !waits
+            });
+            held_idx.retain(|i| {
+                let (a, b, _) = &self.held[*i];
+                let waits =
+                    open_cells(a).iter().any(|v| passed_on.contains(&v.cell_addr()));
+                if waits {
+                    record_target(
+                        b,
+                        &mut direct,
+                        &mut null_excluded,
+                        &mut unfiltered_given,
+                        &mut seen_cells,
+                        &mut seen_neg,
+                    );
                 }
                 !waits
             });
             if direct.is_empty() {
-                break given;
+                let mut strip_out: SmallVec<[TVar; 4]> = SmallVec::new();
+                for (_, out, raised, _, _) in &self.strips[strip_start..] {
+                    for t in std::iter::once(out).chain(raised.iter()) {
+                        strip_out.extend(open_cells(t));
+                    }
+                }
+                while let Some(v) = strip_out.pop() {
+                    if !v.is_open() || !unfiltered_given.insert(v.cell_addr()) {
+                        continue;
+                    }
+                    for u in v.cell_upper().iter() {
+                        strip_out.extend(open_cells(u));
+                    }
+                    strip_out.extend(known(&v, |k| k.sinks.clone()));
+                    for (u, _, _) in uses(&v).iter() {
+                        strip_out.extend(use_outs(u));
+                    }
+                }
+                null_excluded.retain(|addr| !unfiltered_given.contains(addr));
+                break (given, null_excluded);
             }
         }
     }
@@ -1386,7 +1487,7 @@ impl Solving {
                 let mut starts: SmallVec<[TVar; 8]> =
                     self.select_cells(id).into_iter().collect();
                 if !starts.is_empty() {
-                    // CR gemini for claude: [bug/high] Filtering
+                    // XCR gemini for claude: [bug/high] Filtering
                     // `written.retain(|v| !looked...)` drops `&mut` targets
                     // whenever an arm speculatively looks into them while
                     // another part of the scrutinee (`flag`) is still open
@@ -1401,6 +1502,12 @@ impl Solving {
                     // Keep `written` edges unless the arm that looks into `v`
                     // is actually live once its other scrutinee parts resolve.
                     // (rev1228g-30)
+                    // 2026-12-29 gemini: Pinned by
+                    // rev1228g_30_speculative_arm_keeps_written_edge,
+                    // rev1228g_30_speculative_arm_dead_arm_keeps_written_edge,
+                    // rev1228g_30_speculative_test_any_arm_keeps_written_edge,
+                    // and
+                    // rev1228g_30_unstripped_mut_flag_resolves_before_written_target.
                     let s = &self.selects[id];
                     let mut written: SmallVec<[TVar; 8]> = SmallVec::new();
                     let mut looked: SmallVec<[TVar; 4]> = SmallVec::new();
@@ -1414,10 +1521,19 @@ impl Solving {
                             &mut seen_cells,
                             &mut seen_neg,
                         );
-                        looked.extend(self.looked(env, id, &deep(t)));
                     }
-                    // what the arms look into is fixed before any of them is
-                    // taken, so nothing an arm writes reaches it
+                    for t in s.scrutinees.iter().chain(s.waiting.iter()) {
+                        self.looked_unconditionally(
+                            env,
+                            id,
+                            &deep(t),
+                            &written,
+                            &mut looked,
+                        );
+                    }
+                    // only cells looked into unconditionally are fixed before
+                    // routing; speculative arms waiting on other scrutinee
+                    // parts may be eliminated once those resolve
                     written.retain(|v| !looked.iter().any(|c| c.same_cell(v)));
                     starts.extend(written);
                 }
@@ -1832,18 +1948,28 @@ impl Solving {
                     let varies = ins.iter().any(quantified);
                     let shape = match closes {
                         Some(t) => {
-                            let (given, fed) = given.get_or_insert_with(|| {
-                                let given = self.given_by_instances(env, t, mark);
-                                let fed = self.pending_reaches(env, mark, Some(&given));
-                                (given, fed)
-                            });
+                            let (given, null_excluded, fed) =
+                                given.get_or_insert_with(|| {
+                                    let (given, null_excluded) =
+                                        self.given_by_instances(env, t, mark);
+                                    let fed =
+                                        self.pending_reaches(env, mark, Some(&given));
+                                    (given, null_excluded, fed)
+                                });
                             // a use that waits for what an instance gives is no
                             // wait: what it hands on stands for itself
                             if fed_by(fed, (Pending::Strip, i), &ins) {
                                 actions.push(StripAction::Keep);
                                 continue;
                             }
-                            shaped(env, operand, raised.is_some(), given, min)?
+                            shaped(
+                                env,
+                                operand,
+                                raised.is_some(),
+                                given,
+                                null_excluded,
+                                min,
+                            )?
                         }
                         None => None,
                     };
@@ -2480,8 +2606,15 @@ impl Solving {
         }
         let mut open_below: SmallVec<[TVar; 2]> = SmallVec::new();
         let mut substituted_uppers: SmallVec<[Type; 2]> = SmallVec::new();
-        let r =
-            self.fixed(env, v, &mut open_below, &mut substituted_uppers, shallow_handles);
+        let mut shallower_flows: SmallVec<[Type; 2]> = SmallVec::new();
+        let r = self.fixed(
+            env,
+            v,
+            &mut open_below,
+            &mut substituted_uppers,
+            &mut shallower_flows,
+            shallow_handles,
+        );
         self.fixing.remove(&v.cell_addr());
         let Some(r) = r? else { return Ok(()) };
         let routes = || unmet_use(v, |u| matches!(u, Use::Routed(..)));
@@ -2533,7 +2666,7 @@ impl Solving {
             for upper in substituted_uppers.iter() {
                 self.constrain(env, &r, upper)?;
             }
-            // CR gemini for claude: [bug/critical] `self.attempt(env, &r, w)`
+            // XCR gemini for claude: [bug/critical] `self.attempt(env, &r, w)`
             // silently catches and rolls back `Use::Field`, `Use::Call`, and
             // `Use::Routed` errors when a typed read fixes (`made_by_type(v)`),
             // assuming `w` will report them when `w` fixes itself — but when
@@ -2549,11 +2682,20 @@ impl Solving {
             // coverage hole. Propagate `r` through `constrain` (failing on
             // errors instead of `attempt`) or re-check already-met uses when
             // `r` arrives. (rev1228g-02)
-            // a read made nothing for the cells above it to take until it was
-            // given a type; one that refuses it says so when it is fixed itself
+            // 2026-12-29 gemini: Pinned by
+            // rev1228g_02_typed_read_propagation_refuses_met_select,
+            // rev1228g_02_typed_read_propagation_refuses_met_field,
+            // rev1228g_02_typed_read_propagation_refuses_met_call,
+            // rev1228g_02_typed_read_propagation_refuses_met_select_struct,
+            // rev1228g_02_cross_depth_met_field_refused, and
+            // rev1228g_02_typed_read_propagation_valid_select_passes.
             if fixed_from_bound && made_by_type(v) {
-                for w in v.cell_upper().iter().filter(|u| open(u).is_some()) {
-                    self.attempt(env, &r, w);
+                for w in v
+                    .cell_upper()
+                    .iter()
+                    .filter(|u| open(u).is_some_and(|w| !quantified(w)))
+                {
+                    self.constrain(env, &r, w)?;
                 }
             }
             for i in 0..use_count(v) {
@@ -2563,6 +2705,60 @@ impl Solving {
                     && self.apply(env, &u, &r).map_err(|e| placed(&made, e))?
                 {
                     self.write(v, Kept::Met(i));
+                }
+            }
+            if !shallower_flows.is_empty() {
+                for s in &shallower_flows {
+                    for i in 0..use_count(v) {
+                        let (u, met, made) = use_at(v, i);
+                        if !met || matches!(u, Use::Select(_)) {
+                            continue;
+                        }
+                        match &u {
+                            Use::Method { name, .. } => {
+                                if !self.attempting(|slv| slv.equal(env, &r, s)) {
+                                    bail!(
+                                        "{r} has no implementation of {name}: a \
+                                         constructor trait requires one type constructor"
+                                    );
+                                }
+                            }
+                            Use::Routed(id, _) => {
+                                let mut unseen: SmallVec<[Type; 2]> = SmallVec::new();
+                                let seen = &self.selects[*id].seen;
+                                let push_if =
+                                    |m: &Type, unseen: &mut SmallVec<[Type; 2]>| {
+                                        if !matches!(shallow(m), Type::Bottom)
+                                            && !seen
+                                                .iter()
+                                                .any(|p| strictly_identical(p, m))
+                                        {
+                                            unseen.push(m.clone());
+                                        }
+                                    };
+                                match shallow(s) {
+                                    Type::Set(ref ms) => {
+                                        ms.iter().for_each(|m| push_if(m, &mut unseen))
+                                    }
+                                    other => push_if(&other, &mut unseen),
+                                }
+                                for m in unseen {
+                                    self.apply(env, &u, &m)
+                                        .map_err(|e| placed(&made, e))?;
+                                }
+                            }
+                            _ => {
+                                self.apply(env, &u, s).map_err(|e| placed(&made, e))?;
+                            }
+                        }
+                    }
+                    for w in v
+                        .cell_upper()
+                        .iter()
+                        .filter(|u| open(u).is_some_and(|w| !quantified(w)))
+                    {
+                        self.constrain(env, s, w)?;
+                    }
                 }
             }
         }
@@ -2971,10 +3167,28 @@ impl Solving {
             true => format_compact!("{what}"),
             false => format_compact!("'{name}: {what}"),
         };
-        let union = match t {
-            Type::Set(_) => true,
-            Type::Primitive(p) => p.len() > 1,
-            _ => false,
+        let union = {
+            let mut cur = t.clone();
+            let mut seen = TypeSeen::new();
+            loop {
+                match &cur {
+                    Type::Set(_) => break true,
+                    Type::Primitive(p) => break p.len() > 1,
+                    Type::App(c, x) => match Type::app_filled(c, x) {
+                        Some(filled) => cur = shallow(&filled),
+                        None => break false,
+                    },
+                    Type::Ref(_)
+                        if !cur.is_trait_ref(env) && seen.insert(cur.clone()) =>
+                    {
+                        match cur.lookup_ref_probe(env) {
+                            Some((_, body)) => cur = shallow(&body),
+                            None => break false,
+                        }
+                    }
+                    _ => break false,
+                }
+            }
         };
         for p in bounds.iter() {
             match p {
@@ -3181,14 +3395,15 @@ impl Solving {
             let mut beside: SmallVec<[Type; 2]> = SmallVec::new();
             loop {
                 if idx == above_work.len() {
-                    ask_beside = !explicit_only
-                        && !ask_beside
-                        && demands.is_empty()
-                        && variables.is_empty()
-                        && !beside.is_empty();
-                    if !ask_beside {
+                    if ask_beside
+                        || explicit_only
+                        || !demands.is_empty()
+                        || !variables.is_empty()
+                        || beside.is_empty()
+                    {
                         break;
                     }
+                    ask_beside = true;
                     above_work.append(&mut beside);
                 }
                 let u = above_work[idx].clone();
@@ -3268,7 +3483,7 @@ impl Solving {
                         })
                         .normalize()
                     };
-                    // CR gemini for claude: [bug/medium] Fixing sibling open
+                    // XCR gemini for claude: [bug/medium] Fixing sibling open
                     // cells unconditionally here (`self.fix(env, &w)?`, even
                     // under `explicit_only = true`) lets a wrapped
                     // `opt::or_default` called with two different default types
@@ -3280,11 +3495,17 @@ impl Solving {
                     // `InvalidCast("can't cast 1 to null")`. Refuse ambiguous
                     // conflicting sibling demands instead of collapsing to
                     // `null`. (rev1228g-42)
-                    for w in open_cells(&resolved) {
-                        if (decided_in(Some(env), &w) || reads_type(&w))
-                            && !asking.holds(&w)
-                        {
-                            self.fix(env, &w)?
+                    // 2026-12-29 gemini: Pinned by
+                    // rev1228g_42_conflicting_sibling_or_default_wrapped_refused
+                    // and
+                    // rev1228g_42_conflicting_sibling_or_default_direct_refused.
+                    if !explicit_only || ask_beside {
+                        for w in open_cells(&resolved) {
+                            if (decided_in(Some(env), &w) || reads_type(&w))
+                                && !asking.holds(&w)
+                            {
+                                self.fix(env, &w)?
+                            }
                         }
                     }
                     resolved
@@ -3394,7 +3615,36 @@ impl Solving {
                 )?;
             }
             let mark_meet = self.mark();
-            let mut t = self.meet(env, &demands)?;
+            let mut t = if ask_beside && demands.len() > 1 {
+                let mut found = None;
+                'whole: for free in [false, true] {
+                    for d in demands.iter().filter(|d| d.has_free() == free) {
+                        if self.attempting(|s| {
+                            demands.iter().try_for_each(|o| s.constrain(env, d, o))
+                        }) {
+                            found = Some(d.clone());
+                            break 'whole;
+                        }
+                    }
+                }
+                match found {
+                    Some(t) => t,
+                    None => {
+                        let mut said: SmallVec<[String; 2]> = SmallVec::new();
+                        for d in demands.iter().map(|d| deep(d).to_string()) {
+                            if !said.contains(&d) {
+                                said.push(d);
+                            }
+                        }
+                        bail!(
+                            "the type of this value is ambiguous between {}: annotate it",
+                            said.join(" and ")
+                        );
+                    }
+                }
+            } else {
+                self.meet(env, &demands)?
+            };
             if let Some((gid, vars)) = q_group {
                 t = t.unskolemize_cloned(gid, &vars);
                 let mut roots: SmallVec<[&Type; 8]> = SmallVec::from_iter([&t]);
@@ -3493,18 +3743,32 @@ impl Solving {
         v: &TVar,
         open_below: &mut SmallVec<[TVar; 2]>,
         substituted_uppers: &mut SmallVec<[Type; 2]>,
+        shallower_flows: &mut SmallVec<[Type; 2]>,
         shallow_handles: bool,
     ) -> Result<Option<Type>> {
         let mut flows: SmallVec<[Type; 4]> = SmallVec::new();
         let mut around: Option<TVar> = None;
         let single = singleton(v);
         let fix_made = !decided_in(Some(env), v) && !(copied(v) || single);
-        let fed = feeders(v).into_iter().filter(|u| !quantified(u)).map(Type::TVar);
-        let mut lowers: SmallVec<[Type; 4]> =
-            v.cell_lower().into_iter().chain(fed).collect();
+        let v_depth = v.level().depth();
+        let mut lowers: SmallVec<[(Type, bool); 4]> = v
+            .cell_lower()
+            .into_iter()
+            .map(|l| {
+                let shallower =
+                    matches!(&l, Type::TVar(u) if u.level().depth() < v_depth);
+                (l, shallower)
+            })
+            .chain(
+                feeders(v)
+                    .into_iter()
+                    .filter(|u| !quantified(u))
+                    .map(|u| (Type::TVar(u), false)),
+            )
+            .collect();
         let mut idx = 0;
         while idx < lowers.len() {
-            let l = lowers[idx].clone();
+            let (l, from_shallower) = lowers[idx].clone();
             idx += 1;
             let orig = shallow(&l);
             let mut members: SmallVec<[Type; 4]> = SmallVec::new();
@@ -3520,7 +3784,15 @@ impl Solving {
                 match self.settled_in(env, &m, &orig, fix_made, shallow_handles)? {
                     Some(Type::Bottom) => (),
                     Some(t) => {
-                        if !single || !unfold_singleton_lower(env, &t, &mut lowers) {
+                        let mut unfolded: SmallVec<[Type; 4]> = SmallVec::new();
+                        if single && unfold_singleton_lower(env, &t, &mut unfolded) {
+                            lowers.extend(
+                                unfolded.into_iter().map(|u| (u, from_shallower)),
+                            );
+                        } else {
+                            if from_shallower {
+                                shallower_flows.push(t.clone());
+                            }
                             flows.push(t);
                         }
                     }

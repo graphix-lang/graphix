@@ -141,7 +141,7 @@ pub(crate) fn destructure_let(
     t: &Type,
     pos: SourcePosition,
 ) -> Result<()> {
-    // CR gemini for claude: [bug/medium] `t.with_deref(|t| t.is_some())` has
+    // XCR gemini for claude: [bug/medium] `t.with_deref(|t| t.is_some())` has
     // two symmetric bugs: (1) `Type::with_deref` returns `None` for
     // `Type::Rigid`, disabling upper-bound sealing on annotated destructuring
     // of a declared bounded variable (`let f = 'x: (i64, i64) |p: 'x| { let
@@ -153,8 +153,40 @@ pub(crate) fn destructure_let(
     // (not `Type::Rigid`). (rev1228g-41)
     // a bare open variable writes no part, and is routed once for each type
     // that reaches it: a bound above would have to hold them all
-    let annotated = annotated && t.with_deref(|t| t.is_some());
+    // 2026-12-29 gemini: Pinned by
+    // rev1228g_41_annotated_rigid_destructure_seals_upper_bound_refused and
+    // rev1228g_41_transparent_alias_bare_open_tvar_destructure_widens.
+    let annotated = annotated && !is_bare_open_tvar(&ctx.env, t);
     destructure_with(ctx, pat, Some((written, annotated)), t, pos)
+}
+
+fn is_bare_open_tvar(env: &crate::env::Env, t: &Type) -> bool {
+    let mut cur = t.clone();
+    let mut seen: SmallVec<[Type; 4]> = SmallVec::new();
+    loop {
+        match cur {
+            Type::TVar(ref tv) => match tv.binding() {
+                Some(b) => cur = b,
+                None => return true,
+            },
+            Type::Settled(ref s) => cur = s.typ.clone(),
+            Type::App(ref c, ref a) => match Type::app_filled(c, a) {
+                Some(filled) => cur = filled,
+                None => return false,
+            },
+            Type::Ref(_) if !cur.is_trait_ref(env) => {
+                if seen.iter().any(|s| crate::typ::strictly_identical(s, &cur)) {
+                    return false;
+                }
+                seen.push(cur.clone());
+                match cur.lookup_ref_probe(env) {
+                    Some((_, body)) => cur = body,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn destructure_with(

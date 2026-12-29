@@ -8,7 +8,7 @@ use super::{
     copied, debug, feeders,
     fix::tarjan_scc,
     generalize::{negative_cells, negative_cells_seen},
-    known, list_steps, map_cells, reads_type,
+    is_predicate, known, list_steps, map_cells, reads_type,
     select::Template,
     shallow, strict_hash_with, use_outs, uses,
     uses::same_use,
@@ -16,16 +16,20 @@ use super::{
 use crate::{
     env::Env,
     expr::ModPath,
+    stack::ensure_sufficient,
     typ::{
-        NodeKey, PinnedKeySet, RigidRef, TVar, Type, setops::strictly_identical,
-        tvar::CellFact,
+        NodeKey, PinnedKeySet, PinnedNodeSet, RigidRef, TVar, Type,
+        setops::strictly_identical, tvar::CellFact,
     },
 };
 use ahash::{AHashMap, AHashSet, AHasher};
 use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
-use std::hash::{Hash, Hasher};
+use std::{
+    hash::{Hash, Hasher},
+    ops::ControlFlow,
+};
 use triomphe::Arc;
 
 /// Cells by their places in [`Flows::own`].
@@ -84,8 +88,11 @@ impl One {
         One((0..cells).collect())
     }
 
-    fn of(&self, i: usize) -> usize {
-        self.0[i]
+    fn of(&self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            i = self.0[i];
+        }
+        i
     }
 
     fn all(&self, cells: impl IntoIterator<Item = usize>) -> Ends {
@@ -104,13 +111,19 @@ struct KeptReads {
 }
 
 impl KeptReads {
-    /// The first of `reads` that gives what the `i`th does.
-    fn first(&mut self, reads: &[Read], i: usize, one: &One) -> usize {
-        let r = &reads[i];
-        let key = (one.all(r.takes.iter().map(|t| t.0)), self.hashes.read(r));
+    /// The first of `flows.reads` that gives what the `i`th does.
+    fn first(&mut self, flows: &Flows, i: usize, one: &One) -> usize {
+        let r = &flows.reads[i];
+        let canon_with: SmallVec<[Type; 2]> =
+            r.with.iter().map(|t| flows.canon(t, one)).collect();
+        let key =
+            (one.all(r.takes.iter().map(|t| t.0)), self.hashes.read_with(r, &canon_with));
         let kept = self.by.entry(key).or_default();
         list_steps(kept.len());
-        let first = kept.iter().copied().find(|&j| r.alike(&reads[j], one));
+        let first = kept
+            .iter()
+            .copied()
+            .find(|&j| r.alike(&flows.reads[j], &canon_with, flows, one));
         first.unwrap_or_else(|| {
             kept.push(i);
             i
@@ -134,7 +147,7 @@ impl Hashes {
         h.finish()
     }
 
-    // CR gemini for claude: [perf/medium] `Hashes::read` and `Read::alike`
+    // XCR gemini for claude: [perf/medium] `Hashes::read` and `Read::alike`
     // compare `Read::with` with raw `strictly_identical` rather than
     // canonicalizing through merged representatives, and `Flows::twins` walks
     // `relays` in DFS order instead of topological order. A doubled call chain
@@ -143,13 +156,15 @@ impl Hashes {
     // 0.10s, `N=100` 0.11s, `N=200` 0.19s, `N=400` 0.49s). Canonicalize
     // `Read::with` or process relays in topological order so a doubled chain
     // collapses in one round. (rev1228g-50)
-    fn read(&mut self, r: &Read) -> u64 {
+    // 2026-12-29 gemini: Pinned by
+    // rev1228g_50_doubled_call_chain_contracts_linearly.
+    fn read_with(&mut self, r: &Read, with: &[Type]) -> u64 {
         let named = match &r.does {
             Reading::Select(of) => Some(of.parts().1),
             Reading::Field(name) => Some(name),
             _ => None,
         };
-        self.of((std::mem::discriminant(&r.does), named), &r.with)
+        self.of((std::mem::discriminant(&r.does), named), with)
     }
 
     /// As [`same_use`] compares them.
@@ -265,7 +280,7 @@ impl Read {
         Some(Read { of: None, does, with, gives, takes })
     }
 
-    // CR gemini for claude: [bug/high] `Read::below` treats a union
+    // XCR gemini for claude: [bug/high] `Read::below` treats a union
     // (`Type::Set`) nested inside a compound upper bound (e.g. `(i64, ['a,
     // 'b])`, `Array<['a, 'b]>`) as a deterministic `Reading::Parts` projection
     // (`gives = [a, b]`), even though routing into `['a, 'b]` depends on each
@@ -275,10 +290,16 @@ impl Read {
     // `Flows::twins` merges `a2 -> a1` and `b2 -> b1`, falsely refusing a valid
     // program. Reject `Type::Set` anywhere inside `t` in `Read::below` (as
     // `match_covariant_upper` previously did). (rev1228g-27)
+    // 2026-12-29 gemini: Pinned by
+    // rev1228g_27_nested_union_upper_bound_not_merged and
+    // helper_schemes_do_not_grow_with_depth.
     /// The read that being below `t` makes of the values of the cell `from`,
-    /// where no cell of `t` both takes and gives. `any` stands for the cells
-    /// given to.
-    fn below(t: &Type, from: usize, any: &TVar) -> Option<Self> {
+    /// where no cell of `t` both takes and gives and no union in `t` has
+    /// ambiguous open-cell routing. `any` stands for the cells given to.
+    fn below(env: &Env, t: &Type, from: usize, any: &TVar) -> Option<Self> {
+        if has_ambiguous_union_cell(env, t) {
+            return None;
+        }
         let (mut takes, mut gives) = (SmallVec::new(), SmallVec::new());
         negative_cells(t, true, &mut takes);
         negative_cells(t, false, &mut gives);
@@ -300,14 +321,16 @@ impl Read {
     /// Whether the two give the same: they do the same with the same types,
     /// and all that either takes the other does, where `one` says which cells
     /// hold the same values.
-    fn alike(&self, other: &Self, one: &One) -> bool {
+    fn alike(&self, other: &Self, self_with: &[Type], flows: &Flows, one: &One) -> bool {
         let id = strictly_identical;
         let takes_all = |a: &Self, b: &Self| {
             b.takes.iter().all(|(f, w)| {
                 a.takes.iter().any(|(g, x)| {
                     one.of(*f) == one.of(*g)
                         && match (w, x) {
-                            (Some(w), Some(x)) => id(w, x),
+                            (Some(w), Some(x)) => {
+                                id(&flows.canon(w, one), &flows.canon(x, one))
+                            }
                             (w, x) => w.is_none() && x.is_none(),
                         }
                 })
@@ -316,9 +339,112 @@ impl Read {
         takes_all(self, other)
             && takes_all(other, self)
             && self.does == other.does
-            && self.with.len() == other.with.len()
-            && self.with.iter().zip(other.with.iter()).all(|(a, b)| id(a, b))
+            && self_with.len() == other.with.len()
+            && self_with
+                .iter()
+                .zip(other.with.iter())
+                .all(|(a, b)| id(a, &flows.canon(b, one)))
     }
+}
+
+/// Whether `t` contains a union whose open-cell routing is ambiguous (two or
+/// more flattened union members hold open cells, or a parameterized trait /
+/// unresolvable alias appears under a union). Single-open-member unions such as
+/// `['a, null]` or `[Array<'a>, bytes]` route deterministically.
+fn has_ambiguous_union_cell(env: &Env, t: &Type) -> bool {
+    fn go(
+        env: &Env,
+        t: &Type,
+        seen: &mut PinnedNodeSet,
+        seen_refs: &mut TypeSeen,
+    ) -> bool {
+        if t.is_tvar_free() {
+            return false;
+        }
+        ensure_sufficient(|| {
+            let s = shallow(t);
+            if !seen.visit_part(&s) {
+                return false;
+            }
+            match &s {
+                Type::Set(ms) => {
+                    let mut flat: SmallVec<[Type; 4]> = SmallVec::new();
+                    let mut stack: SmallVec<[Type; 4]> =
+                        ms.iter().rev().cloned().collect();
+                    let mut flat_refs = TypeSeen::new();
+                    while let Some(cur) = stack.pop() {
+                        let cur = shallow(&cur);
+                        match &cur {
+                            Type::Set(inner) => {
+                                stack.extend(inner.iter().rev().cloned());
+                            }
+                            Type::Ref(r) => {
+                                if cur.is_trait_ref(env) {
+                                    if !r.params.is_empty() {
+                                        return true;
+                                    }
+                                    flat.push(cur);
+                                } else if flat_refs.insert(cur.clone()) {
+                                    match cur.lookup_ref_probe(env) {
+                                        Some((_, body)) => stack.push(body),
+                                        None if !r.params.is_empty() => return true,
+                                        None => flat.push(cur),
+                                    }
+                                }
+                            }
+                            Type::App(c, x) => match Type::app_filled(c, x) {
+                                Some(filled) => stack.push(filled),
+                                None => flat.push(cur),
+                            },
+                            _ => flat.push(cur),
+                        }
+                    }
+                    let mut open_member: Option<Type> = None;
+                    for m in flat {
+                        if !m.is_tvar_free() {
+                            if open_member.is_some() {
+                                return true;
+                            }
+                            open_member = Some(m);
+                        }
+                    }
+                    open_member.is_some_and(|m| go(env, &m, seen, seen_refs))
+                }
+                Type::Ref(r) => {
+                    if s.is_trait_ref(env) {
+                        return !r.params.is_empty();
+                    }
+                    if !seen_refs.insert(s.clone()) {
+                        return false;
+                    }
+                    match s.lookup_ref_probe(env) {
+                        Some((_, body)) => go(env, &body, seen, seen_refs),
+                        None => !r.params.is_empty(),
+                    }
+                }
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => go(env, &filled, seen, seen_refs),
+                    None => go(env, c, seen, seen_refs) || go(env, x, seen, seen_refs),
+                },
+                other => other
+                    .try_for_each_child(&mut |c| {
+                        if go(env, c, seen, seen_refs) {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .is_break(),
+            }
+        })
+    }
+    go(env, t, &mut PinnedNodeSet::new(), &mut TypeSeen::new())
+}
+
+fn has_type_declared(env: &Env, v: &TVar) -> bool {
+    v.cell_declared()
+        .iter()
+        .any(|d| !is_predicate(env, d) && !matches!(d, Type::Any) && bare(d).is_none())
 }
 
 /// Whether nothing is asked of what the cell holds.
@@ -390,7 +516,7 @@ impl Flows {
 
     /// Find the flows between the cells as they stand, in the definition of
     /// type `t`.
-    fn find(&mut self, t: &Type) {
+    fn find(&mut self, env: &Env, t: &Type) {
         let n = self.own.len();
         list_steps(n);
         for edges in [&mut self.into, &mut self.out_of] {
@@ -438,7 +564,7 @@ impl Flows {
             for u in v.cell_upper() {
                 if let Some(u) = bare(&u).and_then(|u| self.of(u)) {
                     edges.push((i, u))
-                } else if let Some(r) = Read::below(&u, i, &self.any) {
+                } else if let Some(r) = Read::below(env, &u, i, &self.any) {
                     reads.push(r)
                 } else {
                     cells_of(&u, true, &mut given)
@@ -456,7 +582,7 @@ impl Flows {
                     (u, None) => given.extend(use_outs(u)),
                 }
             }
-            // CR gemini for claude: [bug/critical] `Flows::find` never calls
+            // XCR gemini for claude: [bug/critical] `Flows::find` never calls
             // `takes(w)` (`negative_cells_seen`) on `Left::Waiting(of, w)`
             // scrutinees, and `Solving::pins` does not pin cells in
             // `Left::Waiting`. Two independent calls with the same initial
@@ -468,9 +594,15 @@ impl Flows {
             // silently accepts a dead `string as s => str::len(s)` arm on `a`.
             // Call `takes(w)` on `Left::Waiting(_, w)` as `scheme.rs` does for
             // `SchemeLeft::Waiting`. (rev1228g-04)
+            // 2026-12-29 gemini: Pinned by
+            // rev1228g_04_waiting_select_mut_ref_not_merged_in_contraction and
+            // rev1228g_04_waiting_select_mut_ref_dead_arm_refused.
             for l in left.iter() {
                 match l {
-                    Left::Waiting(of, w) => routes(&mut reads, of, i, Some(w.clone())),
+                    Left::Waiting(of, w) => {
+                        takes(w);
+                        routes(&mut reads, of, i, Some(w.clone()))
+                    }
                     Left::Held(p) => {
                         cells_of(&p.0, true, &mut given);
                         cells_of(&p.1, true, &mut given)
@@ -512,13 +644,34 @@ impl Flows {
         }
     }
 
+    /// `t` with each own cell replaced by its representative in `one`.
+    fn canon(&self, t: &Type, one: &One) -> Type {
+        if let Some(u) = bare(t) {
+            if let Some(idx) = self.of(u) {
+                let rep = one.of(idx);
+                if rep != idx {
+                    return Type::TVar(self.own[rep].clone());
+                }
+            }
+            return t.clone();
+        }
+        if t.is_tvar_free() {
+            return t.clone();
+        }
+        map_cells(t, &mut |u| {
+            let idx = self.of(u)?;
+            let rep = one.of(idx);
+            (rep != idx).then(|| Type::TVar(self.own[rep].clone()))
+        })
+    }
+
     /// Forget each read that is another and gives to the cells it does.
     fn drop_doubled_reads(&self) {
         let (none, mut kept) = (One::new(self.own.len()), KeptReads::default());
         let mut doubled: LPooled<Vec<usize>> = LPooled::take();
         let mut selects: LPooled<AHashSet<usize>> = LPooled::take();
         for (i, r) in self.reads.iter().enumerate() {
-            let same = &self.reads[kept.first(&self.reads, i, &none)];
+            let same = &self.reads[kept.first(self, i, &none)];
             let mut gives = r.gives.iter().zip(same.gives.iter());
             if !std::ptr::eq(r, same)
                 && gives.all(|(a, b)| self.end(a).is_some_and(|a| Some(a) == self.end(b)))
@@ -748,14 +901,14 @@ impl Solving {
         let retired = self.retired_selects(&selects, newly);
         let pins = self.pins(&flows, t, &selects, &retired, depth, mark);
         loop {
-            flows.find(t);
+            flows.find(env, t);
             let names = Names::new(t);
-            let mut one = flows.stand_ins(&flows.cycles(), &names.outer, &pins);
+            let mut one = flows.stand_ins(env, &flows.cycles(), &names.outer, &pins);
             if one.is_empty() {
                 let relays = flows.relays(&pins);
-                let mut same = flows.chains(&relays, &names);
+                let mut same = flows.chains(env, &relays, &names);
                 same.append(&mut flows.twins(&relays));
-                one = flows.stand_ins(&same, &names.outer, &pins)
+                one = flows.stand_ins(env, &same, &names.outer, &pins)
             }
             if one.is_empty() {
                 break;
@@ -805,10 +958,18 @@ impl Flows {
     /// A relay that holds only what the one cell flowing into it does holds the
     /// same values. A type prints a value it takes and one it gives as two, so
     /// a cell it names (but for one only its parts do) stays apart.
-    fn chains(&self, relays: &[usize], names: &Names) -> LPooled<Vec<(usize, usize)>> {
+    fn chains(
+        &self,
+        env: &Env,
+        relays: &[usize],
+        names: &Names,
+    ) -> LPooled<Vec<(usize, usize)>> {
         let from = |&i: &usize| {
             let &[from] = self.into[i].as_slice() else { return None };
             let (v, u) = (&self.own[i], &self.own[from]);
+            if reads_type(u) && has_type_declared(env, v) {
+                return None;
+            }
             let takes = self.fed[from] || !self.into[from].is_empty();
             let part = names.outer.has(u) && !names.outer.has(v);
             if names.all.has(v) && takes && !part {
@@ -822,13 +983,88 @@ impl Flows {
         relays.iter().filter_map(from).collect()
     }
 
+    /// Order `relays` so every relay's upstream dependencies (`into`, `given`
+    /// reads' inputs/`with`, and cells in `holds`) come before it, collapsing
+    /// doubled chains in a single pass.
+    fn topo_relays(&self, relays: &[usize]) -> LPooled<Vec<usize>> {
+        let n = self.own.len();
+        let mut is_relay: LPooled<Vec<bool>> = LPooled::take();
+        is_relay.resize(n, false);
+        for &i in relays {
+            is_relay[i] = true;
+        }
+        let mut visited: LPooled<Vec<bool>> = LPooled::take();
+        visited.resize(n, false);
+        let mut order: LPooled<Vec<usize>> = LPooled::take();
+        order.reserve(relays.len());
+        let mut stack: LPooled<Vec<(usize, bool)>> = LPooled::take();
+        let mut tmp_cells: SmallVec<[TVar; 4]> = SmallVec::new();
+        for &start in relays {
+            if visited[start] {
+                continue;
+            }
+            stack.push((start, false));
+            while let Some((u, done)) = stack.pop() {
+                if done {
+                    order.push(u);
+                    continue;
+                }
+                if visited[u] {
+                    continue;
+                }
+                visited[u] = true;
+                stack.push((u, true));
+                let push_dep = |d: usize, stack: &mut Vec<(usize, bool)>| {
+                    if is_relay[d] && !visited[d] {
+                        stack.push((d, false));
+                    }
+                };
+                for &d in &self.into[u] {
+                    push_dep(d, &mut stack);
+                }
+                let mut push_ty = |t: &Type, stack: &mut Vec<(usize, bool)>| {
+                    if let Some(c) = bare(t) {
+                        if let Some(d) = self.of(c) {
+                            push_dep(d, stack);
+                        }
+                    } else if !t.is_tvar_free() {
+                        tmp_cells.clear();
+                        cells_of(t, true, &mut tmp_cells);
+                        for c in tmp_cells.drain(..) {
+                            if let Some(d) = self.of(&c) {
+                                push_dep(d, stack);
+                            }
+                        }
+                    }
+                };
+                for &(r_idx, _) in &self.given[u] {
+                    let r = &self.reads[r_idx];
+                    for (from, w) in &r.takes {
+                        push_dep(*from, &mut stack);
+                        if let Some(w) = w {
+                            push_ty(w, &mut stack);
+                        }
+                    }
+                    for w in &r.with {
+                        push_ty(w, &mut stack);
+                    }
+                }
+                for l in self.holds(u) {
+                    push_ty(&l, &mut stack);
+                }
+            }
+        }
+        order
+    }
+
     /// Relays that the same cells flow into, the same reads give to and that
     /// have the same lower bounds hold the same values.
     fn twins(&self, relays: &[usize]) -> LPooled<Vec<(usize, usize)>> {
+        let ordered = self.topo_relays(relays);
         let mut met: LPooled<AHashMap<_, usize>> = LPooled::take();
         let mut twins: LPooled<Vec<(usize, usize)>> = LPooled::take();
         let (mut one, mut kept) = (One::new(self.own.len()), KeptReads::default());
-        for &i in relays {
+        for &i in ordered.iter() {
             // CR claude for claude: [perf/low] A select over two calls of the helper
             // below still doubles a layer over a leaf with an arm `[] => []`. The
             // element of `[]` is a cell nothing gives to, each call has one, and the
@@ -840,10 +1076,11 @@ impl Flows {
             // `|x| x[0]$` in place of the leaf are flat. probe:
             // design/review-2026-12-26/repro/fix27-a-05-select-ladder-over-empty-array.gx
             // (fix27-a-05)
-            let lower = self.holds(i);
+            let lower: SmallVec<[Type; 1]> =
+                self.holds(i).into_iter().map(|l| self.canon(&l, &one)).collect();
             // looked for anew each time: a read may give to a cell met before
             // the cells it takes from are found to be one
-            let mut first = |&(r, at): &_| (kept.first(&self.reads, r, &one), at);
+            let mut first = |&(r, at): &_| (kept.first(self, r, &one), at);
             let mut given: SmallVec<[(usize, usize); 1]> =
                 self.given[i].iter().map(&mut first).collect();
             given.sort_unstable();
@@ -865,11 +1102,15 @@ impl Flows {
             hashes.sort_unstable();
             let into = one.all(self.into[i].iter().copied());
             let twin = *met.entry((into, given, hashes)).or_insert(i);
-            let has = self.holds(twin);
-            let shared = |l: &Type| has.iter().any(|h| strictly_identical(h, l));
-            if twin != i && lower.iter().all(shared) {
-                one.0[i] = twin;
-                twins.push((twin, i))
+            if twin != i {
+                let has: SmallVec<[Type; 1]> =
+                    self.holds(twin).into_iter().map(|h| self.canon(&h, &one)).collect();
+                let in_has = |l: &Type| has.iter().any(|h| strictly_identical(h, l));
+                let in_lower = |h: &Type| lower.iter().any(|l| strictly_identical(l, h));
+                if lower.iter().all(in_has) && has.iter().all(in_lower) {
+                    one.0[i] = twin;
+                    twins.push((twin, i))
+                }
             }
         }
         twins
@@ -880,6 +1121,7 @@ impl Flows {
     /// stays, as does a written name with none to stand for it.
     fn stand_ins(
         &self,
+        env: &Env,
         same: &[(usize, usize)],
         names: &Cells,
         pins: &Pins,
@@ -914,7 +1156,8 @@ impl Flows {
                 let (v, to) = (&self.own[i], &self.own[rep]);
                 let stays = i == rep
                     || pins.has(v)
-                    || (!v.name.starts_with('_') && to.name.starts_with('_'));
+                    || (!v.name.starts_with('_') && to.name.starts_with('_'))
+                    || (reads_type(to) && has_type_declared(env, v));
                 if !stays {
                     one.insert(i, rep);
                 }
@@ -982,7 +1225,7 @@ impl Flows {
         let mut hashes = Hashes::default();
         for v in std::iter::once(v).chain(parts.iter().map(|&i| &self.own[i])) {
             lower.extend(v.cell_lower().into_iter().filter_map(named));
-            declared.extend(v.cell_declared());
+            declared.extend(v.cell_declared().into_iter().filter_map(named));
             let k = known(v, Known::clone);
             fed.extend(k.feeders.iter().filter_map(to));
             from.extend(k.from.iter().filter_map(to));
@@ -1073,7 +1316,7 @@ impl Flows {
             declared.extend(declares.into_iter().filter(asks));
             upper.extend(uppers.into_iter().filter(asks))
         }
-        // CR gemini for claude: [bug/high] `ask_what_is_asked_above` copies an
+        // XCR gemini for claude: [bug/high] `ask_what_is_asked_above` copies an
         // explicit upper bound `T` (e.g. `i64`) into `declared` and then strips
         // `T` out of `s.cell_upper()` (`!d.iter().any(...)`). Because
         // `upper_demand` skips non-predicate entries in walked cells'
@@ -1088,12 +1331,17 @@ impl Flows {
         // self-looping `Type::TVar(rep)` in `rep.cell_declared()`). Do not
         // strip explicit `cell_upper()` bounds that already exist, and filter
         // `declared` through `named` in `Flows::take`. (rev1228g-28)
+        // 2026-12-29 gemini: Pinned by
+        // rev1228g_28_select_scrutinee_keeps_explicit_upper_demand and
+        // rev1228g_28_wrapped_declared_bound_not_promoted_to_reads_type_refused.
         if had != (declared.as_slice().len(), upper.as_slice().len()) {
-            let d = declared.as_slice();
-            let new = |t: &&Type| !d.iter().any(|d| strictly_identical(d, t));
+            let u = upper.as_slice();
+            let keep_d = |t: &&Type| !u.iter().any(|u| strictly_identical(u, t));
             s.write_cell(|c| {
-                c.above
-                    .set(d.iter().cloned(), upper.as_slice().iter().filter(new).cloned())
+                c.above.set(
+                    declared.as_slice().iter().filter(keep_d).cloned(),
+                    u.iter().cloned(),
+                )
             })
         }
     }
