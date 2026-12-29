@@ -69,7 +69,7 @@ impl Scope {
 
     /// The scope inside an `on` block compiled here.
     pub(crate) fn with_on(&self) -> Self {
-        Self { dynamic: self.dynamic.with_on(Some(self.lexical.clone())), ..self.clone() }
+        Self { dynamic: self.dynamic.with_on(), ..self.clone() }
     }
 
     /// The scope of an `on` block's event, which the blocks around it clock.
@@ -81,7 +81,7 @@ impl Scope {
     /// scope with no pulse, since the block's event does not run a step again.
     pub(crate) fn with_steps(&self) -> Self {
         match self.dynamic.on_scope() {
-            Some(_) => Self { dynamic: self.dynamic.with_on(None), ..self.clone() },
+            Some(_) => Self { dynamic: self.dynamic.with_on(), ..self.clone() },
             None => self.clone(),
         }
     }
@@ -110,13 +110,13 @@ impl Scope {
 /// One compiled `on` block's dynamic scope identity, chained to any
 /// enclosing `on` block so nested `on` blocks match outer definitions too,
 /// together with its latched event pulse binding (`#onh`) when present, the
-/// enclosing call clock saved across the block's trigger, and the lexical
-/// scope enclosing the `on` block (or `None` for a `seq` step scope).
+/// enclosing call clock saved across the block's trigger, and the bindings
+/// driven strictly by this block's clock (delivered quietly to foreign calls).
 struct OnNode {
     parent: Option<OnScope>,
     clock: OnceLock<BindId>,
     outer_call: Option<BindId>,
-    parent_lexical: Option<ModPath>,
+    quiet: Mutex<SmallVec<[BindId; 8]>>,
 }
 
 impl Drop for OnNode {
@@ -135,29 +135,30 @@ impl Drop for OnNode {
 pub(crate) struct OnScope(Arc<OnNode>);
 
 impl OnScope {
-    pub(crate) fn new(
-        parent: Option<OnScope>,
-        outer_call: Option<BindId>,
-        parent_lexical: Option<ModPath>,
-    ) -> Self {
+    pub(crate) fn new(parent: Option<OnScope>, outer_call: Option<BindId>) -> Self {
         Self(Arc::new(OnNode {
             parent,
             clock: OnceLock::new(),
             outer_call,
-            parent_lexical,
+            quiet: Mutex::new(SmallVec::new()),
         }))
     }
 
     pub(crate) fn with_clock(
         parent: Option<OnScope>,
         clock: Option<BindId>,
-        parent_lexical: Option<ModPath>,
+        quiet: SmallVec<[BindId; 8]>,
     ) -> Self {
         let cell = OnceLock::new();
         if let Some(id) = clock {
             let _ = cell.set(id);
         }
-        Self(Arc::new(OnNode { parent, clock: cell, outer_call: None, parent_lexical }))
+        Self(Arc::new(OnNode {
+            parent,
+            clock: cell,
+            outer_call: None,
+            quiet: Mutex::new(quiet),
+        }))
     }
 
     pub(crate) fn set_clock(&self, id: BindId) {
@@ -172,8 +173,16 @@ impl OnScope {
         self.0.outer_call
     }
 
-    pub(crate) fn parent_lexical(&self) -> Option<&ModPath> {
-        self.0.parent_lexical.as_ref()
+    pub(crate) fn record_quiet(&self, id: BindId) {
+        self.0.quiet.lock().push(id);
+    }
+
+    pub(crate) fn extend_quiet(&self, out: &mut Vec<BindId>) {
+        out.extend_from_slice(&self.0.quiet.lock());
+    }
+
+    pub(crate) fn quiet_snapshot(&self) -> SmallVec<[BindId; 8]> {
+        self.0.quiet.lock().clone()
     }
 
     pub(crate) fn identity(&self) -> usize {
@@ -193,7 +202,7 @@ impl Debug for OnScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OnScope")
             .field("clock", &self.clock())
-            .field("parent_lexical", &self.parent_lexical())
+            .field("quiet", &*self.0.quiet.lock())
             .finish()
     }
 }
@@ -555,10 +564,10 @@ impl DynScope {
         }
     }
 
-    pub(crate) fn with_on(&self, parent_lexical: Option<ModPath>) -> Self {
+    pub(crate) fn with_on(&self) -> Self {
         Self {
             handler: self.handler.clone(),
-            on: Some(OnScope::new(self.on.clone(), self.on_call, parent_lexical)),
+            on: Some(OnScope::new(self.on.clone(), self.on_call)),
             on_call: None,
         }
     }

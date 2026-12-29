@@ -206,7 +206,7 @@ fn on_chain_encode(on: Option<&OnScope>, buf: &mut impl BufMut) -> Result<(), Pa
         buf,
         |buf| {
             on.clock().encode(buf)?;
-            on.parent_lexical().cloned().encode(buf)?;
+            slice_encode(&on.quiet_snapshot(), buf)?;
             on_chain_encode(on.parent().as_ref(), buf)
         },
     )
@@ -218,9 +218,9 @@ fn on_chain_decode(buf: &mut impl Buf) -> Result<Option<OnScope>, PackError> {
         |ord| built::<Foreign<OnScope>>(ord).map(|Foreign(on)| Some(on)),
         |sub| {
             let clock = Option::<BindId>::decode(sub)?;
-            let parent_lexical = Option::<crate::expr::ModPath>::decode(sub)?;
+            let quiet = Vec::<BindId>::decode(sub)?.into();
             let parent = on_chain_decode(sub)?;
-            let on = OnScope::with_clock(parent, clock, parent_lexical);
+            let on = OnScope::with_clock(parent, clock, quiet);
             if !enter(Foreign(on.clone()).into_obj())? {
                 return Err(PackError::InvalidFormat);
             }

@@ -1290,6 +1290,14 @@ impl OnClock {
 // on_callback_program_image_round_trips,
 // node::place::test::image_decode_records_on_clock_readers_for_rollback, and on_twin
 // escaped lambdas.
+// 2026-12-29 gemini: Refined quiet capture tracking to tag only strictly clock-driven
+// bindings (#onk/#ons/#onc/#ond, immutable on let, and immutable block-level locals
+// derived purely from them pre-strip_live) with internal #[#on-quiet] recorded on
+// OnScope via compiler.rs, replacing lexical-scope matching so live(...) locals, let
+// mut-derived locals, and nested-lambda locals stay live. Added pins
+// expr::seq::on::test::on_quiet_marks_only_clock_driven_bindings,
+// lang::on_blocks::rev1230_04_escaped_live_mut_and_factory_locals_stay_live, and
+// warm-image coverage in on_callback_program_image_round_trips.
 
 #[derive(Debug)]
 pub struct Deref {

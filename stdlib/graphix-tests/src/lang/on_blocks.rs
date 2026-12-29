@@ -1740,11 +1740,16 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     let mut p_ev = &cell;
     p_ev <- select step { 4 => &cell, 12 => &cell, _ => never() };
     let nested_live = on outer_ev {
-        let f = |x: i64| x + *(live(p_ev));
+        let q_ev = live(p_ev);
+        let f = |x: i64| x + *q_ev;
         on inner_ev { f(0) }
     };
     let mut log_nl = [];
     log_nl <- nested_live ~ array::push(log_nl, (step, nested_live));
+    let esc_live_fn = once(on ev { let a_live = live(cell) + 1; |x: i64| a_live + x });
+    let esc_live = esc_live_fn(0);
+    let mut log_el = [];
+    log_el <- esc_live ~ array::push(log_el, (step, esc_live));
     let g_pure = |y: i64| y + 4;
     let f_nat = |#n = g_pure(3), x: i64| x + n;
     let nat_def = on ev { #[native] f_nat(ev) };
@@ -1760,7 +1765,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     };
     let mut at20 = never();
     at20 <- select step {
-        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place, s ~! called, s ~! log_def, s ~! log_nf, s ~! log_esc_same, s ~! log_nl, s ~! nat_def),
+        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place, s ~! called, s ~! log_def, s ~! log_nf, s ~! log_esc_same, s ~! log_nl, s ~! log_el, s ~! nat_def),
         _ => never()
     };
     (at12, at20)
@@ -1803,7 +1808,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
         warm_vals.last().map(String::as_str),
         Some(
             "[[[i64:10], [i64:10], i64:10, i64:10, i64:12, i64:1, i64:1, i64:1, i64:2, i64:2], \
-             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30], i64:30, [[i64:11, i64:120], [i64:18, i64:230]], [[i64:6, i64:10], [i64:16, i64:30]], [[i64:5, i64:20], [i64:9, i64:30], [i64:15, i64:40], [i64:16, i64:60]], [[i64:6, i64:10], [i64:13, i64:20], [i64:16, i64:30]], i64:9]]"
+             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30], i64:30, [[i64:11, i64:120], [i64:18, i64:230]], [[i64:6, i64:10], [i64:16, i64:30]], [[i64:5, i64:20], [i64:9, i64:30], [i64:15, i64:40], [i64:16, i64:60]], [[i64:6, i64:10], [i64:13, i64:20], [i64:16, i64:30]], [[i64:5, i64:11], [i64:9, i64:21], [i64:15, i64:31]], i64:9]]"
         )
     );
     Ok(())
@@ -2907,18 +2912,71 @@ run!(
     let mut p = &a;
     p <- select step { 5 => &b, 8 => &a, 10 => &b, _ => never() };
     let o_outer = on k { let f = |x: i64| x + *(live(p)); on j { f(0) } };
+    let o_named = on k { let q = live(p); let f = |x: i64| x + *q; on j { f(0) } };
     let o_formal = on k { let f = |q: &i64, x: i64| x + *q; on j { f(live(p), 0) } };
     let o_inner = on k { on j { let f = |x: i64| x + *(live(p)); f(0) } };
     let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
     let l_outer = log(o_outer);
+    let l_named = log(o_named);
     let l_formal = log(o_formal);
     let l_inner = log(o_inner);
-    select step { 15 => (l_outer, l_formal, l_inner), _ => never() }
+    select step { 15 => (l_outer, l_named, l_formal, l_inner), _ => never() }
 }"#,
     prints(
         "[[[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]], \
           [[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]], \
+          [[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]], \
           [[i64:3, i64:10], [i64:6, i64:100], [i64:9, i64:10], [i64:11, i64:100], [i64:12, i64:100]]]"
+    )
+);
+
+run!(
+    rev1230_04_escaped_live_mut_and_factory_locals_stay_live,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 5 => 20, 8 => 30, _ => never() };
+    let k = select step { 2 => 1, _ => never() };
+    let k2 = select step { 2 => 1, 10 => 2, _ => never() };
+    let f_live = once(on k { let a = live(v) + 1; |x: i64| a + x });
+    let r_live = f_live(0);
+    let f_mut = once(on k {
+        let mut st = 0;
+        st <- live(v);
+        let y = st + 1;
+        |x: i64| y + x
+    });
+    let r_mut = f_mut(0);
+    let f_factory_val = once(on k {
+        let make = |x: i64| { let local_y = x + 1; |b: i64| local_y + b };
+        make(live(v))
+    });
+    let r_factory_val = f_factory_val(100);
+    let f_factory_ref = once(on k2 {
+        let make = |r: &i64| { let local_y = *r + 1; |b: i64| local_y + b };
+        make(live(&v))
+    });
+    let r_factory_ref = f_factory_ref(100);
+    let f_factory_refire = once(on k {
+        let make = |r: &i64| { let local_y = *r + 1; |b: i64| local_y + b };
+        make(live(v) ~ &v)
+    });
+    let r_factory_refire = f_factory_refire(100);
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let l_live = log(r_live);
+    let l_mut = log(r_mut);
+    let l_fv = log(r_factory_val);
+    let l_fr = log(r_factory_ref);
+    let l_ff = log(r_factory_refire);
+    select step { 13 => (l_live, l_mut, l_fv, l_fr, l_ff), _ => never() }
+}"#,
+    prints(
+        "[[[i64:2, i64:11], [i64:6, i64:21], [i64:9, i64:31]], \
+          [[i64:2, i64:1], [i64:7, i64:21], [i64:10, i64:31]], \
+          [[i64:0, i64:111], [i64:6, i64:121], [i64:9, i64:131]], \
+          [[i64:2, i64:111], [i64:10, i64:131]], \
+          [[i64:2, i64:111], [i64:6, i64:121], [i64:9, i64:131]]]"
     )
 );
 

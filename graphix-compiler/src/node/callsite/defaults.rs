@@ -220,12 +220,8 @@ impl Update for ClockedDefault {
         if let Some((def_on, call_on)) = self.quiet_on.take() {
             let mut refs = Refs::default();
             self.inner.refs(&mut refs);
-            self.quiet_captures = collect_quiet_captures(
-                &ctx.env,
-                def_on.as_ref(),
-                call_on.as_ref(),
-                &refs,
-            );
+            self.quiet_captures =
+                collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
         }
         self.active.store(self.is_active(), Relaxed);
         Ok(())
@@ -455,7 +451,7 @@ pub(super) fn checked_default(
                 let mut refs = Refs::default();
                 node.refs(&mut refs);
                 let quiet_captures =
-                    collect_quiet_captures(&ctx.env, def_on_scope, call_on_scope, &refs);
+                    collect_quiet_captures(def_on_scope, call_on_scope, &refs);
                 let foreign_on = def_on_scope
                     .is_some_and(|os| !call_on_scope.is_some_and(|c| c.same(os)));
                 if kept_clock.is_some()

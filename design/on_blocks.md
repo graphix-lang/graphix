@@ -281,12 +281,15 @@ that is alone: `#on-arm-deref` in an arm, a guard, a `&place` root, or a
 labeled default, and `#on-deref` in a lambda it writes. A block with any
 marked deref, arm sample, or call has one latched event pulse, `let #onh
 = #onk ~! null` marked `#on-clock`. At compile time `#on-block` pushes an `OnScope` onto `Scope::dynamic`
-(carrying `#onh`'s binding when present, the enclosing lexical scope for
-identifying block-local bindings, and saving the enclosing call clock
-across `#on-trigger`, which compiles with `outside_on`); a nested `seq`
-machine pushes one with no pulse (`with_steps`), and `ExprKind::Fresh`
-compiles its event under the outer scope while detaching `on`
-(`without_on`) on its body lambda and site scope.
+(carrying `#onh`'s binding when present, the bindings marked `#on-quiet`
+by `on.rs` — `#onk`/`#ons`/`#onc`/`#ond`, immutable `on let`, and
+immutable block-level locals derived purely from them pre-`strip_live`,
+never `live(...)`, `let mut`-derived, call-derived, or nested-lambda
+bindings — and saving the enclosing call clock across `#on-trigger`,
+which compiles with `outside_on`); a nested `seq` machine pushes one
+with no pulse (`with_steps`), and `ExprKind::Fresh` compiles its event
+under the outer scope while detaching `on` (`without_on`) on its body
+lambda and site scope.
 
 Any lambda instance compiled within an active `on` scope whose body may
 reach a clocked deref (including an outside helper or HOF that may call
@@ -303,10 +306,9 @@ prunes the call clock once static callees bind if `keeps_call_clock` is
 false, leaving pure non-deref defaults transparent to fusion (`#[native]`)
 and image encoding. Both `GXLambda` and `ClockedDefault` collect
 `quiet_captures` (`collect_quiet_captures`, refreshed in `typecheck1`
-over statically bound callees) — external `#ons`/`#onc`/`#ond`/`#onk`
-samples and block-local immutable non-formal bindings belonging to a
-foreign `on` block — and mask triggering deliveries of those bindings to
-`Tag::MOVED` (`with_quiet_captures`) during updates.
+over statically bound callees) — external bindings recorded in a foreign
+enclosing `OnScope`'s `#on-quiet` set — and mask triggering deliveries
+of those bindings to `Tag::MOVED` (`with_quiet_captures`) during updates.
 
 A clocked `Deref` (`Deref::update_on_clock`) reports its clocks as what
 it reads and not its target. It stays bottom before the first event, and

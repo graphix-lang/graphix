@@ -240,6 +240,7 @@ fn compile_inner(
     let mut on_block = false;
     let mut on_clock_bind = false;
     let mut on_trigger = false;
+    let mut on_quiet_bind = false;
     let mut flags = flags;
     if let Some(dec) = &spec.dec {
         for attr in dec.attrs.iter() {
@@ -257,6 +258,10 @@ fn compile_inner(
             }
             if attr.name == crate::expr::seq::ON_CLOCK {
                 on_clock_bind = true;
+                continue;
+            }
+            if attr.name == "#on-quiet" {
+                on_quiet_bind = true;
                 continue;
             }
             if attr.name == crate::expr::seq::ON_DEREF
@@ -312,6 +317,7 @@ fn compile_inner(
         let node = compile_inner(ctx, flags, child, scope, top_id, pos)?;
         return Ok(ForkControl::new(ctx.shared_spec(wrapper), kind, node));
     }
+    let owning_on = scope.dynamic.on_scope();
     let on_scope;
     let scope = if on_block {
         on_scope = scope.with_on();
@@ -352,6 +358,12 @@ fn compile_inner(
         && let Some(on) = scope.dynamic.on_scope()
     {
         on.set_clock(id);
+    }
+    if on_quiet_bind
+        && let NodeView::Bind(b) = node.view()
+        && let Some(on) = owning_on
+    {
+        b.pattern.ids(&mut |id| on.record_quiet(id));
     }
     Ok(node)
 }

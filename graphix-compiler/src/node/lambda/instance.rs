@@ -118,76 +118,30 @@ pub struct GXLambda {
     quiet_on: Option<(Option<crate::scope::OnScope>, Option<crate::scope::OnScope>)>,
 }
 
-fn is_on_sample_name(name: &str) -> bool {
-    name.starts_with("#ons")
-        || name.starts_with("#onc")
-        || name.starts_with("#ond")
-        || name.starts_with("#onk")
-}
-
-fn is_direct_child_scope(s: &str, parent: &str) -> bool {
-    let rest = if parent == "/" {
-        s.strip_prefix('/')
-    } else {
-        s.strip_prefix(parent).and_then(|r| r.strip_prefix('/'))
-    };
-    rest.is_some_and(|r| !r.is_empty() && !r.contains('/'))
-}
-
-fn scope_is_strictly_under(s: &str, prefix: &str) -> bool {
-    s != prefix && crate::env::scope_is_under(s, prefix)
-}
-
-/// External captures in `refs` that come from an `on` block other than
-/// `call_on` (`#ons`/`#onc`/`#ond`/`#onk` samples and immutable non-formal
-/// bindings defined in a foreign enclosing `on` block).
+/// External captures in `refs` that are strictly clocked by a foreign `on`
+/// block (not `call_on`).
 pub(in crate::node) fn collect_quiet_captures(
-    env: &crate::env::Env,
     def_on: Option<&crate::scope::OnScope>,
     call_on: Option<&crate::scope::OnScope>,
     refs: &Refs,
 ) -> Box<[BindId]> {
-    let active_pl = call_on.and_then(|os| os.parent_lexical());
+    let mut foreign: LPooled<Vec<BindId>> = LPooled::take();
+    let mut cur = def_on.cloned();
+    while let Some(os) = cur {
+        if !call_on.is_some_and(|a| a.same(&os)) {
+            os.extend_quiet(&mut foreign);
+        }
+        cur = os.parent();
+    }
+    if foreign.is_empty() {
+        return Box::default();
+    }
+    foreign.sort_unstable();
+    foreign.dedup();
     let mut out: LPooled<Vec<BindId>> = LPooled::take();
     refs.with_refs(|id| {
-        if refs.bound.contains(&id) {
-            return;
-        }
-        let Some(bind) = env.by_id.get(&id) else {
-            return;
-        };
-        if is_on_sample_name(&bind.name) {
-            let belongs_to_active =
-                active_pl.is_some_and(|pl| is_direct_child_scope(&bind.scope, pl));
-            if !belongs_to_active {
-                out.push(id);
-            }
-            return;
-        }
-        if bind.mutable || matches!(bind.binder, Some(crate::env::Binder::Formal)) {
-            return;
-        }
-        let mut cur = def_on.cloned();
-        let mut first = true;
-        while let Some(os) = cur {
-            let is_active = call_on.is_some_and(|a| a.same(&os));
-            if !is_active && let Some(pl) = os.parent_lexical() {
-                let in_active_child = active_pl
-                    .is_some_and(|apl| scope_is_strictly_under(&bind.scope, apl));
-                if !in_active_child {
-                    let matches = if first {
-                        scope_is_strictly_under(&bind.scope, pl)
-                    } else {
-                        is_direct_child_scope(&bind.scope, pl)
-                    };
-                    if matches {
-                        out.push(id);
-                        return;
-                    }
-                }
-            }
-            first = false;
-            cur = os.parent();
+        if !refs.bound.contains(&id) && foreign.binary_search(&id).is_ok() {
+            out.push(id);
         }
     });
     out.sort_unstable();
@@ -753,12 +707,8 @@ impl Apply for GXLambda {
             if let Some((def_on, call_on)) = self.quiet_on.take() {
                 let mut refs = Refs::default();
                 self.refs(&mut refs);
-                self.quiet_captures = collect_quiet_captures(
-                    &ctx.env,
-                    def_on.as_ref(),
-                    call_on.as_ref(),
-                    &refs,
-                );
+                self.quiet_captures =
+                    collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
             }
         }
         res
@@ -1022,12 +972,8 @@ impl GXLambda {
             let call_on = in_on.then(|| scope.dynamic.on_scope().cloned()).flatten();
             let mut refs = Refs::default();
             instance.refs(&mut refs);
-            instance.quiet_captures = collect_quiet_captures(
-                &ctx.env,
-                def_on.as_ref(),
-                call_on.as_ref(),
-                &refs,
-            );
+            instance.quiet_captures =
+                collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
             instance.quiet_on = Some((def_on, call_on));
         }
         if let Some(types) = types
