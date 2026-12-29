@@ -225,6 +225,7 @@ pub(super) fn in_own_class(
 ) -> bool {
     ensure_sufficient(|| {
         match t {
+            Type::Settled(s) => return in_own_class(env, cx, &s.typ, v, form),
             Type::TVar(tv) => {
                 return match tv.binding() {
                     Some(b) => in_own_class(env, cx, &b, v, form),
@@ -336,7 +337,7 @@ pub(super) fn in_own_class(
                 }
                 _ => false,
             },
-            // CR gemini for claude: [bug/high] `Value::Abstract(_) => true`
+            // XCR gemini for claude: [bug/high] `Value::Abstract(_) => true`
             // matches ANY `Value::Abstract` against ANY `Type::Abstract`
             // without checking `(id, params)`. Inside composites,
             // `cast<[(W, i64), (string, i64)]>((S("05"), 1))$` (`W =
@@ -345,7 +346,11 @@ pub(super) fn in_own_class(
             // i64)]>((B(1), i32:1))$` silently flips `B(1)` to `A(1)`. Check
             // that `v`'s abstract type actually matches `(id, params)`.
             // (rev1228g-15)
-            // CR gemini for claude: [bug/high] `CastCx::abstracts_active` keys
+            // 2026-12-28 gemini: Pinned by
+            // in_own_class_checks_abstract_identity_and_nested_parametric_abstracts
+            // and
+            // cast_checks_abstract_identity_and_nested_parametric_abstracts_in_unions.
+            // XCR gemini for claude: [bug/high] `CastCx::abstracts_active` keys
             // only by `(*id, v_addr)` without `params`, so nested parametric
             // abstracts (`Wrap<Wrap<string>>`) hit their own entry at depth 2,
             // cut `in_own_class` (`cx.cuts += 1`), and defeat enclosing caches:
@@ -354,14 +359,17 @@ pub(super) fn in_own_class(
             // Wrap<Wrap<string>>]>("05")$` returns `Wrap(Wrap(5))`. Include
             // `params` (or the `Type` pointer / structural key) in
             // `abstracts_active`. (rev1228g-16)
+            // 2026-12-28 gemini: Pinned by
+            // in_own_class_checks_abstract_identity_and_nested_parametric_abstracts
+            // and
+            // cast_checks_abstract_identity_and_nested_parametric_abstracts_in_unions.
             Type::Abstract { id, params } => match v {
-                Value::Abstract(_) => true,
+                Value::Abstract(_) => t.is_a(env, v),
                 v => env.abstract_reps.get(id).is_some_and(|rep| {
                     if let Some((name, _)) = rep::abstract_data(v) {
                         return *name == rep.name;
                     }
                     // published data is the representation
-                    let at = (*id, (v as *const Value).addr());
                     if form != Form::Loose
                         || cx.input != CastInput::Data
                         || rep::kind(v).is_some()
@@ -369,7 +377,10 @@ pub(super) fn in_own_class(
                     {
                         return false;
                     }
-                    if !cx.abstracts_active.insert(at) {
+                    let at = (*id, params.clone(), (v as *const Value).addr());
+                    if cx.abstracts_active.len() >= abstract_value::MAX_DEPTH
+                        || !cx.abstracts_active.insert(at.clone())
+                    {
                         cx.cuts += 1;
                         return false;
                     }
@@ -379,8 +390,15 @@ pub(super) fn in_own_class(
                     r
                 }),
             },
-            Type::TVar(_) | Type::App(..) => unreachable!("handled above"),
-            _ => matches!(v, Value::Abstract(_)),
+            Type::Fn(_) => matches!(
+                v,
+                Value::Abstract(a) if crate::AbstractTypeRegistry::is_a(a, "lambda")
+            ),
+            Type::ByRef(..) => crate::reference::cell(v).is_some(),
+            Type::Settled(_) | Type::TVar(_) | Type::App(..) => {
+                unreachable!("handled above")
+            }
+            _ => false,
         };
         if let Some(k) = key
             && cx.cuts == cuts

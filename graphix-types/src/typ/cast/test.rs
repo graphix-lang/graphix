@@ -1240,3 +1240,328 @@ pub(crate) fn is_a_steps(f: impl FnOnce()) -> usize {
     f();
     super::IS_A_STEPS.with(|n| n.get())
 }
+
+#[test]
+fn cast_read_memo_distinguishes_source_types_for_shared_composite() {
+    let (env, target) = typed(
+        &[("U", "[{x: [(i64, i64), Array<i64>]}, string]")],
+        "[(Array<U>, Array<U>), i64]",
+    );
+    let src_wt = parsed(&env, "(Array<{x: Any}>, Array<{x: Array<i64>}>)");
+    let src_tw = parsed(&env, "(Array<{x: Array<i64>}>, Array<{x: Any}>)");
+    let elem = crate::rep::structure([(
+        literal!("x"),
+        Value::Array([Value::I64(1), Value::I64(2)].into_iter().collect()),
+    )]);
+    let arr = Value::Array([elem].into_iter().collect());
+    let pair = crate::rep::tuple([arr.clone(), arr]);
+
+    let wt = target
+        .cast_with(
+            &env,
+            Some(&src_wt),
+            pair.clone(),
+            CastInput::Data,
+            true,
+            Unnamed::Refused,
+        )
+        .unwrap();
+    let tw = target
+        .cast_with(&env, Some(&src_tw), pair, CastInput::Data, true, Unnamed::Refused)
+        .unwrap();
+    let fmt = |v: &Value| format!("{}", crate::typ::TVal { env: &env, typ: &target, v });
+    assert_eq!(fmt(&wt), "([{x: (1, 2)}], [{x: [1, 2]}])");
+    assert_eq!(fmt(&tw), "([{x: [1, 2]}], [{x: (1, 2)}])");
+}
+
+#[test]
+fn fields_changed_and_marked_changed_union_handle_unions_nesting_strict_and_overflow() {
+    use crate::{
+        BindId, SourcePosition,
+        abstract_value::{CastHook, ValueHookDispatch, with_value_hooks},
+        env::ImplDef,
+        expr::Origin,
+        rep,
+        typ::CoreTrait,
+    };
+
+    let (mut env, _) = typed(&[("Box", "Abstract<{id: i64, x: f64}>")], "null");
+    let root = ModPath::root();
+    env.register_impl(Arc::new(ImplDef {
+        trait_id: CoreTrait::Cast.id(),
+        trait_anchor: BindId::new(),
+        target: Type::Abstract {
+            id: AbstractId::of(&root, "Box"),
+            params: TypSlice::from_iter([]),
+        },
+        params: Arc::from_iter([]),
+        scope: root.clone(),
+        methods: imhm::Map::new(),
+        declared: false,
+        load: None,
+        pos: SourcePosition::default(),
+        ori: Arc::new(Origin::default()),
+    }))
+    .unwrap();
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+
+    let cast_marked = |t_str: &str, v: Value, unnamed: Unnamed| {
+        let t = parsed(&env, t_str);
+        with_value_hooks(&hooks, || {
+            let out =
+                t.cast_with(&env, None, v, CastInput::Marked, true, unnamed).unwrap();
+            format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &out })
+        })
+    };
+
+    let rec = rep::structure([
+        (literal!("id"), Value::I64(1)),
+        (literal!("v"), Value::from("05")),
+        (literal!("x"), Value::Bool(true)),
+    ]);
+    let pair = rep::tuple([rec, Value::I64(42)]);
+    assert_eq!(
+        cast_marked(
+            "[({id: i64, v: string}, i64), ([{id: i64}, null], string)]",
+            pair,
+            Unnamed::Dropped
+        ),
+        r#"({id: 1, v: "05"}, 42)"#
+    );
+
+    let nested = rep::structure([(
+        literal!("outer"),
+        rep::structure([(literal!("id"), Value::I64(1)), (literal!("x"), Value::I64(2))]),
+    )]);
+    for unnamed in [Unnamed::Dropped, Unnamed::Refused] {
+        assert_eq!(
+            cast_marked(
+                "[{outer: {id: i64}}, {outer: {id: i64, x: f64}}]",
+                nested.clone(),
+                unnamed
+            ),
+            "{outer: {id: 1, x: 2.0}}"
+        );
+    }
+    let rec_ix =
+        rep::structure([(literal!("id"), Value::I64(1)), (literal!("x"), Value::I64(2))]);
+    assert_eq!(
+        cast_marked("[{id: i64}, Box]", rec_ix.clone(), Unnamed::Refused),
+        "Box({id: 1, x: 2.0})"
+    );
+    let map_key = Value::Map(rep::build_map([(rec_ix.clone(), Value::from("ok"))]));
+    for unnamed in [Unnamed::Dropped, Unnamed::Refused] {
+        assert_eq!(
+            cast_marked(
+                "[Map<{id: i64}, string>, Map<{id: i64, x: f64}, string>]",
+                map_key.clone(),
+                unnamed
+            ),
+            r#"{{id: 1, x: 2.0} => "ok"}"#
+        );
+    }
+    let err_v = Value::Error(rec_ix.into());
+    for unnamed in [Unnamed::Dropped, Unnamed::Refused] {
+        assert_eq!(
+            cast_marked(
+                "[Error<{id: i64}>, Error<{id: i64, x: f64}>]",
+                err_v.clone(),
+                unnamed
+            ),
+            "error:{id: 1, x: 2.0}"
+        );
+    }
+
+    let big = rep::structure([
+        (literal!("id"), Value::I64(1)),
+        (literal!("v"), Value::from("1e300")),
+        (literal!("x"), Value::Bool(true)),
+    ]);
+    assert_eq!(
+        cast_marked(
+            "[{id: i64, v: string}, {id: i64, v: f32, x: bool}]",
+            big,
+            Unnamed::Dropped
+        ),
+        r#"{id: 1, v: "1e300"}"#
+    );
+}
+
+#[test]
+fn in_own_class_checks_abstract_identity_and_nested_parametric_abstracts() {
+    use crate::{
+        BindId, SourcePosition,
+        abstract_value::{self, CastHook, ValueHookDispatch, with_value_hooks},
+        env::ImplDef,
+        expr::Origin,
+        rep,
+        typ::{CoreTrait, SchemeGraph},
+    };
+
+    let (mut env, _) = typed(
+        &[
+            ("W", "Abstract<i64>"),
+            ("S", "Abstract<string>"),
+            ("A", "Abstract<i64>"),
+            ("B", "Abstract<i64>"),
+            ("Id<'a>", "Abstract<i64>"),
+            ("Wrap<'a>", "Abstract<'a>"),
+        ],
+        "null",
+    );
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    for (name, has_param) in [
+        ("W", false),
+        ("S", false),
+        ("A", false),
+        ("B", false),
+        ("Id", true),
+        ("Wrap", true),
+    ] {
+        let id = AbstractId::of(&root, name);
+        let (target, params) = if has_param {
+            let tv = TVar::empty_named(literal!("a"));
+            let raw =
+                Type::Abstract { id, params: TypSlice::from_iter([Type::TVar(tv)]) };
+            let sealed = SchemeGraph::seal_declared(&raw);
+            let sr = match &sealed {
+                Type::Abstract { params, .. } => match &params[0] {
+                    Type::Scheme(sr) => sr.clone(),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            (sealed, Arc::from_iter([sr]))
+        } else {
+            (Type::Abstract { id, params: TypSlice::from_iter([]) }, Arc::from_iter([]))
+        };
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target,
+            params,
+            scope: root.clone(),
+            methods: imhm::Map::new(),
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    }
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+
+    with_value_hooks(&hooks, || {
+        let s_val = abstract_value::wrap(
+            AbstractId::of(&root, "S"),
+            literal!("S"),
+            TypSlice::from_iter([]),
+            Value::from("05"),
+        );
+        let t1 = parsed(&env, "[(W, i64), (string, i64)]");
+        let got1 = t1.try_cast_value(&env, rep::tuple([s_val, Value::I64(1)])).unwrap();
+        assert_eq!(got1, rep::tuple([Value::from("05"), Value::I64(1)]));
+
+        let b_val = abstract_value::wrap(
+            AbstractId::of(&root, "B"),
+            literal!("B"),
+            TypSlice::from_iter([]),
+            Value::I64(1),
+        );
+        let t2 = parsed(&env, "[(A, i64), (B, i64)]");
+        let got2 =
+            t2.try_cast_value(&env, rep::tuple([b_val.clone(), Value::I32(1)])).unwrap();
+        assert_eq!(got2, rep::tuple([b_val, Value::I64(1)]));
+
+        let id_order = abstract_value::wrap(
+            AbstractId::of(&root, "Id"),
+            literal!("Id"),
+            TypSlice::from_iter([parsed(&env, "`Order")]),
+            Value::I64(1),
+        );
+        let t_id = parsed(&env, "[(Id<`User>, i64), (Id<`Order>, i64)]");
+        let got_id = t_id
+            .try_cast_value(&env, rep::tuple([id_order.clone(), Value::I32(1)]))
+            .unwrap();
+        assert_eq!(got_id, rep::tuple([id_order, Value::I64(1)]));
+
+        let t3 = parsed(&env, "[i64, Wrap<Wrap<string>>]");
+        let got3 = t3.try_cast_value(&env, Value::from("05")).unwrap();
+        assert_eq!(
+            format!("{}", crate::typ::TVal { env: &env, typ: &t3, v: &got3 }),
+            r#"Wrap(Wrap("05"))"#
+        );
+
+        let t4 = parsed(&env, "[Wrap<Wrap<i64>>, Wrap<Wrap<string>>]");
+        let got4 = t4.try_cast_value(&env, Value::from("05")).unwrap();
+        assert_eq!(
+            format!("{}", crate::typ::TVal { env: &env, typ: &t4, v: &got4 }),
+            r#"Wrap(Wrap("05"))"#
+        );
+    });
+}
+
+#[test]
+fn failing_whole_member_and_interleaved_ref_aliases_do_not_demote_filling_struct() {
+    let value = |v| crate::expr::parser::parse_literal_value(v).unwrap();
+
+    let (env, t1) = typed(
+        &[],
+        "[{a: [i64, null], b: i64, c: i64}, Array<(string, i64)>, ((string, u8), (string, u8))]",
+    );
+    assert_eq!(
+        read(&env, &t1, value(r#"[["b", 1000], ["c", 2]]"#), Unnamed::Refused),
+        Ok(value("{a: null, b: 1000, c: 2}"))
+    );
+    let (env, t2) = typed(
+        &[],
+        "[{a: [i64, null], b: string, c: i64}, Array<(string, Any)>, {b: [`X, `Y], c: u8}]",
+    );
+    assert_eq!(
+        read(&env, &t2, value(r#"[["b", "X"], ["c", 1000]]"#), Unnamed::Refused),
+        Ok(value(r#"{a: null, b: "X", c: 1000}"#))
+    );
+
+    let (env, t3) = typed(
+        &[
+            ("A_Fill", "{a: [i64, null], b: i64}"),
+            ("B_Map", "Map<string, i64>"),
+            ("C_Exact", "{b: null}"),
+        ],
+        "[A_Fill, B_Map, C_Exact]",
+    );
+    assert_eq!(
+        read(&env, &t3, value(r#"[["b", "7"]]"#), Unnamed::Refused),
+        Ok(value("{a: null, b: 7}"))
+    );
+
+    let (env, t4) = typed(&[("A_Map", "Map<string, i64>")], "[A_Map, {a: [i64, null]}]");
+    assert_eq!(
+        read(&env, &t4, value("[]"), Unnamed::Refused),
+        Ok(Value::Map(Map::default()))
+    );
+}

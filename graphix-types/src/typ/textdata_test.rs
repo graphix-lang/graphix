@@ -1092,3 +1092,264 @@ fn a_stored_value_of_a_recursive_type_is_placed_in_one_walk() {
     let steps = is_a_steps(|| drop(t.cast_marked_value(&env, v)));
     assert!(steps <= 4 * 200, "{steps} steps for 200 levels under `Any`");
 }
+
+#[test]
+fn same_inner_distinguishes_error_members_in_unions() {
+    use crate::expr::ModPath;
+
+    let (mut env, _) =
+        typed(&[("Id<'a>", "Abstract<i64>"), ("Res<'r, 'e>", "['r, Error<'e>]")], "i64");
+    let root = ModPath::root();
+    impl_cast(&mut env, &["Id"]);
+
+    let parse = |s: &str| {
+        let t = parse_type(s).unwrap().scope_refs(&root);
+        t.seed_refs(&env);
+        t
+    };
+
+    for bad in [
+        "[Id<Res<i64, `A>>, Id<Res<i64, `B>>]",
+        "[Id<Res<i64, `A>>, Id<i64>]",
+        "[Id<[i64, error]>, Id<i64>]",
+        "[Id<[i64, error]>, Id<Res<i64, `A>>]",
+    ] {
+        let t = parse(bad);
+        assert!(t.pack_refusal(&env).is_some(), "PackData should refuse {bad}");
+        assert!(t.text_refusal(&env).is_some(), "JsonData should refuse {bad}");
+    }
+    assert!(
+        parse("[`A(Res<i64, `A>), `A(Res<i64, `B>)]").text_refusal(&env).is_some(),
+        "JsonData should refuse variants differing only in error payload"
+    );
+    assert!(
+        parse("[`A(Id<[i64, error]>), `A(Id<i64>)]").text_refusal(&env).is_some(),
+        "JsonData should refuse variants holding abstracts differing only by primitive error"
+    );
+    assert!(
+        parse("[`A(Id<[i64, error]>), `A(Id<Res<i64, `A>>)]")
+            .text_refusal(&env)
+            .is_some(),
+        "JsonData should refuse variants holding abstracts differing between error and Error<`A>"
+    );
+
+    for ok in [
+        "[Id<Res<i64, `A>>, Id<Res<i64, `A>>]",
+        "[Id<[i64, error]>, Id<[i64, error]>]",
+        "[`A(Res<i64, `A>), `A([i64, Error<`A>])]",
+    ] {
+        let t = parse(ok);
+        assert!(t.pack_refusal(&env).is_none(), "PackData should admit {ok}");
+        assert!(t.text_refusal(&env).is_none(), "JsonData should admit {ok}");
+    }
+}
+
+#[test]
+fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
+    use crate::{
+        BindId, SourcePosition,
+        env::ImplDef,
+        expr::{ModPath, Origin},
+        typ::CoreTrait,
+    };
+    use triomphe::Arc;
+
+    let (mut env, _) = typed(
+        &[
+            ("Meters", "Abstract<f64>"),
+            ("Feet", "Abstract<f64>"),
+            ("Ai64", "Abstract<i64>"),
+            ("Bu64", "Abstract<u64>"),
+            ("Af32", "Abstract<f32>"),
+            ("Adec", "Abstract<decimal>"),
+            ("Aarr", "Abstract<Array<i64>>"),
+            ("AarrStr", "Abstract<Array<string>>"),
+            ("Astr", "Abstract<string>"),
+            ("ErrAbs", "Abstract<Error<string>>"),
+            ("MetersAlias", "Meters"),
+            ("Custom", "Abstract<i64>"),
+            ("Outer", "Abstract<[Meters, f64]>"),
+            ("SharedUnion", "[Meters, f64]"),
+            ("BoxDirect", "Abstract<[Meters, f64]>"),
+            ("BoxTwoAbs", "Abstract<[Meters, Feet]>"),
+            ("BoxNumAbs", "Abstract<[Ai64, Bu64]>"),
+            ("BoxNumPrim", "Abstract<[Ai64, u64]>"),
+            ("BoxF32F64", "Abstract<[Af32, f64]>"),
+            ("BoxDecF64", "Abstract<[Adec, f64]>"),
+            ("BoxNumProd", "Abstract<[(Meters, i64), (f64, u64)]>"),
+            ("BoxTuple", "Abstract<[(Meters, i64), (f64, i64)]>"),
+            ("BoxTupleStr", "Abstract<[(Meters, i64), (f64, string)]>"),
+            ("BoxArrList", "Abstract<[Aarr, List<i64>]>"),
+            ("BoxArrTuple", "Abstract<[Aarr, (i64, i64)]>"),
+            ("BoxArrVar", "Abstract<[AarrStr, `Tag(string)]>"),
+            ("BoxArrMetersTuple", "Abstract<[Array<Meters>, (f64, f64)]>"),
+            ("BoxArrMetersList", "Abstract<[Array<Meters>, List<f64>]>"),
+            ("BoxBareTag", "Abstract<[Astr, `Tag]>"),
+            ("BoxArray", "Abstract<[Array<Meters>, Array<f64>]>"),
+            ("BoxStruct", "Abstract<[{a: Meters}, {a: f64}]>"),
+            ("BoxCustom", "Abstract<[Custom, string]>"),
+            ("BoxAlias", "Abstract<SharedUnion>"),
+            ("BoxNested", "Abstract<Outer>"),
+            ("BoxRec", "Abstract<[BoxRec, i64]>"),
+            ("BoxAny", "Abstract<[(Meters, [i64, string]), (Any, i64)]>"),
+            ("BoxPrimArr", "Abstract<[(Array<Meters>, [i64, string]), (array, i64)]>"),
+            ("BoxErrCollision", "Abstract<[Error<Meters>, Error<f64>]>"),
+            ("BoxErrAny", "Abstract<[Error<Meters>, error]>"),
+            ("BoxErrAbsVsErr", "Abstract<[ErrAbs, Error<`E>]>"),
+            ("BoxCustomVsErr", "Abstract<[Custom, Error<string>]>"),
+            ("BoxSameTag", "Abstract<[`M(Meters), `M(f64)]>"),
+            ("BoxErrSameTag", "Abstract<[Error<`M(Meters)>, Error<`M(f64)>]>"),
+            ("BoxNull", "Abstract<[Meters, null]>"),
+            ("BoxResult", "Abstract<[Meters, Error<`E>]>"),
+            ("BoxNullErr", "Abstract<[Meters, null, error]>"),
+            ("BoxTagged", "Abstract<[`M(Meters), `F(f64)]>"),
+            ("BoxTaggedNull", "Abstract<[`M(Meters), `F(Feet), null]>"),
+            ("BoxErrTagged", "Abstract<[Error<`M(Meters)>, Error<`F(f64)>]>"),
+            ("BoxDupAbs", "Abstract<[Meters, MetersAlias]>"),
+            ("BoxPlainUnion", "Abstract<[i64, string]>"),
+        ],
+        "i64",
+    );
+    let root = ModPath::root();
+    impl_cast(
+        &mut env,
+        &[
+            "Meters", "Feet", "Ai64", "Bu64", "Af32", "Adec", "Aarr", "AarrStr", "Astr",
+            "ErrAbs", "Outer",
+        ],
+    );
+
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    let mut reg_cast = |name: &str, has_to: bool, has_from: bool| {
+        let mut methods = imhm::Map::new();
+        if has_to {
+            methods =
+                methods.insert(CompactString::const_new("to_value"), BindId::new()).0;
+        }
+        if has_from {
+            methods =
+                methods.insert(CompactString::const_new("from_value"), BindId::new()).0;
+        }
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract {
+                id: AbstractId::of(&root, name),
+                params: TypSlice::from_iter([]),
+            },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods,
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    };
+    reg_cast("Custom", true, false);
+    for name in [
+        "BoxDirect",
+        "BoxTwoAbs",
+        "BoxNumAbs",
+        "BoxNumPrim",
+        "BoxF32F64",
+        "BoxDecF64",
+        "BoxNumProd",
+        "BoxTuple",
+        "BoxTupleStr",
+        "BoxArrList",
+        "BoxArrTuple",
+        "BoxArrVar",
+        "BoxArrMetersTuple",
+        "BoxArrMetersList",
+        "BoxBareTag",
+        "BoxArray",
+        "BoxStruct",
+        "BoxCustom",
+        "BoxAlias",
+        "BoxNested",
+        "BoxRec",
+        "BoxAny",
+        "BoxPrimArr",
+        "BoxErrCollision",
+        "BoxErrAny",
+        "BoxErrAbsVsErr",
+        "BoxCustomVsErr",
+        "BoxSameTag",
+        "BoxErrSameTag",
+        "BoxNull",
+        "BoxResult",
+        "BoxNullErr",
+        "BoxTagged",
+        "BoxTaggedNull",
+        "BoxErrTagged",
+        "BoxDupAbs",
+        "BoxPlainUnion",
+    ] {
+        reg_cast(name, false, true);
+    }
+
+    let check = |s: &str| {
+        let t = parse_type(s).unwrap().scope_refs(&root);
+        t.seed_refs(&env);
+        t.pack_refusal(&env)
+    };
+
+    for bad in [
+        "BoxDirect",
+        "BoxTwoAbs",
+        "BoxNumAbs",
+        "BoxNumPrim",
+        "BoxF32F64",
+        "BoxDecF64",
+        "BoxNumProd",
+        "BoxTuple",
+        "BoxTupleStr",
+        "BoxArrList",
+        "BoxArrTuple",
+        "BoxArrVar",
+        "BoxArrMetersTuple",
+        "BoxArrMetersList",
+        "BoxBareTag",
+        "BoxArray",
+        "BoxStruct",
+        "BoxCustom",
+        "BoxAlias",
+        "BoxNested",
+        "BoxRec",
+        "BoxAny",
+        "BoxPrimArr",
+        "BoxErrCollision",
+        "BoxErrAny",
+        "BoxErrAbsVsErr",
+        "BoxCustomVsErr",
+        "BoxSameTag",
+        "BoxErrSameTag",
+        "{a: SharedUnion, b: BoxAlias}",
+    ] {
+        assert!(check(bad).is_some(), "PackData should refuse {bad}");
+        WIRE_EVERY_PATH.with(|p| p.set(true));
+        let every = check(bad);
+        WIRE_EVERY_PATH.with(|p| p.set(false));
+        assert!(every.is_some(), "WIRE_EVERY_PATH should also refuse {bad}");
+    }
+    for ok in [
+        "SharedUnion",
+        "BoxNull",
+        "BoxResult",
+        "BoxNullErr",
+        "BoxTagged",
+        "BoxTaggedNull",
+        "BoxErrTagged",
+        "BoxDupAbs",
+        "BoxPlainUnion",
+    ] {
+        assert!(check(ok).is_none(), "PackData should admit {ok}");
+        WIRE_EVERY_PATH.with(|p| p.set(true));
+        let every = check(ok);
+        WIRE_EVERY_PATH.with(|p| p.set(false));
+        assert!(every.is_none(), "WIRE_EVERY_PATH should also admit {ok}");
+    }
+}

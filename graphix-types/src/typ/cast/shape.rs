@@ -1,6 +1,6 @@
+use super::{CastCx, convert::names_tag, ref_key};
 #[cfg(test)]
 use super::{SHAPE_STEPS, WRITTEN_HOLDS};
-use super::{convert::names_tag, ref_key};
 use crate::{
     PrintFlag, TypSlice,
     env::Env,
@@ -585,7 +585,7 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// CR gemini for claude: [bug/high] `fields_changed` and the `IsAFlags::Changed`
+// XCR gemini for claude: [bug/high] `fields_changed` and the `IsAFlags::Changed`
 // block in `Type::cast_member` have four coupled regressions: (1) catch-all
 // `_ => Some((0, 0))` scores `[{id: i64}, null]` as `dropped = 0`, beating
 // `{id: i64, v: string}` (`dropped = 1`), so `[({id: i64, v: string}, i64),
@@ -604,48 +604,159 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
 // Recurse into struct fields / map keys / errors / union members, skip
 // `as_changed` under `Unnamed::Refused` (or fall through on `Err`), and keep
 // `Holds::Overflowed` behind `as_changed`. (rev1228g-14)
-/// How many fields the outermost records of the marked data `v` hold that `t`
-/// does not name, and how many it names that they lack; `None` where `t` is of
-/// another form. A union in `t` chooses for its own part.
-pub(super) fn fields_changed(env: &Env, t: &Type, v: &Value) -> Option<(usize, usize)> {
-    let of = |(dropped, filled), (t, v): (&Type, &Value)| {
-        let (d, f) = fields_changed(env, t, v)?;
-        Some((dropped + d, filled + f))
-    };
-    let none = (0, 0);
-    ensure_sufficient(|| match resolved_head(env, t).as_deref() {
-        Some(Type::Struct(ts)) => {
-            let have = rep::struct_fields(v)?;
-            let shared =
-                ts.iter().filter(|(n, _, _)| rep::field_named(have, n).is_some()).count();
-            Some((have.len() - shared, ts.len() - shared))
-        }
-        Some(Type::Tuple(ts)) => {
-            let es = rep::tuple_elems(v).filter(|es| es.len() == ts.len())?;
-            ts.iter().zip(es).try_fold(none, of)
-        }
-        Some(Type::Variant(tag, ts, _)) => {
-            let (_, es) =
-                rep::variant(v).filter(|(t, es)| *t == tag && es.len() == ts.len())?;
-            ts.iter().zip(es).try_fold(none, of)
-        }
-        Some(Type::Array(t)) => {
-            rep::array_elems(v)?.iter().map(|v| (&**t, v)).try_fold(none, of)
-        }
-        Some(Type::List(t)) => {
-            list::is_list(v).then_some(())?;
-            std::iter::successors(list::split(v), |(_, rest)| list::split(rest))
-                .map(|(head, _)| (&**t, head))
-                .try_fold(none, of)
-        }
-        Some(Type::Map(m)) => match v {
-            Value::Map(vs) => {
-                vs.into_iter().map(|(_, v)| (&m.value, v)).try_fold(none, of)
+// 2026-12-28 gemini: Pinned by
+// fields_changed_and_marked_changed_union_handle_unions_nesting_strict_and_overflow
+// and
+// pack_read_marked_changed_unions_handle_unions_nesting_strict_and_overflow.
+/// How many fields the records of the marked data `v` hold that `t` does not
+/// name, and how many it names that they lack; `None` where `t` is of another
+/// form. A union in `t` chooses the minimum for its own part.
+pub(super) fn fields_changed(
+    env: &Env,
+    cx: &mut CastCx,
+    t: &Type,
+    v: &Value,
+) -> Option<(usize, usize)> {
+    ensure_sufficient(|| {
+        match t {
+            Type::Settled(s) => return fields_changed(env, cx, &s.typ, v),
+            Type::TVar(tv) if let Some(b) = tv.binding() => {
+                return fields_changed(env, cx, &b, v);
             }
-            _ => None,
-        },
-        Some(Type::Abstract { id, .. }) if !names_tag(env, id, v) => None,
-        _ => Some(none),
+            Type::App(c, a) if let Some(f) = Type::app_filled(c, a) => {
+                return fields_changed(env, cx, &f, v);
+            }
+            _ => (),
+        }
+        let kept = matches!(
+            v,
+            Value::Array(_) | Value::Map(_) | Value::Error(_) | Value::Abstract(_)
+        );
+        let key = kept
+            .then(|| t.node_key().map(|tk| (tk, (v as *const Value).addr())))
+            .flatten();
+        if let Some(k) = key {
+            if let Some((_, r)) = cx.fields_changed.get(&k) {
+                return *r;
+            }
+            if !cx.fields_changed_active.insert(k) {
+                cx.fields_changed_cuts += 1;
+                return None;
+            }
+        }
+        let cuts = cx.fields_changed_cuts;
+        let none = (0, 0);
+        let res = match t {
+            Type::Ref(tr) => cx
+                .expand(env, t, tr)
+                .and_then(|expanded| fields_changed(env, cx, &expanded, v)),
+            Type::Set(ms) => {
+                ms.iter().filter_map(|m| fields_changed(env, cx, m, v)).min()
+            }
+            Type::Struct(ts) => (|| {
+                let have = rep::struct_fields(v)?;
+                let mut shared = 0usize;
+                let mut dropped = 0usize;
+                let mut filled = 0usize;
+                for (n, ft, _) in ts.iter() {
+                    match rep::field_named(have, n) {
+                        Some((_, fv)) => {
+                            shared += 1;
+                            let (d, f) = fields_changed(env, cx, ft, fv)?;
+                            dropped += d;
+                            filled += f;
+                        }
+                        None => filled += 1,
+                    }
+                }
+                if shared == 0 && !ts.is_empty() {
+                    return None;
+                }
+                Some((dropped + (have.len() - shared), filled))
+            })(),
+            Type::Tuple(ts) => {
+                rep::tuple_elems(v).filter(|es| es.len() == ts.len()).and_then(|es| {
+                    ts.iter().zip(es).try_fold(none, |(dropped, filled), (t, v)| {
+                        let (d, f) = fields_changed(env, cx, t, v)?;
+                        Some((dropped + d, filled + f))
+                    })
+                })
+            }
+            Type::Variant(tag, ts, _) => rep::variant(v)
+                .filter(|(t, es)| *t == tag && es.len() == ts.len())
+                .and_then(|(_, es)| {
+                    ts.iter().zip(es).try_fold(none, |(dropped, filled), (t, v)| {
+                        let (d, f) = fields_changed(env, cx, t, v)?;
+                        Some((dropped + d, filled + f))
+                    })
+                }),
+            Type::Array(t) => rep::array_elems(v).and_then(|es| {
+                es.iter().try_fold(none, |(dropped, filled), v| {
+                    let (d, f) = fields_changed(env, cx, t, v)?;
+                    Some((dropped + d, filled + f))
+                })
+            }),
+            Type::List(t) => list::is_list(v).then_some(()).and_then(|()| {
+                list::heads(v).try_fold(none, |(dropped, filled), head| {
+                    let (d, f) = fields_changed(env, cx, t, head)?;
+                    Some((dropped + d, filled + f))
+                })
+            }),
+            Type::Map(m) => match v {
+                Value::Map(vs) => {
+                    vs.into_iter().try_fold(none, |(dropped, filled), (k, val)| {
+                        let (kd, kf) = fields_changed(env, cx, &m.key, k)?;
+                        let (vd, vf) = fields_changed(env, cx, &m.value, val)?;
+                        Some((dropped + kd + vd, filled + kf + vf))
+                    })
+                }
+                _ => None,
+            },
+            Type::Error(e) => match v {
+                Value::Error(inner) => fields_changed(env, cx, e, inner),
+                _ => None,
+            },
+            Type::Abstract { id, .. } => (names_tag(env, id, v)
+                || matches!(v, Value::Abstract(_)) && t.is_a(env, v))
+            .then_some(none),
+            Type::Primitive(p) => match rep::kind(v) {
+                None => match v {
+                    Value::Null => p.contains(Typ::Null).then_some(none),
+                    Value::Error(_) => p.contains(Typ::Error).then_some(none),
+                    Value::Abstract(_) => p.contains(Typ::Abstract).then_some(none),
+                    Value::Array(_) => {
+                        p.intersects(Typ::Array | Typ::Bytes | Typ::Map).then_some(none)
+                    }
+                    Value::Map(_) => p.intersects(Typ::Map | Typ::Array).then_some(none),
+                    _ => (!(*p & !(Typ::Null | Typ::Error)).is_empty()).then_some(none),
+                },
+                Some(rep::Kind::Variant)
+                    if p.contains(Typ::String)
+                        && rep::variant(v).is_some_and(|(_, es)| es.is_empty()) =>
+                {
+                    Some(none)
+                }
+                Some(_) => None,
+            },
+            Type::Any | Type::TVar(_) | Type::App(..) => Some(none),
+            Type::Fn(_)
+            | Type::ByRef(..)
+            | Type::Bottom
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Local(_)
+            | Type::Hole
+            | Type::Bound(_) => None,
+            Type::Settled(_) => unreachable!("handled above"),
+        };
+        if let Some(k) = key {
+            cx.fields_changed_active.remove(&k);
+            if cx.fields_changed_cuts == cuts {
+                cx.fields_changed.insert(k, (t.clone(), res));
+            }
+        }
+        res
     })
 }
 

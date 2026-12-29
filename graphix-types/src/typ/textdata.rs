@@ -42,6 +42,10 @@ pub enum PackRefusal {
     /// Two distinct rigid type variables whose bounds do not rule out
     /// colliding abstract types stand together in a union.
     OpenPair { union: Type, a: Type, b: Type },
+    /// Inside an abstract type whose `Cast` impl omits `to_value` and defines
+    /// a custom `from_value`, inner abstract values are written bare (without
+    /// tags), so two union members collide on the wire.
+    BareAbstract { union: Type, a: Type, b: Type, read_by: ArcStr },
 }
 
 impl PackRefusal {
@@ -84,6 +88,18 @@ impl PackRefusal {
                     BriefAsIs(&r(union))
                 ),
             ),
+            Self::BareAbstract { union, a, b, read_by } => (
+                what,
+                format_compact!(
+                    "{} and {} in {} collide: in the data {read_by}'s from_value \
+                     reads, abstract values are written bare, so what one writes \
+                     as packed data may read back as the other (wrap colliding \
+                     members in distinct variants)",
+                    BriefAsIs(&r(a)),
+                    BriefAsIs(&r(b)),
+                    BriefAsIs(&r(union))
+                ),
+            ),
         }
     }
 
@@ -97,6 +113,9 @@ impl PackRefusal {
             }
             Self::OpenPair { union, a, .. } => {
                 TextRefusal::Untagged { union, member: a, read_by: None }
+            }
+            Self::BareAbstract { union, a, read_by, .. } => {
+                TextRefusal::Untagged { union, member: a, read_by: Some(read_by) }
             }
         }
     }
@@ -619,6 +638,7 @@ impl<'a> Walk<'a> {
     fn pack_check_error(&self, e: &Type) -> Result<(), TextRefusal> {
         let mut pw = Walk::new(self.env);
         pw.defer_rigid_untagged = self.defer_rigid_untagged;
+        pw.read_by = self.read_by.clone();
         pw.pack_walk(&mut WireCx::new(), e).map_err(PackRefusal::into_text_refusal)
     }
 
@@ -1244,8 +1264,9 @@ impl<'a> Walk<'a> {
     fn pack_walk(&mut self, cx: &mut WireCx, t: &Type) -> Result<(), PackRefusal> {
         #[cfg(test)]
         step(&WALK_STEPS);
+        let bare = self.read_by.is_some();
         let fresh = match t {
-            Type::TVar(tv) => self.walked.insert_id(tv.cell_addr(), false),
+            Type::TVar(tv) => self.walked.insert_id(tv.cell_addr(), bare),
             Type::Tuple(_)
             | Type::Struct(_)
             | Type::Array(_)
@@ -1254,7 +1275,7 @@ impl<'a> Walk<'a> {
             | Type::Set(_)
             | Type::Variant(..)
             | Type::Error(_)
-            | Type::App(..) => self.walked.visit_part(t, false),
+            | Type::App(..) => self.walked.visit_part(t, bare),
             _ => true,
         };
         if !fresh {
@@ -1278,7 +1299,7 @@ impl<'a> Walk<'a> {
                     .unwrap_or_else(|| tr.params.clone());
                     if !self.seen.insert((
                         Named::Def(def),
-                        false,
+                        bare,
                         super::DefSlice::from_filled(params),
                     )) {
                         return Ok(());
@@ -1297,7 +1318,7 @@ impl<'a> Walk<'a> {
                 self.pack_walk(cx, &m.key)?;
                 self.pack_walk(cx, &m.value)
             }
-            // CR gemini for claude: [bug/medium] `Walk::pack_walk` does not
+            // XCR gemini for claude: [bug/medium] `Walk::pack_walk` does not
             // track bare-abstract mode when descending into an abstract whose
             // `Cast` impl omits `to_value` (writes its representation) and
             // defines a custom `from_value` (unlike `Walk::abstract_type`'s
@@ -1308,27 +1329,43 @@ impl<'a> Walk<'a> {
             // `Box(Meters(5.0))` as `Box(5.0)` (`back$ == orig` is `false`).
             // Track bare-abstract mode in `pack_walk` and refuse untagged inner
             // abstract collisions as `JsonData` does. (rev1228g-40)
+            // 2026-12-28 gemini: Pinned by
+            // pack_refusal_tracks_bare_abstract_mode_for_custom_from_value,
+            // pack_refuses_bare_abstract_union_inside_custom_from_value, and
+            // pack_admits_tagged_bare_abstract_union_inside_custom_from_value.
+            // 2026-12-28 gemini: Bare-abstract unions now require distinct
+            // variant tags (matching CastInput::Data and JsonData) via
+            // check_bare_group and bare_may_be_error; also pinned by
+            // pack_refuses_bare_abstract_cross_numeric_and_array_unions_inside_custom_from_value
+            // and
+            // pack_refuses_bare_abstract_array_vs_tuple_inside_custom_from_value.
             Type::Abstract { id, params } => {
                 let Some(rep) = self.env.abstract_reps.get(id) else {
                     return Ok(());
                 };
-                if !self.env.written_as_representation_type(*id, params)
-                    && !self.env.read_as_representation_type(*id, params)
-                {
-                    return Ok(());
-                }
+                let read_by = match (
+                    self.env.written_as_representation_type(*id, params),
+                    self.env.read_as_representation_type(*id, params),
+                ) {
+                    (false, false) => return Ok(()),
+                    (_, true) => self.read_by.clone(),
+                    (true, false) => Some(rep.name.clone()),
+                };
                 let params_frozen =
                     Type::cow_slice(params, |p| p.detach_open_refs(Some(self.env)))
                         .unwrap_or_else(|| params.clone());
                 if !self.seen.insert((
                     Named::Abstract(*id),
-                    false,
+                    read_by.is_some(),
                     super::DefSlice::from_filled(params_frozen),
                 )) {
                     return Ok(());
                 }
                 let body = rep.instantiate_with(params);
-                self.pack_walk(cx, &body)
+                let outer = std::mem::replace(&mut self.read_by, read_by);
+                let r = self.pack_walk(cx, &body);
+                self.read_by = outer;
+                r
             }
             Type::Primitive(_)
             | Type::Any
@@ -1344,11 +1381,265 @@ impl<'a> Walk<'a> {
         })
     }
 
+    /// Whether a value of type `t` written in bare-abstract mode may produce a
+    /// `Value::Error` on the wire.
+    fn bare_may_be_error(
+        &self,
+        t: &Type,
+        cache: &mut AHashMap<(Named, DefSlice), bool>,
+        active: &mut AHashSet<(Named, DefSlice)>,
+        active_rigids: &mut AHashSet<usize>,
+        hit_cycle: &mut bool,
+    ) -> bool {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => {
+                self.bare_may_be_error(&s.typ, cache, active, active_rigids, hit_cycle)
+            }
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => {
+                    self.bare_may_be_error(&b, cache, active, active_rigids, hit_cycle)
+                }
+                None => true,
+            },
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(f) => {
+                    self.bare_may_be_error(&f, cache, active, active_rigids, hit_cycle)
+                }
+                None => !self.defer_rigid_untagged,
+            },
+            Type::Ref(tr) => match self.expand(t) {
+                Some((def, body)) => {
+                    let app = (Named::Def(def), DefSlice::resolve(&tr.params, self.env));
+                    if let Some(&res) = cache.get(&app) {
+                        return res;
+                    }
+                    if !active.insert(app.clone()) {
+                        *hit_cycle = true;
+                        return false;
+                    }
+                    let mut local_cycle = false;
+                    let res = self.bare_may_be_error(
+                        &body,
+                        cache,
+                        active,
+                        active_rigids,
+                        &mut local_cycle,
+                    );
+                    active.remove(&app);
+                    if local_cycle {
+                        *hit_cycle = true;
+                    } else {
+                        cache.insert(app, res);
+                    }
+                    res
+                }
+                None => false,
+            },
+            Type::Set(ms) => ms.iter().any(|m| {
+                self.bare_may_be_error(m, cache, active, active_rigids, hit_cycle)
+            }),
+            Type::Error(_) | Type::Any => true,
+            Type::Primitive(p) => p.contains(Typ::Error),
+            Type::Rigid(r) => {
+                if self.defer_rigid_untagged {
+                    return false;
+                }
+                let addr = r.slot_addr();
+                if !active_rigids.insert(addr) {
+                    *hit_cycle = true;
+                    return true;
+                }
+                let mut res = true;
+                for b in r.bounds().iter() {
+                    if b.is_predicate()
+                        || b.is_trait_ref(self.env)
+                        || matches!(b, Type::Any)
+                    {
+                        continue;
+                    }
+                    if !self.bare_may_be_error(b, cache, active, active_rigids, hit_cycle)
+                    {
+                        res = false;
+                        break;
+                    }
+                }
+                active_rigids.remove(&addr);
+                res
+            }
+            Type::Abstract { id, params } => {
+                let Some(rep) = self.env.abstract_reps.get(id) else {
+                    return false;
+                };
+                if !self.env.written_as_representation_type(*id, params) {
+                    return true;
+                }
+                let app = (Named::Abstract(*id), DefSlice::resolve(params, self.env));
+                if let Some(&res) = cache.get(&app) {
+                    return res;
+                }
+                if !active.insert(app.clone()) {
+                    *hit_cycle = true;
+                    return false;
+                }
+                let body = rep.instantiate_with(params);
+                let mut local_cycle = false;
+                let res = self.bare_may_be_error(
+                    &body,
+                    cache,
+                    active,
+                    active_rigids,
+                    &mut local_cycle,
+                );
+                active.remove(&app);
+                if local_cycle {
+                    *hit_cycle = true;
+                } else {
+                    cache.insert(app, res);
+                }
+                res
+            }
+            _ => false,
+        })
+    }
+
+    /// In bare-abstract mode (`self.read_by.is_some()`), inner abstract values
+    /// carry no wire tag and are read via `CastInput::Data`, so any union
+    /// holding an abstract or open member beside another non-`null` member must
+    /// distinguish its members by variant tags.
+    fn check_bare_group(
+        &self,
+        cx: &mut WireCx,
+        union: &Type,
+        read_by: &ArcStr,
+        group: &[(Type, Type)],
+    ) -> Result<(), PackRefusal> {
+        let mut active: SmallVec<[&(Type, Type); 8]> = SmallVec::new();
+        let mut has_abs = false;
+        for item @ (head, _) in group.iter() {
+            if self.defer_rigid_untagged && matches!(head, Type::Rigid(_) | Type::App(..))
+            {
+                continue;
+            }
+            if !matches!(self.find_abstract_or_open(cx, head, false), FoundAbs::None) {
+                has_abs = true;
+            }
+            active.push(item);
+        }
+        if !has_abs || active.len() < 2 {
+            return Ok(());
+        }
+        let mut tags: SmallVec<[(&ArcStr, usize, &Type, &Type); 8]> = SmallVec::new();
+        for &(head, written) in active.iter() {
+            match head {
+                Type::Variant(tag, ts, _) => {
+                    match tags.iter().find(|(t, n, _, _)| *t == tag && *n == ts.len()) {
+                        Some((_, _, prev_head, prev_written))
+                            if !self.same(&mut cx.same, prev_head, head) =>
+                        {
+                            return Err(PackRefusal::BareAbstract {
+                                union: union.clone(),
+                                a: (*prev_written).clone(),
+                                b: written.clone(),
+                                read_by: read_by.clone(),
+                            });
+                        }
+                        Some(_) => (),
+                        None => tags.push((tag, ts.len(), head, written)),
+                    }
+                }
+                _ => {
+                    if let Some((_, other_written)) = active
+                        .iter()
+                        .copied()
+                        .find(|(h, _)| !self.same(&mut cx.same, h, head))
+                    {
+                        return Err(PackRefusal::BareAbstract {
+                            union: union.clone(),
+                            a: written.clone(),
+                            b: other_written.clone(),
+                            read_by: read_by.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pack_union(&mut self, cx: &mut WireCx, t: &Type) -> Result<(), PackRefusal> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
         let mut seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice)>> = LPooled::take();
         let mut seen_sets = PinnedNodeSet::new();
         self.pack_members(t, &mut members, &mut seen_refs, &mut seen_sets);
+
+        if let Some(read_by) = self.read_by.clone() {
+            let mut non_null: SmallVec<[(Type, Type); 8]> = SmallVec::new();
+            let mut errors: SmallVec<[(Type, Type); 4]> = SmallVec::new();
+            for (head, written) in members.iter() {
+                match head {
+                    Type::Primitive(p) => {
+                        if p.contains(Typ::Error) {
+                            errors.push((Type::Any, written.clone()));
+                        }
+                        let rest = *p & !(Typ::Null | Typ::Error);
+                        if !rest.is_empty() {
+                            non_null.push((Type::Primitive(rest), written.clone()));
+                        }
+                    }
+                    Type::Error(e) => {
+                        let e_head = self.pack_head(e).unwrap_or_else(|| (**e).clone());
+                        errors.push((e_head, written.clone()));
+                    }
+                    _ => non_null.push((head.clone(), written.clone())),
+                }
+            }
+            self.check_bare_group(cx, t, &read_by, &non_null)?;
+            self.check_bare_group(cx, t, &read_by, &errors)?;
+            if !errors.is_empty() {
+                let err_has_abs = errors.iter().any(|(h, _)| {
+                    (!self.defer_rigid_untagged
+                        || !matches!(h, Type::Rigid(_) | Type::App(..)))
+                        && !matches!(
+                            self.find_abstract_or_open(cx, h, false),
+                            FoundAbs::None
+                        )
+                });
+                let mut cache: LPooled<AHashMap<(Named, DefSlice), bool>> =
+                    LPooled::take();
+                let mut active: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
+                let mut active_rigids: LPooled<AHashSet<usize>> = LPooled::take();
+                for (head, written) in non_null.iter() {
+                    if self.defer_rigid_untagged
+                        && matches!(head, Type::Rigid(_) | Type::App(..))
+                    {
+                        continue;
+                    }
+                    let mut hit_cycle = false;
+                    if self.bare_may_be_error(
+                        head,
+                        &mut cache,
+                        &mut active,
+                        &mut active_rigids,
+                        &mut hit_cycle,
+                    ) && (err_has_abs
+                        || !matches!(
+                            self.find_abstract_or_open(cx, head, false),
+                            FoundAbs::None
+                        ))
+                    {
+                        return Err(PackRefusal::BareAbstract {
+                            union: t.clone(),
+                            a: written.clone(),
+                            b: errors[0].1.clone(),
+                            read_by,
+                        });
+                    }
+                }
+            }
+            return members
+                .iter()
+                .try_for_each(|(_, written)| self.pack_walk(cx, written));
+        }
 
         let mut bucket_idx: LPooled<AHashMap<WireBucket, usize>> = LPooled::take();
         let mut buckets: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
@@ -1555,7 +1846,7 @@ impl<'a> Walk<'a> {
                 let Some((_, body)) = self.expand(b) else { return false };
                 self.same(cx, a, &body)
             }
-            // CR gemini for claude: [bug/critical] `Walk::same_inner` flattens
+            // XCR gemini for claude: [bug/critical] `Walk::same_inner` flattens
             // unions via `self.members(..., None)`, which strips `Typ::Error`
             // and ignores `Type::Error(_)`. Distinct types such as
             // `Result<i64, `A>`, `Result<i64, `B>`, and `i64` therefore compare
@@ -1565,12 +1856,26 @@ impl<'a> Walk<'a> {
             // corrupts into `Id<Result<i64, `A>>(42)`. Pass an error-collecting
             // vec to `self.members` (and compare error sets + `Typ::Error`)
             // inside `same_inner`. (rev1228g-07)
+            // 2026-12-28 gemini: Pinned by
+            // same_inner_distinguishes_error_members_in_unions,
+            // pack_and_json_refuse_abstract_unions_differing_only_in_error_type,
+            // and json_refuses_abstract_unions_differing_only_in_error_type.
             (a, b) if union(a) || union(b) => {
                 let (mut xs, mut ys) = (SmallVec::new(), SmallVec::new());
-                self.members(a, &mut xs, &mut vec![], None);
-                self.members(b, &mut ys, &mut vec![], None);
-                let covers = |cx: &mut Same, xs: &[(Type, Type)], ys: &[(Type, Type)]| {
-                    xs.iter().all(|(x, _)| ys.iter().any(|(y, _)| self.same(cx, x, y)))
+                self.same_members(
+                    a,
+                    &mut xs,
+                    &mut LPooled::take(),
+                    &mut PinnedNodeSet::new(),
+                );
+                self.same_members(
+                    b,
+                    &mut ys,
+                    &mut LPooled::take(),
+                    &mut PinnedNodeSet::new(),
+                );
+                let covers = |cx: &mut Same, xs: &[Type], ys: &[Type]| {
+                    xs.iter().all(|x| ys.iter().any(|y| self.same(cx, x, y)))
                 };
                 covers(cx, &xs, &ys) && covers(cx, &ys, &xs)
             }
@@ -1598,6 +1903,54 @@ impl<'a> Walk<'a> {
             ) => i == j && all(cx, p, q),
             _ => false,
         }
+    }
+
+    /// All members of a union `t` for structural type equality (`Walk::same`),
+    /// preserving `Type::Error` and `Typ::Error`.
+    fn same_members(
+        &self,
+        t: &Type,
+        out: &mut SmallVec<[Type; 8]>,
+        seen_refs: &mut AHashSet<(TypeDefId, DefSlice)>,
+        seen_sets: &mut PinnedNodeSet,
+    ) {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.same_members(&s.typ, out, seen_refs, seen_sets),
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => self.same_members(&b, out, seen_refs, seen_sets),
+                None => out.push(t.clone()),
+            },
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(f) => self.same_members(&f, out, seen_refs, seen_sets),
+                None => out.push(t.clone()),
+            },
+            Type::Set(ms) => {
+                if seen_sets.visit_part(t) {
+                    ms.iter()
+                        .for_each(|m| self.same_members(m, out, seen_refs, seen_sets));
+                }
+            }
+            Type::Primitive(p) => {
+                p.iter().for_each(|b| out.push(Type::Primitive(b.into())))
+            }
+            Type::Bottom => (),
+            Type::Ref(tr) => match self.expand(t) {
+                Some((def, body)) => {
+                    let app = (def, DefSlice::resolve(&tr.params, self.env));
+                    if seen_refs.insert(app) {
+                        match self.pack_head(&body) {
+                            Some(h @ (Type::Set(_) | Type::Primitive(_))) => {
+                                self.same_members(&h, out, seen_refs, seen_sets);
+                            }
+                            Some(Type::Bottom) => (),
+                            _ => out.push(t.clone()),
+                        }
+                    }
+                }
+                None => out.push(t.clone()),
+            },
+            t => out.push(t.clone()),
+        })
     }
 
     fn union(&mut self, t: &Type) -> Result<(), TextRefusal> {

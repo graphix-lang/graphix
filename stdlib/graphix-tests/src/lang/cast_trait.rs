@@ -382,3 +382,136 @@ run!(discernible_refuses_distinct_tvar_rust_abstract_union, r#"{
     let eq = |x: [db::Tree<string, fn() -> 'a>, db::Tree<string, fn() -> 'b>], y: [db::Tree<string, fn() -> 'a>, db::Tree<string, fn() -> 'b>]| x == y;
     eq
 }"#, refused("Discernible"); FuseExpect::None);
+
+run!(pack_and_json_refuse_abstract_unions_differing_only_in_error_type, r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let x: [Id<Result<i64, `A>>, Id<Result<i64, `B>>] = Id(42);
+    pack::write_bytes(x)
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(json_refuses_abstract_unions_differing_only_in_error_type, r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let x: [Id<Result<i64, `A>>, Id<Result<i64, `B>>] = Id(42);
+    json::write_str(x)
+}"#, refused("JsonData"); FuseExpect::None);
+
+run!(pack_refuses_bare_abstract_union_inside_custom_from_value, r#"{
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Box = Abstract<[Meters, f64]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[Meters, f64]>(v) { error as e => e, x => Box(x) }
+    };
+    pack::write_bytes(Box(Meters(5.0)))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_refuses_bare_abstract_cross_numeric_and_array_unions_inside_custom_from_value, r#"{
+    type A = Abstract<i64>;
+    impl Cast for A {};
+    type Box = Abstract<[A, u64]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[A, u64]>(v) { error as e => e, x => Box(x) }
+    };
+    pack::write_bytes(Box(A(1)))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_refuses_bare_abstract_array_vs_tuple_inside_custom_from_value, r#"{
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Box = Abstract<[Array<Meters>, (f64, f64)]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[Array<Meters>, (f64, f64)]>(v) { error as e => e, x => Box(x) }
+    };
+    pack::write_bytes(Box([Meters(1.0), Meters(2.0)]))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_admits_tagged_bare_abstract_union_inside_custom_from_value, r#"{
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Box = Abstract<[`M(Meters), `F(f64)]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[`M(Meters), `F(f64)]>(v) { error as e => e, x => Box(x) }
+    };
+    let a: Array<Box> = [Box(`M(Meters(5.0))), Box(`F(5.0))];
+    let back: Array<Box> = pack::read(pack::write_bytes(a)$)$;
+    (back == a, "[back]")
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 2
+            && xs[0] == Value::Bool(true)
+            && xs[1] == Value::from("[Box(`M(Meters(5.0))), Box(`F(5.0))]"))
+}; FuseExpect::Jit);
+
+run!(cast_read_memo_preserves_source_type_for_shared_composite, r#"{
+    type U = [{x: [(i64, i64), Array<i64>]}, string];
+    let elem = {x: [1, 2]};
+    let typed: Array<{x: Array<i64>}> = [elem];
+    let wide: Array<{x: Any}> = typed;
+    let a = cast<[(Array<U>, Array<U>), i64]>((wide, typed))$;
+    let b = cast<[(Array<U>, Array<U>), i64]>((typed, wide))$;
+    ("[a]", "[b]")
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 2
+            && xs[0] == Value::from("([{x: (1, 2)}], [{x: [1, 2]}])")
+            && xs[1] == Value::from("([{x: [1, 2]}], [{x: (1, 2)}])"))
+}; FuseExpect::Jit);
+
+run!(pack_read_marked_changed_unions_handle_unions_nesting_strict_and_overflow, r#"{
+    type Box = Abstract<{id: i64, x: f64}>;
+    impl Cast for Box {};
+    let r1: [({id: i64, v: string}, i64), ([{id: i64}, null], string)] =
+        pack::read(pack::write_bytes(({id: 1, v: "05", x: true}, 42))$)$;
+    let r2: [{outer: {id: i64}}, {outer: {id: i64, x: f64}}] =
+        pack::read(pack::write_bytes({outer: {id: 1, x: 2}})$)$;
+    let r3: [{outer: {id: i64}}, {outer: {id: i64, x: f64}}] =
+        pack::read(#strict: true, pack::write_bytes({outer: {id: 1, x: 2}})$)$;
+    let r4: [{id: i64}, Box] =
+        pack::read(#strict: true, pack::write_bytes({id: 1, x: 2})$)$;
+    let r5: [{id: i64, v: string}, {id: i64, v: f32, x: bool}] =
+        pack::read(pack::write_bytes({id: 1, v: "1e300", x: true})$)$;
+    "[r1] | [r2] | [r3] | [r4] | [r5]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"({id: 1, v: "05"}, 42) | {outer: {id: 1, x: 2.0}} | {outer: {id: 1, x: 2.0}} | Box({id: 1, x: 2.0}) | {id: 1, v: "1e300"}"#)
+}; FuseExpect::Jit);
+
+run!(cast_checks_abstract_identity_and_nested_parametric_abstracts_in_unions, r#"{
+    type W = Abstract<i64>;
+    impl Cast for W {};
+    type S = Abstract<string>;
+    impl Cast for S {};
+    type A = Abstract<i64>;
+    impl Cast for A {};
+    type B = Abstract<i64>;
+    impl Cast for B {};
+    type Wrap<'a> = Abstract<'a>;
+    impl<'a> Cast for Wrap<'a> {};
+    let r1 = cast<[(W, i64), (string, i64)]>((S("05"), 1))$;
+    let r2 = cast<[(A, i64), (B, i64)]>((B(1), i32:1))$;
+    let r3 = cast<[i64, Wrap<Wrap<string>>]>("05")$;
+    let r4 = cast<[Wrap<Wrap<i64>>, Wrap<Wrap<string>>]>("05")$;
+    "[r1] | [r2] | [r3] | [r4]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"("05", 1) | (B(1), 1) | Wrap(Wrap("05")) | Wrap(Wrap("05"))"#)
+}; FuseExpect::Jit);
+
+run!(cast_union_filling_struct_survives_failing_whole_and_interleaved_ref_aliases, r#"{
+    let raw1: Any = [["b", 1000], ["c", 2]];
+    let r1 = cast<[{a: [i64, null], b: i64, c: i64}, Array<(string, i64)>, ((string, u8), (string, u8))]>(raw1)$;
+    type A_Fill = {a: [i64, null], b: i64};
+    type B_Map = Map<string, i64>;
+    type C_Exact = {b: null};
+    let raw2: Any = [["b", "7"]];
+    let r2 = cast<[A_Fill, B_Map, C_Exact]>(raw2)$;
+    type A_Map = Map<string, i64>;
+    let raw3: Any = [];
+    let r3 = cast<[A_Map, {a: [i64, null]}]>(raw3)$;
+    "[r1] | [r2] | [r3]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == "{a: null, b: 1000, c: 2} | {a: null, b: 7} | {}")
+}; FuseExpect::Jit);
