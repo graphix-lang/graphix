@@ -1536,6 +1536,12 @@ impl Solving {
     // lang::types::rev1229_27_strip_after_ref_only_select and
     // rev1229_27_strip_after_ref_only_select_param_payload_refused alongside all 3
     // prior rev1229_27 pins.
+    // 2026-12-29 gemini: Fixed walk_mut_select_parts in bounds::select::route so
+    // select_unbound_written records negative open vars (including callbacks, all/rest
+    // binders, and fallback shapes) for any binder that has not already received the
+    // matched value in cell_lower; keeps
+    // lang::cr_bounds_fix::strip_waits_for_slice_select_callback_write_inside_fn
+    // refused.
 
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
@@ -4231,12 +4237,21 @@ impl Solving {
         if self.reaches_reads_type(u, min) {
             return true;
         }
+        if !u.is_open()
+            || quantified(u)
+            || !fixes(u, min)
+            || self.fixing.contains(&u.cell_addr())
+        {
+            return false;
+        }
         let target = u.cell_addr();
         let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
         let mut work: SmallVec<[TVar; 8]> = SmallVec::new();
         for c in self.cells.iter() {
             if c.is_open()
                 && !quantified(c)
+                && fixes(c, min)
+                && !self.fixing.contains(&c.cell_addr())
                 && reads_type(c)
                 && seen.insert(c.cell_addr())
             {
@@ -4250,7 +4265,12 @@ impl Solving {
             let mut next: SmallVec<[TVar; 8]> = SmallVec::new();
             outflow_cells(&w, None, true, &mut next);
             for n in next {
-                if n.is_open() && !quantified(&n) && seen.insert(n.cell_addr()) {
+                if n.is_open()
+                    && !quantified(&n)
+                    && fixes(&n, min)
+                    && !self.fixing.contains(&n.cell_addr())
+                    && seen.insert(n.cell_addr())
+                {
                     work.push(n);
                 }
             }

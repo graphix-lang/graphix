@@ -2414,11 +2414,28 @@ impl Solving {
         go(env, t, &mut seen_cells, &mut seen_refs, &mut seen_nodes)
     }
 
+    fn record_unbound(
+        env: &Env,
+        t: &Type,
+        unbound: &mut Option<&mut SmallVec<[TVar; 8]>>,
+    ) {
+        if let Some(unbound) = unbound.as_deref_mut() {
+            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen_neg = PinnedKeySet::new();
+            negative_open_vars_in(env, t, unbound, &mut seen_cells, &mut seen_neg);
+        }
+    }
+
+    fn binder_has(v: &TVar, s: &Type) -> bool {
+        (!v.is_open() && !matches!(v.binding().as_ref().map(shallow), Some(Type::Bottom)))
+            || v.cell_lower().iter().any(|l| strictly_identical(&deep(l), s))
+    }
+
     /// Collect `(binder, source_type)` pairs for `&mut`-carrying pattern
     /// positions of `pat` against `t` that are not touched by an undecided
-    /// sibling pattern; also records `&mut` targets still behind an unbound
-    /// pattern (`Whole`, open `Test`, or an open cell whose `&mut` is not yet
-    /// flowing) into `unbound`.
+    /// sibling pattern; also records negative open variables (both `&mut`
+    /// targets and callback parameters) still behind an unbound pattern
+    /// position into `unbound`.
     fn walk_mut_select_parts(
         env: &Env,
         pat: &Pat,
@@ -2469,36 +2486,17 @@ impl Solving {
             (Pat::Any(Some(v)), _) => {
                 if Self::holds_mut_ref(env, &s) {
                     binds.push((v.clone(), s.clone()));
-                    if let Some(unbound) = unbound.as_deref_mut()
-                        && v.is_open()
-                        && !v.cell_lower().iter().any(|l| Self::holds_mut_ref(env, l))
-                    {
-                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                        let mut seen_neg = PinnedKeySet::new();
-                        negative_open_vars_in(
-                            env,
-                            &s,
-                            unbound,
-                            &mut seen_cells,
-                            &mut seen_neg,
-                        );
-                    }
+                }
+                if !Self::binder_has(v, &s) {
+                    Self::record_unbound(env, &s, &mut unbound);
                 }
             }
             (Pat::Whole(v, p), _) => {
                 let v_used = !uses(v).is_empty()
                     || !v.cell_upper().is_empty()
                     || known(v, |k| !k.sinks.is_empty());
-                if v_used && let Some(unbound) = unbound.as_deref_mut() {
-                    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                    let mut seen_neg = PinnedKeySet::new();
-                    negative_open_vars_in(
-                        env,
-                        &s,
-                        unbound,
-                        &mut seen_cells,
-                        &mut seen_neg,
-                    );
+                if v_used && !Self::binder_has(v, &s) {
+                    Self::record_unbound(env, &s, &mut unbound);
                 }
                 Self::walk_mut_select_parts(
                     env, p, &s, memo, binds, unbound, seen_refs, touched,
@@ -2520,24 +2518,19 @@ impl Solving {
             }
             (Pat::Test(_, p), _) => {
                 if open(&s).is_some() {
-                    if let Some(unbound) = unbound.as_deref_mut() {
-                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                        let mut seen_neg = PinnedKeySet::new();
-                        negative_open_vars_in(
-                            env,
-                            &s,
-                            unbound,
-                            &mut seen_cells,
-                            &mut seen_neg,
-                        );
-                    }
+                    Self::record_unbound(env, &s, &mut unbound);
                 } else {
                     Self::walk_mut_select_parts(
                         env, p, &s, memo, binds, unbound, seen_refs, touched,
                     );
                 }
             }
-            (Pat::Tuple(_, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
+            (Pat::Tuple(all, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
+                if let Some(v) = all
+                    && !Self::binder_has(v, &s)
+                {
+                    Self::record_unbound(env, &s, &mut unbound);
+                }
                 for (p, ft) in ps.iter().zip(ts.iter()) {
                     Self::walk_mut_select_parts(
                         env,
@@ -2551,9 +2544,14 @@ impl Solving {
                     );
                 }
             }
-            (Pat::Variant(_, tag, ps), Type::Variant(t2, ts, _))
+            (Pat::Variant(all, tag, ps), Type::Variant(t2, ts, _))
                 if tag == t2 && ps.len() == ts.len() =>
             {
+                if let Some(v) = all
+                    && !Self::binder_has(v, &s)
+                {
+                    Self::record_unbound(env, &s, &mut unbound);
+                }
                 for (p, ft) in ps.iter().zip(ts.iter()) {
                     Self::walk_mut_select_parts(
                         env,
@@ -2567,7 +2565,12 @@ impl Solving {
                     );
                 }
             }
-            (Pat::Struct(_, fs, _), Type::Struct(ts)) => {
+            (Pat::Struct(all, fs, _), Type::Struct(ts)) => {
+                if let Some(v) = all
+                    && !Self::binder_has(v, &s)
+                {
+                    Self::record_unbound(env, &s, &mut unbound);
+                }
                 for (name, p) in fs {
                     if let Some((_, ft, _)) = ts.iter().find(|(n, ..)| n == name) {
                         Self::walk_mut_select_parts(
@@ -2583,37 +2586,29 @@ impl Solving {
                     }
                 }
             }
-            (Pat::Abs(_, id, p), Type::Abstract { id: have, params }) if id == have => {
+            (Pat::Abs(all, id, p), Type::Abstract { id: have, params }) if id == have => {
+                if let Some(v) = all
+                    && !Self::binder_has(v, &s)
+                {
+                    Self::record_unbound(env, &s, &mut unbound);
+                }
                 if let Some(body) = rep(env, have, params) {
                     Self::walk_mut_select_parts(
                         env, p, &body, memo, binds, unbound, seen_refs, touched,
                     );
-                }
-            }
-            (Pat::Elems { elems, open: rest, .. }, Type::Array(e) | Type::List(e)) => {
-                for p in elems {
-                    Self::walk_mut_select_parts(
-                        env,
-                        p,
-                        e,
-                        memo,
-                        binds,
-                        unbound.as_deref_mut(),
-                        seen_refs,
-                        touched,
-                    );
-                }
-                if let Some(Some(v)) = rest
-                    && Self::holds_mut_ref(env, &s)
-                {
-                    binds.push((v.clone(), s.clone()));
+                } else {
+                    Self::record_unbound(env, &s, &mut unbound);
                 }
             }
             (
-                Pat::ElemsPrefix { elems, tail: rest, .. }
-                | Pat::ElemsSuffix { elems, head: rest, .. },
+                Pat::Elems { all, elems, open: rest, .. },
                 Type::Array(e) | Type::List(e),
             ) => {
+                if let Some(v) = all
+                    && !Self::binder_has(v, &s)
+                {
+                    Self::record_unbound(env, &s, &mut unbound);
+                }
                 for p in elems {
                     Self::walk_mut_select_parts(
                         env,
@@ -2626,41 +2621,55 @@ impl Solving {
                         touched,
                     );
                 }
-                if let Some(v) = rest
-                    && Self::holds_mut_ref(env, &s)
+                if let Some(Some(v)) = rest {
+                    if Self::holds_mut_ref(env, &s) {
+                        binds.push((v.clone(), s.clone()));
+                    }
+                    if !Self::binder_has(v, &s) {
+                        Self::record_unbound(env, &s, &mut unbound);
+                    }
+                }
+            }
+            (
+                Pat::ElemsPrefix { all, elems, tail: rest, .. }
+                | Pat::ElemsSuffix { all, elems, head: rest, .. },
+                Type::Array(e) | Type::List(e),
+            ) => {
+                if let Some(v) = all
+                    && !Self::binder_has(v, &s)
                 {
-                    binds.push((v.clone(), s.clone()));
+                    Self::record_unbound(env, &s, &mut unbound);
+                }
+                for p in elems {
+                    Self::walk_mut_select_parts(
+                        env,
+                        p,
+                        e,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+                if let Some(v) = rest {
+                    if Self::holds_mut_ref(env, &s) {
+                        binds.push((v.clone(), s.clone()));
+                    }
+                    if !Self::binder_has(v, &s) {
+                        Self::record_unbound(env, &s, &mut unbound);
+                    }
                 }
             }
             (_, Type::TVar(u)) if u.is_open() && !quantified(u) => {
                 if touched(u) {
-                    if let Some(unbound) = unbound.as_deref_mut() {
-                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                        let mut seen_neg = PinnedKeySet::new();
-                        negative_open_vars_in(
-                            env,
-                            &s,
-                            unbound,
-                            &mut seen_cells,
-                            &mut seen_neg,
-                        );
-                    }
+                    Self::record_unbound(env, &s, &mut unbound);
                     return;
                 }
                 let mut seen = SmallVec::new();
                 let fl = flowing(u, &mut seen);
                 if fl.is_empty() {
-                    if let Some(unbound) = unbound.as_deref_mut() {
-                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                        let mut seen_neg = PinnedKeySet::new();
-                        negative_open_vars_in(
-                            env,
-                            &s,
-                            unbound,
-                            &mut seen_cells,
-                            &mut seen_neg,
-                        );
-                    }
+                    Self::record_unbound(env, &s, &mut unbound);
                 } else {
                     for l in fl {
                         Self::walk_mut_select_parts(
@@ -2676,7 +2685,7 @@ impl Solving {
                     }
                 }
             }
-            _ => (),
+            _ => Self::record_unbound(env, &s, &mut unbound),
         });
     }
 

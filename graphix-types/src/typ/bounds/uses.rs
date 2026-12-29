@@ -97,6 +97,10 @@ use triomphe::Arc;
 // ok_or output cells keep open variables fed by unread type-directed cells. Also
 // skipped bare open non-quantified vars in relate::one_member. Pinned by
 // lang::types::rev1230_16_ok_or_strip_beside_annotated_json_read.
+// 2026-12-29 gemini: Added fixes(_, min) and !self.fixing.contains(_) guards to
+// Solving::fed_by_reads_type matching reaches_reads_type so a reads_type cell currently
+// being fixed does not echo its own open forwarding cells back through upper_demand;
+// keeps lang::cr_bounds_fix::typed_read_asked_twice_by_one_variable passing.
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a
