@@ -746,3 +746,79 @@ run!(cast_converting_union_preserves_array_and_list_order, r#"{
     matches!(v, Ok(Value::String(s))
         if &**s == r#"["A", "7"] | [("a", 2)] | [1, 1]"#)
 }; FuseExpect::Jit);
+
+run!(pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip, r#"{
+    type Port = Abstract<i64>;
+    impl Cast for Port {};
+    type Opt = Abstract<i64>;
+    impl Cast for Opt {
+        let to_value = |o: Opt| -> Any select o.0 { 0 => null, n => n };
+        let from_value = |v| select v {
+            null as _ => Opt(0),
+            i64 as n => Opt(n),
+            _ => error(`InvalidCast("bad"))
+        }
+    };
+    type Day = Abstract<i64>;
+    impl Cast for Day {
+        let to_value = |d: Day| -> Any "day [d.0]";
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            s => select str::strip_prefix(#pfx: "day ", s) {
+                null as _ => error(`InvalidCast("not a day")),
+                n => select str::parse(n) {
+                    error as _ => error(`InvalidCast("not a day")),
+                    i64 as i => Day(i)
+                }
+            }
+        }
+    };
+    type W1 = Abstract<[Array<(string, Opt)>, Map<string, Opt>]>;
+    impl Cast for W1 {
+        let from_value = |v| select cast<[Array<(string, Opt)>, Map<string, Opt>]>(v) {
+            error as e => e,
+            x => W1(x)
+        }
+    };
+    type W2 = Abstract<[(Opt, Array<(string, i64)>), (Opt, Map<string, i64>)]>;
+    impl Cast for W2 {
+        let from_value = |v| select cast<[(Opt, Array<(string, i64)>), (Opt, Map<string, i64>)]>(v) {
+            error as e => e,
+            x => W2(x)
+        }
+    };
+    type W3 = Abstract<[(Opt, `Tag), (Opt, string)]>;
+    impl Cast for W3 {
+        let from_value = |v| select cast<[(Opt, `Tag), (Opt, string)]>(v) {
+            error as e => e,
+            x => W3(x)
+        }
+    };
+    type ADay = Day;
+    type ZNull = null;
+    type W4 = Abstract<[(Day, Port), (null, Port)]>;
+    impl Cast for W4 {
+        let from_value = |v| select cast<[(Day, Port), (null, Port)]>(v) {
+            error as e => e,
+            x => W4(x)
+        }
+    };
+    type W5 = Abstract<[(ADay, Port), (ZNull, Port)]>;
+    impl Cast for W5 {
+        let from_value = |v| select cast<[(ADay, Port), (ZNull, Port)]>(v) {
+            error as e => e,
+            x => W5(x)
+        }
+    };
+    let xs1: Array<W1> = [W1({"a" => Opt(0)}), W1([("a", Opt(0))]), W1({"b" => Opt(7)})];
+    let xs2: Array<W2> = [W2((Opt(0), {"a" => 1})), W2((Opt(0), [("a", 1)]))];
+    let xs3: Array<W3> = [W3((Opt(0), `Tag)), W3((Opt(0), "Tag"))];
+    let xs4: Array<W4> = [W4((Day(3), Port(1))), W4((null, Port(2)))];
+    let xs5: Array<W5> = [W5((Day(3), Port(1))), W5((null, Port(2)))];
+    let b1: Array<W1> = pack::read(pack::write_bytes(xs1)$)$;
+    let b2: Array<W2> = pack::read(pack::write_bytes(xs2)$)$;
+    let b3: Array<W3> = pack::read(pack::write_bytes(xs3)$)$;
+    let b4: Array<W4> = pack::read(pack::write_bytes(xs4)$)$;
+    let b5: Array<W5> = pack::read(pack::write_bytes(xs5)$)$;
+    [b1 == xs1, b2 == xs2, b3 == xs3, b4 == xs4, b5 == xs5]
+}"#, is(Value::Array([const { Value::Bool(true) }; 5].into_iter().collect())); FuseExpect::Jit);

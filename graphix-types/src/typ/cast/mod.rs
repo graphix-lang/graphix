@@ -287,6 +287,10 @@ enum SrcKey {
 // per-element deep hashing of wide inline record parameters. Regression pins:
 // typ::cast::tests::inline_generic_source_param_resolves_def_slice_once_per_allocation
 // and lang::cast_trait::cast_array_of_inline_generic_record_handles_wide_record.
+// 2026-12-29 gemini: Pin name correction: unit pin is
+// typ::cast::tests::inline_generic_source_param_resolves_def_slice_once_per_allocation
+// (no separate cast_trait test; verified live via
+// design/review-2026-12-26/repro/rev1230-27-inline-param-hash.py).
 fn src_key(cx: &mut CastCx, env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
     let Some(s) = src else { return (SrcKey::None, None) };
     ensure_sufficient(|| match s {
@@ -767,6 +771,8 @@ impl Type {
     // generic, and custom-to_value abstracts stay linear. Regression pins:
     // typ::cast::tests::shared_abstract_dag_cast_is_linear_in_depth and
     // lang::cast_trait::cast_shared_abstract_dag_is_linear.
+    // 2026-12-29 gemini: Integration test name correction:
+    // lang::cast_trait::cast_shared_abstract_dag_is_linear_for_non_generic_and_generic.
     fn cast_out_abstract(
         &self,
         env: &Env,
@@ -1590,6 +1596,8 @@ impl Type {
     // report the type names no field <name> just like marked structs. Regression pins:
     // typ::cast::tests::strict_unmarked_union_refusal_names_unnamed_field and
     // lang::cast_trait::strict_json_union_refusal_names_unnamed_field.
+    // 2026-12-29 gemini: Integration test name correction:
+    // lang::cast_trait::json_and_toml_strict_union_refusal_names_unnamed_field.
 
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked

@@ -1639,6 +1639,9 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
             ("AOpt", "Abstract<[i64, null]>"),
             ("Pos", "Abstract<i64>"),
             ("Day", "Abstract<i64>"),
+            ("Opt", "Abstract<i64>"),
+            ("ADay", "Day"),
+            ("ZNull", "null"),
             ("ToOnly", "Abstract<i64>"),
             ("LPort", "List<Port>"),
             ("LMeters", "List<Meters>"),
@@ -1661,6 +1664,7 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
     let outer_id = AbstractId::of(&root, "Outer");
     let pos_id = AbstractId::of(&root, "Pos");
     let day_id = AbstractId::of(&root, "Day");
+    let opt_id = AbstractId::of(&root, "Opt");
     let to_only_id = AbstractId::of(&root, "ToOnly");
 
     let mut reg_cast = |id: AbstractId, has_to: bool, has_from: bool| {
@@ -1690,6 +1694,7 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
     reg_cast(outer_id, false, true);
     reg_cast(pos_id, false, true);
     reg_cast(day_id, true, true);
+    reg_cast(opt_id, true, true);
     reg_cast(to_only_id, true, false);
 
     let hooks = ValueHookDispatch {
@@ -1705,6 +1710,10 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
                 let Value::I64(n) = g.payload else { return Some(CastHook::Ran(None)) };
                 let s = format_compact!("day {n}");
                 Some(CastHook::Ran(Some(Value::String(ArcStr::from(s.as_str())))))
+            } else if g.name == "Opt" {
+                let Value::I64(n) = g.payload else { return Some(CastHook::Ran(None)) };
+                let out = if n == 0 { Value::Null } else { Value::I64(n) };
+                Some(CastHook::Ran(Some(out)))
             } else if g.name == "ToOnly" {
                 let Value::I64(n) = g.payload else { return Some(CastHook::Ran(None)) };
                 let s = format_compact!("{n}");
@@ -1733,9 +1742,31 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
                 };
                 return Some(CastHook::Ran(Some(res)));
             }
+            if let Type::Abstract { id, .. } = t
+                && id.name().as_deref() == Some("Opt")
+            {
+                let res = match v {
+                    Value::Null => crate::abstract_value::wrap(
+                        *id,
+                        literal!("Opt"),
+                        crate::TypSlice::from_iter([]),
+                        Value::I64(0),
+                    ),
+                    Value::I64(n) => crate::abstract_value::wrap(
+                        *id,
+                        literal!("Opt"),
+                        crate::TypSlice::from_iter([]),
+                        Value::I64(*n),
+                    ),
+                    _ => errf!(CAST_ERR_TAG, "bad"),
+                };
+                return Some(CastHook::Ran(Some(res)));
+            }
             Some(CastHook::Representation)
         },
-        read_as_rep: |_, g| g.name != "Outer" && g.name != "Pos" && g.name != "Day",
+        read_as_rep: |_, g| {
+            g.name != "Outer" && g.name != "Pos" && g.name != "Day" && g.name != "Opt"
+        },
     };
 
     const ABS_LEAVES: &[&str] = &[
@@ -1843,7 +1874,12 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
             "[Day, null]",
             "[ToOnly, null]",
             "{joined: [Day, null], name: string}",
+            "[(Day, Port), (null, Port)]",
+            "[(ADay, Port), (ZNull, Port)]",
             "[(Day, i64), (Day, string)]",
+            "[Array<(string, Opt)>, Map<string, Opt>]",
+            "[(Opt, Array<(string, i64)>), (Opt, Map<string, i64>)]",
+            "[(Opt, `Tag), (Opt, string)]",
             "[Map<string, Day>, Array<(string, Day)>]",
             "[Map<string, ToOnly>, Array<(string, ToOnly)>]",
             "[Map<string, State>, Array<(string, State)>]",
@@ -1879,7 +1915,14 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
         }
 
         // Empty unmarked array values beside a `Type::Ref` alias to `List<...>`
-        // must stay arrays instead of converting to empty lists.
+        // must stay arrays instead of converting to empty lists, and custom
+        // `to_value` emitting `null` must stay in its enclosing composite class.
+        let opt0 = crate::abstract_value::wrap(
+            opt_id,
+            literal!("Opt"),
+            crate::TypSlice::from_iter([]),
+            Value::I64(0),
+        );
         for (union_str, inner_val) in [
             ("[LPort, Array<string>]", Value::Array(netidx_value::ValArray::from([]))),
             (
@@ -1900,6 +1943,27 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
                     Value::String(literal!("a")),
                     Value::Array(netidx_value::ValArray::from([])),
                 )])),
+            ),
+            (
+                "[Array<(string, Opt)>, Map<string, Opt>]",
+                Value::Map(netidx_value::Map::from_iter([(
+                    Value::String(literal!("a")),
+                    opt0.clone(),
+                )])),
+            ),
+            (
+                "[(Opt, Array<(string, i64)>), (Opt, Map<string, i64>)]",
+                rep::tuple([
+                    opt0.clone(),
+                    Value::Map(netidx_value::Map::from_iter([(
+                        Value::String(literal!("a")),
+                        Value::I64(1),
+                    )])),
+                ]),
+            ),
+            (
+                "[(Opt, `Tag), (Opt, string)]",
+                rep::tuple([opt0, rep::make_variant(literal!("Tag"), [])]),
             ),
         ] {
             let u = parse_type(union_str).unwrap().scope_refs(&root).normalize();

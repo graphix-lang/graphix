@@ -361,7 +361,7 @@ pub(super) fn in_own_class(
                         return false;
                     }
                     if !env.written_as_representation_type(*id, params) {
-                        return env.casts_type(*id, params) && !matches!(v, Value::Null);
+                        return env.casts_type(*id, params);
                     }
                     let at = (*id, params.clone(), vk);
                     if cx.abstracts_active.len() >= abstract_value::MAX_DEPTH

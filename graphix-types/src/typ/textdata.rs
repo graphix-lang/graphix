@@ -1034,6 +1034,13 @@ impl<'a> Walk<'a> {
     // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits,
     // lang::cast_trait::pack_admits_optional_custom_to_value_inside_from_value, and
     // lang::cast_trait::pack_refuses_optional_nullable_rep_abstract_inside_from_value.
+    // 2026-12-29 gemini: Follow-up: dropped && !matches!(v, Value::Null) from
+    // in_own_class for custom to_value so a custom to_value emitting null stays in its
+    // enclosing composite class ([Array<(string, Opt)>, Map<string, Opt>], [(Opt,
+    // Array<..>), (Opt, Map<..>)], [(Opt, `Tag), (Opt, string)]) while [Day, null] and
+    // [(Day, Port), (null, Port)] still read null first; pinned by
+    // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits and
+    // lang::cast_trait::pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip.
     fn wire_meet_bare_abstract(
         &self,
         cx: &mut WireCx,
@@ -1461,6 +1468,9 @@ impl<'a> Walk<'a> {
     // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits
     // (4,000 random unions + targeted cases) and
     // lang::cast_trait::pack_refuses_bare_abstract_{list_vs_array,array_vs_tuple,array_vs_tuple_no_abstract,array_vs_tuple_beside_variant_abstract}.
+    // 2026-12-29 gemini: Integration test name correction:
+    // lang::cast_trait::pack_refuses_bare_abstract_{list_vs_array_and_array_vs_tuple,array_vs_tuple_same_abstract,array_vs_tuple_without_abstract,array_vs_tuple_beside_variant_abstract}
+    // and lang::cast_trait::pack_admits_bare_abstract_map_vs_array_of_marked_state.
     fn wire_meet_inner(
         &self,
         cx: &mut WireCx,

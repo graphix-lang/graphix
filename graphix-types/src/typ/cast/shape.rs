@@ -618,6 +618,8 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
 // design/distinct_composite_forms.md. Regression pins:
 // typ::cast::tests::fields_changed_compares_dropped_fields_per_record_depth and
 // lang::cast_trait::marked_cast_keeps_deeper_record_over_shallower_dropped_field.
+// 2026-12-29 gemini: Integration test name correction:
+// lang::cast_trait::pack_read_deeper_nested_records_keep_shallower_fields.
 /// Per-record-depth field counts, canonicalized with no trailing zeros so
 /// lexicographical ordering compares shallower depths before deeper ones.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
