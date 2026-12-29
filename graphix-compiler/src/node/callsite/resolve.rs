@@ -367,6 +367,14 @@ fn same_arg_node(a: &Node, b: &Node) -> bool {
 // ParMode::Off == ParMode::Force determinism),
 // lang::functions::native_reports_per_statement_static_instance_cap,
 // node::callsite::test::callsite_capped_round_trips_through_image.
+// 2026-12-29 gemini: Scope the MAX_STMT_INSTANCES=8192 budget per outermost call tree
+// (when resolving_lambdas is empty and not in_deferred) and guard
+// materialize_deferred_collections with CompileCtx::with_deferred_budget (in_deferred)
+// so sibling outermost calls like
+// lang::cr_compiler_fusion::capture_chain_fuses_with_shared_grow_slot never starve each
+// other while Capped::Nest leaves remain bounded across fusion (pinned by the D=20
+// direct branching array::fold case in
+// lang::image::branching_hof_nest_caps_static_instances).
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's or written nest's tree branch: `(fanout, nest_fanout)`.
 fn body_call_fanout<'a>(
@@ -987,7 +995,7 @@ impl CallSite {
             }
             crate::ResolvingMatch::None => (),
         }
-        if !def.is_builtin() && ctx.stmt_budget() == 0 {
+        if !def.is_builtin() && ctx.stmt_capped() {
             self.capped = Some(Capped::StmtLimit);
             return Ok(());
         }

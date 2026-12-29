@@ -2025,11 +2025,18 @@ fn materialize_deferred_collections(
     node: &mut Node,
     ctx: &mut CompileCtx,
 ) -> anyhow::Result<()> {
+    ctx.with_deferred_budget(|ctx| materialize_deferred_collections_inner(node, ctx))
+}
+
+fn materialize_deferred_collections_inner(
+    node: &mut Node,
+    ctx: &mut CompileCtx,
+) -> anyhow::Result<()> {
     crate::stack::ensure_sufficient(|| {
         if let Some(p) = node.as_prune_mut() {
             let boundary = p.boundary_ref().clone();
             return ctx.in_boundary(Some(&boundary), |ctx| {
-                materialize_deferred_collections(p.child_mut(), ctx)
+                materialize_deferred_collections_inner(p.child_mut(), ctx)
             });
         }
         if let Some(cs) = node.downcast_mut::<CallNode>().and_then(CallNode::call_mut) {
@@ -2038,7 +2045,7 @@ fn materialize_deferred_collections(
                 let mut err = None;
                 apply.for_each_body_mut(&mut |body| {
                     if err.is_none()
-                        && let Err(e) = materialize_deferred_collections(body, ctx)
+                        && let Err(e) = materialize_deferred_collections_inner(body, ctx)
                     {
                         err = Some(e);
                     }
@@ -2051,7 +2058,7 @@ fn materialize_deferred_collections(
         let mut err = None;
         node.for_each_child_mut(&mut |child| {
             if err.is_none()
-                && let Err(e) = materialize_deferred_collections(child, ctx)
+                && let Err(e) = materialize_deferred_collections_inner(child, ctx)
             {
                 err = Some(e);
             }

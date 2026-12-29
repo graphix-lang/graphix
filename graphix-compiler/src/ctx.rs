@@ -290,9 +290,9 @@ pub(crate) struct ResolvingLambda {
 }
 
 /// The active instantiations of every def, innermost first, together with the
-/// deterministic per-statement static-instance budget for the current compile
-/// unit. The frame chain is persistent, so a compile task's fork shares its
-/// parent's frames in O(1).
+/// deterministic static-instance budget for the current outermost call tree
+/// (or deferred collection materialization pass). The frame chain is
+/// persistent, so a compile task's fork shares its parent's frames in O(1).
 #[derive(Clone)]
 pub(crate) struct Resolving {
     head: Option<Arc<ResolvingFrame>>,
@@ -300,6 +300,7 @@ pub(crate) struct Resolving {
     stmt_used: usize,
     stmt_par_depth: u8,
     stmt_tracks_parent: bool,
+    in_deferred: bool,
 }
 
 impl Default for Resolving {
@@ -310,6 +311,7 @@ impl Default for Resolving {
             stmt_used: 0,
             stmt_par_depth: 0,
             stmt_tracks_parent: false,
+            in_deferred: false,
         }
     }
 }
@@ -407,6 +409,7 @@ impl Resolving {
         self.stmt_used = 0;
         self.stmt_par_depth = 0;
         self.stmt_tracks_parent = false;
+        self.in_deferred = false;
     }
 
     fn fork_with(
@@ -422,6 +425,7 @@ impl Resolving {
             stmt_used,
             stmt_par_depth,
             stmt_tracks_parent,
+            in_deferred: self.in_deferred,
         }
     }
 }
@@ -629,7 +633,7 @@ impl CompileCtx {
     ) -> bool {
         let mut stack = self.resolving_lambdas.lock();
         let was_empty = stack.is_empty();
-        if was_empty && crate::node::in_runtime_bind() {
+        if was_empty && !stack.in_deferred && crate::node::in_runtime_bind() {
             stack.reset_stmt_budget();
         }
         stack.push(def, source, r)
@@ -666,15 +670,55 @@ impl CompileCtx {
     pub(crate) fn pop_resolving(&self, def: LambdaId, instance: LambdaInstanceId) {
         let mut stack = self.resolving_lambdas.lock();
         stack.remove(def, instance);
-        if stack.is_empty() && crate::node::in_runtime_bind() {
+        if stack.is_empty() && !stack.in_deferred && crate::node::in_runtime_bind() {
             stack.reset_stmt_budget();
         }
     }
 
-    /// Remaining static-instance budget for the current root statement /
-    /// compile unit.
+    /// Remaining static-instance budget for the active outermost call tree or
+    /// deferred-collection pass.
     pub(crate) fn stmt_budget(&self) -> usize {
         self.resolving_lambdas.lock().stmt_budget
+    }
+
+    /// Whether the active outermost call tree or deferred-collection pass has
+    /// exhausted its static-instance budget.
+    pub(crate) fn stmt_capped(&self) -> bool {
+        let r = self.resolving_lambdas.lock();
+        (!r.is_empty() || r.in_deferred) && r.stmt_budget == 0
+    }
+
+    /// Run `f` under a shared static-instance budget for deferred collection
+    /// materialization so capped leaves cannot reset the budget on each entry.
+    pub(crate) fn with_deferred_budget<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let saved = {
+            let mut r = self.resolving_lambdas.lock();
+            if r.in_deferred {
+                None
+            } else {
+                let prev =
+                    (r.stmt_budget, r.stmt_used, r.stmt_par_depth, r.stmt_tracks_parent);
+                r.stmt_budget = MAX_STMT_INSTANCES;
+                r.stmt_used = 0;
+                r.stmt_par_depth = 0;
+                r.stmt_tracks_parent = false;
+                r.in_deferred = true;
+                Some(prev)
+            }
+        };
+        let res = f(self);
+        if let Some((budget, used, par_depth, tracks_parent)) = saved {
+            let mut r = self.resolving_lambdas.lock();
+            r.stmt_budget = budget;
+            r.stmt_used = used;
+            r.stmt_par_depth = par_depth;
+            r.stmt_tracks_parent = tracks_parent;
+            r.in_deferred = false;
+        }
+        res
     }
 
     /// Depth of nested parallel statement waves inside a function
@@ -1233,7 +1277,7 @@ impl CompileCtx {
     /// resolution in progress; its scratch outputs start empty.
     pub(crate) fn fork(&self) -> Self {
         let r = self.resolving_lambdas.lock();
-        let resolving = if r.is_empty() {
+        let resolving = if r.is_empty() && !r.in_deferred {
             r.fork_with(MAX_STMT_INSTANCES, 0, 0, false)
         } else {
             r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true)
@@ -1243,22 +1287,31 @@ impl CompileCtx {
     }
 
     /// Fork for a serial static bind of a Graphix lambda or collection
-    /// intrinsic: consumes one slot from `stmt_budget` and charges total usage
-    /// back to the parent on [`Self::join`].
+    /// intrinsic: starts a fresh outermost call-tree budget when outside any
+    /// active instantiation or deferred-collection pass, otherwise consumes
+    /// one slot from `stmt_budget` and charges total usage back on
+    /// [`Self::join`].
     pub(crate) fn fork_static_bind(&self) -> Self {
         let r = self.resolving_lambdas.lock();
-        let resolving =
-            r.fork_with(r.stmt_budget.saturating_sub(1), 1, r.stmt_par_depth, true);
+        let resolving = if r.is_empty() && !r.in_deferred {
+            r.fork_with(MAX_STMT_INSTANCES.saturating_sub(1), 1, 0, false)
+        } else {
+            r.fork_with(r.stmt_budget.saturating_sub(1), 1, r.stmt_par_depth, true)
+        };
         drop(r);
         self.fork_inner(resolving)
     }
 
-    /// Fork for a serial static bind of a Rust builtin: preserves the parent's
-    /// remaining budget without charging for the builtin itself, while still
-    /// charging any lambda instances built inside its omitted defaults.
+    /// Fork for a serial static bind of a Rust builtin: preserves the active
+    /// budget without charging for the builtin itself, while still charging
+    /// any lambda instances built inside its omitted defaults.
     pub(crate) fn fork_preserving_budget(&self) -> Self {
         let r = self.resolving_lambdas.lock();
-        let resolving = r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true);
+        let resolving = if r.is_empty() && !r.in_deferred {
+            r.fork_with(MAX_STMT_INSTANCES, 0, 0, false)
+        } else {
+            r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true)
+        };
         drop(r);
         self.fork_inner(resolving)
     }

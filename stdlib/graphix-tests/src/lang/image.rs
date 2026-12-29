@@ -2514,6 +2514,30 @@ async fn branching_hof_nest_caps_static_instances() -> Result<()> {
     cold.shutdown().await;
     assert_eq!(vals, vec![Value::I64(7)]);
     assert!(n < 4000, "D=20 branching collection HOF built {n} instances with fusion on");
+
+    // A D=20 direct branching `array::fold` chain (no wrapper function) must
+    // stay bounded across `materialize_deferred_collections` via `in_deferred`.
+    let mut direct_col = String::from("{ let xs = [1]; let k19 = |x: i64| -> i64 x; ");
+    for i in (0..19).rev() {
+        direct_col.push_str(&format!(
+            "let k{i} = |x: i64| -> i64 \
+             array::fold(xs, 0, |a, _| a + k{}(x)) + \
+             array::fold(xs, 0, |a, _| a + k{}(x + 1)); ",
+            i + 1,
+            i + 1
+        ));
+    }
+    direct_col.push_str("select false { true => k0(0), false => 7 } }");
+    let (cold, mut cold_rx, image) =
+        start_cold(&direct_col, BitFlags::empty(), vec![], |_| {}).await?;
+    let n = instance_count(&image);
+    let vals = first_values(&cold.rt, &mut cold_rx).await?;
+    cold.shutdown().await;
+    assert_eq!(vals, vec![Value::I64(7)]);
+    assert!(
+        n < 10_000,
+        "D=20 direct branching array::fold built {n} instances with fusion on"
+    );
     Ok(())
 }
 
