@@ -2407,7 +2407,7 @@ mod test {
                 .unwrap();
                 s.constrain(&env, &pair[0].1, &pair[1].1).unwrap();
             }
-            let start = std::time::Instant::now();
+            IDENTITY_STEPS.with(|n| n.set(0));
             for k in 0..KINDS {
                 let t = parsed(
                     &env,
@@ -2436,10 +2436,10 @@ mod test {
                 states[UPDATES].0.cell_lower().len()
             );
             s.finish(&env).unwrap();
-            let elapsed = start.elapsed();
+            let steps = IDENTITY_STEPS.with(|n| n.get());
             assert!(
-                elapsed < std::time::Duration::from_secs(2),
-                "128 kinds * 6 conditional updates took {elapsed:?}"
+                steps <= 30_000_000,
+                "128 kinds * 6 conditional updates took {steps} identity comparisons"
             );
         });
     }

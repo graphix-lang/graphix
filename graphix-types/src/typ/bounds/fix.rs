@@ -3203,19 +3203,9 @@ impl Solving {
                                     anyhow!("{t} does not implement {p}")
                                 }));
                         }
-                    } else {
-                        if union
-                            && let Some(e) =
-                                Type::bound_refusal(env, p, t, &mut Vec::new())
-                        {
-                            return Err(e);
-                        }
-                        if !p.contains(env, t)? {
-                            return Err(Type::bound_refusal(env, p, t, &mut Vec::new())
-                                .unwrap_or_else(|| {
-                                    anyhow!("{t} does not implement {p}")
-                                }));
-                        }
+                    } else if !p.contains(env, t)? {
+                        return Err(Type::bound_refusal(env, p, t, &mut Vec::new())
+                            .unwrap_or_else(|| anyhow!("{t} does not implement {p}")));
                     }
                 }
                 Type::Bound(Bound::Ordered | Bound::Discernible) => {

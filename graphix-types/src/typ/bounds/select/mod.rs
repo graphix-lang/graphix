@@ -1858,12 +1858,33 @@ impl Solving {
             }
             if let Some(i) = hit.iter().position(|h| !h) {
                 let _msg = crate::typ::tvar::Message::enter();
-                let seen = match s.seen.is_empty() {
-                    true => &stands,
-                    false => &s.seen,
-                };
+                let mut seen_types: LPooled<Vec<Type>> = LPooled::take();
+                if s.seen.is_empty() {
+                    seen_types.extend(stands.iter().cloned());
+                } else if s.waiting.is_empty() {
+                    seen_types.extend(s.seen.iter().cloned());
+                } else {
+                    seen_types.extend(stands.iter().cloned());
+                    for t in &s.seen {
+                        let t = deep(t);
+                        let t = if t.has_scheme() {
+                            closed.hold(&t, &mut opened_schemes);
+                            deep(&open_schemes_raw(
+                                &t,
+                                Level::GENERIC,
+                                false,
+                                &mut opened_schemes,
+                            ))
+                        } else {
+                            t
+                        };
+                        if !seen_types.iter().any(|p| strictly_identical(p, &t)) {
+                            seen_types.push(t);
+                        }
+                    }
+                }
                 let seen: Vec<String> =
-                    seen.iter().map(|t| deep(t).to_string()).collect();
+                    seen_types.iter().map(|t| deep(t).to_string()).collect();
                 let (at, seen) = (&s.template.at, seen.join(" | "));
                 let arm = named(s, i);
                 // an arm above whose test is not this one's but takes its

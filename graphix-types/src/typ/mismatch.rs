@@ -1235,12 +1235,17 @@ impl Type {
         let members = Self::dispatch_members_of(env, tid, t).ok()?;
         let seen = env.impls_of(tid).unwrap_or_default();
         let name = &def.name;
-        if def.hole && members.len() > 1 && !Self::trait_holds(tid, env, t).ok()? {
-            return Some(anyhow::anyhow!(
-                "{} does not implement {name}: a constructor trait requires one type \
-                 constructor",
-                Brief(t)
-            ));
+        if def.hole {
+            if Self::trait_holds(tid, env, t).ok()? {
+                return None;
+            }
+            if members.len() > 1 {
+                return Some(anyhow::anyhow!(
+                    "{} does not implement {name}: a constructor trait requires one type \
+                     constructor",
+                    Brief(t)
+                ));
+            }
         }
         for m in members.iter() {
             if Self::trait_holds(tid, env, m).ok()? {

@@ -20809,7 +20809,7 @@ run!(
     let u: U = [1];
     Display::fmt(u)
 }"#,
-    refused("a Display call over U tests each member");
+    refused("Display does not contain U");
     FuseExpect::None
 );
 

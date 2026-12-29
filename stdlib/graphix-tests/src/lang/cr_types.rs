@@ -1829,7 +1829,7 @@ run!(
         let s: string = z;
         M::f(z)
     }"#,
-    refused("string does not implement M");
+    refused("M does not contain string");
     FuseExpect::None
 );
 
