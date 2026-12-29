@@ -694,7 +694,11 @@ impl Hand<'_> {
             E::Deref => {
                 let r = self.at("r");
                 match param {
-                    Some(q) => format!("(({q}, {}) ~! *{r})", self.clock),
+                    // the event may be bottom between its fires, and this stands
+                    Some(q) => {
+                        let p = self.sample(format!("p_at{}", self.id), "null".into());
+                        format!("(({q}, {p}) ~! *{r})")
+                    }
                     None => self.sample(format!("rd_at{}", self.id), format!("*{r}")),
                 }
             }
