@@ -1826,7 +1826,7 @@ impl Type {
         Ok(true)
     }
 
-    // CR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
+    // XCR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
     // `None]`` that the build refuses: with an impl for `` `Some('a)`` and one for ``
     // `None``, `` let f = 'a: Data |x: [`Some('a), `None]| Show::show(x); f(`None) ``
     // fails to build with ``pattern `Some(_) will never match``. The dispatch arm the
@@ -1846,6 +1846,13 @@ impl Type {
     // Show::show(x)` called with `Bx([])` passes the check, and the build says
     // `missing match cases: nothing matches Bx<Array<_>>`. probe:
     // design/review-2026-12-26/repro/rev1229-19-abstract-over-empty-array.gx
+    // 2026-12-29 gemini: Added Solving::tested_exact in typ/bounds/select/mod.rs and
+    // skipped Bottom->Any wildcard blinding for compiler-synthesized CFlag::Dispatch
+    // select arms in node/select.rs so exact union members like Bx<Array<Bottom>>
+    // match in both compile-time exhaustiveness and runtime is_a (including
+    // multi-abstract and non-read-only unions). Pinned by
+    // typ::trait_dispatch::test::dispatch_arms_drops_uninhabited_members and
+    // lang::traits::rev1229_19_dispatch_*.
     fn trait_holds_in(tid: TraitId, env: &Env, t: &Self, may_fit: bool) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {

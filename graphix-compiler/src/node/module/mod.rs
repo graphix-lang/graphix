@@ -794,6 +794,8 @@ impl Module {
             ctx.declared_returns.extend(d.returns.drain(..));
             ctx.declared_vals.extend(d.vals.drain(..).map(|(id, n, t)| (id, (n, t))));
         }
+        let _beside_aliases = (!ctx.env.hidden_impls.is_empty())
+            .then(|| super::bind::beside_alias_scope(&ctx.env.hidden_impls));
         let checked = ctx.with_restored_mut(env, |ctx| -> Result<()> {
             if let Err(e) = super::typecheck0_statements(ctx, nodes, catches, false) {
                 return Err(
@@ -910,33 +912,47 @@ impl Module {
             for n in nodes {
                 match n.view() {
                     crate::NodeView::Bind(b) => {
-                        let Some(id) = b.pattern.single_bind_id() else { continue };
-                        if ctx.var_written(id)
-                            || ctx.env.by_id.get(&id).is_some_and(|e| e.mutable)
+                        let mut aliased = false;
+                        if let Some(id) = b.pattern.single_bind_id()
+                            && !ctx.var_written(id)
+                            && !ctx.env.by_id.get(&id).is_some_and(|e| e.mutable)
                         {
-                            continue;
+                            let mut val = &b.node;
+                            while let crate::NodeView::ExplicitParens(p) = val.view() {
+                                val = &p.n;
+                            }
+                            if let crate::NodeView::Ref(r) = val.view() {
+                                aliased = true;
+                                if !ctx.var_written(r.id)
+                                    && !ctx
+                                        .env
+                                        .by_id
+                                        .get(&r.id)
+                                        .is_some_and(|e| e.mutable)
+                                {
+                                    if !ctx.bind_to_lambda.contains_key(&id)
+                                        && let Some(fv) =
+                                            ctx.bind_to_lambda.get(&r.id).cloned()
+                                    {
+                                        ctx.bind_to_lambda.insert(id, fv);
+                                        *changed = true;
+                                    }
+                                    if !ctx.builtin_bindings.contains_key(&id)
+                                        && let Some(info) =
+                                            ctx.builtin_bindings.get(&r.id).cloned()
+                                    {
+                                        ctx.builtin_bindings.insert(id, info);
+                                        *changed = true;
+                                    }
+                                }
+                            }
                         }
-                        let mut val = &b.node;
-                        while let crate::NodeView::ExplicitParens(p) = val.view() {
-                            val = &p.n;
-                        }
-                        let crate::NodeView::Ref(r) = val.view() else { continue };
-                        if ctx.var_written(r.id)
-                            || ctx.env.by_id.get(&r.id).is_some_and(|e| e.mutable)
-                        {
-                            continue;
-                        }
-                        if !ctx.bind_to_lambda.contains_key(&id)
-                            && let Some(fv) = ctx.bind_to_lambda.get(&r.id).cloned()
-                        {
-                            ctx.bind_to_lambda.insert(id, fv);
-                            *changed = true;
-                        }
-                        if !ctx.builtin_bindings.contains_key(&id)
-                            && let Some(info) = ctx.builtin_bindings.get(&r.id).cloned()
-                        {
-                            ctx.builtin_bindings.insert(id, info);
-                            *changed = true;
+                        if !aliased {
+                            propagate_aliases(
+                                std::slice::from_ref(&b.node),
+                                ctx,
+                                changed,
+                            );
                         }
                     }
                     crate::NodeView::Block(blk) => {

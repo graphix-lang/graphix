@@ -793,8 +793,8 @@ run!(
     coretraits_hash_self_returning_aliased_params_key_terminates,
     r#"{
         type K = i64;
-        type W<'a: Ordered> = Abstract<'a>;
-        impl<'a: Ordered> Eq for W<'a> {
+        type W<'a: Discernible> = Abstract<'a>;
+        impl<'a: Discernible> Eq for W<'a> {
             let eq = |a, b| a.0 == b.0;
             let hash = |a| a
         };

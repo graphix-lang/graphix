@@ -42,9 +42,96 @@ use enumflags2::BitFlags;
 use graphix_types::tracked::SameValue;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
+use nohash::IntMap;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
-use std::mem;
+use std::{
+    mem,
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use triomphe::Arc;
+
+static BESIDE_ALIASES: LazyLock<Mutex<IntMap<BindId, (BindId, usize)>>> =
+    LazyLock::new(|| Mutex::new(IntMap::default()));
+static BESIDE_ALIASES_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn bare_ref_target(node: &Node, ctx: &CompileCtx) -> Option<BindId> {
+    let mut val = node;
+    while let NodeView::ExplicitParens(p) = val.view() {
+        val = &p.n;
+    }
+    match val.view() {
+        NodeView::Ref(r)
+            if !ctx.var_written(r.id)
+                && !ctx.env.by_id.get(&r.id).is_some_and(|e| e.mutable) =>
+        {
+            Some(r.id)
+        }
+        _ => None,
+    }
+}
+
+/// Record an immutable local or module alias `id -> target` while checking a
+/// module beside hidden siblings (`Env::hidden_impls`), collapsing chains so
+/// `analysis::effects` defers calls and callbacks through `id` to the sibling.
+fn note_beside_alias(id: BindId, target: BindId, ctx: &CompileCtx) {
+    if ctx.env.hidden_impls.is_empty()
+        || ctx.var_written(id)
+        || ctx.env.by_id.get(&id).is_some_and(|e| e.mutable)
+    {
+        return;
+    }
+    let owner = Arc::as_ptr(&ctx.env.hidden_impls) as usize;
+    let mut map = BESIDE_ALIASES.lock();
+    let root = map.get(&target).map_or(target, |(t, _)| *t);
+    let hidden = &ctx.env.hidden_impls;
+    let is_beside =
+        ctx.env.by_id.get(&root).is_some_and(|b| {
+            hidden.iter().any(|m| crate::env::scope_is_under(&b.scope, m))
+        }) && !ctx.env.trait_methods.contains_key(&root)
+            && !ctx.var_written(root)
+            && !ctx.bind_to_lambda.contains_key(&root)
+            && !ctx.fn_forward_resolutions.contains_key(&root)
+            && ctx.builtin_binding(root).is_none();
+    if is_beside {
+        map.insert(id, (root, owner));
+        BESIDE_ALIASES_LEN.store(map.len(), Ordering::Relaxed);
+    }
+}
+
+/// The hidden-sibling binding that `id` aliases during parallel module
+/// checking, if any.
+pub(crate) fn beside_alias(id: BindId) -> Option<BindId> {
+    if BESIDE_ALIASES_LEN.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    BESIDE_ALIASES.lock().get(&id).map(|(target, _)| *target)
+}
+
+/// RAII guard that drops every beside-alias owned by this module check's
+/// `hidden_impls` allocation when the module check finishes. Keeping the `Arc`
+/// alive until after removal guarantees the pointer key cannot be reused by a
+/// concurrent compile.
+pub(crate) struct BesideAliasScope(Arc<Vec<ModPath>>);
+
+impl Drop for BesideAliasScope {
+    fn drop(&mut self) {
+        if BESIDE_ALIASES_LEN.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let owner = Arc::as_ptr(&self.0) as usize;
+        let mut map = BESIDE_ALIASES.lock();
+        map.retain(|_, (_, o)| *o != owner);
+        BESIDE_ALIASES_LEN.store(map.len(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn beside_alias_scope(hidden: &Arc<Vec<ModPath>>) -> BesideAliasScope {
+    BesideAliasScope(hidden.clone())
+}
 
 /// What a `let` binds, under a check by bounds.
 #[derive(Debug, Clone, Copy)]
@@ -1077,6 +1164,11 @@ impl Bind {
                 }
                 ctx.bind_to_lambda.insert(id, fv.clone());
             });
+        } else if !ctx.env.hidden_impls.is_empty()
+            && let Some(id) = self.pattern.single_bind_id()
+            && let Some(target) = bare_ref_target(&self.node, ctx)
+        {
+            note_beside_alias(id, target, ctx);
         }
     }
 

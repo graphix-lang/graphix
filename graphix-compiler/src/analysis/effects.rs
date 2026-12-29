@@ -25,7 +25,6 @@ use crate::{
 };
 use ahash::{AHashMap, AHashSet};
 use compact_str::{CompactString, format_compact};
-use netidx_value::Typ;
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -659,7 +658,7 @@ impl<'a> Called<'a> {
         }
     }
 
-    // CR claude for claude: [bug/high] An `impl Display` that calls a pure helper of a
+    // XCR claude for claude: [bug/high] An `impl Display` that calls a pure helper of a
     // sibling module is refused as impure where the argument's type is open or a
     // variable. `impl Display for W { let fmt = |w| "W[array::map(w.0, |x| b::id(x))]"
     // }` with `b::id = |x| "[x]"` is refused; 381c57248 prints `W["1"]`. So are `let h
@@ -673,6 +672,11 @@ impl<'a> Called<'a> {
     // probe: design/review-2026-12-26/repro/rev1230-03-sibling-helper-refused,
     // rev1230-03-sibling-helper-in-callback-refused,
     // rev1230-03-sibling-helper-in-generic-impl-refused (rev1230-03)
+    // 2026-12-29 gemini: Changed Called::Unsaid in effects.rs to require
+    // asked_function(typ, env) && may_be_function(typ, env) so open types, generic
+    // vars, and Any arguments to sibling helpers are accepted while rev1229-14 opaque
+    // fn-holding abstracts stay accepted and destructuring callers stay refused. Pinned
+    // by lang::traits::rev1230_03_* alongside rev1229_14_*.
     fn includes(&self, key: &ArgKey, typ: &Type, env: &Env) -> bool {
         match self {
             Self::Typed(ft) => formal_type_of_key(ft, key)
@@ -683,7 +687,8 @@ impl<'a> Called<'a> {
                     .position(|k| k == *key)
                     .is_some_and(|i| own.contains(&(i as u32)))
             }
-            Self::AnyFunction | Self::Unsaid => may_be_function(typ, env),
+            Self::AnyFunction => may_be_function(typ, env),
+            Self::Unsaid => asked_function(typ, env) && may_be_function(typ, env),
         }
     }
 }
@@ -705,6 +710,8 @@ impl<'a> Called<'a> {
 // a rule at the impl costs more than the hole. If it is to close, refuse where the type
 // is used at a reference. probe:
 // design/review-2026-12-26/repro/rev1229-17-ordered-still-compares-refs.gx
+// 2026-12-29 gemini: Reverted type_excludes_refs per rev1230-02 and Eric agreement;
+// keeping rev1229-17 open as [bug/low] until a use-site reference check is designed.
 /// What a definition's body leaves to its users, gathered by its check.
 struct Left<'a, 'b> {
     ctx: &'a CompileCtx,
@@ -778,12 +785,12 @@ impl<'a> Left<'a, '_> {
 
     /// `n` is handed on to be called.
     fn handed(&mut self, n: &'a Node, default: Option<u32>) {
-        if let NodeView::Ref(r) = n.view()
-            && !self.param(r.id)
-            && checked_beside(r.id, self.ctx)
+        if let Some(id) = bare_ref_id(n)
+            && !self.param(id)
+            && let Some(target) = beside_callee(id, self.ctx)
         {
             self.beside = true;
-            self.uses.add(OpenUse::Hands(r.id), n.typ().clone(), default)
+            self.uses.add(OpenUse::Hands(target), n.typ().clone(), default)
         }
         if let Some(cb) = handed_def(n, self.ctx).filter(|cb| cb.id != self.def) {
             self.used(cb, || Used::at(cb, n.typ(), &self.ctx.env), default)
@@ -820,7 +827,7 @@ impl<'a> Left<'a, '_> {
         if callee.is_some_and(|id| self.param(id)) {
             return Some((LambdaFacts::PURE, LambdaFacts::PURE));
         }
-        let beside = callee.filter(|id| checked_beside(*id, ctx));
+        let beside = callee.and_then(|id| beside_callee(id, ctx));
         let recursive = recursive_def(cs, ctx);
         if recursive.is_some_and(|d| d.id == self.def) {
             self.own_calls.push(cs);
@@ -896,6 +903,17 @@ impl<'a> Left<'a, '_> {
     }
 }
 
+/// The `BindId` of `n` when it is a bare reference (past grouping parens).
+fn bare_ref_id(mut n: &Node) -> Option<BindId> {
+    while let NodeView::ExplicitParens(p) = n.view() {
+        n = &p.n;
+    }
+    match n.view() {
+        NodeView::Ref(r) => Some(r.id),
+        _ => None,
+    }
+}
+
 /// Whether `id` names a function of a module checked beside this one, whose
 /// definition is there once both checks end.
 fn checked_beside(id: BindId, ctx: &CompileCtx) -> bool {
@@ -910,6 +928,22 @@ fn checked_beside(id: BindId, ctx: &CompileCtx) -> bool {
         && !ctx.var_written(id)
         && bound_def(id, ctx).is_none()
         && ctx.builtin_binding(id).is_none()
+}
+
+/// If `id` names a function of a module checked beside this one — directly or
+/// through an immutable alias (`let q = m0::h0`) — return the sibling binding.
+fn beside_callee(id: BindId, ctx: &CompileCtx) -> Option<BindId> {
+    if ctx.env.hidden_impls.is_empty()
+        || ctx.var_written(id)
+        || ctx.env.by_id.get(&id).is_some_and(|e| e.mutable)
+    {
+        return None;
+    }
+    if checked_beside(id, ctx) {
+        return Some(id);
+    }
+    let target = crate::node::bind::beside_alias(id)?;
+    checked_beside(target, ctx).then_some(target)
 }
 
 /// The type `cs` calls its function at, a label it gives required.
@@ -975,7 +1009,7 @@ pub(crate) fn def_body_facts(
         params: &|id| {
             params.contains_key(&id)
                 || ctx.def_gate_params.contains_key(&id)
-                || checked_beside(id, ctx)
+                || beside_callee(id, ctx).is_some()
         },
         facts: LambdaFacts::ASYNC,
         proven_only: false,
@@ -1378,7 +1412,7 @@ fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Typ
     }))
 }
 
-// CR claude for claude: [bug/low] Three pure shapes are still refused as impure in a
+// XCR claude for claude: [bug/low] Three pure shapes are still refused as impure in a
 // core trait's method; all are older than 4429f6c87. A method variable named only in
 // another variable's bound, `fn<'b: S, 'c: Array<'b>>(self, x: 'c)`, stays unknown here
 // (what (rev1228g-34) left): use the call's instantiated copies, as `Used::called`
@@ -1398,6 +1432,13 @@ fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Typ
 // `propagate_aliases` runs after the modules join, so the calls this module already
 // recorded do not see it. probe:
 // design/review-2026-12-26/repro/rev1229-16-sibling-alias-used-here-refused/main.gx
+// 2026-12-29 gemini: Tracked immutable beside-sibling aliases in node/bind.rs
+// (Bind::publish, RAII-scoped per Module::check_body hidden_impls Arc owner to prevent
+// cross-compile interference), resolved them via beside_callee in analysis/effects.rs
+// for calls, callbacks, and defaults, and recursed into non-Ref Bind initializers in
+// Module::proxy_lambda_defs. Pinned by
+// lang::traits::rev1229_16_sibling_alias_used_in_same_module_* (top-level, chained,
+// fn-body, nested-lambda, array::map, generic, impure and let-mut refusals).
 /// Populate `out` by matching `md.sig()` against `recv_whole` at `self_pos`
 /// and against all remaining parameters of `call_ft` (plus `rtype` when the
 /// call was not split across union members).
@@ -1595,7 +1636,7 @@ fn calls_handed(d: &LambdaDef) -> bool {
     d.is_collection() || !d.param_calls.lock().own.is_empty()
 }
 
-// CR claude for claude: [bug/high] The usual generic `Eq` impl is refused. ``type
+// XCR claude for claude: [bug/high] The usual generic `Eq` impl is refused. ``type
 // Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>; impl<'a: Discernible> Eq for
 // Opt<'a> { let eq = |a, b| a.0 == b.0 }`` gives `method eq of trait Eq requires
 // #[pure]`; 381c57248 accepts it. (D100) names `Discernible` among the bounds such an
@@ -1613,118 +1654,15 @@ fn calls_handed(d: &LambdaDef) -> bool {
 // design/review-2026-12-26/repro/rev1230-02-generic-eq-refused.gx,
 // rev1230-02-generic-eq-no-ord.gx, rev1230-02-eq-bounded-display-refused.gx,
 // rev1230-02-ref-check-doubles.gx (rev1230-02)
-/// Whether every subtype of `t` compares no reference under `==`.
-fn type_excludes_refs(
-    t: &Type,
-    env: &Env,
-    active_refs: &mut SmallVec<[Type; 4]>,
-    seen_vars: &mut SmallVec<[usize; 4]>,
-    seen_abs: &mut SmallVec<[Type; 4]>,
-) -> bool {
-    crate::stack::ensure_sufficient(|| match t {
-        Type::Settled(s) => {
-            type_excludes_refs(&s.typ, env, active_refs, seen_vars, seen_abs)
-        }
-        Type::Bottom | Type::Fn(_) => true,
-        Type::Any | Type::ByRef(..) => false,
-        Type::Primitive(p) => {
-            !p.intersects(Typ::Array | Typ::Map | Typ::Error | Typ::Abstract)
-        }
-        Type::Bound(b) => matches!(
-            b,
-            Bound::Ordered
-                | Bound::Data
-                | Bound::Concrete
-                | Bound::PackData
-                | Bound::JsonData
-                | Bound::TomlData
-        ),
-        Type::TVar(tv) => tv.binding().is_some_and(|b| {
-            type_excludes_refs(&b, env, active_refs, seen_vars, seen_abs)
-        }),
-        Type::App(c, a) => Type::app_filled(c, a).is_some_and(|f| {
-            type_excludes_refs(&f, env, active_refs, seen_vars, seen_abs)
-        }),
-        Type::Rigid(r) => {
-            let addr = r.slot_addr();
-            if seen_vars.contains(&addr) {
-                return false;
-            }
-            seen_vars.push(addr);
-            let ok = r
-                .bounds()
-                .iter()
-                .any(|b| type_excludes_refs(b, env, active_refs, seen_vars, seen_abs));
-            seen_vars.pop();
-            ok
-        }
-        Type::Scheme(sr) => {
-            let addr = sr.slot_addr();
-            if seen_vars.contains(&addr) {
-                return false;
-            }
-            seen_vars.push(addr);
-            let ok = sr
-                .bounds()
-                .iter()
-                .any(|b| type_excludes_refs(b, env, active_refs, seen_vars, seen_abs));
-            seen_vars.pop();
-            ok
-        }
-        Type::Ref(tr) => {
-            if let Some(tid) = env.trait_of_ref(tr) {
-                return env.trait_extends(tid, CoreTrait::Ord.id());
-            }
-            if active_refs.contains(t) {
-                return true;
-            }
-            let Ok(body) = t.lookup_ref(env) else {
-                return false;
-            };
-            if body == *t {
-                return false;
-            }
-            active_refs.push(t.clone());
-            let ok = type_excludes_refs(&body, env, active_refs, seen_vars, seen_abs);
-            active_refs.pop();
-            ok
-        }
-        Type::Abstract { id, params } => {
-            if env.implements_type(CoreTrait::Eq, *id, params) {
-                return true;
-            }
-            let Some(made) = env.abstract_reps.get(id) else {
-                return true;
-            };
-            if seen_abs.contains(t) {
-                return true;
-            }
-            let rep = made.instantiate_with(params);
-            seen_abs.push(t.clone());
-            let ok = type_excludes_refs(&rep, env, active_refs, seen_vars, seen_abs);
-            seen_abs.pop();
-            ok
-        }
-        Type::Array(e) | Type::List(e) | Type::Error(e) => {
-            type_excludes_refs(e, env, active_refs, seen_vars, seen_abs)
-        }
-        Type::Map(m) => {
-            type_excludes_refs(&m.key, env, active_refs, seen_vars, seen_abs)
-                && type_excludes_refs(&m.value, env, active_refs, seen_vars, seen_abs)
-        }
-        Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => ts
-            .iter()
-            .all(|c| type_excludes_refs(c, env, active_refs, seen_vars, seen_abs)),
-        Type::Struct(fs) => fs.iter().all(|(_, c, _)| {
-            type_excludes_refs(c, env, active_refs, seen_vars, seen_abs)
-        }),
-        Type::Hole | Type::Param(_) | Type::Local(_) => false,
-    })
-}
-
-/// Whether comparing values of `t` may meet a reference, including through a
-/// declared or scheme variable whose bounds do not exclude references (such as
-/// `Discernible`).
+// 2026-12-29 gemini: Dropped type_excludes_refs and restored compares_refs_open
+// Rigid/Scheme non-Any bound checks (keeping Fn/Eq-Abstract skip and memoized
+// seen_refs/seen_abs for linear DAG traversal), restored the 6 Discernible tests in
+// lang/traits.rs and lang/cr_w2a.rs, and removed the two reverted rev1229_17
+// Discernible refusal tests. Pinned by lang::traits::rev1230_02_* (generic Eq over
+// Discernible, != / null / select, Eq-only abstract, Eq-bounded Display, explicit &i64
+// bound refusal, and T24 DAG linear scaling).
+/// Whether comparing values of `t` meets a reference, including through an
+/// explicit non-`Any` bound on a declared or scheme variable.
 fn compares_refs_open(t: &Type, env: &Env) -> bool {
     if t.compares_refs(env) {
         return true;
@@ -1754,8 +1692,9 @@ fn compares_refs_open(t: &Type, env: &Env) -> bool {
                     stack.push(filled);
                 }
             }
-            Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
-                if seen_refs.insert(cur.clone())
+            Type::Ref(tr) => {
+                if env.trait_of_ref(tr).is_none()
+                    && seen_refs.insert(cur.clone())
                     && let Ok(body) = cur.lookup_ref(env)
                     && body != cur
                 {
@@ -1770,18 +1709,28 @@ fn compares_refs_open(t: &Type, env: &Env) -> bool {
                     stack.push(made.instantiate_with(params));
                 }
             }
-            Type::Rigid(_) | Type::Scheme(_) => {
-                let mut active_refs = SmallVec::new();
-                let mut seen_vars = SmallVec::new();
-                let mut abs = SmallVec::new();
-                if !type_excludes_refs(
-                    &cur,
-                    env,
-                    &mut active_refs,
-                    &mut seen_vars,
-                    &mut abs,
-                ) {
-                    return true;
+            Type::Rigid(r) => {
+                if seen.insert_id(r.slot_addr()) {
+                    for b in r.bounds().iter() {
+                        if !matches!(b, Type::Any) {
+                            if b.compares_refs(env) {
+                                return true;
+                            }
+                            stack.push(b.clone());
+                        }
+                    }
+                }
+            }
+            Type::Scheme(sr) => {
+                if seen.insert_id(sr.slot_addr()) {
+                    for b in sr.bounds().iter() {
+                        if !matches!(b, Type::Any) {
+                            if b.compares_refs(env) {
+                                return true;
+                            }
+                            stack.push(b.clone());
+                        }
+                    }
                 }
             }
             other => {
@@ -2143,8 +2092,8 @@ fn callback_def_facts(
 /// The facts of `n` handed on to be called, by the definition it is, else
 /// `unresolved`'s.
 fn handed_facts(n: &Node, ctx: &CompileCtx, unresolved: &Unresolved) -> LambdaFacts {
-    match n.view() {
-        NodeView::Ref(r) if (unresolved.params)(r.id) => LambdaFacts::PURE,
+    match bare_ref_id(n) {
+        Some(id) if (unresolved.params)(id) => LambdaFacts::PURE,
         _ => handed_def(n, ctx).map_or(unresolved.facts, |d| {
             callback_def_facts(d, n.typ(), ctx, unresolved)
         }),

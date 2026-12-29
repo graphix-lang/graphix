@@ -1080,7 +1080,7 @@ impl<'a> Site<'a> {
     }
 }
 
-// CR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
+// XCR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
 // function called above the captured `let` is not seen. With `let f = |x| { mod d
 // dynamic { .. source "let r = p1 == p2" }; d::r }; let r0 = f(1); let k = 10; impl Eq
 // for P { .. a.0 % k .. }`, the check and the build accept it and `p1 == p2` is `true`,
@@ -1098,6 +1098,12 @@ impl<'a> Site<'a> {
 // `name_def` collects the module names of the defaults but searches only the scopes
 // under `body_lexical`. probe:
 // design/review-2026-12-26/repro/rev1229-18-dynamic-module-in-default.gx
+// 2026-12-29 gemini: Recorded (name, declaration_place) in
+// coretraits::collect_dynamic_mods and matched both body_lexical scopes and
+// def.scope.lexical default scopes (by ScopeNames::site or direct child dirname) in
+// Uses::name_def, catching dynamic modules in default lambdas, blocks, and bare
+// defaults without false positives on same-named sibling modules. Pinned by
+// lang::traits::rev1229_18_dynamic_module_in_default_*.
 /// Whether `n` does no more than put its children's values together, so it
 /// can run no trait method. A map literal compares its keys; a dynamic module
 /// loads and runs its body where it stands.
@@ -1178,17 +1184,19 @@ fn scope_names_reaches(sn: &ScopeNames, scope: &ModPath, name: &str) -> bool {
     false
 }
 
-/// Collect the module names of any `mod <name> dynamic { .. }` expressions
-/// inside `e`.
-fn collect_dynamic_mod_names(e: &Expr, out: &mut SmallVec<[ArcStr; 2]>) {
+/// Collect `(name, declaration_place)` for every `mod <name> dynamic { .. }`
+/// expression inside `e`.
+fn collect_dynamic_mods(e: &Expr, out: &mut SmallVec<[(ArcStr, CompactString); 2]>) {
     crate::stack::ensure_sufficient(|| {
         if let ExprKind::Module { name, value } = &e.kind
             && matches!(&**value, ModuleKind::Dynamic { .. })
-            && !out.contains(&name.name)
         {
-            out.push(name.name.clone());
+            let site = crate::typ::declaration_place(&e.ori, e.pos);
+            if !out.iter().any(|(n, p)| *n == name.name && *p == site) {
+                out.push((name.name.clone(), site));
+            }
         }
-        e.for_each_child(&mut |c| collect_dynamic_mod_names(c, out));
+        e.for_each_child(&mut |c| collect_dynamic_mods(c, out));
     })
 }
 
@@ -1269,26 +1277,49 @@ impl<'a> Uses<'a, '_> {
         def.sig().for_each_type(&mut |t| self.name_type(t, named));
         def.for_each_table_expr_type(&mut |_, _, t| self.name_type(t, named));
         def.captured_ids(&mut |id| named.reads.push(id));
-        let mut dyn_names: SmallVec<[ArcStr; 2]> = SmallVec::new();
+        let mut body_mods: SmallVec<[(ArcStr, CompactString); 2]> = SmallVec::new();
         if let Some(body) = def.origin.body_expr() {
-            collect_dynamic_mod_names(body, &mut dyn_names);
+            collect_dynamic_mods(body, &mut body_mods);
         }
+        let mut default_mods: SmallVec<[(ArcStr, CompactString); 2]> = SmallVec::new();
         for arg in def.argspec.iter() {
             if let Some(d) = arg.kind.default() {
-                collect_dynamic_mod_names(d, &mut dyn_names);
+                collect_dynamic_mods(d, &mut default_mods);
             }
         }
-        if !dyn_names.is_empty()
-            && let Some(body_scope) = def.body_lexical()
-        {
+        if !body_mods.is_empty() || !default_mods.is_empty() {
             let env = &self.ctx.env;
+            let body_scope = def.body_lexical();
+            let def_scope = &def.scope.lexical;
             let scopes: SmallVec<[(&ModPath, &ScopeNames); 2]> = env
                 .names
                 .iter()
-                .filter(|(s, _)| {
-                    Path::is_parent(&**body_scope, &***s)
-                        && Path::basename(&***s)
-                            .is_some_and(|b| dyn_names.iter().any(|n| n.as_str() == b))
+                .filter(|(s, sn)| {
+                    let Some(base) = Path::basename(&***s) else { return false };
+                    let in_body = body_scope.is_some_and(|bs| {
+                        Path::is_parent(&**bs, &***s)
+                            && body_mods.iter().any(|(n, p)| {
+                                n.as_str() == base
+                                    && sn
+                                        .site
+                                        .as_deref()
+                                        .is_none_or(|sp| sp == p.as_str())
+                            })
+                    });
+                    let in_default = !default_mods.is_empty()
+                        && Path::is_parent(&**def_scope, &***s)
+                        && default_mods.iter().any(|(n, p)| {
+                            n.as_str() == base
+                                && match sn.site.as_deref() {
+                                    Some(sp) => sp == p.as_str(),
+                                    None => {
+                                        **s != *def_scope
+                                            && Path::dirname(&***s).unwrap_or("/")
+                                                == &***def_scope
+                                    }
+                                }
+                        });
+                    in_body || in_default
                 })
                 .collect();
             if !scopes.is_empty() {

@@ -1720,6 +1720,7 @@ impl Update for Select {
         }
         for (pat, n) in self.arms.iter_mut() {
             if pat.explicit_type_predicate
+                && !self.flags.contains(CFlag::Dispatch)
                 && let Some(t) = pat.type_predicate.blind_bottoms()
             {
                 pat.type_predicate = t
@@ -1795,6 +1796,7 @@ impl Select {
         wrap!(self.arg.node, self.arg.node.typecheck0(ctx))?;
         let bool = Type::Primitive(Typ::Bool.into());
         let mut arms = Vec::with_capacity(self.arms.len());
+        let dispatch = self.flags.contains(CFlag::Dispatch);
         for (pat, n) in self.arms.iter_mut() {
             let inner = wrap!(n, pat.structure_predicate.by_bounds(ctx))?;
             let arm = match pat.explicit_type_predicate {
@@ -1802,7 +1804,11 @@ impl Select {
                     crate::defer_written_names(ctx, &pat.type_predicate, &self.spec)?;
                     let whole = TVar::default();
                     let test = &pat.type_predicate;
-                    wrap!(n, solving(|s| s.tested(&ctx.env, test, inner, whole)))?
+                    let tested = |s: &mut bounds::Solving| match dispatch {
+                        true => s.tested_exact(&ctx.env, test, inner, whole),
+                        false => s.tested(&ctx.env, test, inner, whole),
+                    };
+                    wrap!(n, solving(tested))?
                 }
                 false => inner,
             };

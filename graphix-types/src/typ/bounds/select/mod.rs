@@ -1547,16 +1547,44 @@ impl Solving {
         inner: Pat,
         whole: TVar,
     ) -> Result<Pat> {
+        self.tested_with(env, t, inner, whole, true)
+    }
+
+    /// Like [`Self::tested`], but keeps `Bottom` in `t` as `Bottom` rather
+    /// than wildcarding it to `Any` (for compiler-synthesized trait-dispatch
+    /// arms whose predicates are exact union members).
+    pub fn tested_exact(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        inner: Pat,
+        whole: TVar,
+    ) -> Result<Pat> {
+        self.tested_with(env, t, inner, whole, false)
+    }
+
+    fn tested_with(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        inner: Pat,
+        whole: TVar,
+        blind_bottom: bool,
+    ) -> Result<Pat> {
         if let Some(v) = t.first_rigid(&|_| true) {
             bail!(
                 "a test cannot name a declared type variable ('{}): write `_` there, and the name takes the value's own type",
                 v.name()
             )
         }
-        let t = map_parts(t, &mut |t| {
-            (matches!(t, Type::Bottom) || matches!(t, Type::Settled(s) if s.is_bottom()))
+        let t = match blind_bottom {
+            true => map_parts(t, &mut |t| {
+                (matches!(t, Type::Bottom)
+                    || matches!(t, Type::Settled(s) if s.is_bottom()))
                 .then_some(Type::Any)
-        });
+            }),
+            false => t.clone(),
+        };
         let test = super::map_cells(&t, &mut |_| Some(Type::Any));
         let whole = match &inner {
             Pat::Any(Some(v)) => v.clone(),

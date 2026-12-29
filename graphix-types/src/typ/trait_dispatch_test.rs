@@ -280,4 +280,11 @@ fn dispatch_arms_drops_uninhabited_members() {
     let all_empty = Type::Set(crate::TypSlice::from_iter([some_bot, tup_bot]));
     let arms = Type::dispatch_arms_of(&env, CoreTrait::Display.id(), &all_empty).unwrap();
     assert!(arms.is_empty(), "expected no arms, got {arms:?}");
+
+    let (env, bx_arr_bot) =
+        Env::typed_at_root(&[("Bx<'z>", "Abstract<'z>")], "[Bx<Array<_>>, null]")
+            .unwrap();
+    let arms =
+        Type::dispatch_arms_of(&env, CoreTrait::Display.id(), &bx_arr_bot).unwrap();
+    assert_eq!(arms.len(), 2, "expected Bx<Array<_>> and null to stay, got {arms:?}");
 }
