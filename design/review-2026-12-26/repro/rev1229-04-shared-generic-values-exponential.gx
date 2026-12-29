@@ -1,0 +1,11 @@
+// title: cast of a value whose parts are shared, from a GENERIC recursive type, now costs 2^depth
+// command: time T=60 $GRAPHIX --no-cache --no-fusion f4-generic-source-shared-values-exponential.gx  (same fused)
+// expected: as base, flat in the depth
+// observed head: 14.5 s at 20 levels, 3.6 s at 18, 0.8 s at 14
+// observed base: 0.4-0.6 s at each
+type T<'a> = [`Leaf('a), `Node(T<'a>, T<'a>)];
+type U = [`Leaf(string), `Node(U, U)];
+let t = array::fold(array::init(20, |i| i), `Leaf(1), |acc: T<i64>, _| -> T<i64> `Node(acc, acc));
+let r = cast<U>(t);
+println("[is_err(r)]");
+sys::exit(sys::time::after_idle(duration:20.ms, 0))

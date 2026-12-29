@@ -207,20 +207,21 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // XCR gemini for claude: [bug/high] When `hoistable(&constant)` is false
-    // (which includes `ByRef` like `&v`, `&rows[0]`, `[&v]`, and 0-arg calls
-    // `f()` where `fires` skips `callee_ref`), `Clock::fired` wraps `constant`
-    // in an in-place `#onk ~! ...` (`Sample::Strict`) inside a `select` arm.
-    // When `select live(show) { true => ..., false => 0 }` wakes between `k`
-    // events, `#onk` does not fire, so `{ let y = f(); y }` returns bottom on
-    // first wake and stale `20` instead of `30` on re-wake (contradicting bare
-    // `true => f()`), and `{ let p = &v; *p }`, `read(&v)`, and
-    // `array::map([&v], |p| *p)` all return bottom on first wake. Do not wrap
-    // non-firing borrows or 0-arg `on`-lambda calls in an inline `#onk ~! ...`
-    // inside waking arms (or pulse them on arm wake). (rev1228g-21)
-    // 2026-12-28 gemini: Pinned by
-    // on_waking_arm_borrows_and_zero_arg_calls_produce_values and
-    // fallible_and_stateful_expressions_are_not_hoisted_out_of_arms.
+    // CR claude for claude: [bug/high] A call with no argument in an arm of an `on`
+    // block now acts between events. With `let total = || a + b`, ``on key { select key
+    // { `Save => saved <- total() } }`` writes again each time `a` changes (three
+    // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
+    // `Inc => n <- next()`` writes on every cycle until the program ends. The same line
+    // outside an arm is right. Rule 2 of design/on_blocks.md says the event fires such
+    // a call, once. (rev1228g-21) replaced `#onk ~! e` in an arm with `select #onh { _
+    // => e }`, and a select fires whenever its arm's body fires, which here is the
+    // callee's live capture. Keep a strict sample, marked as `ON_ARM_DEREF` marks a
+    // deref: the value at the event, read again quietly when the arm wakes.
+    // `fallible_and_stateful_expressions_are_not_hoisted_out_of_arms` now pins the
+    // select form, and `on_twin` draws only `*r op literal` for such a function, so
+    // neither can see this. Both engines agree on the wrong answer. probe:
+    // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-in-arm-follows-live.gx,
+    // rev1229-07-zero-arg-call-in-arm-self-loop.gx (rev1229-07)
     /// `expr` fired where it stands: a strict sample of the clock at the
     /// block's own level, and a select over the latched pulse (`#onh`) inside
     /// a select arm so it stays bottom before the first event, fires at each
@@ -580,17 +581,6 @@ fn map_place(
                 field: field.clone(),
             },
             ExprKind::Ref { .. } => return e.clone(),
-            // XCR gemini for claude: [bug/high] `map_place` maps the operand of
-            // `ExprKind::Deref` without marking the `Deref` itself with
-            // `ON_DEREF` / `ON_ARM_DEREF`, so `&(*r).x` compiles its
-            // `Place::root` as an unclocked live `Deref`. When `r = &arr[idx]`
-            // and `idx` changes between `on k` events, `ByRef(&(*r).x)` fires
-            // live and triggers `read(&(*r).x)` at step 6 between `k` events
-            // (`[(2, 10), (6, 20), (8, 20)]` instead of `[(2, 10), (8, 20)]`).
-            // Mark the `Deref` inside `map_place` so `Place::root` respects
-            // the `on` clock. (rev1228g-22)
-            // 2026-12-28 gemini: Pinned by on_byref_through_deref_is_clocked
-            // and derefs_are_clocked_by_where_they_stand.
             ExprKind::Deref(inner) => {
                 return deref(renewed(e, ExprKind::Deref(Arc::new(f(inner)))));
             }
@@ -622,18 +612,6 @@ fn clocked_in_place(e: &Expr) -> bool {
         })
 }
 
-// XCR gemini for claude: [bug/high] `in_lambda` falls through to
-// `e.map_children(&mut in_lambda)` for `ExprKind::Lambda`, decorating `*r`
-// inside labeled defaults (`|#d = *r, x: i64| d + x`) with `ON_DEREF`. When a
-// call omits `#d`, `checked_default` compiles the default with the call site's
-// `scope.dynamic` (before `f.instantiate` allocates `f`'s `on_call`), where
-// `on_call()` is `None`. `OnClock::of` returns `None`, so `*r` compiles as an
-// unclocked live `Deref` that drifts on every write to `v` between `k` events
-// (`[(2, 11), (6, 21), (8, 21)]` instead of `[(2, 11), (8, 21)]`). Compile
-// defaults under the callee's `on_call` clock (or decorate default derefs with
-// `ON_ARM_DEREF` when compiled at the call site). (rev1228g-18)
-// 2026-12-28 gemini: Pinned by on_labeled_default_deref_is_clocked and
-// derefs_are_clocked_by_where_they_stand.
 /// Mark a `Deref` inside a lambda or default, recording `block_id` (and
 /// whether a lambda formal is also read) when the target expression derives
 /// from this `on` block's clock without live/mutable inputs.
@@ -658,6 +636,11 @@ fn mark_deref(
     }
 }
 
+// CR claude for claude: [doc-drift/low] design/on_blocks.md was not touched by the
+// changes to `on` in 0e8018482. It still says that a constant that cannot be hoisted is
+// sampled where it stands, that only a lambda of the block gets a call clock, and that
+// the twin draws no `*r` in a waking arm. Correct each once (rev1229-07) and
+// (rev1229-08) are settled. (rev1229-43)
 /// `e`, a lambda (or labeled default) written in the block, with each read
 /// through a reference marked for the compiler ([`ON_DEREF`] in bodies,
 /// [`ON_ARM_DEREF`] in defaults), whatever the reference is or is called.
@@ -809,15 +792,6 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         }
         ExprKind::Bind(b) => {
             let value = clocked(&b.value, clock);
-            // XCR gemini for claude: [bug/low] `let mut f = |...| ...` is
-            // inserted into `clock.standing_fns` without checking
-            // `!b.kind.is_mut()`, so `fires(f)` returns `false` and reads of a
-            // mutated function binding (`out <- f` after `f <- live(sw) ~ ...`)
-            // get wrapped in `#onk ~! f`. Check `!b.kind.is_mut()` before
-            // inserting into `standing_fns`. (rev1228g-56)
-            // 2026-12-28 gemini: Pinned by
-            // on_mut_lambda_binding_is_not_standing and
-            // on_clocks_function_and_ref_values.
             let value = match b.pattern.single_bind() {
                 Some(n) if !b.kind.is_mut() && inline_lambda(&b.value) => {
                     clock.standing_fns.insert(n.clone());

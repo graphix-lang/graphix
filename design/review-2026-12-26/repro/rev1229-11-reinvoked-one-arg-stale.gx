@@ -1,0 +1,24 @@
+// title: a function variable written again: only a function of no arguments reads its target again
+// command: graphix --no-cache on-reinvoked-one-arg-lambda-stale.gx   (the same with --no-fusion)
+// The key fires at step 2, the write of `cur` lands at step 7; v is 20 from step 5.
+// expected: zero [(2, 10), (7, 20)] one [(2, 10), (7, 20)] nested [(2, 10), (7, 20)]
+//   (D104: "when a call is made"; writing another function of the same body gives 20)
+// observed on head: zero [(2, 10), (7, 20)] one [(2, 10), (7, 10)] nested [(2, 10), (7, 10)]
+// observed on base: all [(2, 10), (7, 10)]
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let k = select step { 2 => 1, _ => never() };
+    let sw = select step { 6 => null, _ => never() };
+    let zero = on k { let g = || *(&v); let mut cur = g; cur <- live(sw) ~ g; live(cur)() };
+    let one = on k { let g = |_: i64| *(&v); let mut cur = g; cur <- live(sw) ~ g; live(cur)(0) };
+    let nested = on k { let g = |_: i64| { let m = || *(&v); m() }; let mut cur = g; cur <- live(sw) ~ g; live(cur)(0) };
+    let mut l0 = []; l0 <- zero ~ array::push(l0, (step, zero));
+    let mut l1 = []; l1 <- one ~ array::push(l1, (step, one));
+    let mut l2 = []; l2 <- nested ~ array::push(l2, (step, nested));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "zero [l0] one [l1] nested [l2]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

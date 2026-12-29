@@ -315,7 +315,7 @@ impl Gen<'_> {
                     false => self.lit(),
                 }
             }
-            // XCR gemini for claude: [test-gap/medium] In the 75% `naming ==
+            // CR gemini for claude: [test-gap/medium] In the 75% `naming ==
             // false` (`On` vs independent `Hand`) twin, `E::Deref` and
             // deref-bearing lambdas are banned from waking arms (`!sc.wakes`,
             // `sc.reads_nothing_through()`) and all nested `on` blocks, while
@@ -331,6 +331,15 @@ impl Gen<'_> {
             // 2026-12-28 gemini: Pinned by on_twin_shapes_are_drawn,
             // on_twin_independent_oracle_covers_wakes_and_nested_clocks, and
             // on_twin_soak_300_seeds.
+            // 2026-12-29 claude: The generator draws more shapes now, but its
+            // hand-written twin still cannot see the bugs this batch brought in:
+            // (rev1229-07), (rev1229-08), (rev1229-09) and (rev1229-10) all got
+            // past it. Of the three tests named above, on_twin_soak_300_seeds is
+            // ignored, so nothing runs it. What is left: draw a zero-argument
+            // call in an arm, a reference that arrives late or fires again, a
+            // labeled default that reads through a reference, and a fresh block
+            // whose event is made in the block; and run a short seeded batch in
+            // the gate.
             11 if self.naming || !sc.wakes => {
                 if chance(self.rng, 0.25) {
                     E::ByRefDeref

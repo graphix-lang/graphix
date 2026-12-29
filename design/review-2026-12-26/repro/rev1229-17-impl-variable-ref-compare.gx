@@ -1,0 +1,10 @@
+// A Display method comparing references through its impl's own variable is accepted
+// command: gx --check F ; gx --no-cache F
+// expected: refused, method fmt requires #[pure]
+// head and base: r=true
+let mut st = 1;
+type D<'a: Discernible> = Abstract<'a>;
+impl<'a: Discernible> Display for D<'a> { let fmt = |d| "[d.0 == d.0]" };
+let r = "[D(&st)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

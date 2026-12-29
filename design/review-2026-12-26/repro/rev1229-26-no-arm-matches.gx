@@ -1,0 +1,12 @@
+// a select over a state is accepted and matches nothing when another select over an untyped parameter holds `&mut` of that state
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F ; $GRAPHIX --no-cache --no-fusion F
+// expected: prints top, then other (or a refusal at the check)
+// head: --check and --expand accept; the run prints nothing, "no arm matches [.., i64:0, i64:0]: a coverage hole in the check", both engines
+// base: prints top, then other. With no arm of the first select reading sel (hole-older.gx) base has the hole too
+let f = |p| {
+    let mut sel = 0;
+    let a = select (p, sel, &mut sel) { (`Up, 0, r) => { *r <- p ~ 1; 0 }, _ => 2 };
+    select (sel, a) { (0, _) => "top", _ => "other" }
+};
+println("[f(`Up)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

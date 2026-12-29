@@ -1,0 +1,8 @@
+// title: a third, null default turns a refused conflict into an accepted one (CR 42)
+// command: $GRAPHIX --no-cache  f2b-null-default-hides-ambiguity.gx
+// expected: refused as without the null default: "ambiguous between"
+// observed on head (4429f6c87): accepted; at run time InvalidCast("can't cast 7 to [null, null]")
+// observed on base (ee2c0d2c3): the same
+let v = json::read(r"7")$;
+println((opt::or_default(v, 1), opt::or_default(v, "hi"), opt::or_default(v, null)));
+sys::exit(sys::time::after_idle(duration:40.ms, 0))

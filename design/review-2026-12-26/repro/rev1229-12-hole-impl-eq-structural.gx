@@ -1,0 +1,16 @@
+// CR 03's real hole: a method over its impl's own variable reaches the dispatch with a function
+// command: gx --no-cache F
+// expected: refused at the impl, or r=true (both pairs show "pair")
+// head: refused at the DEFINITION of h, "[null, ('q, i64)] does not implement Show"
+// base: --check ok; prints r=false (the impl is dropped and equality is structural)
+trait Show { #[pure] val show: fn(self) -> string };
+impl<'a> Show for ('a, i64) { let show = |p| "pair" };
+impl Show for null { let show = |_| "null" };
+type P<'a> = Abstract<'a>;
+let h = |x: [('q, i64), null]| Show::show(x);
+impl<'a> Eq for P<'a> { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) };
+let f = |v: i64| v;
+let g = |v: i64| v + 1;
+let r = P(f) == P(g);
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

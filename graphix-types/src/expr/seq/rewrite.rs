@@ -223,26 +223,6 @@ fn bind_pattern(
     });
 }
 
-// XCR claude for claude: [bug/low] A dynamic module is taken to bind nothing,
-// though its signature lists what a glob of it brings. So in a lambda inside an
-// `on` or `seq` block, `mod m dynamic { sig { val n: string }; .. }; use m::*;
-// n` keeps the redirect of an outer `n` and reads the outer binding's sample: 5
-// where the same lambda outside the block reads "dyn". Look the key up in the
-// `sig` of `ModuleKind::Dynamic`. That alone does not fix the usual form, `let
-// st = mod m dynamic { .. }`: `shadow` records only a `mod` that is a statement
-// of its own, so record a dynamic module written where a value is too, as
-// `declared_modules` (`graphix-compiler/src/node/module/uses.rs`) finds it.
-// probe: design/review-2026-12-26/repro/x-scoping-on-lambda-dynamic-glob.gx
-// (x-scoping-06)
-// 2026-12-28 gemini: Escalated to critical JIT SIGSEGV in (rev1228g-01):
-// because open_outer_capture uses EnvFreeRefs (which sees mod m dynamic's sig
-// binding) while rewrite.rs ignores it, DefGate generalizes the function and
-// captures the outer open let mut, causing native JIT code to crash with
-// SIGSEGV (exit -11) after a later widening write.
-// 2026-12-28 gemini: Pinned by
-// x_scoping_06_dynamic_mod_glob_in_on_and_seq_shadows_different_typed_outer,
-// rev1228g_01_dynamic_mod_glob_in_on_and_seq_lambda_no_unsound_capture, and
-// rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
 fn populate_dynamic_mods_in(
     env: &mut Env,
     scope: &ModPath,
@@ -293,6 +273,13 @@ fn populate_mod_body(
 ) {
     let mut noop =
         |_: CompactString, _: ImportEntry, _: SourcePosition, _: &Arc<Origin>| {};
+    // CR claude for claude: [bug/low] In the REPL, a lambda in an `on` or `seqq` block
+    // reads the first of two imports of one name: `on 1 { let f = |q| { use a::x; use
+    // b::x; x }; f(0) }` gives 1, where the same text outside the block, and ee2c0d2c3,
+    // give 50. The REPL compiles with `CFlag::ReplaceImports`, which the compiler and
+    // `EnvFreeRefs` honour and the three `walk_stmts_with_uses` calls here do not (they
+    // pass `replace = false`). probe:
+    // design/review-2026-12-26/repro/rev1229-39-repl-second-use-ignored.sh (rev1229-39)
     let _: Result<(), std::convert::Infallible> = env.walk_stmts_with_uses(
         mod_scope,
         true,
@@ -364,20 +351,6 @@ fn populate_static_mod(
     }
 }
 
-// XCR gemini for claude: [bug/high] `LocalScope::outer_path` only follows an
-// alias `(n, target)` when `self.module_at(target)` (outer env) or
-// `self.declared(first)` (`mods`/`traits`, NOT `self.uses`). A 2-hop
-// chained module alias (`use self::a as p; use p::b as q; use q::x; x + z`)
-// therefore aborts expansion at `/q/x`: inside an `on` lambda with outer
-// `let mut x = 1` and `a::b::x = 10`, it emits a spurious `unused import
-// 'x'` and silently returns `1` instead of `10` (and `use sys as s; use
-// s::fs as f; use f::read_all` fails with a type error). Check `self.uses`
-// (or recursively resolve `target`) when testing whether `target` names a
-// module. See also (rev1228g-01), (fix27-f-02). (rev1228g-25)
-// 2026-12-28 gemini: Pinned by
-// rev1228g_25_two_hop_chained_module_alias_in_on_and_seq_lambda,
-// drain_uses_multi_glob_order_independent_and_scales_linearly, and
-// rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
 /// Spell an outer binding `bind` as a `ModPath` valid at `base_scope` in
 /// `base_env`, avoiding `avoid` when another spelling exists.
 fn spell_outer_bind(
@@ -575,6 +548,14 @@ impl Rewrite<'_> {
     }
 }
 
+// CR claude for claude: [structure/low] The scoping fixes added about 1,060 lines here
+// and hold two of everything: two walkers (`SimpleScopeWalk`, `EnvScopeWalk`) and two
+// rewriters (the map one and `EnvRewriter`), picked by `has_scope_decls`, though the
+// `Env` pair does both jobs. In `lexical.rs`, `record_waiting`, `retry_in`, `mark_read`
+// and `install_scratch_uses` are near copies of `node/module/uses.rs`, and
+// `has_scope_decls` is also in `node/writes.rs`. `LocalScope` is an empty struct, and
+// the `Trait` arms with `rewrite_trait_defaults` look unreachable, since a trait in a
+// function body is refused. Keep the `Env` pair and one copy of the rest. (rev1229-41)
 /// Fast lexical-only AST walker when a subtree contains no `use`, `mod`, or
 /// `trait`.
 struct SimpleScopeWalk<F> {
@@ -977,19 +958,6 @@ impl ScopeWalkView<'_> {
         self.outside(p).is_some_and(|q| q == *p)
     }
 
-    // XCR gemini for claude: [bug/high] For multi-segment paths `b::x`,
-    // `ScopeWalkView::outside` checks `local.uses` before `self.glob_stack`
-    // without comparing nesting depth, and `LocalScope::outer_path` never
-    // consults globs. When an inner block shadows outer `use a::b` with
-    // `use c::*` (where `c` declares submodule `b`), `use b::x; x + z`
-    // inside an `on` lambda resolves `b::x` to `a::b::x` instead of
-    // `c::b::x` and silently returns `1` instead of `2`. Track lexical
-    // depth across both explicit `use`s and globs (or delegate to the
-    // compiler's own resolver; see (rev1228g-01)). (rev1228g-26)
-    // 2026-12-28 gemini: Pinned by
-    // rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda,
-    // drain_uses_multi_glob_order_independent_and_scales_linearly, and
-    // rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
     /// What the value path `p` names here, spelled from outside the walked
     /// text: `None` where a binding the text makes hides it.
     pub(super) fn outside(&self, p: &ModPath) -> Option<ModPath> {
@@ -1393,32 +1361,6 @@ impl RedirectFilter {
     }
 }
 
-// XCR claude for claude: [bug/medium] This follows a glob's path by a rule of its own,
-// not the compiler's, so a lambda in an `on` or `seq` block keeps the redirect of an
-// outer `v` that a glob of its own list shadows, and reads the outer binding. In `{
-// use a::a; use a::*; v }` the alias `a` is expanded up to 8 times, to
-// `a::a::a::..`, where the path of a `use` never goes through that `use` itself. In
-// `{ use c::*; use b::*; v }`, where `c` declares a `b`, the path `b` is looked up
-// outside the lambda alone, and never through `c::*`. The same lambda outside the
-// block reads the inner `v`; the check and the run agree, so nothing reports it.
-// Install the list's `use`s in a scratch env with the compiler's own routines, as
-// `EnvFreeRefs` (graphix-compiler/src/node/writes.rs) does, and ask that. See also
-// (x-scoping-06), (x-scoping-07). probe:
-// design/review-2026-12-26/repro/fix27-f-02-on-seq-lambda-use-path.sh (fix27-f-02)
-// 2026-12-28 claude: Still so after (x-scoping-07) and (x-scoping-05): that lane's
-// LocalScope::import and outer_path follow an import by name and a glob's own path,
-// but glob_binds here still expands an alias through itself (case 1), and nothing
-// looks a glob's first name up through another glob of the list (case 2). Both cases
-// of the probe print inner, outer, outer on the merged tree; { use b::v; use a::*; v
-// } in either order, where a brings b, reads as the plain text does.
-// 2026-12-28 gemini: Escalated to critical JIT SIGSEGV in (rev1228g-01): because
-// open_outer_capture uses EnvFreeRefs (which resolves the inner binding) while
-// rewrite.rs misses it, DefGate generalizes the function and seals its return type
-// before a later widening write to the outer let mut, causing native JIT code to
-// crash with SIGSEGV (exit -11) on use a::a; use a::*; inside an on-block lambda.
-// 2026-12-28 gemini: Pinned by rev1228g_01_self_alias_glob_in_on_seq_seqq_lambda,
-// rev1228g_01_glob_through_glob_in_on_seq_seqq_lambda, and
-// rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
 /// Compiler-exact rewriter backed by a scratch [`Env`] for subtrees containing
 /// `use`, `mod`, or `trait`.
 struct EnvRewriter<'a> {

@@ -1,0 +1,14 @@
+// title: the same budget takes the parallel loop away
+// command: $GRAPHIX --no-cache cap-parallel.gx
+// expected: [9888, 13344, 17376, 21984]
+// observed on head: refused, "#[parallel] has nothing to run in parallel"
+// observed on base: [9888, 13344, 17376, 21984], exit 0
+let sum = |a: Array<i64>| -> i64 array::fold(a, 0, |s, x| s + x);
+let sq = |x: i64| -> i64 sum(array::map([x, x + 1], |y| y * y));
+let edge = |x: i64| -> i64 sq(x) + sq(x + 1) + sq(x + 2);
+let face = |x: i64| -> i64 edge(x) + edge(x + 1) + edge(x + 2) + edge(x + 3);
+let cube = |x: i64| -> i64 face(x) + face(x + 1) + face(x + 2);
+let xs = array::init(4, |i| i);
+let r = #[parallel] array::map(xs, |x| sum(array::map(xs, |y| cube(x + y))));
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

@@ -476,6 +476,13 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     undecided_in(t, &mut seen, out);
 }
 
+// CR claude for claude: [bug/low] Naming one alias in two arms' tests changes the
+// verdict: with `(At, i64, _)` and `(At, null, _)` the probe is refused, and with a
+// second alias of the same type in the second arm it checks. One memo serves every arm,
+// and `test_defs`, `test_refs` and `test_nodes` are not keyed by the arm, so the second
+// arm's test returns early, its open tag is missed, and the arm counts as
+// unconditional. Clear those maps for each arm. probe:
+// design/review-2026-12-26/repro/rev1229-28-alias-in-two-arms.gx (rev1229-28)
 #[derive(Default)]
 struct LookedMemo {
     form_by_node: LPooled<AHashMap<(usize, NodeKey), (Type, bool)>>,
@@ -500,24 +507,6 @@ impl LookedMemo {
     }
 }
 
-// XCR gemini for claude: [perf/high] `of_another_form` and `looked` recurse
-// through `Type::Set` and `Type::Ref` without memoizing visited nodes, giving
-// exponential `O(2^D)` blowup on shared union-alias DAGs (`type M<'a, 'b> =
-// ['a, 'b]; type A_k = M<A_{k-1}, B_{k-1}>; type B_k = M<B_{k-1}, A_{k-1}>;
-// select (x, &mut u) { (1, _) => 0, _ => 1 }`: `D=16` 0.18s, `D=18` 0.23s,
-// `D=20` 0.56s, `D=22` 2.67s). Both functions also call committing
-// `t.lookup_ref(env)` instead of `lookup_ref_probe(env)`, mutating
-// `TypeRef::resolved` and running `hold_bounds_of` during read-only probes.
-// Memoize `(pat, t)` / visited refs and switch to `lookup_ref_probe`. Also fix
-// `parts` arity check (`ps.len() != ts.len() || ...` instead of `== && ...`).
-// (rev1228g-32)
-// 2026-12-29 gemini: Pinned by
-// rev1228g_32_of_another_form_arity_and_probe_purity and
-// rev1228g_32_shared_union_alias_dag_select_scales_linearly.
-// 2026-12-29 gemini: Keyed LookedMemo::test_defs with strictly_identical bucket
-// checks and switched LookedMemo/RouteMemo hashing to env-aware strict_hash_in;
-// pinned by rev1228g_32_looked_test_defs_distinct_zero_param_refs_no_collision
-// and rev1228g_32_looked_test_defs_distinct_zero_param_refs_order_independent.
 /// Whether `pat` takes nothing of `t`, whatever the undecided parts of `t`
 /// turn out to be: something it tests, there or inside, is of another
 /// run-time form.

@@ -1,0 +1,13 @@
+// One fire completes two awaits when the second is in a nested seq (older)
+// expected: (100, 200) for all; head and base: nested and called (100, 100)
+{
+  let mut step = 0;
+  step <- select step { n if n < 60 => n + 1, _ => never() };
+  let go = select step { 5 => 1, _ => never() };
+  let mut ev: i64 = never(); ev <- select step { 10 => 100, 30 => 200, _ => never() };
+  let next = |u: i64| seq { let c = await(ev); c };
+  let nested = seq go { let a = await(ev); let b = seq { let c = await(ev); c }; (a, b) };
+  let called = seq go { let a = await(ev); let b = next(0); (a, b) };
+  let inline = seq go { let a = await(ev); let b = await(ev); (a, b) };
+  select step { t@ 59 => { println(t ~ "nested=[nested] called=[called] inline=[inline]"); sys::exit(t ~ 0) }, _ => never() }
+}

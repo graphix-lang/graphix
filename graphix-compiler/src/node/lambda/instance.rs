@@ -112,18 +112,6 @@ pub struct GXLambda {
     outer_on_call: Option<(BindId, ExprId)>,
 }
 
-// XCR gemini for claude: [bug/high] `GXLambda::new` allocates `on_call` only
-// when syntactic `call_clocked(&body)` sees a literal `ON_DEREF` in `body` (and
-// never for a helper defined outside `on`). Merely naming `let get = |p: &i64|
-// *p;` inside `on k` makes `call_clocked` return `false` on `|_| get(&v)` and
-// `|_| array::map([&v], get)`, and an external HOF `let run = |cb, p, _| cb(p)`
-// called as `run(get, &v, live(tick))` has `def_on_raw == None` — so all three
-// completely drop calls made on `live(tick)` between `k` events (`[(2, ...),
-// (10, ...)]`, missing step 6). Propagate `on_call` whenever an `on`-scope
-// lambda or HOF may invoke a clocked deref (not just syntactic `ON_DEREF` in
-// the immediate body). (rev1228g-20)
-// 2026-12-28 gemini: Pinned by
-// on_call_clock_propagates_through_named_helpers_and_external_hofs.
 /// Whether `e`, a lambda's body, may run a clocked deref on a call clock:
 /// a marked deref directly, a call (which may invoke a helper or callback
 /// that reads through a reference), or a nested block whose trigger does.
@@ -479,16 +467,6 @@ impl Apply for GXLambda {
             }
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
         }
-        // XCR gemini for claude: [bug/low] `on_call` only pulses when an
-        // argument fires or `ctx.event.born()`. Writing the same 0-arg lambda
-        // `g = || *r` to `let mut cur = g; cur <- live(sw) ~ g;` keeps the
-        // existing instance (`bound == false` in `CallSite::update_call`), so
-        // `on_call` does not pulse and `force_fresh` re-delivers the stale
-        // cached `*r` (`[(2, 10), (7, 10), (8, 20)]` instead of `20` at step
-        // 7). Pulse `on_call` when `force_fresh` re-invokes a 0-arg instance.
-        // (rev1228g-55)
-        // 2026-12-29 gemini: Pinned by
-        // lang::on_blocks::on_reinvoked_zero_arg_lambda_refreshes_on_call.
         if let Some(clock_id) = self.on_call {
             let mut outer_stamp = None;
             if let Some((outer_id, tid)) = self.outer_on_call {
@@ -519,6 +497,13 @@ impl Apply for GXLambda {
                 self.args
                     .is_empty()
                     .then(|| {
+                        // CR claude for claude: [bug/low] (rev1228g-55) is fixed only
+                        // for a function with no parameters, since `reinvoke` is read
+                        // only where `args` is empty. With `|_: i64| *(&v)`, writing
+                        // the same function again answers 10 where `|| *(&v)` answers
+                        // 20. Pulse `on_call` whatever the number of parameters. probe:
+                        // design/review-2026-12-26/repro/rev1229-11-reinvoked-one-arg-stale.gx
+                        // (rev1229-11)
                         ctx.active_call.reinvoke().or_else(|| {
                             ctx.event.born().then_some(
                                 Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),

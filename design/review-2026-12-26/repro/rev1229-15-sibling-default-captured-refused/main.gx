@@ -1,0 +1,10 @@
+// The same default, called by the initializer of a let a pure helper reads
+// command: gx --check main.gx ; gx --no-cache main.gx
+// expected: r=W5
+// head: refused, method fmt requires #[pure]
+// base: r=W5
+mod m0;
+mod a;
+let r = "[a::mk(3)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

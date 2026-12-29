@@ -34,13 +34,6 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 
 const MAGIC: &[u8; 4] = b"GXIM";
 
-// XCR gemini for claude: [bug/low] `REGISTRATION_FORMAT` remained `138` despite
-// breaking binary-format changes to `scope_encode`/`scope_decode` (removed
-// `DynScope::on_event`) and `Deref::image_encode`/`image_decode` (manual byte
-// tag replaced with `Pack`-derived `Option<OnClock>`). Masked in CLI runs only
-// because the build fingerprint changes on rebuilds. Bump `REGISTRATION_FORMAT`.
-// (rev1228g-53)
-// 2026-12-29 gemini: Pinned by registration_format_rejects_previous_version.
 /// The registration image's format; a cache key includes it.
 pub const REGISTRATION_FORMAT: u8 = 139;
 

@@ -1080,19 +1080,14 @@ impl<'a> Site<'a> {
     }
 }
 
-// XCR gemini for claude: [bug/critical] `only_builds` returns `true` for
-// `V::Module(_)` (and `name_node` ignores `Module`), treating a dynamic module
-// declaration as value-only under D102(a). Yet `mod d dynamic { sig { use core;
-// use super::P; use super::p1; use super::p2; val r: bool }; source "let r =
-// p1 == p2" }` loads and executes in cycle 0 where it stands — before a later
-// `let k = 10; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }`. `--check`
-// and `--expand` accept it and runtime silently outputs `true` instead of
-// `false` because `k` is bottom during cycle 0. Treat dynamic modules as a use
-// (not `only_builds`) and walk the types imported by their `sig`. (rev1228g-13)
-// 2026-12-28 gemini: Pinned by
-// lang::traits::core_trait_capture_below_dynamic_module_{use,type_only_import,trait_import}_refused,
-// core_trait_capture_below_unrelated_dynamic_module_allowed, and
-// core_trait_capture_above_dynamic_module_use_allowed.
+// CR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
+// function called above the captured `let` is not seen. With `let f = |x| { mod d
+// dynamic { .. source "let r = p1 == p2" }; d::r }; let r0 = f(1); let k = 10; impl Eq
+// for P { .. a.0 % k .. }`, the check and the build accept it and `p1 == p2` is `true`,
+// compared before `k` has a value. The same module in a plain block is refused. Let a
+// call reach a dynamic module in its callee's body as it reaches a comparison there.
+// probe: design/review-2026-12-26/repro/rev1229-18-dynamic-module-in-function.gx
+// (rev1229-18)
 /// Whether `n` does no more than put its children's values together, so it
 /// can run no trait method. A map literal compares its keys; a dynamic module
 /// loads and runs its body where it stands.
@@ -1600,20 +1595,6 @@ pub(crate) fn check_core_impl_captures(
         impls: &mut Vec<&'a Impl>,
     ) {
         crate::stack::ensure_sufficient(|| match n.view() {
-            // XCR gemini for claude: [bug/medium] `collect` looks up
-            // `NodeView::TypeDef(td)` in outer `ctx.env.lexical.typedefs`,
-            // which does not contain private `type P = Abstract<..>`
-            // declarations inside a dynamic module (or a static module with a
-            // `.gxi`). `declared_abstracts` therefore omits `P` and
-            // `late_input` emits a spurious `"maps already keyed by P keep
-            // their previous order..."` warning on the very first load of
-            // `mod d dynamic { sig { use core; val r: bool }; source "type P =
-            // Abstract<i64>; impl Ord for P { ... }; let r = P(1) < P(2)" }`.
-            // Record the `AbstractId` directly on `TypeDef` (or check the
-            // module's own loaded env). (rev1228g-47)
-            // 2026-12-28 gemini: Pinned by
-            // lang::traits::private_ord_in_dynamic_module_first_load_does_not_warn
-            // and private_ord_in_static_module_with_gxi_does_not_warn.
             NodeView::TypeDef(td) => {
                 if let Some(Type::Abstract { id, .. }) =
                     td.definition.as_deref().map(|d| d.typ()).or_else(|| {

@@ -32,6 +32,16 @@ impl KeptImpls<'_> {
     }
 }
 
+// CR claude for claude: [bug/medium] A labeled default `#d = *r` of a lambda in an `on`
+// block is not read when the call is made. `on k { let f = |#d = *r, x: i64| d + x;
+// f(live(j)) }` gives 12 at the second call, a stale `d` beside the new `x`; ee2c0d2c3,
+// `*r` in the body, and the same call through a wrapper lambda all give 22.
+// (rev1228g-18) marks the default `ON_ARM_DEREF`, but it is compiled here under the
+// caller's clocks only. Give it the clock of the call it is evaluated for. `on_twin`
+// samples such a default on the event's pulse alone, the same mistake, so it cannot see
+// this. probe:
+// design/review-2026-12-26/repro/rev1229-09-default-not-read-at-the-call.gx
+// (rev1229-09)
 /// Compile and type-check an omitted labeled default of `f` at bind time,
 /// in `f`'s lexical environment under the site's dynamic error handlers.
 #[allow(clippy::too_many_arguments)]

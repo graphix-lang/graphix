@@ -141,21 +141,6 @@ pub(crate) fn destructure_let(
     t: &Type,
     pos: SourcePosition,
 ) -> Result<()> {
-    // XCR gemini for claude: [bug/medium] `t.with_deref(|t| t.is_some())` has
-    // two symmetric bugs: (1) `Type::with_deref` returns `None` for
-    // `Type::Rigid`, disabling upper-bound sealing on annotated destructuring
-    // of a declared bounded variable (`let f = 'x: (i64, i64) |p: 'x| { let
-    // mut (a, b): 'x = p; a <- "bad"; (a, b) }` passes `--check` instead of
-    // refusing `i64 does not contain string`); (2) `Type::with_deref` does not
-    // expand transparent `Type::Ref` aliases, so `type Id<'p> = 'p; let mut
-    // (g, _): Id<'g> = (1, 2); g <- "w"` is falsely refused (`i64 does not
-    // contain string`). Expand `Type::Ref` and exempt only bare unbound `TVar`s
-    // (not `Type::Rigid`). (rev1228g-41)
-    // a bare open variable writes no part, and is routed once for each type
-    // that reaches it: a bound above would have to hold them all
-    // 2026-12-29 gemini: Pinned by
-    // rev1228g_41_annotated_rigid_destructure_seals_upper_bound_refused and
-    // rev1228g_41_transparent_alias_bare_open_tvar_destructure_widens.
     let annotated = annotated && !is_bare_open_tvar(&ctx.env, t);
     destructure_with(ctx, pat, Some((written, annotated)), t, pos)
 }

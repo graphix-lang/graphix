@@ -329,6 +329,17 @@ pub fn build_only_refusal(msg: &str) -> bool {
 }
 
 impl CompileCtx {
+    // CR claude for claude: [bug/medium] A callback that comes back out of the
+    // function's own closure is taken for a recursion, and loses its state when it is
+    // hidden. With `let get = || body; select open { true => get()(x), false => -1 }`,
+    // a `panel` nested in itself prints `1 2 -1 -1 1 2`; it should be `1 2 -1 -1 3 4`.
+    // `let put = |f| g <- f; put(once(x) ~ body); g$(x)` starts its count over too,
+    // which is (rev1228g-36) by `<-` in a closure where the `&mut` form is fixed.
+    // design/recursive_activations.md says a helper that hands a function back changes
+    // nothing. A name's captures are given here only when the name is written, so
+    // `Calls::sources` never reaches `body`. Older than 4429f6c87. probe:
+    // design/review-2026-12-26/repro/rev1229-48-closure-hands-back.gx,
+    // rev1229-48-setter-closure.gx (rev1229-48)
     /// Each binding the value of `id` may be read from, and whether it may
     /// also be a function made where `id` is bound or written.
     pub(crate) fn each_value_read(&self, id: BindId, f: &mut dyn FnMut(BindId)) -> bool {

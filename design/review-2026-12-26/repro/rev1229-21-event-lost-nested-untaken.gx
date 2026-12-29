@@ -1,0 +1,24 @@
+// An event is lost and the seq hangs: a nested seq's untaken arm spends an event another step is owed
+// expected: nested=[((0, 7), 14), ((100, 7), 34)]
+// head: nested=[((0, 7), 14)], run 2 never ends
+// base: as expected
+{
+  let mut step = 0;
+  step <- select step { n if n < 60 => n + 1, _ => never() };
+  let go = select step { 10 => 1, 30 => 2, _ => never() };
+  let mut ev: i64 = never(); ev <- select step { 5 => 100, _ => never() };
+  let k = 1;
+  let r = seq go {
+    let a = select go { 2 => live(once(ev)), _ => 0 };
+    let b = seq { let q = select live(k) { 0 => live(ev) + 0, _ => 7 }; q };
+    (a, b)
+  };
+  let inline = seq go {
+    let a = select go { 2 => live(once(ev)), _ => 0 };
+    let b = select live(k) { 0 => live(ev) + 0, _ => 7 };
+    (a, b)
+  };
+  let mut l = []; l <- r ~ array::push(l, (r, step));
+  let mut li = []; li <- inline ~ array::push(li, (inline, step));
+  select step { t@ 59 => { println(t ~ "nested=[l] inline=[li]"); sys::exit(t ~ 0) }, _ => never() }
+}

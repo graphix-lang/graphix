@@ -1,0 +1,10 @@
+// two selects over ([&mut n], n) are refused as an inference cycle (reduced from r38/rv/s_slicearr.gx)
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints (1, 1)
+// head: --check refuses, "type inference cycle: each of these waits for the type of another"
+// base: checks, prints (1, 1)
+let mut n = 1;
+let a = select ([&mut n], n) { ([], 0) => 0, _ => 1 };
+let b = select ([&mut n], n) { ([], 0) => 0, _ => 1 };
+println("[(a, b)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

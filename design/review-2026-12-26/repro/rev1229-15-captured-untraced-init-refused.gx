@@ -1,0 +1,13 @@
+// A pure helper reading a let whose initializer calls a function out of a struct is refused
+// command: gx --check F ; gx --no-cache F
+// expected: r=P(3) or a refusal that names `b`
+// head: refused, method fmt requires #[pure], without naming `b`
+// base: r=P(3) (the direct read `w.0 + b` passed --check and the build refused it)
+let cfg = {f: |x: i64| x + 1, n: 3};
+let b = cfg.f(1);
+let h = |x: i64| x + b;
+type W = Abstract<i64>;
+impl Display for W { let fmt = |w| "P([h(w.0)])" };
+let r = "[W(1)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

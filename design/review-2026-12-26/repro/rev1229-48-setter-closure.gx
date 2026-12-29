@@ -1,0 +1,17 @@
+// title: (older, the class of rev1228g-36) a callback stored by a local closure's `<-` is taken for recursion
+// command: $GRAPHIX --no-cache nested-setter-closure.gx
+// expected: 1 2 3 4 5 6 7 -1 -1 8 9 .. (as with a second copy of `panel` for the inner call, and as `put(&mut g, ..)` now gives)
+// observed on head: 1 2 3 4 5 6 7 -1 -1 1 2 3 4, both engines
+// observed on base: the same as head
+type F = fn(x: i64) -> i64;
+let panel = |open: bool, body: F, x: i64| -> i64 {
+    let mut g: [F, null] = null;
+    let put = |f: F| g <- f;
+    put(once(x) ~ body);
+    select open { true => g$(x), false => -1 }
+};
+let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+let open = select step { 9 | 10 => false, _ => true };
+let r = panel(open, |x| panel(true, |x| count(x), x), step);
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

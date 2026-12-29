@@ -187,28 +187,6 @@ fn free_capture_ids(ctx: &mut CompileCtx, def: &LambdaDef) -> LPooled<Vec<BindId
 /// If `def` (a source expression lambda) captures an outer binding (excluding
 /// `own_ids`) whose type holds an open non-generic cell at `around` or
 /// shallower that cannot be settled immediately, return that binding's name.
-// XCR gemini for claude: [bug/critical] `open_outer_capture` runs
-// `writes::free_binds` (`EnvFreeRefs`) on the unlowered `ExprKind::Seq` AST
-// using the real module/glob resolver, while `expr/seq/rewrite.rs` lowers
-// `on`/`seq`/`seqq` with its ad-hoc `LocalScope`. Wherever `LocalScope` fails
-// to see an inner binding that `EnvFreeRefs` resolves — `mod m dynamic`
-// (`x-scoping-06`) or `use a::a; use a::*;` / glob-through-glob (`fix27-f-02`)
-// — `open_outer_capture` omits the outer open `let mut` and allows `DefGate` to
-// generalize the function, then `rewrite.rs` captures the outer `let mut` as a
-// sample (`#on_acc = p ~! acc`). `DefGate::close` seals the return type before
-// a later widening write (`acc <- t ~ {a: [4702111234474983745]}`), causing
-// native JIT code to dereference `0x4141414141414141` as an `ArcStr` pointer
-// and die with SIGSEGV (exit -11) while `--check` passes and `--no-fusion`
-// runs. Unify `expr/seq/rewrite.rs` with the compiler's own `use`/module
-// resolution (or re-check captures on the lowered AST before generalizing).
-// See (fix27-f-02), (x-scoping-06). (rev1228g-01)
-// 2026-12-28 gemini: Pinned by
-// rev1228g_01_dynamic_mod_glob_in_on_and_seq_lambda_no_unsound_capture,
-// rev1228g_01_self_alias_glob_in_on_seq_seqq_lambda,
-// rev1228g_01_glob_through_glob_in_on_seq_seqq_lambda,
-// rev1228g_01_explicit_generic_on_lambda_capturing_open_mut_via_alias_refused,
-// and
-// rev1228g_01_unannotated_on_lambda_capturing_open_mut_via_self_alias_widens_safely.
 pub(in crate::node) fn open_outer_capture(
     ctx: &mut CompileCtx,
     def: &LambdaDef,
@@ -933,6 +911,22 @@ impl Lambda {
             res?;
             let inferred_throws = gate.thrown(ctx).normalize();
             ftyp.throws.check_contains(&ctx.env, &inferred_throws).at(spec)?;
+            // CR claude for claude: [bug/high] A function is refused for a binding it
+            // never names. With `let mut st = 0; impl Sh for A { let sh = |self|
+            // "[self.0] [st]" }; st <- 5; let f = |xs: Array<A>| array::map(xs,
+            // Sh::sh)`, `f` is told it `cannot capture st whose type is not yet
+            // decided`; ee2c0d2c3 prints `1 0`, then `1 5`. `|p| { let g = |q|
+            // Sh::sh(q); g(p) }` is refused too, with every parameter annotated, while
+            // `|p| Sh::sh(p)` and the nested form above the `impl` are accepted, so
+            // statement order decides. D91 is about what the function itself reads.
+            // This second check (rev1228g-01) also judges what a nested lambda took in
+            // through `capture_impls`, the methods of every impl of a trait it calls,
+            // and the trait's signature already types those calls. Delete it: the first
+            // check now resolves names as the rewrite does, and on 2,300 generated
+            // programs its refusals were exactly what the text reads. Otherwise leave
+            // out the ids `capture_impls` added. probe:
+            // design/review-2026-12-26/repro/rev1229-37-gate-refuses-impl-capture.gx
+            // (rev1229-37)
             if self.binding == LambdaBinding::Named && !self.eta {
                 let mut missed: SmallVec<[BindId; 4]> = SmallVec::new();
                 for (scope, name) in captures.iter() {

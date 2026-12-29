@@ -1,0 +1,11 @@
+// the older form of hole-select-after-param-select.gx: base and head both have the coverage hole
+// run: $GRAPHIX --no-cache F
+// expected: prints top, then other (or a refusal at the check)
+// head and base: --check accepts; prints nothing, "no arm matches [.., i64:0, i64:0]: a coverage hole in the check"
+let f = |p| {
+    let mut sel = 0;
+    let a = select (p, &mut sel) { (`Up, r) => { *r <- p ~ 1; 1 }, _ => 2 };
+    select (sel, 0) { (0, _) => "top", _ => "other" }
+};
+println("[f(`Up)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

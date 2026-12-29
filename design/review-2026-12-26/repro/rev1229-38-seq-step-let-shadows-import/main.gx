@@ -1,0 +1,18 @@
+// A seq step's `let x` that shadows an outer import (or outer `let`) named x is
+// read in place of the outer item where a lambda of a later step names that item
+// again by a `use`.
+// command: graphix --no-cache main.gx   (and with --no-fusion; same answers)
+// expected: plain 4, s1 4, s2 4, s3 (77, 1000); q1 4
+// head 4429f6c87: plain 4, s1 77, s2 77, s3 (77, 77); q1 4
+// base ee2c0d2c3: plain 4, s1 4, s2 4, s3 (77, 1000); q1 4
+mod a;
+use a::x;
+let y = 1000;
+let ev = 1;
+let plain = { let x = 77; let f = |q| { use package::a::x; x }; f(0) };
+let s1 = seq ev { let x = 77; let f = |q| { use package::a::x; x }; let v = f(0); v };
+let s2 = seq ev { let x = 77; let f = |q| { use package::a::*; x }; let v = f(0); v };
+let s3 = seq ev { let y = 77; let f = |q| { use self::y as z; (y, z) }; let v = f(0); v };
+let q1 = seqq ev { let x = 77; let f = |q| { use package::a::x; x }; let v = f(0); v };
+println("plain [plain], s1 [s1], s2 [s2], s3 [s3]; q1 [q1]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

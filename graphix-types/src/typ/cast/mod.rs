@@ -250,6 +250,14 @@ enum SrcKey {
     Abstract(AbstractId),
 }
 
+// CR claude for claude: [perf/medium] Casting shared values of a generic recursive type
+// takes time doubling with the depth: ``type T<'a> = [`Leaf('a), `Node(T<'a>, T<'a>)]``
+// with each level sharing its child takes 6.6 s at 20 levels, against 0.15 s on
+// ee2c0d2c3. The key names the source by the address of its `TypeRef` (rev1228g-08),
+// and each expansion of a generic makes new ones, so the memo never hits. Key a named
+// source by its definition and the content of its parameters. probe:
+// design/review-2026-12-26/repro/rev1229-04-shared-generic-values-exponential.gx
+// (rev1229-04)
 fn src_key(src: Option<&Type>) -> (SrcKey, Option<Type>) {
     let Some(s) = src else { return (SrcKey::None, None) };
     ensure_sufficient(|| match s {
@@ -1314,23 +1322,6 @@ impl Type {
                         _ => (false, false),
                     },
                 };
-                // XCR gemini for claude: [bug/critical] `CastCx::read` keys its
-                // memo by `(ts_ptr, v_addr, cx.holds, src_bits)` where
-                // `src_bits` records only `src.is_some()` (plus array flags at
-                // `v` itself), not the identity of `src`. For a non-array
-                // composite whose inner fields depend on `src` (e.g. `{x: [1,
-                // 2]}` shared via zero-copy subtyping between `typed:
-                // Array<{x: Array<i64>}>` and `wide: Array<{x: Any}>`),
-                // `cast<[(Array<U>, Array<U>), i64]>((wide, typed))$` (with
-                // `U = [{x: [(i64, i64), Array<i64>]}, string]`) poisons the
-                // shared element on the first visit and returns `([{x: (1,
-                // 2)}], [{x: (1, 2)}])` while `(typed, wide)` returns `([{x:
-                // [1, 2]}], [{x: [1, 2]}])`. Include `src` identity in the memo
-                // key (or bypass `cx.read` when `src.is_some()`). (rev1228g-08)
-                // 2026-12-28 gemini: Pinned by
-                // cast_read_memo_distinguishes_source_types_for_shared_composite
-                // and
-                // cast_read_memo_preserves_source_type_for_shared_composite.
                 let src_bits = (array as u8) | ((array_converts as u8) << 1);
                 let (sk, src_pin) =
                     if cx.in_union { src_key(src) } else { (SrcKey::None, None) };
@@ -1475,6 +1466,36 @@ impl Type {
         })
     }
 
+    // CR claude for claude: [bug/low] Among the members that only convert,
+    // (rev1228g-39)'s sort puts every tuple and struct ahead of the arrays and lists:
+    // `["A", 7]` cast to `[Array<string>, (string, string)]` was `["A", "7"]` and is
+    // `("A", "7")`. The docs give canonical order, with only structs reordered among
+    // themselves. Sort only the slots that hold structs. probe:
+    // design/review-2026-12-26/repro/rev1229-06-converting-order.gx (rev1229-06)
+
+    // CR claude for claude: [readability/low] A strict read of a union no longer names
+    // the field it refuses. `{id: 1, x: 2}` read with `#strict: true` as `[{id: i64},
+    // null]` says `no member admits it`; ee2c0d2c3 says `the type names no field x`, as
+    // data.md promises. The members that dropped a field are filtered out before their
+    // refusal is kept. Keep the best one's refusal and report it when the later
+    // conversions fail too. probe:
+    // design/review-2026-12-26/repro/rev1229-05-strict-refusal-names-no-field.gx
+    // (rev1229-05)
+
+    // CR claude for claude: [bug/high] An array now loses to a tuple of tags, a struct
+    // of tags, or a tuple holding an abstract. `["A", "B"]` published through
+    // `sys::net` under ``[Array<string>, (`A, `B)]`` reads back as ``(`A, `B)``; `[1,
+    // 2]` under `[Array<i64>, (P, i64)]` as `(P(1), 2)`; and `Arr([("b", 1)])` under
+    // `[{a: [i64, null], b: i64}, Arr]` as `{a: null, b: 1}`. ee2c0d2c3 returns each
+    // value unchanged. (rev1228g-17) put tuples and structs of both forms (`Data`, then
+    // `Loose`) ahead of every array, and the filling structs of both forms ahead of the
+    // abstracts. The design doc and data.md read bare tags and abstract representations
+    // only after every other written form, `a data string staying a string`. Go back to
+    // all of `Data`, then all of `Loose`, and for (rev1228g-17) hold a filling struct
+    // back only where a tuple, struct or abstract member really reads the value, by
+    // trying it. No test puts a data array beside a tuple of tags or of an abstract.
+    // probe: design/review-2026-12-26/repro/rev1229-02-net-array-becomes-tuple.gx,
+    // rev1229-02-filled-struct-before-abstract.gx (rev1229-02)
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked
     /// data by a member it was written as ([`CastCx::written_as`]), else by
@@ -1765,21 +1786,6 @@ impl Type {
             }
             _ => in_own_class(env, cx, t, v, form).then_some(OTHER),
         };
-        // XCR gemini for claude: [bug/high] When `whole == true`, `FILLED`
-        // structs are moved into `groups[WAITING]` (index 10), which sits
-        // *behind* `Data OTHER` (index 5) and `Loose OTHER` (index 9) where
-        // `Array`, `List`, and `Any` live. If the `whole` member fails (e.g.
-        // `((string, u8), (string, u8))` overflowing `u8` on `1000`), `Array`
-        // wins before `WAITING` is reached: adding that unrelated failing tuple
-        // to `cast<[{a: [i64, null], b: i64, c: i64}, Array<(string, i64)>]>`
-        // on `[["b", 1000], ["c", 2]]` flips the result from `{a: null, b:
-        // 1000, c: 2}` to `[("b", 1000), ("c", 2)]`. Place `WAITING` before
-        // `OTHER` (after `TUPLE`/`STRUCT`, before `Array`/`List`/`Any`).
-        // (rev1228g-17)
-        // 2026-12-28 gemini: Pinned by
-        // failing_whole_member_and_interleaved_ref_aliases_do_not_demote_filling_struct
-        // and
-        // cast_union_filling_struct_survives_failing_whole_and_interleaved_ref_aliases.
 
         // The groups: tagged members by form; tuples and exact structs by form;
         // structs with a field to fill by form; the rest of the class by form;
@@ -1851,20 +1857,6 @@ impl Type {
             };
             groups[group].push(t)
         }
-        // XCR gemini for claude: [bug/medium] `rest[..=last].sort_by_key(...)`
-        // assumes structs are contiguous in `rest`, but `Type::rank` places
-        // `Type::Ref` at rank 3 sorted alphabetically by typedef name. In
-        // `[A_Fill, B_Map, C_Exact]` (`type A_Fill = {a: [i64, null], b: i64};
-        // type B_Map = Map<string, i64>; type C_Exact = {b: null}`), sorting
-        // `rest[..=2]` moves `A_Fill` behind `B_Map`, so adding the failing
-        // `C_Exact` flips `[["b", "7"]]` from `{a: null, b: 7}` to `{"b" =>
-        // 7}`. Only reorder structs relative to other structs (or place filling
-        // structs directly after exact structs without crossing non-structs).
-        // (rev1228g-39)
-        // 2026-12-28 gemini: Pinned by
-        // failing_whole_member_and_interleaved_ref_aliases_do_not_demote_filling_struct
-        // and
-        // cast_union_filling_struct_survives_failing_whole_and_interleaved_ref_aliases.
 
         // among the members that convert too: tuples of matching length,
         // exact structs, structs that fill a field, then the rest

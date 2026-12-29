@@ -1,0 +1,24 @@
+// title: the nest budget counts plain helper calls, so ordinary helpers under a fold in a fold stop being native
+// command: $GRAPHIX --no-cache cap-plain-helpers.gx
+// expected: 432.0 (a cube is 6 quads of 2 triangles of 3 edges, one array::fold at the bottom: 36 calls of `sum`, no user HOF, no recursion)
+// observed on head: refused, "call `array::fold(a, 0.0, |s, x| s + x)` hit the static re-entry cap and was left dynamic"
+// observed on base: prints the value, exit 0
+type V = (f64, f64, f64);
+let sum = |a: Array<f64>| -> f64 array::fold(a, 0.0, |s, x| s + x);
+let norm = |v: V| -> f64 sum([v.0 * v.0, v.1 * v.1, v.2 * v.2]);
+let edge = |p: V, q: V| -> f64 norm((p.0 - q.0, p.1 - q.1, p.2 - q.2));
+let tri = |a: V, b: V, c: V| -> f64 edge(a, b) + edge(b, c) + edge(c, a);
+let quad = |a: V, b: V, c: V, d: V| -> f64 tri(a, b, c) + tri(c, d, a);
+let cube = |o: V, s: f64| -> f64 {
+    let p = |i: f64, j: f64, k: f64| -> V (o.0 + i * s, o.1 + j * s, o.2 + k * s);
+    quad(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0))
+        + quad(p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))
+        + quad(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(0.0, 0.0, 1.0))
+        + quad(p(0.0, 1.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))
+        + quad(p(0.0, 0.0, 0.0), p(0.0, 1.0, 0.0), p(0.0, 1.0, 1.0), p(0.0, 0.0, 1.0))
+        + quad(p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(1.0, 0.0, 1.0))
+};
+let row = [0.0, 1.0, 2.0];
+let r = #[native] array::fold(row, 0.0, |acc, x| acc + array::fold(row, 0.0, |acc, y| acc + cube((x, y, 0.0), 1.0)));
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

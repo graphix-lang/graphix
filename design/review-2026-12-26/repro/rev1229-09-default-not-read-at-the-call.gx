@@ -1,0 +1,25 @@
+// title: a labeled default `#d = *r` is not read when the call is made
+// command: graphix --no-cache on-default-not-read-at-the-call.gx   (the same with --no-fusion)
+// The key fires at step 2 only; `j` calls the function at 3 and 8; v is 20 from step 5.
+// expected: all three [(3, 11), (8, 22)] (D104 (d): "`*r` reads the target whenever the read runs: at the event, when a
+//   call is made, and when an arm wakes"; the head's own pin on_labeled_default_deref_is_clocked wants it through a wrapper)
+// observed on head: default [(3, 11), (8, 12)] body [(3, 11), (8, 22)] wrapped [(3, 11), (8, 22)]
+// observed on base: all three [(3, 11), (8, 22)]
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let r = &v;
+    let k = select step { 2 => 1, _ => never() };
+    let j = select step { 3 => 1, 8 => 2, _ => never() };
+    let default = on k { let f = |#d = *r, x: i64| d + x; f(live(j)) };
+    let body = on k { let f = |x: i64| *r + x; f(live(j)) };
+    let wrapped = on k { let f = |#d = *r, x: i64| d + x; let g = |x: i64| f(x); g(live(j)) };
+    let mut l0 = []; l0 <- default ~ array::push(l0, (step, default));
+    let mut l1 = []; l1 <- body ~ array::push(l1, (step, body));
+    let mut l2 = []; l2 <- wrapped ~ array::push(l2, (step, wrapped));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "default [l0] body [l1] wrapped [l2]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

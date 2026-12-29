@@ -1,0 +1,23 @@
+// title: checking a chain of helpers over a generic tagged union costs 2 to 3 times more for each helper added
+// command: $GRAPHIX --no-cache --check f1-helper-chain-over-tagged-union-exponential.gx
+// expected: a fraction of a second, linear in the number of helpers
+// observed on head (4429f6c87): 3.2 s, 42 G instructions (10 helpers 1.5 G, 12 helpers 4.6 G; 1.0 G of each is the stdlib)
+// observed on base (ee2c0d2c3): 0.11 s, 1.0 G instructions at 10, 12 and 14 helpers
+type W<'m> = [`Text(string), `Button(string, 'm), `Row(Array<W<'m>>)];
+let h0 = |w: W<'m>| select w { `Text(s) => 1, `Button(s, _) => 2, `Row(ws) => 3 };
+let h1 = |w| h0(w) + h0(w);
+let h2 = |w| h1(w) + h1(w);
+let h3 = |w| h2(w) + h2(w);
+let h4 = |w| h3(w) + h3(w);
+let h5 = |w| h4(w) + h4(w);
+let h6 = |w| h5(w) + h5(w);
+let h7 = |w| h6(w) + h6(w);
+let h8 = |w| h7(w) + h7(w);
+let h9 = |w| h8(w) + h8(w);
+let h10 = |w| h9(w) + h9(w);
+let h11 = |w| h10(w) + h10(w);
+let h12 = |w| h11(w) + h11(w);
+let h13 = |w| h12(w) + h12(w);
+let h14 = |w| h13(w) + h13(w);
+println(h14(`Row([`Button("a", `Go)])));
+sys::exit(sys::time::after_idle(duration:40.ms, 0))

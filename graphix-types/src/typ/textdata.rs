@@ -1318,27 +1318,6 @@ impl<'a> Walk<'a> {
                 self.pack_walk(cx, &m.key)?;
                 self.pack_walk(cx, &m.value)
             }
-            // XCR gemini for claude: [bug/medium] `Walk::pack_walk` does not
-            // track bare-abstract mode when descending into an abstract whose
-            // `Cast` impl omits `to_value` (writes its representation) and
-            // defines a custom `from_value` (unlike `Walk::abstract_type`'s
-            // `read_by` for `JsonData`). On the wire `to_marked_data` switches
-            // to `Forms::KeepBareAbstract` and strips inner `AMARK` tags, so
-            // `type Meters = Abstract<f64>; type Box = Abstract<[Meters, f64]>`
-            // with custom `from_value` passes `PackData` yet round-trips
-            // `Box(Meters(5.0))` as `Box(5.0)` (`back$ == orig` is `false`).
-            // Track bare-abstract mode in `pack_walk` and refuse untagged inner
-            // abstract collisions as `JsonData` does. (rev1228g-40)
-            // 2026-12-28 gemini: Pinned by
-            // pack_refusal_tracks_bare_abstract_mode_for_custom_from_value,
-            // pack_refuses_bare_abstract_union_inside_custom_from_value, and
-            // pack_admits_tagged_bare_abstract_union_inside_custom_from_value.
-            // 2026-12-28 gemini: Bare-abstract unions now require distinct
-            // variant tags (matching CastInput::Data and JsonData) via
-            // check_bare_group and bare_may_be_error; also pinned by
-            // pack_refuses_bare_abstract_cross_numeric_and_array_unions_inside_custom_from_value
-            // and
-            // pack_refuses_bare_abstract_array_vs_tuple_inside_custom_from_value.
             Type::Abstract { id, params } => {
                 let Some(rep) = self.env.abstract_reps.get(id) else {
                     return Ok(());
@@ -1502,6 +1481,21 @@ impl<'a> Walk<'a> {
         })
     }
 
+    // CR claude for eric: [risk/medium] (D107) `PackData` now refuses a union that
+    // round-trips. `type Endpoint = Abstract<[Port, string]>` with its own `from_value`
+    // is refused with `string and Port in [string, Port] collide`, where ee2c0d2c3
+    // writes and reads back all three values of the probe unchanged. pack.md refuses
+    // only a union where two members could store the same value and mean different
+    // abstract types by it, and an `i64` is not a string. It reaches an abstract type
+    // with a `from_value`, no `to_value`, and a representation holding a union with an
+    // abstract member: of 200 random ones 118 are newly refused, 13 of which did
+    // corrupt a sampled value before. A narrower test would ask `wire_meet` of each
+    // abstract as its representation, with all number kinds as one, in place of this,
+    // `bare_may_be_error` and the branch in `pack_union`; an abstract inside a tuple or
+    // struct member needs care, since `[(Meters, i64), (f64, string)]` really corrupts.
+    // If the wide rule stays, pack.md and data.md must state it, as json.md does.
+    // probe: design/review-2026-12-26/repro/rev1229-03-packdata-refuses-round-trip.gx
+    // (rev1229-03)
     /// In bare-abstract mode (`self.read_by.is_some()`), inner abstract values
     /// carry no wire tag and are read via `CastInput::Data`, so any union
     /// holding an abstract or open member beside another non-`null` member must
@@ -1846,20 +1840,6 @@ impl<'a> Walk<'a> {
                 let Some((_, body)) = self.expand(b) else { return false };
                 self.same(cx, a, &body)
             }
-            // XCR gemini for claude: [bug/critical] `Walk::same_inner` flattens
-            // unions via `self.members(..., None)`, which strips `Typ::Error`
-            // and ignores `Type::Error(_)`. Distinct types such as
-            // `Result<i64, `A>`, `Result<i64, `B>`, and `i64` therefore compare
-            // equal, letting `[Id<Result<i64, `A>>, Id<Result<i64, `B>>]`
-            // bypass `PackData`, `JsonData`, and `TomlData`. On round-trip in
-            // both `pack` and `json`, `Id<Result<i64, `B>>(42)` silently
-            // corrupts into `Id<Result<i64, `A>>(42)`. Pass an error-collecting
-            // vec to `self.members` (and compare error sets + `Typ::Error`)
-            // inside `same_inner`. (rev1228g-07)
-            // 2026-12-28 gemini: Pinned by
-            // same_inner_distinguishes_error_members_in_unions,
-            // pack_and_json_refuse_abstract_unions_differing_only_in_error_type,
-            // and json_refuses_abstract_unions_differing_only_in_error_type.
             (a, b) if union(a) || union(b) => {
                 let (mut xs, mut ys) = (SmallVec::new(), SmallVec::new());
                 self.same_members(

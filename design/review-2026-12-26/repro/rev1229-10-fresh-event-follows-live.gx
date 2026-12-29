@@ -1,0 +1,29 @@
+// title: the event of a `fresh` in an `on` block is no longer clocked: the block starts over between events
+// command: graphix --no-cache on-fresh-event-follows-live.gx   (the same with --no-fusion)
+// The key fires at step 2, `tick` at 2 and 8; v is 20 from step 5. `f` is a lambda of the on block, called in
+// the event of a nested fresh block, on block and seq.
+// expected: fresh as on: byref [(2, 10)], bycall [(2, 10), (8, 20)] (the call at 8 reads v; nothing at 5).
+//   design/on_blocks.md: the event of a nested block is compiled outside it, so it is the outer block's text
+//   (the fix for rev1228g-43 keeps that for `on`); D104: "at the event, when a call is made, and when an arm wakes"
+// observed on head: fresh byref [(0, 10), (5, 20)], bycall [(2, 10), (5, 20)]; on byref [(2, 10)] bycall [(2, 10), (8, 20)]
+// observed on base: fresh byref [(2, 10)], bycall [(2, 10), (8, 20)]; on the same
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, _ => never() };
+    let r = &v;
+    let k = select step { 2 => 1, _ => never() };
+    let tick = select step { 2 => 1, 8 => 2, _ => never() };
+    let a = on k { let f = |p: &i64| *p; fresh let x = f(&v) { x } };
+    let b = on k { let f = |_: i64| *r; fresh let x = f(live(tick)) { x } };
+    let c = on k { let f = |p: &i64| *p; on let x = f(&v) { x } };
+    let d = on k { let f = |_: i64| *r; on let x = f(live(tick)) { x } };
+    let mut la = []; la <- a ~ array::push(la, (step, a));
+    let mut lb = []; lb <- b ~ array::push(lb, (step, b));
+    let mut lc = []; lc <- c ~ array::push(lc, (step, c));
+    let mut ld = []; ld <- d ~ array::push(ld, (step, d));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "fresh byref [la] bycall [lb]\non byref [lc] bycall [ld]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

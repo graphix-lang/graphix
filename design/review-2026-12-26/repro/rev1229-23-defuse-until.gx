@@ -1,0 +1,11 @@
+// A step's select whose arm only calls a function no longer fuses: #[native] refused
+// expected: builds, prints done 5 (base); head: refused, 'a seq step's select reading live arm inputs ..'; no arm has a live read
+{
+  let f = |x: i64| x * 3 + 1;
+  let mut n = 0;
+  n <- select n { i if i < 3000000 => i + 1, _ => never() };
+  let go = 1;
+  let r = seq go { until #[native] (select live(n) { 0 => false, i => f(i) > 8999990 }); 5 };
+  println("done [r]");
+  sys::exit(r ~ 0)
+}

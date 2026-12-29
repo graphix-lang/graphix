@@ -5796,6 +5796,16 @@ run!(
 // rev1228g-26: inner glob `use c::*` shadows outer explicit `use a::b` for both
 // `use b::x; x` and qualified `b::x` inside `on` and `seq` lambdas.
 run!(
+    // CR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, so it does not
+    // pin (rev1228g-26): the bug needs the alias, `use a::b`, inside the lambda. The
+    // probe gives 11 there and 21 here. The same part of
+    // `rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod` puts the
+    // alias at the root too. And
+    // `drain_uses_multi_glob_order_independent_and_scales_linearly` allows 2 s for 400
+    // root globs, which ee2c0d2c3 does in 0.23 s: 800 globs in a block tell the two
+    // apart, counted by work and not by the clock. probe:
+    // design/review-2026-12-26/repro/rev1229-42-inner-glob-shadows-alias/main.gx
+    // (rev1229-42)
     rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda,
     is(Value::String("21-22-23-11".into())),
     "/test.gx" => r#"

@@ -1,0 +1,2 @@
+use super::m0;
+let g = m0::h0

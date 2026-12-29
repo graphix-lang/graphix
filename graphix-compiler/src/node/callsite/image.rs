@@ -382,17 +382,6 @@ impl CallSite {
         site.kind = kind;
         held.into_iter().for_each(|id| site.record_resolved_callee(id));
         site.arg_refs = arg_refs;
-        // XCR gemini for claude: [bug/low] `CallSite::image_encode` /
-        // `image_decode` omit `self.capped` (`site.capped` is always decoded as
-        // `None`). On a warm start, a capped `Callee::DynamicUnbound` site
-        // loses its cap-specific `#[native]` diagnostic, and a decoded
-        // `Capped::Recursion` collection site visited by
-        // `materialize_deferred_collections` would not see `Capped::Recursion`.
-        // Encode and decode `self.capped` (bumping `REGISTRATION_FORMAT`, see
-        // (rev1228g-53)). (rev1228g-54)
-        // 2026-12-29 gemini: Pinned by
-        // callsite_capped_round_trips_through_image and
-        // a_restored_capped_recursion_matches_cold_and_keeps_cap_state.
         site.capped = capped;
         site.callee = match imaged {
             None => callee,

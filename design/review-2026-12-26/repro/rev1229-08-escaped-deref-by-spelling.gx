@@ -1,0 +1,30 @@
+// title: whether an escaped lambda's `*r` fires at its block's event depends on how the reference is spelled
+// command: graphix --no-cache on-escaped-deref-event-by-spelling.gx   (the same with --no-fusion)
+// k fires at 2 and 9; v never moves. Each lambda left its `on` block; all are called once, outside, with 0.
+// expected: one answer for all four, whichever it is (design/on_blocks.md rule 1: "What the reference is called and
+//   where it was bound say nothing"; and called outside the block a `*r` is an ordinary live one)
+// observed on head: plain [(2, 10)] indexed [(2, 10), (9, 10)] const [(2, 10)] value [(2, 10), (9, 10)]
+// observed on base: all four [(2, 10), (9, 10)]
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let v = 10;
+    let r = &v;
+    let refs = [&v];
+    let k = select step { 2 => 1, 9 => 2, _ => never() };
+    let f0 = once(on k { |_: i64| *r });
+    let f1 = once(on k { |i: i64| *(refs[i]$) });
+    let f2 = once(on k { |_: i64| *(refs[0]$) });
+    let f3 = once(on k { |_: i64| v });
+    let a = f0(0);
+    let b = f1(0);
+    let c = f2(0);
+    let d = f3(0);
+    let mut la = []; la <- a ~ array::push(la, (step, a));
+    let mut lb = []; lb <- b ~ array::push(lb, (step, b));
+    let mut lc = []; lc <- c ~ array::push(lc, (step, c));
+    let mut ld = []; ld <- d ~ array::push(ld, (step, d));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "plain [la] indexed [lb] const [lc] value [ld]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

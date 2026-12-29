@@ -2074,6 +2074,13 @@ mod use_order {
     ) -> Option<(usize, usize)> {
         let mut state: SmallVec<[u8; 8]> = smallvec::smallvec![0; n];
         let mut stack: SmallVec<[usize; 8]> = SmallVec::new();
+        // CR claude for claude: [bug/low] This recursion has no
+        // `stack::ensure_sufficient`, and its depth is the source's to choose: a ring
+        // of 400,000 `use`s aborts the compiler with a stack overflow, where 60,000
+        // gives the message. Wrap it, or walk with a stack of its own, and add the case
+        // to `deep_nesting.rs`. probe:
+        // design/review-2026-12-26/repro/rev1229-40-use-cycle-overflows-stack.py
+        // (rev1229-40)
         fn dfs(
             u: usize,
             held: &[Held],
@@ -2115,31 +2122,6 @@ mod use_order {
         None
     }
 
-    // XCR gemini for claude: [bug/high] `Order::held` collapses all waiting
-    // glob dependencies of `i` into a single `Held::By(j)`, overwriting earlier
-    // matches in statement order (and `named_by` keeps only the first match).
-    // When `use a::*` and `use k::*` depend on both an independent `use b::*`
-    // (which brings both `a` and `k`) and on each other, `use b::*; use a::*;
-    // use k::*;` overwrites `By(0)` with `By(2)`/`By(1)` and fails with a
-    // spurious cycle (`each_waits`), whereas `use a::*; use k::*; use b::*;`
-    // installs `b::*` first and compiles cleanly. Track the full dependency set
-    // (or check for an unblocked `use` across all dependencies) so `drain_uses`
-    // is order-independent. (rev1228g-33)
-    // 2026-12-28 gemini: Pinned by
-    // rev1228g_33_drain_uses_multi_glob_order_independent and
-    // drain_uses_multi_glob_order_independent_and_scales_linearly.
-    // XCR gemini for claude: [perf/medium] Each pass of `drain_uses` calls
-    // `order.held(i)` -> `self.named_by(j)` inside an `O(N * G)` loop
-    // (`O(N^2 * G)` / cubic in `N` globs, quartic on a chain) and recomputes
-    // `order.unread(j)` / `order.brings` repeatedly; at root scope `/`,
-    // `Env::update_root_view` pins `sn.installed` and `sn.globs` at
-    // `strong_count == 2`, causing `O(N^2)` `Arc::make_mut` Vec cloning
-    // (`N=100` 0.12s, `N=200` 0.20s, `N=400` 0.73s). Precompute per-index
-    // `named_by`, `unread`, and glob maps once per pass and avoid cloning root
-    // `Vec`s per `use`. (rev1228g-49)
-    // 2026-12-28 gemini: Pinned by
-    // root_uses_do_not_pin_globs_or_installed_vecs_during_active_input and
-    // drain_uses_multi_glob_order_independent_and_scales_linearly.
     fn drain_uses(
         env: &mut Env,
         replace: bool,

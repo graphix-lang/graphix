@@ -1374,29 +1374,26 @@ impl Type {
         }
     }
 
-    // XCR gemini for claude: [bug/critical] `display_holds` has two soundness
-    // holes under D105(a)(1): (1) it only checks `matches!(m, Self::Rigid(_))`
-    // at the top level of `members` and `dispatch_holds_fn` ignores
-    // `Type::Rigid`, so `[('q, i64), null]` passes with `'q: Any`; in
-    // `let h = |x: [('q, i64), null]| Display::fmt(x); impl<'a> Eq for P<'a>
-    // { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) }; P(f) == P(g)` (`f = |v:
-    // i64| v`), `--check` and `--expand` pass, debug builds panic in
-    // `InstanceTypes::copied` (`bounds::instance failed`), and release builds
-    // fall back to structural `Eq` and silently return `false` instead of
-    // `true`. (2) `if !t.has_rigid() { return Ok(true); }` relies on
-    // `Solving::hold_inner`, which only sets `union = true` for `Type::Set` and
-    // multi-bit `Type::Primitive`, NOT `Type::Ref`: so `type U = [Array<i64>,
-    // Array<string>]; let u: U = [1]; Display::fmt(u)` passes while the
-    // identical unaliased union is refused. Walk nested `Type::Rigid` in
-    // `dispatch_holds_fn`/`display_holds` and expand `Type::Ref` in
-    // `hold_inner`. (rev1228g-03)
-    // 2026-12-28 gemini: Pinned by
-    // typ::trait_dispatch::test::display_holds_rejects_aliased_crossing_union_and_unbounded_nested_rigid
-    // and
-    // lang::traits::display_fmt_{nested_rigid,ordered_rigid,concrete_rigid,type_ref_union_alias,type_ref_fn_union_alias,mut_ref_crossing_union_impl_bound}_refused.
-    // 2026-12-29 gemini: Also closed the matching user-trait holes in trait_holds_in and rigid_bound_implements_in (via dispatch_member_holds_fn /
-    // type_excludes_fn), pinned by lang::traits::user_trait_{nested_rigid_in_union,nested_rigid_in_rigid_union_bound,array_any_in_rigid_union_bound}_refused and
-    // user_trait_nested_data_rigid_in_union_allowed.
+    // CR claude for eric: [risk/high] (D106) A trait call over a union with a declared
+    // variable in it is now refused at the definition unless the variable is bounded by
+    // `Data`: `let f = 'a: Show |x: ['a, null]| Show::show(x)`, `[Array<'a>, null]`,
+    // `'q: Display` over `['q, null]`, and `impl<'a: Show> Show for Row<'a>` over a
+    // field `['a, null]`. Each checked, built and printed the right answer on
+    // ee2c0d2c3. Four language tests were edited to add `Data +`, no doc states the
+    // rule, and the message is only `[null, 'a] does not implement Show`. `Data` is the
+    // wrong bound besides: a type `C = Abstract<i64>` with `impl Show` is refused at
+    // the call for having no `impl Cast`. The hole behind it (rev1228g-03) is real but
+    // smaller: a variable that turns out to be a function. A direct call with one was
+    // already refused with a good message, one through a second declared function
+    // passed the check and failed the build, and one in an `Eq` impl over the impl's
+    // own variable compared by structure without a word. My preference is in D106:
+    // carry the requirement to the callers of a declared function, as is done for an
+    // untyped one, and refuse at the definition only in an impl over its own variables,
+    // where no caller can be asked. probe:
+    // design/review-2026-12-26/repro/rev1229-12-nullable-generic-refused.gx,
+    // rev1229-12-nullable-generic-impl-refused.gx,
+    // rev1229-12-hole-impl-eq-structural.gx, rev1229-12-hole-through-a-function.gx
+    // (rev1229-12)
     /// Whether every subtype of `b` has `!dispatch_holds_fn(env)`.
     fn bound_excludes_fn(
         env: &Env,
@@ -1657,6 +1654,14 @@ impl Type {
         Ok(true)
     }
 
+    // CR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
+    // `None]`` that the build refuses: with an impl for `` `Some('a)`` and one for ``
+    // `None``, `` let f = 'a: Data |x: [`Some('a), `None]| Show::show(x); f(`None) ``
+    // fails to build with ``pattern `Some(_) will never match``. The dispatch arm the
+    // build writes for a member this call leaves empty should not be judged as dead.
+    // Older than 4429f6c87. probe:
+    // design/review-2026-12-26/repro/rev1229-19-variant-none-build-refused.gx
+    // (rev1229-19)
     fn trait_holds_in(tid: TraitId, env: &Env, t: &Self, may_fit: bool) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {

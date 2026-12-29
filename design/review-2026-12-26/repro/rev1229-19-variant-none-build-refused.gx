@@ -1,0 +1,11 @@
+// --check accepts a generic function over [`Some('a), `None], the build refuses f(`None)
+// command: gx --check F ; gx --no-cache F
+// expected: r=some none
+// head and base: --check ok; build refused, "pattern `Some(_) will never match: nothing reaches it"
+trait Show { val show: fn(self) -> string };
+impl<'a> Show for `Some('a) { let show = |x| "some" };
+impl Show for `None { let show = |x| "none" };
+let f = 'a: Data |x: [`Some('a), `None]| Show::show(x);
+let r = "[f(`Some(1))] [f(`None)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

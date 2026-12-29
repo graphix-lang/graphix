@@ -1,0 +1,11 @@
+// two selects that each read both states and write the other's are refused as an inference cycle
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks (a and b are i64 whichever arm is taken)
+// head: --check refuses, "type inference cycle: each of these waits for the type of another"
+// base: checks and runs, prints (0, 0), then (1, 1)
+let mut a = 0;
+let mut b = 0;
+let r = select (a, b, &mut b) { (0, 0, w) => { *w <- a ~ 1; 0 }, _ => 1 };
+let q = select (b, a, &mut a) { (0, 0, w) => { *w <- b ~ 1; 0 }, _ => 1 };
+println("[(r, q)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

@@ -1,0 +1,22 @@
+// Naming ev in an untaken arm beside a read through a reference changes the next run
+// head: plain run 2 (100, 200), named run 2 (200, 200); base: (100, 200) for both
+{
+  let mut step = 0;
+  step <- select step { n if n < 60 => n + 1, _ => never() };
+  let go = select step { 10 => 1, 30 => 2, _ => never() };
+  let mut ev: i64 = never(); ev <- select step { 5 => 100, 40 => 200, 50 => 300, _ => never() };
+  let rf = &ev;
+  let plain = seq go {
+    let a = select go { 2 => live(once(ev)), _ => 0 };
+    let b = live(once(*rf));
+    (a, b)
+  };
+  let named = seq go {
+    let a = select go { 2 => live(once(ev)), _ => 0 };
+    let b = select go { 9 => live(once(ev)), _ => live(once(*rf)) };
+    (a, b)
+  };
+  let mut l = []; l <- plain ~ array::push(l, (plain, step));
+  let mut ln = []; ln <- named ~ array::push(ln, (named, step));
+  select step { t@ 59 => { println(t ~ "plain=[l] named=[ln]"); sys::exit(t ~ 0) }, _ => never() }
+}

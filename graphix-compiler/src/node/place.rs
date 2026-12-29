@@ -1361,15 +1361,6 @@ impl Deref {
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
         let on_clock = Option::<OnClock>::decode(buf)?;
-        // XCR gemini for claude: [bug/medium] `Deref::image_decode` (and
-        // `GXLambda::image_decode`) calls `ctx.ref_reader(id, reader)` directly
-        // instead of `ctx.record_reader(id, reader)`. If image decoding fails
-        // later in the stream and `CallSite::update_call` falls back via
-        // `ctx.drop_deferred()`, those direct `rt.readers` insertions are never
-        // rolled back and leak dangling reader entries. Use `ctx.record_reader`
-        // here and in `GXLambda::image_decode`. (rev1228g-52)
-        // 2026-12-28 gemini: Pinned by
-        // image_decode_records_on_clock_readers_for_rollback.
         for id in on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(top_id);
             ctx.record_reader(id, reader);
@@ -1493,30 +1484,33 @@ impl Deref {
         }
     }
 
+    // CR claude for claude: [bug/high] A reference that arrives after the event is
+    // never read. `on k { let i = find(k); let p = &recs[i]; array::map(xs, |x| x + *p)
+    // }`, with `find` answering two cycles later, gives nothing until the next event;
+    // so do `*q` over a late `q` in an arm and in a lambda. ee2c0d2c3 answers when it
+    // arrives, and so does `read(late(r))` here, so naming the reference changes what
+    // is read, which D104 rules out. A live reference that fires again at the same
+    // target is dropped the same way. `AddrTrigger::OnChange` (rev1228g-19) takes the
+    // reference's fire only where a stored address differs from it, and a first arrival
+    // has none; design/on_blocks.md says a clocked deref reads when a clock or its
+    // reference fires, and nothing may compare a stored value to decide. The one fire
+    // to ignore is the outer block's own sample delivering the reference again, which
+    // can be told at run time: keep the pulse of the block that wrote the lambda, and
+    // ignore a fire of the reference in a cycle where that pulse fired and is not the
+    // active one. That would replace `AddrTrigger`, `ExprDeps` and the name tables
+    // `on.rs` copies for every arm. It should also settle two smaller splits:
+    // `*(&rows[i])` in a nested `on` fires at the outer event only where `rows` is `let
+    // mut`, and of lambdas that left their block `|_| *r` no longer fires at the
+    // block's event while `|i| *(refs[i]$)` does (all of them did on ee2c0d2c3;
+    // `on_escaped_lambda_local_ref_alias_fires_like_formal` pins the split). No test
+    // and no `on_twin` program has a late reference. probe:
+    // design/review-2026-12-26/repro/rev1229-08-late-reference-never-read.gx,
+    // rev1229-08-live-reference-refire-dropped.gx,
+    // rev1229-08-nested-place-by-mutability.gx, rev1229-08-escaped-deref-by-spelling.gx
+    // (rev1229-08)
     /// Read the target where something makes the read run: a clock, another
     /// reference, or the entry or wake of the body it is in, which fires
     /// nothing.
-    // XCR gemini for claude: [bug/high] Treating any `addr.triggers()` as a
-    // trigger here causes an outer `on` block's `#ons_r = #onk_outer ~! r` to
-    // fire into captured-ref lambdas (`let f = |_| *r`) even when called inside
-    // a nested `on inner` block or a busy `seq outer` step (or after escaping).
-    // Repro: in `on outer { let f = |_: i64| *r; on inner { out <- ... f(0) } }`,
-    // `outer = 2` at step 6 fires `#ons_r` and appends spurious `(3, 1, 20)`
-    // when `inner` did not fire; in `on outer { let ask = |_| { let x = *r;
-    // asked <- x ~ asked + 1; slow(x) }; seq outer { ask(0) } }`, an `outer`
-    // event mid-step re-fires `*#ons_r` and double-increments `asked`
-    // (`(2, [10])` instead of `(1, [10])`). Gate `addr.triggers()` on the
-    // active `OnScope` / call clock (or do not rewrite captured `r` inside
-    // lambdas to `#ons_r`). (rev1228g-19)
-    // 2026-12-28 gemini: Pinned by
-    // on_captured_ref_lambda_ignores_outer_clock_in_nested_on_seq_and_escape and
-    // on_twin_independent_oracle_covers_wakes_and_nested_clocks.
-    // 2026-12-29 gemini: Follow-up: replaced #ons prefix / escaped-without-formal
-    // heuristic with exact ExprDeps clock-block provenance carried on
-    // ON_DEREF/ON_ARM_DEREF args; also pinned by
-    // deref_clock_block_tracks_block_vs_formal_provenance,
-    // on_escaped_lambda_local_ref_alias_fires_like_formal, and
-    // on_moving_ref_aliases_ignore_outer_clock_in_nested_on_and_seq.
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,

@@ -1,0 +1,25 @@
+// rev1228g-23 case 1 with the select in a nested seq: await(ev) hangs
+// expected: nested=[((7, 100), ~35)] as inline on head
+// head: nested=[] (hang), inline right; base: both hang
+{
+  let mut step = 0;
+  step <- select step { n if n < 60 => n + 1, _ => never() };
+  let go = select step { 10 => 1, _ => never() };
+  let mut ev: i64 = never(); ev <- select step { 20 => 100, _ => never() };
+  let mut d: i64 = never(); d <- select step { 30 => 1, _ => never() };
+  let r = seq go {
+    let w = await(d);
+    let a = seq { let q = select go { 1 => 7, _ => live(once(ev)) }; q };
+    let b = await(ev);
+    (a, b)
+  };
+  let inline = seq go {
+    let w = await(d);
+    let a = select go { 1 => 7, _ => live(once(ev)) };
+    let b = await(ev);
+    (a, b)
+  };
+  let mut l = []; l <- r ~ array::push(l, (r, step));
+  let mut li = []; li <- inline ~ array::push(li, (inline, step));
+  select step { t@ 59 => { println(t ~ "nested=[l] inline=[li]"); sys::exit(t ~ 0) }, _ => never() }
+}

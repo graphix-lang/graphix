@@ -1,0 +1,14 @@
+// title: `#strict: true` over a union no longer names the field it refuses
+// command: $GRAPHIX --no-cache f3-strict-union-refusal-names-no-field.gx
+// observed head: 2 and 3 "no member admits it"
+// observed base: all three "the type names no field x"
+type Err = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];
+let b = pack::write_bytes({id: 1, x: 2})$;
+let r1: Result<{id: i64}, Err> = pack::read(#strict: true, b);
+println("1 [r1]");
+let r2: Result<[{id: i64}, null], Err> = pack::read(#strict: true, b);
+println("2 [r2]");
+type A = {id: i64}; type B = {name: string};
+let r3: Result<[A, B], Err> = pack::read(#strict: true, b);
+println("3 [r3]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

@@ -1498,6 +1498,17 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
+    // CR claude for claude: [bug/medium] A helper that only calls another is refused
+    // where the direct call is accepted. With `let title = |over, r| { let row = select
+    // (over, r) { (true, q) => q, (false, _) => {title: null} }; row.title }`,
+    // `title(true, {title: "x"})` prints `x`, and through `let show = |over, r|
+    // title(over, r)` it is refused with `null does not contain string`. It takes an
+    // untyped selector and a field read, of a struct or a tuple, from the select's
+    // result; with the selector annotated it checks. By the trace, the copied field's
+    // result has closed at `null` by the time the string arrives; where that happens
+    // was not found, and this is only where the read's variable is made the scheme's.
+    // It may be (fix27-a-02) again. Older than 4429f6c87. probe:
+    // design/review-2026-12-26/repro/rev1229-34-wrapper-field-of-select.gx (rev1229-34)
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the

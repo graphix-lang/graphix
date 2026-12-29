@@ -1,0 +1,22 @@
+// title: published Array<string> reads back as a tuple of tags under a union of the two
+// command: $GRAPHIX --no-cache -n f1-net-array-becomes-tuple-of-tags.gx   (same with --no-fusion)
+// expected: ["A", "B"] , [1, 2] , [("k", "A")] , [("b", 1)] : design/distinct_composite_forms.md "The whole order for unmarked data"
+//   steps 2-3 and data.md "the members the data is written as, a data string staying a string: .., arrays among them;
+//   3. the same again, a string now also read as a bare tag and data as an abstract value's representation"
+// observed head: m (`A, `B) ; n (P(1), 2) ; s {k: `A}
+// observed base: m ["A", "B"] ; n [1, 2] ; s [("k", "A")]
+type P = Abstract<i64>;
+impl Cast for P {};
+type M = [Array<string>, (`A, `B)];
+type N = [Array<i64>, (P, i64)];
+let m: M = ["A", "B"];
+let n: N = [1, 2];
+sys::net::publish("/local/r30/m", m)$;
+sys::net::publish("/local/r30/n", n)$;
+let rm: Result<M, [`InvalidCast(string), `SubscribeError(string)]> = sys::net::subscribe("/local/r30/m");
+let rn: Result<N, [`InvalidCast(string), `SubscribeError(string)]> = sys::net::subscribe("/local/r30/n");
+println("m [rm]");
+println("n [rn]");
+let s: Any = [["k", "A"]];
+println("s [cast<[Array<(string, string)>, {k: `A}]>(s)$]");
+sys::exit(sys::time::after_idle(duration:500.ms, 0))

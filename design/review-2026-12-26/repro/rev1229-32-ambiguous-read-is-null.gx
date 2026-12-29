@@ -1,0 +1,10 @@
+// title: a read whose results are asked at i64 and at string is still read as null (CR 42)
+// command: $GRAPHIX --no-cache  f2-ambiguous-read-still-null.gx
+// expected: the check refuses it: "ambiguous between [i64, null] and [string, null]"
+// observed on head (4429f6c87): accepted; at run time InvalidCast("can't cast 7 to null"), prints nothing
+// observed on base (ee2c0d2c3): the same
+let v = json::read(r"7")$;
+let a: i64 = opt::or_default(v, 0);
+let b: string = opt::or_default(v, "x");
+println("[a] [b]");
+sys::exit(sys::time::after_idle(duration:40.ms, 0))

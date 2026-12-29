@@ -1,0 +1,24 @@
+// title: `n <- next()` in an arm of an `on` block feeds itself for ever
+// command: graphix --no-cache on-zero-arg-call-in-arm-self-loop.gx   (the same with --no-fusion)
+// expected: writes [1, 2] effects [1, 2]: one write and one call an event (design/on_blocks.md:
+//   "a binding the block reads and writes ... does not feed itself"; rule 2, "a constant acts once an event")
+// observed on head: n runs away (one write a cycle until the program stops); `store(1, doc())` is
+//   called again at every change of what `doc` reads
+// observed on base: n 2, stored 2
+{
+    let mut step = 0;
+    step <- select step { n if n < 20 => n + 1, _ => never() };
+    let key = select step { 2 => `Inc, 10 => `Inc, _ => never() };
+    let mut n = 0;
+    let next = || n + 1;
+    on key { select key { `Inc => n <- next() } };
+    let mut text = 0;
+    text <- select step { 4 => 1, 6 => 2, 13 => 3, _ => never() };
+    let doc = || text * 10;
+    let mut stored = 0;
+    let store = |path: i64, d: i64| stored <- d ~ stored + 1;
+    on key { select key { `Inc => store(1, doc()) } };
+    let done_ = select step { 19 => null, _ => never() };
+    println(done_ ~ "n [n] stored [stored]");
+    sys::exit(done_ ~ 0)
+}

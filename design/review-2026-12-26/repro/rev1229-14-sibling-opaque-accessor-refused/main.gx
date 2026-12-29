@@ -1,0 +1,10 @@
+// A pure accessor of a sibling module's opaque type is refused when that type holds a function
+// command: gx --check main.gx ; gx --no-cache main.gx
+// expected: r=Wn
+// head: refused, method fmt of trait Display requires #[pure]
+// base: r=Wn (head accepts it too when a and b are one module, or b is a's child)
+mod b;
+mod a;
+let r = "[a::mk(3)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

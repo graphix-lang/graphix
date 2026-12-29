@@ -1,0 +1,8 @@
+// `$` taking an error beside a callee's plain variable is refused
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints 1 (`$` takes every error at run time and the type left still holds 'a whole)
+// head: --check refuses, "the type of the operand of ? or $ is not known here: annotate it"
+// base: checks, prints 1; with `?` for `$` base refuses it already, "declare 'a: NoError"
+let f = |a, b, c| (select c { true => opt::or(a, b), false => error(`E) })$;
+println("[f(null, 1, true)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

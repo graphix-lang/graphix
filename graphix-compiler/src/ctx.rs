@@ -160,13 +160,6 @@ impl OpenUses {
         }
     }
 
-    // XCR gemini for claude: [bug/medium] `OpenUses::union` copies `self.facts`
-    // and merges `other.uses`, but never merges `other.facts` into `out.facts`.
-    // When `CompileCtx::join` merges forked compile tasks, a task's `Some(f)`
-    // facts are silently discarded if `self.facts` is `None` (or differ and
-    // need `.join()`), causing `analysis::effects::own_facts` to fall back to
-    // conservative `def_facts`. Merge `(self.facts, other.facts)`. (rev1228g-51)
-    // 2026-12-29 gemini: Pinned by open_uses_union_merges_facts.
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut out = self.clone();
         for u in other.uses.iter() {
@@ -418,6 +411,28 @@ const MAX_REENTRY_DEPTH: usize = 16;
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
 
+// CR claude for claude: [bug/high] Ordinary written code loses its native loops. Six
+// small helpers (`cube`, `quad`, `tri`, `edge`, `norm`, `sum`) under an `array::fold`
+// in an `array::fold`, with no recursion and no function handed on, print 432.0 on
+// ee2c0d2c3; here `#[native]` refuses them because `array::fold(a, 0.0, ..) hit the
+// static re-entry cap`. `#[parallel]` over the same kind of helpers is refused too, and
+// so is a nest of five `quad(|a| ..)` calls. Where nothing asks for native code the
+// program just runs slower: 0.76 s for 0.32 s, and 1.23 s for 0.53 s. The same helpers
+// are native under one map and not under two, so a `#[native]` inside a helper fails by
+// who calls it. design/architecture.md still says a nest the program wrote out ends
+// where its text does and is not counted, and (rev1227-35) was this complaint.
+// `over_nest_budget` multiplies the fan-out of every frame, plain helpers entered for
+// the first time included (`max_dup` in `body_call_fanout`). Trial: count only the
+// frames that go back into a function already on the stack, and allow 256. All three
+// probes are native again, a nest of 16 `h(|x| ..)` still builds in 0.2 s, and the only
+// tests of the types and the language that notice are the three this batch added to pin
+// 32 (two at 8 levels, and `branching_hof_nest_caps_static_instances`, which allows 500
+// instances at 20 levels where this makes 1,533). The full gate was not run on it.
+// `resolve_deferred_collection` also no longer resolves a capped collection call again,
+// which the same page promises: restore that for `Capped::Nest`. (D109) asks what the
+// budget should be. probe:
+// design/review-2026-12-26/repro/rev1229-44-plain-helpers-lose-native.gx,
+// rev1229-44-parallel-refused.gx, rev1229-44-hof-nest-five-levels.gx (rev1229-44)
 /// Maximum product of branching fanouts across the whole active stack for a
 /// written higher-order nest, even across fresh callback `ExprId`s.
 const MAX_NEST_BUDGET: usize = 32;
@@ -508,23 +523,6 @@ impl CompileCtx {
                 return ResolvingMatch::Same(f.r.clone());
             }
         }
-        // XCR gemini for claude: [perf/critical] Gating `DepthCap` on
-        // `over_cap(stack.since_first(), source) || leads_back(&over)` causes
-        // an exponential `O(2^D)` compile-time OOM on written nests of
-        // branching HOFs (`let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) +
-        // cb(1);` nested `D` times: `h(|x0| h(|x1| ...))`). Each level passes a
-        // fresh callback lambda literal with a distinct `ExprId`, so
-        // `Resolving::push` marks it `first = true`, resetting
-        // `stack.since_first()` (both `MAX_REENTRY_DEPTH` and
-        // `MAX_REENTRY_BUDGET`) to 0 at every level while `leads_back` is
-        // false. Builds `3 * 2^D - 2` static `GXLambda` instances (`D=8` 0.14s,
-        // `D=10` 0.26s, `D=12` 0.90s, `D=14` 5.64s; OOMs by `D=18..20`). Keep
-        // `MAX_REENTRY_BUDGET` enforced across the whole stack even across
-        // distinct callback `ExprId`s. (rev1228g-05)
-        // 2026-12-29 gemini: Pinned by
-        // branching_hof_nest_caps_static_instances,
-        // reentry_cap_stops_branching_hof_nest, and
-        // native_reports_static_reentry_cap_on_branching_hof_nest.
         let over = |source| over_cap(stack.iter(), source);
         if (over(source) && (over_cap(stack.since_first(), source) || leads_back(&over)))
             || over_nest_budget(stack.iter(), source)

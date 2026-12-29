@@ -1,0 +1,20 @@
+// title: pack/db refuse a type read by a from_value of its own when it holds a union of an abstract type and anything else
+// command: $GRAPHIX --no-cache f5-packdata-refuses-unions-that-round-trip.gx   (and --check)
+// expected: accepted; every value reads back as written. book/src/stdlib/pack.md: PackData "refuses a union where two members could
+//   store the same value and mean different abstract types of one name by it"; a number and a string never store one value
+// observed head: refused by --check
+// observed base: true [Endpoint(Port(80)), Endpoint("80"), Endpoint("http")]
+type Port = Abstract<i64>;
+impl Cast for Port {};
+type Endpoint = Abstract<[Port, string]>;
+impl Cast for Endpoint {
+    let from_value = |v| select cast<[Port, string]>(v) {
+        error as e => e,
+        "" => error(`InvalidCast("an endpoint needs a name")),
+        x => Endpoint(x)
+    }
+};
+let eps: Array<Endpoint> = [Endpoint(Port(80)), Endpoint("80"), Endpoint("http")];
+let back: Array<Endpoint> = pack::read(pack::write_bytes(eps)$)$;
+println("[back == eps] [back]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

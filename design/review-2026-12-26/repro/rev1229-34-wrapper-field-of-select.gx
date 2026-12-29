@@ -1,0 +1,12 @@
+// title: a helper that reads a field of what a select over a tuple yields is refused once another function wraps it
+// command: $GRAPHIX --no-cache --check older-wrapper-field-of-select.gx
+// expected: accepted, prints "x" (calling `title` directly checks and prints "x")
+// observed on head (4429f6c87): refused, "type mismatch null does not contain string"
+// observed on base (ee2c0d2c3): the same refusal (older)
+let title = |over, r| {
+    let row = select (over, r) { (true, q) => q, (false, _) => {title: null} };
+    row.title
+};
+let show = |over, r| title(over, r);
+println(show(true, {title: "x"}));
+sys::exit(sys::time::after_idle(duration:40.ms, 0))

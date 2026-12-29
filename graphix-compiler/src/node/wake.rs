@@ -723,6 +723,19 @@ impl TrackedFires {
         self.aliases_read_at = u64::MAX;
     }
 
+    // CR claude for claude: [bug/high] A nested `seq` receives an event an earlier step
+    // already took. In run 2 of `seq go { let a = select go { 2 => live(once(ev)), _ =>
+    // 0 }; let b = seq { let q = select go { 1 => live(once(x)), _ => live(once(ev)) };
+    // q }; (a, b) }` both steps get 100, where the same select written in the step
+    // itself gives `(100, 200)`; it is the same through a helper that holds the seq,
+    // and under `seqq`. ee2c0d2c3 lost the first event there and delivered none twice.
+    // The nested machine keeps `ev` in its own `pending`, since an untaken arm no
+    // longer counts as reading it (rev1228g-23), and this drops what an outer tracker
+    // has read only for a step's select, returning early for a `SeqMachine`. The second
+    // probe, with no select in it, is wrong on both. When a machine's run starts, drop
+    // each pending fire for which `read_after(id, fired_at)` holds. probe:
+    // design/review-2026-12-26/repro/rev1229-20-event-twice-nested-seq.gx,
+    // rev1229-20-event-twice-nested-plain.gx (rev1229-20)
     /// The select is reborn for a new run of its step: every consumer is
     /// owed the run's entry, and the `live` fires no consumer has read,
     /// nor another arm or step around the select since.

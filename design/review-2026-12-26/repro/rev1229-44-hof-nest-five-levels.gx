@@ -1,0 +1,9 @@
+// title: a written nest of a four-way higher-order function is dynamic at its fifth level
+// command: $GRAPHIX --no-cache cap-hof-nest.gx
+// expected: 7680
+// observed on head: refused, "call `quad(|e| ..)` hit the static re-entry cap and was left dynamic"
+// observed on base: 7680, exit 0 (the build is 0.3 s)
+let quad = |f: fn(x: i64) -> i64| -> i64 f(0) + f(1) + f(2) + f(3);
+let r = #[native] quad(|a| quad(|b| quad(|c| quad(|d| quad(|e| a + b + c + d + e)))));
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

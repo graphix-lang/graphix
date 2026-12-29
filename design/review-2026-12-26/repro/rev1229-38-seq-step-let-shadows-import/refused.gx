@@ -1,0 +1,10 @@
+// The same bug where the types differ: a right program is refused.
+// command: graphix --check refused.gx   (a.gx beside it)
+// expected: accepted, prints 1.   base ee2c0d2c3: accepted, prints 1
+// head 4429f6c87: exit 1, "type mismatch string does not contain i64"
+mod a;
+let ev = 1;
+let y = 1000;
+let r = seq ev { let y = "seventy"; let f = |q| { use self::y as z; z - 999 }; let v = f(0); v };
+println("[r]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

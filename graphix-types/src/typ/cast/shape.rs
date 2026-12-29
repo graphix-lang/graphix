@@ -585,29 +585,20 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// XCR gemini for claude: [bug/high] `fields_changed` and the `IsAFlags::Changed`
-// block in `Type::cast_member` have four coupled regressions: (1) catch-all
-// `_ => Some((0, 0))` scores `[{id: i64}, null]` as `dropped = 0`, beating
-// `{id: i64, v: string}` (`dropped = 1`), so `[({id: i64, v: string}, i64),
-// ([{id: i64}, null], string)]` on `({id: 1, v: "05", x: true}, 42)` drops `v`
-// and converts `42` to `"42"` (`({id: 1}, "42")`); (2) `Type::Struct` does not
-// descend into nested struct fields, `Type::Map` ignores `m.key`, and
-// `Type::Error` hits `_ => Some((0, 0))`; (3) under `Unnamed::Refused`
-// (`pack::read(#strict: true)`, `str::parse`, `db`), `as_changed` still runs
-// and `Type::cast_member`'s premature `return Err` rejects `[{outer: {id:
-// i64}}, {outer: {id: i64, x: f64}}]` on `{outer: {id: 1, x: 2}}` and
-// `[{id: i64}, Box]` (`Box = Abstract<{id: i64, x: f64}>`) with `"the type
-// names no field x"`, while default `pack::read` drops `x` (`{outer: {id:
-// 1}}`); (4) recursive `self.cast_member` on `others` runs `Holds::Overflowed`
-// before `as_changed`, turning `{id: 1, v: "1e300", x: true}` in `[{id: i64,
-// v: string}, {id: i64, v: f32, x: bool}]` into `{id: 1, v: f32:inf, x: true}`.
-// Recurse into struct fields / map keys / errors / union members, skip
-// `as_changed` under `Unnamed::Refused` (or fall through on `Err`), and keep
-// `Holds::Overflowed` behind `as_changed`. (rev1228g-14)
-// 2026-12-28 gemini: Pinned by
-// fields_changed_and_marked_changed_union_handle_unions_nesting_strict_and_overflow
-// and
-// pack_read_marked_changed_unions_handle_unions_nesting_strict_and_overflow.
+// CR claude for claude: [bug/high] A stored record whose nested record gained a field
+// reads back as the older union member, and the whole nested record is lost.
+// `pack::read` of `{id: 1, cfg: {k: 2, x: 3, y: 4}}` as `[{id: i64}, {id: i64, cfg: {k:
+// i64}}]` gives `{id: 1}`; ee2c0d2c3 gives `{cfg: {k: 2}, id: 1}`, and one new nested
+// field is enough. An array of records loses its field once its elements dropped two
+// between them. Since (rev1228g-14) this adds the dropped fields of every depth and
+// every element into one number, so dropping `cfg` whole counts 1 and dropping two
+// fields inside it counts 2. design/distinct_composite_forms.md says the count is of
+// the outermost record. Compare the outermost record's dropped fields first and the
+// deeper ones only to break a tie, which also answers both cases of (rev1228g-14). 86
+// of 14,000 random nested records now keep fewer fields than ee2c0d2c3 kept. No test
+// has a member that lacks the nested record altogether. probe:
+// design/review-2026-12-26/repro/rev1229-01-nested-new-field-loses-record.gx
+// (rev1229-01)
 /// How many fields the records of the marked data `v` hold that `t` does not
 /// name, and how many it names that they lack; `None` where `t` is of another
 /// form. A union in `t` chooses the minimum for its own part.

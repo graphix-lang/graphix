@@ -651,6 +651,13 @@ fn expand_reads_for_scope(
     out.dedup();
 }
 
+// CR claude for claude: [perf/low] The build is cubic in a chain of function variables
+// written through references: `let mut v1 = |x| v0(x) + 1; let r1 = &mut v1; *r1 <- k ~
+// v0` and so on takes 3.2 G instructions at 200 and 18.5 G at 400, where ee2c0d2c3
+// takes 1.05 G and 1.22 G. This repeats a walk of everything reached for each `*r <-`
+// until nothing changes. A worklist of the bindings that gained a read would do. Only a
+// contrived program has such a chain. probe:
+// design/review-2026-12-26/repro/rev1229-50-deref-chain-cubic.py (rev1229-50)
 /// Record reads of `*r <- rhs` (`ConnectDeref`) onto reachable mutable target
 /// bindings, and reads of `?` raises onto function-holding `catch(e)` / `try`
 /// error binders.

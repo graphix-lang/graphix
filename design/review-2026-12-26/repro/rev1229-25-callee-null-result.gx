@@ -1,0 +1,14 @@
+// `$` on a call's nullable result is refused in a function with untyped parameters
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected (tvar_constraints.md row "a `?` or a `$` whose operand is not decided when a scheme closes";
+//   SKILL.md Operators "so is a call's result by the callee's signature"): checks, prints 1 2 2 1 5
+// head: --check refuses, "the type of the operand of ? or $ is not known here: annotate it" (each line alone too)
+// base: checks, prints 1 2 2 1 5
+let get = |m, k| map::get(m, k)$;
+let find = |xs, p| array::find(xs, p)$;
+let biggest = |xs| array::max(xs)$;
+let first = |l| list::head(l)$;
+let un = |v: 'q| -> ['q, null] v;
+let own = |c| un(c)$;
+println("[get({"a" => 1}, "a")] [find([1, 2], |x| x > 1)] [biggest([1, 2])] [first([<1>])] [own(5)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

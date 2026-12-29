@@ -608,16 +608,17 @@ fn compile_kind(
         ExprKind::SeqAbort(e) => {
             SeqAbort::compile(ctx, flags, spec.clone(), scope, top_id, e)
         }
-        // XCR gemini for claude: [bug/medium] `ExprKind::Fresh` compiles with
-        // the enclosing `scope` without detaching `OnScope` (contrast
-        // `SeqMachine::compile` using `scope.with_steps()`). An outer
-        // `on`-block lambda `f = |p: &i64| *p` called inside `fresh go { f(&v)
-        // }` therefore inherits the outer `#onh` pulse: it is bottom at `go`
-        // (step 2) before `k` fires and spuriously re-fires on `k` (`[(6, 20),
-        // (10, 30)]`), violating `design/fresh_blocks.md`. Detach or replace
-        // `OnScope` when compiling `ExprKind::Fresh`. (rev1228g-44)
-        // 2026-12-28 gemini: Pinned by fresh_inside_on_detaches_on_scope.
         ExprKind::Fresh(call) => {
+            // CR claude for claude: [bug/medium] The event of a `fresh` inside an `on`
+            // block is no longer clocked. `on k { let f = |p: &i64| *p; fresh let x =
+            // f(&v) { x } }` starts at cycle 0, before `k` ever fires, and again at
+            // each write to `v`; over `f(live(tick))` with `|_| *r` it misses a call.
+            // `on let`, `seq let` and `seqq let` in the same place are right, and so
+            // was ee2c0d2c3. (rev1228g-44) takes the clock off the whole call, event
+            // included. Detach only the body, and compile the event under the outer
+            // scope. probe:
+            // design/review-2026-12-26/repro/rev1229-10-fresh-event-follows-live.gx
+            // (rev1229-10)
             let scope = scope.without_on();
             CallSite::compile_marked(ctx, flags, &scope, top_id, call, SiteKind::Fresh)
         }

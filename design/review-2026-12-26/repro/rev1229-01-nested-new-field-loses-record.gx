@@ -1,0 +1,27 @@
+// title: a stored record whose NESTED record gained a field is read as the older member, losing the whole nested record
+// command: $GRAPHIX --no-cache f2-nested-new-field-loses-whole-record.gx   (same with --no-fusion)
+// expected: 1 and 2 keep cfg ({cfg: {k: 2}, id: 1}): design/distinct_composite_forms.md "the one that drops the fewest fields reads
+//   the record, counted in the outermost record of the value (`fields_changed`)"; book/src/stdlib/pack.md "a record reads as the
+//   member whose fields it holds as they were written .. a member that would drop more fields comes after one that takes them"
+// observed base: 1,2 {cfg: {k: 2}, id: 1}; 3 all three items; 4 one item; 5 {cfg: {k: 2}, id: 1}
+// observed head: 1,2,3 {id: 1}; 4 one item kept; 5 {cfg: {k: "2", x: "3"}, id: "1"}
+type V1 = {id: i64};
+type V2 = {id: i64, cfg: {k: i64}};
+type U = [V1, V2];
+type Err = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];
+// written by a newer declaration of V2, whose cfg has two fields more
+let r1: Result<U, Err> = pack::read(pack::write_bytes({id: 1, cfg: {k: 2, x: 3, y: 4}})$);
+println("1 [r1]");
+// one field more: a tie, which the canonical order gives to V1
+let r2: Result<U, Err> = pack::read(pack::write_bytes({id: 1, cfg: {k: 2, x: 3}})$);
+println("2 [r2]");
+// an array of nested records, each with a field more: the count grows with the DATA
+type W = [{id: i64, items: Array<{k: i64}>, rev: i64}, {id: i64}];
+let r3: Result<W, Err> = pack::read(pack::write_bytes({id: 1, rev: 9, items: [{k: 1, x: 0}, {k: 2, x: 0}, {k: 3, x: 0}]})$);
+println("3 [r3]");
+let r4: Result<W, Err> = pack::read(pack::write_bytes({id: 1, rev: 9, items: [{k: 1, x: 0}]})$);
+println("4 [r4]");
+// every declared field of the first member is held as written; the nested count hands it to the one that converts them all
+let r5: Result<[{id: i64, cfg: {k: i64}}, {id: string, cfg: {k: string, x: string}}], Err> = pack::read(pack::write_bytes({id: 1, cfg: {k: 2, x: 3}})$);
+println("5 [r5]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

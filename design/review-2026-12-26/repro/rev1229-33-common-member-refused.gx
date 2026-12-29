@@ -1,0 +1,9 @@
+// title: two sibling demands whose common member i64 is a real answer are now refused
+// command: $GRAPHIX --no-cache  f3-sibling-demands-with-common-member-refused.gx
+// expected: prints (7, 7)
+// observed on head (4429f6c87): refused, "ambiguous between [i64, null] and [i64, string]"
+// observed on base (ee2c0d2c3): prints (7, 7)
+let h = |x: ['a, i64], y: 'a| x;
+let v = json::read(r"7")$;
+println((h(v, null), h(v, "s")));
+sys::exit(sys::time::after_idle(duration:40.ms, 0))

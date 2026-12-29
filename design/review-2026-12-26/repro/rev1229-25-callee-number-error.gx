@@ -1,0 +1,8 @@
+// `$` on math::clamp's Result is refused: 'a: Number + Singleton holds no error, but only NoError is looked for
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints 2
+// head: --check refuses, "the type of the operand of ? or $ is not known here: annotate it"
+// base: checks, prints 2
+let f = |x, lo, hi| math::clamp(x, lo, hi)$;
+println("[f(5, 0, 2)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

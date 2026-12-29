@@ -1,0 +1,13 @@
+// `$` on a state is refused when a select over an untyped parameter reads the state and holds `&mut` of it
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints 3 then 4 (x is [i64, null] whichever arm an instance takes)
+// head: --check refuses, "the type of the operand of ? or $ is not known here: annotate it"
+// base: checks, prints 3 then 4
+let f = |p| {
+    let mut x = null;
+    x <- p ~ 3;
+    let a = select (p, &mut x, x) { (`A, r, null) => { *r <- p ~ 4; 0 }, _ => 1 };
+    x$
+};
+println("[f(`A)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

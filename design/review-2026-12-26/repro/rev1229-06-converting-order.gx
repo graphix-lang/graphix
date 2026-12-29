@@ -1,0 +1,13 @@
+// title: among members that only convert, a tuple or a struct now comes before an array or a list, which no doc says
+// command: $GRAPHIX --no-cache f6-converting-order.gx
+// expected (design/distinct_composite_forms.md step 7 and data.md step 6: canonical order, structs only among themselves): ["A", "7"]
+// observed head: ("A", "7") ; {a: 2} ; (1, 1)
+// observed base: ["A", "7"] ; [("a", 2)] ; [1, 1]
+type U = [Array<string>, (string, string)];
+let a: Any = ["A", 7];
+println("1 [cast<U>(a)$]");
+let b: Any = [["a", "2"]];
+println("2 [cast<[List<Array<i64>>, Array<(string, i64)>, {a: i64}]>(b)$]");
+let c: Any = [1, true];
+println("3 [cast<[Array<i64>, (i64, i64)]>(c)$]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

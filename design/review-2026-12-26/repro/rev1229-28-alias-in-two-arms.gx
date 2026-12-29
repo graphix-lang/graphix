@@ -1,0 +1,11 @@
+// naming the same alias in two arms' tests changes the verdict (the memo of `looked_unconditionally` is shared by the arms)
+// run: $GRAPHIX --check F
+// expected: checks, as it does with `Au (another name for `A) or `A itself in the second arm
+// head: refused, "type mismatch null does not contain i64" ; with (Au, null, _) for the second arm it checks
+// base: refused either way (this is the case rev1228g-30 is about)
+type At = `A; type Au = `A;
+let mut x = null; let mut y: [i64, null] = 1; let mut f = null; f <- `B; let flag = f$;
+let b = 0 == 1; let c = 0 == 2;
+let s = select b { true => (`A, 1, &mut y), false => select c { true => (`A, null, &mut y), false => (flag, x, &mut x) } };
+let q = select s { (At, i64, _) as _ => 0, (At, null, _) as _ => 5, (_, _, r) => { *r <- r ~ 1; 0 } };
+x$

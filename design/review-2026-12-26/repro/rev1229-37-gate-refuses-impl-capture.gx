@@ -1,0 +1,17 @@
+// A function whose nested lambda (or a method passed by name) calls a trait
+// method is refused because an impl of the trait reads an open `let mut`.
+// The function never names `st`; `|p| Sh::sh(p)` over the same impl is
+// accepted, and so is this file with the `impl` moved below `f`.
+// command: graphix --check gate-refuses-impl-capture.gx   (and a run, --no-cache)
+// expected: accepted, runs, prints "1 0" and "1 5" (as the base does)
+// head 4429f6c87: exit 1, "a generic function cannot capture `st` whose type
+//   is not yet decided: annotate `st` where it is bound", placed on `f`
+// base ee2c0d2c3: exit 0, prints "1 0" "1 5" fused and --no-fusion
+trait Sh { val sh: fn(self) -> string };
+type A = Abstract<i64>;
+let mut st = 0;
+impl Sh for A { let sh = |self| "[self.0] [st]" };
+st <- 5;
+let f = |xs: Array<A>| array::map(xs, Sh::sh);
+println(f([A(1)])[0]$);
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

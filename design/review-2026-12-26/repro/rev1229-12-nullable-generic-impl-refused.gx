@@ -1,0 +1,14 @@
+// An impl for a generic container of a nullable cannot call the trait on the nullable
+// command: gx --check F ; gx --no-cache F
+// expected: r=1: i3
+// head: refused, "[null, 'a] does not implement Show"
+// base: r=1: i3
+trait Show { val show: fn(self) -> string };
+impl Show for i64 { let show = |x| "i[x]" };
+impl Show for null { let show = |x| "null" };
+type Row<'a> = Abstract<{cell: ['a, null], n: i64}>;
+impl<'a: Show> Show for Row<'a> { let show = |r| "[r.0.n]: [Show::show(r.0.cell)]" };
+let row: Row<i64> = Row({cell: 3, n: 1});
+let r = Show::show(row);
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

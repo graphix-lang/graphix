@@ -1,0 +1,14 @@
+// A trait call over a union in a step no longer fuses
+// expected: builds, prints 21 (base); head: #[native] refused, naming a select the user did not write
+{
+  trait Ready { val ready: fn(self) -> bool; };
+  impl Ready for i64 { let ready = |self| self > 3 };
+  impl Ready for f64 { let ready = |self| self > 3.0 };
+  let mut n: [i64, f64] = 0;
+  let mut step = 0;
+  step <- select step { s if s < 40 => s + 1, _ => never() };
+  n <- select step { 10 => 2.0, 20 => 7, _ => never() };
+  let go = select step { 3 => 1, _ => never() };
+  let r = seq go { until #[native] Ready::ready(live(n)); step };
+  select step { t@ 39 => { println(t ~ "[r]"); sys::exit(t ~ 0) }, _ => never() }
+}

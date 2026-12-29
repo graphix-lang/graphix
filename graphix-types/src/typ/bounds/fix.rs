@@ -1401,6 +1401,32 @@ impl Solving {
         out
     }
 
+    // CR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
+    // scrutinee are newly refused (rev1228g-30): two that each write what the other
+    // reads, or two over `([&mut n], n)`, say `type inference cycle`, and `x$` after
+    // one over a parameter says `not known here`. ee2c0d2c3 checks and runs all three
+    // rightly, and all pass once the state is annotated. It is 18 of 1,200 random
+    // programs with several selects. An arm that looks at any other open cell keeps the
+    // write edge, though that cell is only an array literal's element, or is decided by
+    // an instance or by a select that waits on this one. Keep the edge only while the
+    // other cell can still be decided inside this definition, and before refusing with
+    // nothing else left to do, drop it as ee2c0d2c3 did. probe:
+    // design/review-2026-12-26/repro/rev1229-27-cycle-two-writers.gx,
+    // rev1229-27-cycle-slice.gx, rev1229-27-strip-after-param-select.gx (rev1229-27)
+
+    // CR claude for claude: [bug/high] A select passes the check and the build and then
+    // matches nothing at run time. In `let f = |p| { let mut sel = 0; let a = select
+    // (p, sel, &mut sel) { (`Up, 0, r) => { *r <- p ~ 1; 0 }, _ => 2 }; select (sel, a)
+    // { (0, _) => "top", _ => "other" } }` the second select says `no arm matches: a
+    // coverage hole in the check` and gives nothing; ee2c0d2c3 prints `top`, then
+    // `other`. With no arm of the first select reading `sel`, ee2c0d2c3 has the hole
+    // too (second probe). As I read it, (rev1228g-30) keeps the edge by which the first
+    // select writes `sel` for as long as `p` is open, so the second waits on a select
+    // only an instance decides and is never routed. A select still unrouted when its
+    // definition closes must be routed on the fixed type or refused, never passed;
+    // (rev1229-27) is the same edge refusing a good program. probe:
+    // design/review-2026-12-26/repro/rev1229-26-no-arm-matches.gx,
+    // rev1229-26-no-arm-matches-older.gx (rev1229-26)
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
     /// since `mark`, through no cell of `given`.
@@ -1487,27 +1513,6 @@ impl Solving {
                 let mut starts: SmallVec<[TVar; 8]> =
                     self.select_cells(id).into_iter().collect();
                 if !starts.is_empty() {
-                    // XCR gemini for claude: [bug/high] Filtering
-                    // `written.retain(|v| !looked...)` drops `&mut` targets
-                    // whenever an arm speculatively looks into them while
-                    // another part of the scrutinee (`flag`) is still open
-                    // (compounded by `of_another_form`'s arity check and
-                    // `Pat::Test` walking `&mut x` in `route.rs`). In
-                    // `let mut x = null; let mut f = null; f <- `B; let flag =
-                    // f$; select (flag, x, &mut x) { (`A, 1, _) => 0, (`B, _,
-                    // r) => { *r <- r ~ 1; 0 }, _ => 0 }; x$` (and with
-                    // `(`A, Any) as _ => 0` over `(flag, &mut x)`), `x$` runs
-                    // in iteration 1 before `flag` resolves, fixes `x` to
-                    // `null`, and arm 1 fails with `null does not contain i64`.
-                    // Keep `written` edges unless the arm that looks into `v`
-                    // is actually live once its other scrutinee parts resolve.
-                    // (rev1228g-30)
-                    // 2026-12-29 gemini: Pinned by
-                    // rev1228g_30_speculative_arm_keeps_written_edge,
-                    // rev1228g_30_speculative_arm_dead_arm_keeps_written_edge,
-                    // rev1228g_30_speculative_test_any_arm_keeps_written_edge,
-                    // and
-                    // rev1228g_30_unstripped_mut_flag_resolves_before_written_target.
                     let s = &self.selects[id];
                     let mut written: SmallVec<[TVar; 8]> = SmallVec::new();
                     let mut looked: SmallVec<[TVar; 4]> = SmallVec::new();
@@ -2666,29 +2671,6 @@ impl Solving {
             for upper in substituted_uppers.iter() {
                 self.constrain(env, &r, upper)?;
             }
-            // XCR gemini for claude: [bug/critical] `self.attempt(env, &r, w)`
-            // silently catches and rolls back `Use::Field`, `Use::Call`, and
-            // `Use::Routed` errors when a typed read fixes (`made_by_type(v)`),
-            // assuming `w` will report them when `w` fixes itself — but when
-            // `w` already has those uses marked `met = true` from another lower
-            // bound (`m <- {a: 1}` or `m <- "hi"`), `fix_cell(w)` skips them
-            // under `if !met`. Repro: `let v = json::read("1")$; let a: i64 =
-            // v; let mut m = v; m <- "hi"; (a, select m { x => str::len(x) })`
-            // passes both `--check` and `--expand`; `--no-fusion` logs a
-            // coverage hole on `i64:1`, while JIT passes `i64:1` into
-            // `str::len` and prints `(1, 0)`. With `m <- {a: 1}`, `m.a` passes
-            // `--check` and fails `--expand` (`GRAPHIX_ELAB_AUDIT=1`), and
-            // `select m { {a: x, ..} => x }` passes both and hits a runtime
-            // coverage hole. Propagate `r` through `constrain` (failing on
-            // errors instead of `attempt`) or re-check already-met uses when
-            // `r` arrives. (rev1228g-02)
-            // 2026-12-29 gemini: Pinned by
-            // rev1228g_02_typed_read_propagation_refuses_met_select,
-            // rev1228g_02_typed_read_propagation_refuses_met_field,
-            // rev1228g_02_typed_read_propagation_refuses_met_call,
-            // rev1228g_02_typed_read_propagation_refuses_met_select_struct,
-            // rev1228g_02_cross_depth_met_field_refused, and
-            // rev1228g_02_typed_read_propagation_valid_select_passes.
             if fixed_from_bound && made_by_type(v) {
                 for w in v
                     .cell_upper()
@@ -3203,6 +3185,16 @@ impl Solving {
                                     anyhow!("{t} does not implement {p}")
                                 }));
                         }
+                    // CR claude for claude: [readability/low] A trait bound's refusal
+                    // got worse in 4429f6c87, and its tests were edited to match.
+                    // `string does not implement M` at the call `M::f(z)` is now `type
+                    // mismatch M does not contain string` at the `str::parse` above it
+                    // (`bounds_hold_checks_non_ctor_trait_bound_on_demand_fixed_cell_refused`),
+                    // and `Display::fmt(u)` over `[Array<i64>, Array<string>]` no
+                    // longer says that a Display call tests each member and a value may
+                    // be both, only `Display does not contain ..`. Ask
+                    // `Type::bound_refusal` first for a union, as before that commit,
+                    // and put the two tests' texts back. (rev1229-30)
                     } else if !p.contains(env, t)? {
                         return Err(Type::bound_refusal(env, p, t, &mut Vec::new())
                             .unwrap_or_else(|| anyhow!("{t} does not implement {p}")));
@@ -3329,6 +3321,37 @@ impl Solving {
     // ((rev1227-18)). Record it when the only match is a declared bound. New since
     // 02006be5a. probe:
     // design/review-2026-12-26/repro/rev1228-22-demand-equal-to-bound.gx (rev1228-22)
+
+    // CR claude for claude: [bug/low] The order of two writes decides whether a program
+    // checks. Over a read `v`, `m0 <- once(or2(m0, null)); m0 <- once(or2(m0, m1))` is
+    // refused as `used as [null, 'a] and as Array<i64>`, and with the two statements
+    // swapped it checks and prints `[]`. No rule may accept or refuse by order. About 3
+    // of 2,300 random read loops do this. Older than 4429f6c87. probe:
+    // design/review-2026-12-26/repro/rev1229-35-write-order-decides-read.gx
+    // (rev1229-35)
+
+    // CR claude for claude: [bug/low] (rev1228g-42) refuses demands that share a usable
+    // member: with `let h = |x: ['a, i64], y: 'a| x`, `(h(v, null), h(v, "s"))` over a
+    // read `v` says `ambiguous between [i64, null] and [i64, string]`, where ee2c0d2c3
+    // reads an `i64` and prints `(7, 7)`. It wants one demand below all the others and
+    // never tries what they share. Take the shared part where it is one member and not
+    // null. The two refusals of this kind also print raw variables, `Number does not
+    // contain [null, 'a: i64]` and `[null, Array<'_1>]`. probe:
+    // design/review-2026-12-26/repro/rev1229-33-common-member-refused.gx (rev1229-33)
+
+    // CR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
+    // `i64` and at `string` still passes the check and is then read as null. `let v =
+    // json::read(r"7")$; let a: i64 = opt::or_default(v, 0); let b: string =
+    // opt::or_default(v, "x")` drops `can't cast 7 to null` at run time and gives
+    // nothing, and a third call with a null default turns the conflict this refuses
+    // into an accepted program. The refusal runs only under `ask_beside`; with the
+    // results used at their types the demands are explicit, and `meet` picks null, the
+    // one thing they share. Refuse wherever demands that came through calls have only
+    // null in common, and leave a null-only demand out of the choice. Two annotations
+    // written on `v` itself meet at null by the documented rule and stay. Older than
+    // 4429f6c87. probe:
+    // design/review-2026-12-26/repro/rev1229-32-ambiguous-read-is-null.gx,
+    // rev1229-32-null-default-hides-it.gx (rev1229-32)
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -3473,22 +3496,6 @@ impl Solving {
                         })
                         .normalize()
                     };
-                    // XCR gemini for claude: [bug/medium] Fixing sibling open
-                    // cells unconditionally here (`self.fix(env, &w)?`, even
-                    // under `explicit_only = true`) lets a wrapped
-                    // `opt::or_default` called with two different default types
-                    // (`let w = |x, y| opt::or_default(x, y); let v =
-                    // json::read("1")$; (w(v, 1), w(v, "hi"))`) fix `'a := i64`
-                    // and `'b := string`, after which `meet`/`one_member`
-                    // silently chooses `null` as `v`'s read target. `--check`
-                    // and `--expand` accept and runtime fails with
-                    // `InvalidCast("can't cast 1 to null")`. Refuse ambiguous
-                    // conflicting sibling demands instead of collapsing to
-                    // `null`. (rev1228g-42)
-                    // 2026-12-29 gemini: Pinned by
-                    // rev1228g_42_conflicting_sibling_or_default_wrapped_refused
-                    // and
-                    // rev1228g_42_conflicting_sibling_or_default_direct_refused.
                     if !explicit_only || ask_beside {
                         for w in open_cells(&resolved) {
                             if (decided_in(Some(env), &w) || reads_type(&w))

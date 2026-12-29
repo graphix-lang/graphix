@@ -1,0 +1,24 @@
+// title: `*(&rows[i])` in a lambda called in a nested `on` fires at the outer event when `rows` is `let mut`, not when it is `let`
+// command: graphix --no-cache on-nested-place-deref-by-mutability.gx   (the same with --no-fusion)
+// The outer key fires at 2 and 8, the inner at 3 and 11; i is 1 from step 6. `rows` never changes.
+// expected: both [(3, 1000), (11, 2000)]: a lambda of the outer block called in the nested one reads at the
+//   nested block's event (design/on_blocks.md)
+// observed on head: held [(3, 1000), (11, 2000)] mutable [(3, 1000), (8, 2000), (11, 2000)]
+// observed on base: both [(3, 1000), (8, 2000), (11, 2000)]
+{
+    let mut step = 0;
+    step <- select step { n if n < 14 => n + 1, _ => never() };
+    let mut i = 0;
+    i <- select step { 5 => 1, _ => never() };
+    let rows = [1000, 2000];
+    let mut mrows = [1000, 2000];
+    let k = select step { 2 => 1, 8 => 2, _ => never() };
+    let j = select step { 3 => 1, 11 => 2, _ => never() };
+    let a = on k { let f = |_: i64| *(&rows[i]); on j { f(0) } };
+    let b = on k { let f = |_: i64| *(&mrows[i]); on j { f(0) } };
+    let mut la = []; la <- a ~ array::push(la, (step, a));
+    let mut lb = []; lb <- b ~ array::push(lb, (step, b));
+    let done_ = select step { 13 => null, _ => never() };
+    println(done_ ~ "held [la] mutable [lb]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

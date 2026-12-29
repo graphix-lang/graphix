@@ -1,0 +1,14 @@
+// CR 13 left open: a dynamic module inside a function called above the let its impl captures
+// command: gx --check F ; gx --no-cache F
+// expected: refused at f(1), as the static |x| p1 == p2 is, or r=false
+// head and base: --check ok, r=true
+type P = Abstract<i64>;
+let p1 = P(1);
+let p2 = P(2);
+let f = |x: i64| { mod d dynamic { sig { use core; use super::p1; use super::p2; val r: bool }; source "let r = p1 == p2" }; d::r };
+let r0 = f(1);
+let k = 10;
+impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+let r = r0;
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

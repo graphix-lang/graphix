@@ -1,0 +1,11 @@
+// rev1228g-26 as the bug really shows: the shadowed `use a::b` stands inside the
+// lambda. The test rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda
+// puts it at the module's root, where the base was already right.
+// command: graphix --no-cache main.gx
+// expected: 21.   head 4429f6c87: 21.   base ee2c0d2c3: 11
+mod a;
+mod c;
+let mut x = 1;
+let r = on 1 { let g = |z| { use a::b; { use c::*; use b::x; x + z } }; g(1) };
+println("[r]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

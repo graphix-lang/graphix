@@ -1,0 +1,14 @@
+// title: data an abstract member is written as goes to a struct with a field to fill
+// command: $GRAPHIX --no-cache -n f1b-filled-struct-before-abstract-array.gx   (same with --no-fusion)
+// expected: Arr([("b", 1)]) : design/distinct_composite_forms.md, a struct that would fill a field: "where a tuple, a struct naming
+//   every field or an abstract member reads the data as written, in either form, it waits until both forms are done"
+// observed head: {a: null, b: 1}
+// observed base: Arr([("b", 1)])
+type Arr = Abstract<Array<(string, i64)>>;
+impl Cast for Arr {};
+type U = [{a: [i64, null], b: i64}, Arr];
+let v: U = Arr([("b", 1)]);
+sys::net::publish("/local/r30/u", v)$;
+let r: Result<U, [`InvalidCast(string), `SubscribeError(string)]> = sys::net::subscribe("/local/r30/u");
+println("[r]");
+sys::exit(sys::time::after_idle(duration:500.ms, 0))

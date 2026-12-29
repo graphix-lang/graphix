@@ -1,0 +1,9 @@
+// A pure function whose omitted default calls a sibling module's pure function counts as impure
+// command: gx --check main.gx
+// expected: r=W4 (as when both are one module)
+// head and base: refused, method fmt requires #[pure]
+mod m0;
+mod a;
+let r = "[a::mk(3)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

@@ -202,22 +202,6 @@ impl Site {
         Ok(Self::new(&ctx.env, var, target))
     }
 
-    // XCR gemini for claude: [bug/medium] `Site::labels` discards the `Tag` of
-    // `#strict`, `#buf_size`, and `#limit`, and `ReadOne::update` stamps the
-    // synchronous parse output with `input_tag` alone (same tag drop in
-    // `CreateWatcher::update` in `watch.rs` for `#poll_interval`/`#poll_batch_size`
-    // and `Subscribe::update` in `net.rs` for `#strict`). When a seq step's
-    // call evaluates `json::read(#strict: standing_bool, "{\"a\": 1, \"extra\":
-    // 2}")$`, `standing_bool` arrives with `Tag::CAUGHT_UP` while the literal
-    // string is `Tag::BORN`; dropping `#strict`'s tag stamps `{a: 1}` as
-    // `Tag::BORN`, causing `await(t)` to complete immediately on pre-run state
-    // (`log=[({a: 1}, 8)]` instead of `[]`). Join the label tags into the
-    // emitted `Tag` in `ReadOne::update`, `CreateWatcher::update`, and
-    // `Subscribe::update`. (rev1228g-46)
-    // 2026-12-28 gemini: Pinned by
-    // lang::seq_await::rev1228g_46_reader_label_tags_propagate (Site::labels
-    // propagates #strict only; #buf_size and #limit default to module bindings and
-    // govern async stream reads).
     /// `#strict`, `#buf_size` and `#limit`, which every reader takes
     /// where `at` says. Returns `#strict`'s tag: synchronous text reads
     /// consume only `#strict` (`#buf_size` and `#limit` govern async stream

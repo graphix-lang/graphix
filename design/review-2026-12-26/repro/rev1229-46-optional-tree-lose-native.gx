@@ -1,0 +1,16 @@
+// title: a trait walk that reads its parts through `$` or a call is no longer a walk, and is capped five levels down
+// command: $GRAPHIX --no-cache cap-optional-tree.gx
+// expected: 32 (each part is visited once, 63 instances in all)
+// observed on head: refused, "call `Sum::sum(x.a$)` hit the static re-entry cap and was left dynamic"
+// observed on base: 32, exit 0. `Sum::sum(id(x.0)) + Sum::sum(id(x.1))` over pairs is the same.
+trait Sum { val sum: fn(self) -> i64 };
+impl Sum for i64 { let sum = |r| r };
+impl<'a: Sum, 'b: Sum> Sum for {a: ['a, null], b: ['b, null]} { let sum = |x| Sum::sum(x.a$) + Sum::sum(x.b$) };
+let n = 'a: NoError |a: 'a, b: 'a| -> {a: ['a, null], b: ['a, null]} {a, b};
+let t1 = n(1, 1);
+let t2 = n(t1, t1);
+let t3 = n(t2, t2);
+let t4 = n(t3, t3);
+let r = #[native] Sum::sum(n(t4, t4));
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

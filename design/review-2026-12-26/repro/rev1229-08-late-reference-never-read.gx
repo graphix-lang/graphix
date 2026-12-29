@@ -1,0 +1,34 @@
+// title: a reference that arrives after the event is not read through until the next event
+// command: graphix --no-cache on-late-reference-never-read.gx   (the same with --no-fusion)
+// `find` answers two cycles after the key, as an rpc or a file read does, so `p` and `late(r)` have
+// their value after the event. `*q` in an arm, `*p` in a callback, and a `let` of a reference in a
+// lambda then stay bottom for the whole event. Passed to a helper, the same reference is read.
+// The key fires at steps 2 and 12; the target is 10, 20 from step 5, 30 from step 9.
+// expected: rows/arm/lam all answer when the reference arrives, as `named` does: [(4, ..), ..]
+//   design/on_blocks.md: a clocked Deref "reads the target when a clock or its reference fires";
+//   rule 1: "`*r`, `let q = r; *q` and `read(r)` in one place read alike"
+// observed on head: rows [(12, [32, 32]), (14, [32, 32])] arm [(12, 30)] lam [(12, 30)] named [(4, 10), (12, 30), (14, 30)]
+// observed on base: rows [(4, [12, 12]), (12, [32, 32]), (14, [32, 32])] arm, lam, named [(4, 10), (12, 30), (14, 30)]
+{
+    let mut step = 0;
+    step <- select step { n if n < 18 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 4 => 20, 8 => 30, _ => never() };
+    let k = select step { 2 => 0, 12 => 1, _ => never() };
+    let xs = [2, 2];
+    let recs = [v, v];
+    let r = &v;
+    let find = |x: i64| -> i64 { let mut a = never(); let mut b = never(); a <- x; b <- a; b };
+    let late = |p: &i64| -> &i64 { let mut a = never(); let mut b = never(); a <- p; b <- a; b };
+    let rows = on k { let i = find(k); let p = &recs[i]; array::map(xs, |x| x + *p) };
+    let arm = on k { let q = late(r); select 1 { 1 => *q, _ => 0 } };
+    let lam = on k { let f = |_: i64| { let q = late(r); *q }; f(0) };
+    let named = on k { let read = |p: &i64| *p; read(late(r)) };
+    let mut l_rows = []; l_rows <- rows ~ array::push(l_rows, (step, rows));
+    let mut l_arm = []; l_arm <- arm ~ array::push(l_arm, (step, arm));
+    let mut l_lam = []; l_lam <- lam ~ array::push(l_lam, (step, lam));
+    let mut l_named = []; l_named <- named ~ array::push(l_named, (step, named));
+    let done_ = select step { 17 => null, _ => never() };
+    println(done_ ~ "rows [l_rows] arm [l_arm] lam [l_lam] named [l_named]");
+    sys::exit(sys::time::after_idle(duration:50.ms, done_ ~ 0))
+}

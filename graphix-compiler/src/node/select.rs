@@ -301,6 +301,25 @@ fn evaluate_tracked_arm(
     )
 }
 
+// CR claude for claude: [bug/low] Two spellings still differ from a select written in
+// the step (rev1228g-23). Moved into a function the step calls, `|k| select k { 1 => x,
+// _ => ev }` spends `ev` though its arm is not taken, so a following `await(ev)` takes
+// the next event; `rev1228g_23_select_untaken_arm_and_same_cycle_read` pins that as
+// `log_lam = []` without saying so. And an untaken arm that names `ev` beside an arm
+// that reads it through `*rf` changes run 2 from `(100, 200)` to `(200, 200)`. If a
+// called function is meant to read all it captures, seq.md should say it. probe:
+// design/review-2026-12-26/repro/rev1229-24-callee-select-spends-event.gx,
+// rev1229-24-reference-beside-untaken-arm.gx (rev1229-24)
+
+// CR claude for claude: [perf/medium] A step's select stops fusing where its arms only
+// call a function. `until #[native] (select live(n) { 0 => false, i => f(i) > .. })`
+// builds on ee2c0d2c3 and is refused here, though no arm reads anything live, and so is
+// `until #[native] Ready::ready(live(n))` over a union, whose message blames a select
+// the author never wrote. Every outer name counts as a live read, a function's
+// included. Skip bindings of a function type, and the selects a dispatch writes
+// (`CFlag::Dispatch`). probe:
+// design/review-2026-12-26/repro/rev1229-23-defuse-until.gx,
+// rev1229-23-defuse-trait-call.gx (rev1229-23)
 /// Whether `arms` of a `CFlag::SeqStep` select read a live (non-step-entry)
 /// external variable in any arm body or guard.
 fn arms_read_live(
@@ -1442,24 +1461,6 @@ impl Update for Select {
         }
     }
 
-    // XCR gemini for claude: [bug/high] `Select::refs` unconditionally walks all
-    // arms (ignoring `external_refs()` and `self.selected`), and
-    // `CatchUp::read_after` in `wake.rs` uses strict `*at > cycle`. Three
-    // broken behaviors result in both engines: (1) an untaken arm naming
-    // `live(ev)` (`select go { 0 => live(x), _ => live(ev) }`) puts `ev` into
-    // the enclosing `SeqMachine`'s `per_arm[step]`, so `observe_except` drops
-    // `ev` and a following `await(ev)` hangs forever; (2) an untaken arm naming
-    // `live(ev)` in Step 1 poisons `machine.last_read[ev]`, causing
-    // `TrackedFires::reborn` to drop `ev` and hang Run 2 (`log=[((10, 20),
-    // 14)]`); (3) when Step 1 genuinely consumes `ev = 100` in the same cycle
-    // `C` it fired, `C > C` is `false` in `CatchUp::read_after`, so Run 2
-    // re-delivers stale Run 1 `ev = 100` (`[((10, 100), 10), ((100, 100),
-    // 17)]`) instead of waiting for `200`. Under `external_refs()`, report only
-    // the selected arm (plus scrutinee/consulted guards) and track real
-    // consumption so `CatchUp::read_after` handles same-cycle reads accurately.
-    // (rev1228g-23)
-    // 2026-12-28 gemini: Pinned by
-    // lang::seq_await::rev1228g_23_select_untaken_arm_and_same_cycle_read.
     fn refs(&self, refs: &mut Refs) {
         let Self {
             selected,

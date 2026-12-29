@@ -1,0 +1,23 @@
+// Same cause with no select (older): p in run 2 gets the 200 that b took in run 1
+// expected: as inline, run 2 (((300, 2), 400), ~87)
+// head and base: run 2 (((200, 2), 300), 72)
+{
+  let mut step = 0;
+  step <- select step { n if n < 90 => n + 1, _ => never() };
+  let go = select step { 5 => 1, 50 => 2, _ => never() };
+  let mut ev: i64 = never(); ev <- select step { 10 => 100, 20 => 200, 70 => 300, 85 => 400, _ => never() };
+  let mut d: i64 = never(); d <- select step { 30 => 1, 60 => 2, 75 => 3, _ => never() };
+  let r = seq go {
+    let a = seq { let p = live(once(ev)); let q = await(d); (p, q) };
+    let b = await(ev);
+    (a, b)
+  };
+  let inline = seq go {
+    let p = live(once(ev)); let q = await(d);
+    let b = await(ev);
+    ((p, q), b)
+  };
+  let mut l = []; l <- r ~ array::push(l, (r, step));
+  let mut li = []; li <- inline ~ array::push(li, (inline, step));
+  select step { t@ 89 => { println(t ~ "nested=[l] inline=[li]"); sys::exit(t ~ 0) }, _ => never() }
+}

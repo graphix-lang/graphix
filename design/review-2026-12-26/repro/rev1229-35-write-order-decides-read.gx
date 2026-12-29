@@ -1,0 +1,14 @@
+// title: the order of two writes decides whether a read in a loop checks
+// command: $GRAPHIX --no-cache --check older-write-order-decides-read.gx
+// expected: the same verdict with the two `m0 <-` lines swapped
+// observed on head (4429f6c87): refused, "used as [null, 'a] and as Array<i64>, and no value is both"; swapped it is accepted
+// observed on base (ee2c0d2c3): the same (older)
+let or2 = |x: ['a, null], y: 'a| -> 'a select x { null as _ => y, v => v };
+let v = str::parse(r"[]")$;
+let mut m0 = v;
+let mut m1 = v;
+m0 <- once(or2(m0, null));
+m0 <- once(or2(m0, m1));
+let q: Array<i64> = m1;
+println(q);
+sys::exit(sys::time::after_idle(duration:40.ms, 0))

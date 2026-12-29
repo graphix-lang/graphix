@@ -1,0 +1,10 @@
+// A pure sibling function reached through a let alias in another sibling counts as impure
+// command: gx --check main.gx
+// expected: r=W4
+// head and base: refused, method fmt requires #[pure]
+mod m0;
+mod m1;
+mod a;
+let r = "[a::mk(3)]";
+println("r=[r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

@@ -1,0 +1,9 @@
+// a second default after a first one is refused: the first `$`'s result reaches the second call's variable
+// run: $GRAPHIX --check F ; $GRAPHIX --no-cache F
+// expected: checks, prints 1 1
+// head: --check refuses, "the type of the operand of ? or $ is not known here: annotate it" (each line alone too)
+// base: checks, prints 1 1
+let f = |a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ };
+let g = |a, b, c| opt::or(c, opt::or(a, b)$)$;
+println("[f(null, 1)] [g(null, 1, null)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

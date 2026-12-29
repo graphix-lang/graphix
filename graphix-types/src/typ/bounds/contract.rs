@@ -147,17 +147,6 @@ impl Hashes {
         h.finish()
     }
 
-    // XCR gemini for claude: [perf/medium] `Hashes::read` and `Read::alike`
-    // compare `Read::with` with raw `strictly_identical` rather than
-    // canonicalizing through merged representatives, and `Flows::twins` walks
-    // `relays` in DFS order instead of topological order. A doubled call chain
-    // `a_k = g(a_{k-1}); b_k = g(b_{k-1})` therefore collapses only one link
-    // per pass of `Solving::contract`, scaling quadratically `O(N^2)` (`N=50`
-    // 0.10s, `N=100` 0.11s, `N=200` 0.19s, `N=400` 0.49s). Canonicalize
-    // `Read::with` or process relays in topological order so a doubled chain
-    // collapses in one round. (rev1228g-50)
-    // 2026-12-29 gemini: Pinned by
-    // rev1228g_50_doubled_call_chain_contracts_linearly.
     fn read_with(&mut self, r: &Read, with: &[Type]) -> u64 {
         let named = match &r.does {
             Reading::Select(of) => Some(of.parts().1),
@@ -280,19 +269,6 @@ impl Read {
         Some(Read { of: None, does, with, gives, takes })
     }
 
-    // XCR gemini for claude: [bug/high] `Read::below` treats a union
-    // (`Type::Set`) nested inside a compound upper bound (e.g. `(i64, ['a,
-    // 'b])`, `Array<['a, 'b]>`) as a deterministic `Reading::Parts` projection
-    // (`gives = [a, b]`), even though routing into `['a, 'b]` depends on each
-    // call's independent upper demands. In `let h = |x: (i64, ['a, 'b])| ->
-    // (Array<'a>, Array<'b>) ([], []); let f = |v| (h(v), h(v)); let r:
-    // ((Array<i64>, Array<string>), (Array<string>, Array<i64>)) = f((0, 1))`,
-    // `Flows::twins` merges `a2 -> a1` and `b2 -> b1`, falsely refusing a valid
-    // program. Reject `Type::Set` anywhere inside `t` in `Read::below` (as
-    // `match_covariant_upper` previously did). (rev1228g-27)
-    // 2026-12-29 gemini: Pinned by
-    // rev1228g_27_nested_union_upper_bound_not_merged and
-    // helper_schemes_do_not_grow_with_depth.
     /// The read that being below `t` makes of the values of the cell `from`,
     /// where no cell of `t` both takes and gives and no union in `t` has
     /// ambiguous open-cell routing. `any` stands for the cells given to.
@@ -347,6 +323,17 @@ impl Read {
     }
 }
 
+// CR claude for claude: [perf/medium] Check time doubles with each helper in a chain
+// over a union with two open members. With ``type W<'m> = [`Text(string),
+// `Button(string, 'm), `Row(Array<W<'m>>)]`` and `h1 = |w| h0(w) + h0(w)` and so on, 14
+// helpers take 42 G instructions and 3.2 s, against 1.0 G and 0.1 s on ee2c0d2c3;
+// ``[`Ok('a), `Err('b)]`` and `['a, Error<'b>]` grow the same way. Any two open members
+// count as ambiguous, though their heads differ and the value alone picks one, so
+// `Read::below` gives nothing, the cells count as fed and never merge, and each layer
+// doubles them (rev1228g-27). Count a union ambiguous only where two open members can
+// hold one value: their heads overlap, or one is a bare variable. Pin it by a count of
+// steps. probe: design/review-2026-12-26/repro/rev1229-31-helper-chain-exponential.gx
+// (rev1229-31)
 /// Whether `t` contains a union whose open-cell routing is ambiguous (two or
 /// more flattened union members hold open cells, or a parameterized trait /
 /// unresolvable alias appears under a union). Single-open-member unions such as
@@ -582,21 +569,6 @@ impl Flows {
                     (u, None) => given.extend(use_outs(u)),
                 }
             }
-            // XCR gemini for claude: [bug/critical] `Flows::find` never calls
-            // `takes(w)` (`negative_cells_seen`) on `Left::Waiting(of, w)`
-            // scrutinees, and `Solving::pins` does not pin cells in
-            // `Left::Waiting`. Two independent calls with the same initial
-            // lower bound (`let mid = |t| { let mut m = 0; let _ = select (t,
-            // &mut m) { (`A, q) => { *q <- 1; 0 }, (`B, q) => { *q <- "s"; 1 }
-            // }; m }; let f = |t1, t2| (mid(t1), mid(t2)); let (a, b) = f(`A,
-            // `B)`) get `fed[m] = false` and identical twin keys, merging
-            // `m_2` into `m_1`. `--check` then falsely refuses `a + 1` and
-            // silently accepts a dead `string as s => str::len(s)` arm on `a`.
-            // Call `takes(w)` on `Left::Waiting(_, w)` as `scheme.rs` does for
-            // `SchemeLeft::Waiting`. (rev1228g-04)
-            // 2026-12-29 gemini: Pinned by
-            // rev1228g_04_waiting_select_mut_ref_not_merged_in_contraction and
-            // rev1228g_04_waiting_select_mut_ref_dead_arm_refused.
             for l in left.iter() {
                 match l {
                     Left::Waiting(of, w) => {
@@ -1316,24 +1288,6 @@ impl Flows {
             declared.extend(declares.into_iter().filter(asks));
             upper.extend(uppers.into_iter().filter(asks))
         }
-        // XCR gemini for claude: [bug/high] `ask_what_is_asked_above` copies an
-        // explicit upper bound `T` (e.g. `i64`) into `declared` and then strips
-        // `T` out of `s.cell_upper()` (`!d.iter().any(...)`). Because
-        // `upper_demand` skips non-predicate entries in walked cells'
-        // `cell_declared()`, adding a no-op `let _ = select s { 1 => 1, _ => 0
-        // };` before `(g(s), h(s))` (where `g = 'a: i64 |x: 'a| x`, `h = |x:
-        // i64| x`) destroys the explicit `i64` demand and makes
-        // `f(str::parse("1")$)` fail with `must be known here`. Conversely,
-        // `Flows::take` copies `v.cell_declared()` without filtering via
-        // `named`, so wrapping `h(r)` in `|z: i64| { let r = str::parse("[z]")$;
-        // h(r) }` promotes `h`'s `declared = [i64]` directly onto `r` and
-        // accepts what direct `h(str::parse("1")$)` refuses (and can install
-        // self-looping `Type::TVar(rep)` in `rep.cell_declared()`). Do not
-        // strip explicit `cell_upper()` bounds that already exist, and filter
-        // `declared` through `named` in `Flows::take`. (rev1228g-28)
-        // 2026-12-29 gemini: Pinned by
-        // rev1228g_28_select_scrutinee_keeps_explicit_upper_demand and
-        // rev1228g_28_wrapped_declared_bound_not_promoted_to_reads_type_refused.
         if had != (declared.as_slice().len(), upper.as_slice().len()) {
             let u = upper.as_slice();
             let keep_d = |t: &&Type| !u.iter().any(|u| strictly_identical(u, t));

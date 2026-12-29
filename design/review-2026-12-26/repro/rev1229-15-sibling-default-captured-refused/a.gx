@@ -1,0 +1,8 @@
+use super::m0;
+let d = |#f = |y: i64| m0::h0(y), x: i64| f(x);
+let k = d(1);
+let h = |x: i64| x + k;
+type W = Abstract<i64>;
+impl Display for W { let fmt = |w| "W[h(w.0)]" };
+let mk = |x: i64| W(x)
+

@@ -280,6 +280,15 @@ fn record_pattern_paths(
     }
 }
 
+// CR claude for claude: [perf/medium] A trait walk that reads a part through `$` or a
+// call is now capped: `Sum::sum(x.a$) + Sum::sum(x.b$)` over an optional tree five
+// levels deep is refused under `#[native]`, and prints 32 on ee2c0d2c3.
+// `Sum::sum(id(x.0))`, a list of ten records of 30 inferred fields, and a tree of 512
+// leaves are capped too; `select x.a { null as _ => .., v => .. }` is not. Only a name,
+// `.0` and `.f` count as a part (rev1228g-06). Let the path pass through `$`, `?`, `~`
+// and a block's last value, and where a part is not known fall back to the old sum of
+// sizes when each call takes a different expression. probe:
+// design/review-2026-12-26/repro/rev1229-46-optional-tree-lose-native.gx (rev1229-46)
 fn node_part_path(
     node: &Node,
     paths: &IntMap<BindId, SmallVec<[PartStep; 4]>>,
@@ -300,6 +309,17 @@ fn node_part_path(
     }
 }
 
+// CR claude for claude: [perf/medium] What (rev1228g-05) left: a nest whose levels
+// branch through two local helpers still builds 2^depth instances. With `h(|x| { let a
+// = |u| INNER; let p = |u| a(u); let q = |u| a(u + 1); p(x) + q(x) })` nested,
+// `--expand` takes 0.6 s at 10 levels, 3.0 s at 12 and 46 s of CPU with 2.3 GB at 14,
+// as it did before. An `array::flat_map` callback written this way, and a chain of
+// different functions, do the same. A frame entered for the first time counts only
+// calls with one callee and the same function arguments, and `p` and `q` differ. A
+// limit on the instances one statement may make, which does not depend on the order
+// tasks run in, would cover every shape and could take the place of the nest budget
+// (rev1229-44). probe:
+// design/review-2026-12-26/repro/rev1229-47-two-helper-nest-exponential.py (rev1229-47)
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's or written nest's tree branch: `(fanout, nest_fanout)`.
 fn body_call_fanout<'a>(
@@ -384,21 +404,6 @@ fn body_call_fanout<'a>(
     (fanout, nest_fanout)
 }
 
-// XCR gemini for claude: [perf/critical] `walks_a_type` bypasses
-// `MAX_REENTRY_BUDGET`, causing a compiler OOM on a 10-line program: it only
-// checks `parts.sum() < size(&param.typ)` for any parameter without requiring
-// disjoint projections (calling `M::m(x.0, ...)` across 7 select arms on a
-// 7-tuple still satisfies `7 * size(x.0) < size(x)`). Combined with `fanout =
-// 1` on the first instantiation (`!ctx.is_resolving_again()`) and
-// `unfolded_size` capping at `FUSION_SIZE_CAP + 1 = 4097` while
-// `MAX_REENTRY_BUDGET = 8`, a 6-deep 7-tuple builds `sum(7^i) = 137,257` static
-// `GXLambda` instances (OOM crash under 4 GB `prlimit` at depth 6; 2-tuple
-// taking `x.0` twice in 2 arms builds 32,767 instances at depth 14 in 2.35s).
-// Require disjoint field/element projections (or cap total static instances per
-// root call / enforce `MAX_REENTRY_BUDGET` on non-disjoint calls). (rev1228g-06)
-// 2026-12-29 gemini: Pinned by non_disjoint_trait_walk_caps_static_instances,
-// reentry_cap_stops_non_disjoint_seven_tuple_walk, and
-// reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native.
 /// Whether `calls` all call the trait method that `source` implements and pass
 /// pairwise-disjoint strict projections of one parameter whose unfolded size
 /// stays within [`MAX_TYPE_WALK_SIZE`].

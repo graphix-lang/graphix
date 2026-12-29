@@ -27,6 +27,34 @@ use smallvec::SmallVec;
 use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
+// CR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
+// function with untyped parameters: `|m, k| map::get(m, k)$`, `|xs, p| array::find(xs,
+// p)$`, `|l| list::head(l)$`, `|a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ }` and
+// `y <- a ~ opt::or(y, a)$` all say `the type of the operand of ? or $ is not known
+// here`. ee2c0d2c3 checks and runs each and prints the right value. (rev1227-16) fixed
+// this two rounds ago, and design/tvar_constraints.md states it: a variable of a called
+// function's signature is taken as itself. (rev1228g-29) now exempts such a variable
+// only where every path to it is a bare `['a, null]` parameter, which `Array<'a>`,
+// `Map<'k, 'v>`, a callback's result or another `$` is not, and for errors only where
+// it carries a literal `NoError`. At least 20 stdlib functions are refused this way
+// (`array::{find, find_map, min, max}`, `list::{head, last, nth}`, `map::{get, find}`,
+// `opt::{map, filter}`, `math::clamp`), and 14 of 18,000 saved programs that checked
+// before. Keep the two sound parts of that fix (a `Type::Set` operand, and `stands`
+// expanding `Result`) and put back `!copied(u)`: what is left keeps the callee's
+// variable whole, so the type is at worst too wide. Eight new tests pin refusals the
+// documented rule accepts, `rev1228g_29_shaped_{generic_identity,
+// generic_identity_beside_error, unbounded_error_union_callee,
+// tuple_proj_beside_null}_refused` and the four
+// `.._null_excluded_{composite_sibling_param, non_null_union_sibling_param,
+// nested_in_same_union, held_constraint}_refused`; none prints a wrong value on
+// ee2c0d2c3. With `exempt_copied` returning `copied(u)`, all four probes and 12 of the
+// 14 newly refused saved programs check, and in the language tests only these eight and
+// `.._null_excluded_pending_strip_into_callee_refused` (refused on ee2c0d2c3 too, in
+// other words) fail. Add `$` on `map::get`, `array::find`, `list::head` and a chained
+// `opt::or`, all with untyped parameters. probe:
+// design/review-2026-12-26/repro/rev1229-25-callee-null-result.gx,
+// rev1229-25-chained-default.gx, rev1229-25-callee-number-error.gx,
+// rev1229-25-error-beside-opt-or.gx (rev1229-25)
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a
@@ -40,36 +68,6 @@ pub(super) fn shaped(
     null_excluded: &AHashSet<usize>,
     min: u32,
 ) -> Result<Option<Type>> {
-    // XCR gemini for claude: [bug/high] `shaped` has three live bugs: (1)
-    // `let Some(root) = open(&t)` returns `None` for `Type::Set([etyp,
-    // Error<..>])`, so annotated `|xs: Array<i64>, i: i64| { let a = xs;
-    // (a[i]?, a) }` is falsely refused (`not known here`) while `let t = a[i];
-    // (t?, a)` passes (premature deletion of `c-error-op-01`); (2) `stands`
-    // extends from raw `v.cell_lower()` without expanding `Type::Ref`/`Type::Set`
-    // (e.g. `Result<i64, `A>`), fooling `!holds_errors(&stands)` so `--check`
-    // accepts a dead `error as _ => 0` arm on `f(1, false, true)` while runtime
-    // drops `error(`A)` as ignored; (3) `!copied(u)` stops `varies` at any
-    // generic identity call (`id(x)`, `once(x)`), so `let f = |x, k| (select k
-    // { true => once(x), false => null })$;` bypasses untyped-parameter refusal
-    // and returns `error:`E` unstripped through `$`. Handle `Type::Set`
-    // operands, expand `Type::Ref`/`Type::Set` in `stands`, and only exempt
-    // `copied(u)` whose own signature introduces the stripped member.
-    // (rev1228g-29)
-    // 2026-12-29 gemini: Pinned by
-    // rev1228g_29_shaped_set_operand_annotated_index,
-    // rev1228g_29_shaped_stands_expands_result_refused,
-    // rev1228g_29_shaped_stands_expands_result_null_refused,
-    // rev1228g_29_shaped_generic_identity_refused,
-    // rev1228g_29_shaped_generic_identity_beside_error_refused,
-    // rev1228g_29_shaped_unbounded_error_union_callee_refused, and
-    // rev1228g_29_shaped_tuple_proj_beside_null_refused.
-    // 2026-12-29 gemini: Disqualified
-    // non-bare/composite/non-null-union/held/strip inflows from null_excluded in
-    // given_by_instances; pinned by
-    // rev1228g_29_shaped_null_excluded_composite_sibling_param_refused,
-    // rev1228g_29_shaped_null_excluded_non_null_union_sibling_param_refused,
-    // rev1228g_29_shaped_null_excluded_nested_in_same_union_refused, and
-    // rev1228g_29_shaped_null_excluded_held_constraint_refused.
     let t = shallow(t);
     let mut top_members: SmallVec<[Type; 4]> = SmallVec::new();
     members_of(env, &t, &mut top_members)?;
@@ -576,6 +574,17 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 impl WithShape {
     const EXACT: usize = 32;
     const KINDS: usize = 256;
+    // CR claude for claude: [bug/low] `{s with ..}` over more than 256 records loses
+    // which fields go together, and whether it does depends on the order of the writes:
+    // 129 kinds of two records are refused where 128 check, and the same writes check
+    // with the 36-record kind first and are refused with it last. ee2c0d2c3 accepts all
+    // three. A kind over 32 records is joined and leaves `held`, so whether the total
+    // passes the cap turns on what arrived before. No rule may accept or refuse by
+    // order: count every record that ever arrived, or drop the total and keep the
+    // limits per kind and on the number of kinds. `rev1228g_31_..` asserts the cap at
+    // exactly 128 kinds, one short of where it bites. probe:
+    // design/review-2026-12-26/repro/rev1229-29-with-258-records.gx,
+    // rev1229-29-with-big-first.gx, rev1229-29-with-big-last.gx (rev1229-29)
     const MAX_HELD: usize = Self::KINDS;
     const HASH_THRESHOLD: usize = 8;
     const JOINED_INDEX_THRESHOLD: usize = 4;
@@ -824,16 +833,6 @@ impl WithShape {
         self.held_index = None;
     }
 
-    // XCR gemini for claude: [perf/high] `WithShape::to_join` rescans all of
-    // `self.held` and linearly searches `kinds` on every arrival in
-    // `apply_with_record`, and `join_records` never removes joined records from
-    // `self.held`. With `EXACT = 32` and `KINDS = 256`, up to 8,192 records
-    // accumulate before joining (`O(N^2 * K)` ~4.3B `RecordTags` comparisons at
-    // `K=256`; `--check` scales `K=16` 0.11s, `K=32` 0.17s, `K=64` 0.40s,
-    // `K=96` 0.81s). Track per-kind counts incrementally in a map, deduplicate
-    // `held` by hash, and cap total held records per `WithShape`. (rev1228g-31)
-    // 2026-12-29 gemini: Pinned by
-    // rev1228g_31_with_many_kinds_and_variants_scales_linearly.
     /// The kinds whose records one record is now to stand for; no tags, for all.
     fn to_join(&self, arrived: &RecordTags) -> (SmallVec<[RecordTags; 1]>, bool) {
         if self.joined_all.is_some() {

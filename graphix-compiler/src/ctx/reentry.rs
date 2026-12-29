@@ -124,19 +124,6 @@ impl<'a> Calls<'a> {
         let mut cur = Some(head);
         while let Some(ptr) = cur {
             let frame = unsafe { &*ptr.0 };
-            // XCR gemini for claude: [bug/high] When an escaped HOF closure's
-            // defining `Lambda` node was deleted (e.g. from a shrunk
-            // `array::map` slot or `fresh` block), `Lambda::delete` removes its
-            // `LambdaId` from `ctx.lambda_defs`. `Calls::between` then gets
-            // `def = None`, `made_in` cannot match `calls[0].body` for the
-            // HOF's formal `body`, and `Calls::sources` marks `body(x)` as
-            // `runtime_recursive = true` — deleting inner state on arm sleep
-            // instead of pausing (`[1, 2, -1, -1, 1, 2, 3, 4]` instead of
-            // `[1, 2, -1, -1, 3, 4, 5, 6]`). Carry `&LambdaDef` directly on
-            // `ActiveCall` instead of looking up `ctx.lambda_defs`.
-            // (rev1228g-35)
-            // 2026-12-29 gemini: Pinned by
-            // escaped_hof_from_deleted_slot_pauses_not_deletes.
             let def = ctx.frame_def(frame);
             let body = def.and_then(|d| d.body_lexical());
             calls.push(Call { frame: ptr, def, body, handed: false });
@@ -192,21 +179,6 @@ impl<'a> Calls<'a> {
                     self.formal(bind, at, &mut from, &mut names)
                 }
                 Some(at) => {
-                    // XCR gemini for claude: [bug/high] `Calls::sources` traces
-                    // local bindings solely through `ctx.each_value_read`
-                    // (`ctx.bind_reads`), which `record_bind_reads` omits for
-                    // `&mut` writes (`ConnectDeref`, e.g. `let r = &mut f; *r
-                    // <- once(x) ~ body`), `seq` step `is_step` bindings, and
-                    // `catch(e)` bindings. Direct `f <- once(x) ~ body` gives
-                    // `[1, 2, 3, -1, -1, 4, 5, 6, 7, 8]`, whereas `*r <-
-                    // once(x) ~ body` misclassifies `f$(x)` as recursion and
-                    // deletes inner state on sleep (`[1, 2, 3, -1, -1, 1, 2, 3,
-                    // 4]`). Record `ConnectDeref` / `is_step` / `catch`
-                    // dependencies in `record_bind_reads` (or fall back
-                    // conservatively when a binding has an untracked writer).
-                    // (rev1228g-36)
-                    // 2026-12-29 gemini: Pinned by
-                    // nested_hof_via_connect_deref_seq_step_and_catch_pauses_not_deletes.
                     let mut read = false;
                     let made = self.ctx.each_value_read(id, &mut |id| {
                         if self.is_visible(id, &bind.scope) {
@@ -291,19 +263,6 @@ impl<'a> Calls<'a> {
         from: &mut Sources,
         names: &mut Vec<(BindId, usize)>,
     ) {
-        // XCR gemini for claude: [bug/high] `Calls::arguments` returns early for
-        // `at == 0` before checking whether the matched `arg` has
-        // `arg.stage.is_default()` (and `args_contain_lambda` scans all
-        // `args.values()` without filtering out defaults). A recursive call
-        // through a function's own omitted labeled default (`let mut show =
-        // |#cb = step_fn, n, x| select n { 0 => count(x), _ => cb(x) };
-        // step_fn <- |x| show(0, x)`) is therefore misclassified as a handed
-        // nested use and cached in `NotRecursion`, leaking inner state across
-        // shrinks (`[1, 2, 1, 3, 4]` instead of `[1, 2, 1, 1, 2]`). Inspect
-        // `arg.stage.is_default()` at `at == 0` too, and skip default args in
-        // `args_contain_lambda`. (rev1228g-37)
-        // 2026-12-29 gemini: Pinned by
-        // rec_through_omitted_labeled_default_deletes_unreached_depth.
         for (k, arg) in unsafe { &*(*self.calls[at].frame.0).args }.iter() {
             if key.as_ref().is_none_or(|key| key == k) {
                 match &arg.node {
@@ -361,6 +320,20 @@ impl ExecCtx<'_> {
         }
     }
 
+    // CR claude for claude: [bug/high] A callback nested in a second call of the same
+    // function loses its state when it is hidden, if the function also wraps its
+    // callback. `panel` has `let traced = |x| body(x) + 1000` beside `body` and picks
+    // one of them; `panel(open, |x| panel(true, |x| count(x), x), step)` prints `1 2 -1
+    // -1 1 2`, where ee2c0d2c3 and a second copy of `panel` for the inner call print `1
+    // 2 -1 -1 3 4`. Both engines agree on the wrong answer. A wrapper held in an array,
+    // a struct or a `let mut`, and one of a function that picks, do it too. Since
+    // (rev1228g-38) `search` follows what a closure captures: `traced` captures `body`,
+    // so the name called is said to hold the function that ran, and the call is taken
+    // for a recursion. design/recursive_activations.md says that what a name's own text
+    // holds is not handed, and `traced` does not hold it. Follow captures only for a
+    // name in call position in the callee (`pick()(x)`). Not tried. probe:
+    // design/review-2026-12-26/repro/rev1229-45-nested-callback-state-lost.gx
+    // (rev1229-45)
     /// Whether the value of `id` is or holds `target`.
     fn binding_reaches_lambda(
         &self,
@@ -390,6 +363,13 @@ impl ExecCtx<'_> {
         !matches!(found, Search::NotHeld)
     }
 
+    // CR claude for claude: [perf/low] A call that may run its own function or its
+    // callback now rests on every function that one captures, all the way down, and
+    // `Reads::stand` checks each of them at every call. Over 20,000 events in the
+    // node-walk a call whose function leads to 1,000 others takes 10.0 G instructions,
+    // against 4.2 G on ee2c0d2c3; with one it is 2.0 G on both. Following captures only
+    // in call position, as (rev1229-45) asks, should bring most of it back. probe:
+    // design/review-2026-12-26/repro/rev1229-49-call-rests-on-captures.py (rev1229-49)
     /// Look for `target` in `root` and what its references lead to, which is
     /// recorded in `followed`.
     fn search(
@@ -415,20 +395,6 @@ impl ExecCtx<'_> {
                     e.children(|c| edges.push(c));
                     continue;
                 };
-                // XCR gemini for claude: [bug/high] `Calls::is_visible` filters
-                // out a sibling block's `let mut` captured by a closure `pick`,
-                // and `ExecCtx::search` ignores a `LambdaDef`'s captured
-                // bindings (`d.id != target`). When `pick` captures `let mut
-                // own` and `set_own(inner)` later mutates `own <- inner`,
-                // `NotRecursion` stays permanently valid (since `pick`'s
-                // allocation never changed) and `search` still returns
-                // `NotHeld`, leaking recursive depths across shrinks (`[1, 2,
-                // -1, 3, 4, 5, -1, 6, 7]` instead of `[1, 2, -1, 3, 4, 5, -1,
-                // 1, 2]`). Traverse captured bindings of `LambdaDef` in
-                // `ExecCtx::search` and include them in `Reads` for
-                // `NotRecursion`. (rev1228g-38)
-                // 2026-12-29 gemini: Pinned by
-                // rec_or_handed_through_closure_captured_mut_deletes_after_write.
                 if let Some(d) = abs.downcast_ref::<LambdaDef>() {
                     if d.id == target {
                         return match by_reference {
