@@ -74,6 +74,8 @@ thread_local! {
     /// How many cells the old relation has bound since [`begin`]: under a
     /// check by bounds each is a node not yet asking the solver.
     static BOUND_BY_OLD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Optional deterministic solver step counter enabled by scaling tests.
+    static SOLVER_STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Where the expression being checked is written ([`Site`]).
     static SITE: RefCell<Option<Made>> = const { RefCell::new(None) };
     /// Whether [`BOUND_BY_OLD`] counts for a build ([`Build`]) or a check.
@@ -116,6 +118,16 @@ impl Drop for UnifyingOpenGuard {
     fn drop(&mut self) {
         UNIFYING_OPEN.with_borrow_mut(|v| v.truncate(self.0));
     }
+}
+
+/// Start counting solver list/contraction steps on this thread.
+pub fn begin_step_count() {
+    SOLVER_STEPS.set(Some(0));
+}
+
+/// Stop counting solver steps on this thread and return the count.
+pub fn end_step_count() -> usize {
+    SOLVER_STEPS.take().unwrap_or(0)
 }
 
 /// Whether a cell arena is active on this thread (`Check`, `in_task`, or `scoped`).
@@ -940,6 +952,16 @@ impl Prints {
     }
 }
 
+/// Per-cell hash index over `c.lower` or `c.above.all()` so repeated
+/// [`Solving::record`] calls on cells with many bounds stay O(1) amortized.
+#[derive(Default)]
+struct BoundIndex {
+    epoch: u64,
+    indexed_len: usize,
+    by_hash: LPooled<AHashMap<u64, SmallVec<[usize; 2]>>>,
+    unhashed: SmallVec<[usize; 2]>,
+}
+
 /// Where a cell was first bounded: the file and place of the expression
 /// then being checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -1042,6 +1064,8 @@ pub struct ScopeMark {
 #[derive(Default)]
 pub struct Solving {
     prints: Prints,
+    /// Per-`(cell_addr, lower)` hash index for cells exceeding `Prints::FEW` bounds.
+    bound_index: AHashMap<(usize, bool), BoundIndex>,
     /// The pairs holding a typedef's name that are being related: a pair
     /// met again inside itself holds.
     unfolding: Vec<Unfold>,
@@ -1126,6 +1150,15 @@ pub struct Solving {
     /// The `SchemeGraph` slots the use being made has instantiated, whose
     /// `SchemeSlot::left` it has still to take.
     copied_schemes: Vec<(Arc<SchemeGraph>, u32)>,
+    /// Deferred `from` provenance edges recorded while copying a scheme so
+    /// edges targeting cells copied later (e.g. via `Left::Waiting`) are
+    /// resolved once `copies` is complete.
+    pending_scheme_from: Vec<(Arc<SchemeGraph>, u32, TVar)>,
+    pending_var_from: Vec<(TVar, TVar)>,
+    /// Copied scheme cells whose callee's own return type introduced `null`
+    /// (`STRIP_NULL`) and/or `Error` (`STRIP_ERROR`) before caller arguments
+    /// arrived.
+    callee_strippable: AHashMap<usize, u8>,
     /// The copies being made are a scheme's too ([`specialize`]): each is
     /// a variable of the copy, and keeps what the original left to its
     /// instances.
@@ -1260,9 +1293,6 @@ struct WithShape {
     joined: SmallVec<[(RecordTags, Type); 1]>,
     joined_all: Option<usize>,
     joined_by: Option<LPooled<AHashMap<RecordTags, usize>>>,
-    /// Once `held` exceeds `MAX_HELD`, any kind with more than one record joins
-    /// immediately so `out.lower` stays linear in the number of kinds.
-    capped: bool,
 }
 
 struct WithHeldIndex {
@@ -1274,7 +1304,7 @@ struct WithHeldIndex {
 
 enum WithShapeUndo {
     Held(WithShapeKey, RecordTags, Type),
-    Joined(WithShapeKey, Vec<(RecordKind, Type)>, bool),
+    Joined(WithShapeKey, Vec<(RecordKind, Type)>),
     Made(NodeKey),
 }
 
@@ -2517,9 +2547,17 @@ fn uses(v: &TVar) -> SmallVec<[(Use, bool, Option<Made>); 1]> {
 
 /// Count `n` things read out of the cells' lists.
 #[inline(always)]
-fn list_steps(_n: usize) {
+pub(super) fn solver_step(n: usize) {
+    if let Some(c) = SOLVER_STEPS.get() {
+        SOLVER_STEPS.set(Some(c.saturating_add(n)));
+    }
+}
+
+#[inline(always)]
+fn list_steps(n: usize) {
+    solver_step(n);
     #[cfg(test)]
-    LIST_STEPS.with(|n| n.set(n.get() + _n))
+    LIST_STEPS.with(|c| c.set(c.get() + n))
 }
 
 #[cfg(test)]
@@ -2723,13 +2761,95 @@ impl Solving {
             }
             _ => false,
         };
-        let had: SmallVec<[Type; 1]> = v.peek(|c| {
-            let had = if lower { &c.lower[..] } else { c.above.all() };
-            had.iter().filter(|b| !apart(b)).cloned().collect()
-        });
-        list_steps(had.len());
-        if self.prints.among(&had, t) {
-            return None;
+        let cur_len = v.peek(|c| if lower { c.lower.len() } else { c.above.all().len() });
+        if cur_len <= Prints::FEW {
+            let had: SmallVec<[Type; 1]> = v.peek(|c| {
+                let had = if lower { &c.lower[..] } else { c.above.all() };
+                had.iter().filter(|b| !apart(b)).cloned().collect()
+            });
+            list_steps(had.len());
+            if self.prints.among(&had, t) {
+                return None;
+            }
+        } else {
+            let epoch = bind_epoch();
+            let key = (v.cell_addr(), lower);
+            let rebuild = self
+                .bound_index
+                .get(&key)
+                .is_none_or(|bi| bi.epoch != epoch || cur_len < bi.indexed_len);
+            let start = if rebuild { 0 } else { self.bound_index[&key].indexed_len };
+            if start < cur_len {
+                let pending: LPooled<Vec<Type>> = v.peek(|c| {
+                    let slice = if lower { &c.lower[..] } else { c.above.all() };
+                    let mut out: LPooled<Vec<Type>> = LPooled::take();
+                    out.extend(slice[start..cur_len].iter().cloned());
+                    out
+                });
+                let hashes: LPooled<Vec<Option<u64>>> = {
+                    let mut out: LPooled<Vec<Option<u64>>> = LPooled::take();
+                    for item in pending.iter() {
+                        out.push(self.prints.of(item).map(|p| p.hash));
+                    }
+                    out
+                };
+                let bi = self.bound_index.entry(key).or_default();
+                if rebuild {
+                    bi.by_hash.clear();
+                    bi.unhashed.clear();
+                    bi.epoch = epoch;
+                }
+                for (offset, h) in hashes.iter().enumerate() {
+                    let idx = start + offset;
+                    match h {
+                        Some(h) => bi.by_hash.entry(*h).or_default().push(idx),
+                        None => bi.unhashed.push(idx),
+                    }
+                }
+                bi.indexed_len = cur_len;
+            }
+            let t_hash = self.prints.of(t).map(|p| p.hash);
+            let dup = match t_hash {
+                Some(h) => {
+                    let bi = &self.bound_index[&key];
+                    let cands: SmallVec<[Type; 4]> = v.peek(|c| {
+                        let slice = if lower { &c.lower[..] } else { c.above.all() };
+                        let mut out = SmallVec::new();
+                        if let Some(bucket) = bi.by_hash.get(&h) {
+                            for &i in bucket {
+                                if let Some(b) = slice.get(i)
+                                    && !apart(b)
+                                {
+                                    out.push(b.clone());
+                                }
+                            }
+                        }
+                        for &i in &bi.unhashed {
+                            if let Some(b) = slice.get(i)
+                                && !apart(b)
+                            {
+                                out.push(b.clone());
+                            }
+                        }
+                        out
+                    });
+                    list_steps(cands.len().max(1));
+                    cands.iter().any(|b| strictly_identical(b, t))
+                }
+                None => {
+                    let had: LPooled<Vec<Type>> = v.peek(|c| {
+                        let slice = if lower { &c.lower[..] } else { c.above.all() };
+                        let mut out: LPooled<Vec<Type>> = LPooled::take();
+                        out.extend(slice.iter().filter(|b| !apart(b)).cloned());
+                        out
+                    });
+                    list_steps(had.len());
+                    had.iter().any(|b| strictly_identical(b, t))
+                }
+            };
+            if dup {
+                return None;
+            }
         }
         match lower {
             true => {
@@ -2783,6 +2903,7 @@ impl Solving {
     fn absorb(&mut self, task: Solving) {
         let Solving {
             prints: _,
+            bound_index: _,
             unfolding: _,
             unfolded: _,
             unfold_steps: _,
@@ -2812,6 +2933,9 @@ impl Solving {
             resolving: _,
             copied: _,
             copied_schemes: _,
+            pending_scheme_from: _,
+            pending_var_from: _,
+            callee_strippable,
             scheming: _,
             walks: _,
             captures: _,
@@ -2850,6 +2974,7 @@ impl Solving {
             with_shapes_undo: _,
             mut kept,
         } = task;
+        self.bound_index.clear();
         let select_base = self.selects.len();
         self.selects.extend(selects);
         self.selects_touched
@@ -2880,6 +3005,9 @@ impl Solving {
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
         self.strips.extend(strips);
+        for (addr, flags) in callee_strippable {
+            *self.callee_strippable.entry(addr).or_insert(0) |= flags;
+        }
         for (k, v) in twins {
             self.twins.entry(k).or_insert(v);
         }
@@ -3024,9 +3152,9 @@ impl Solving {
                             s.pop_held(&tags, &r);
                         }
                     }
-                    WithShapeUndo::Joined(k, removed, was_capped) => {
+                    WithShapeUndo::Joined(k, removed) => {
                         if let Some(s) = self.with_shapes.get_mut(&k) {
-                            s.pop_joined(removed, was_capped);
+                            s.pop_joined(removed);
                         }
                     }
                     WithShapeUndo::Made(k) => {
@@ -3062,6 +3190,10 @@ impl Solving {
                 }
             }
             for (v, what) in self.added.drain(mark..).rev() {
+                if matches!(what, Added::Lower | Added::Upper) {
+                    self.bound_index
+                        .remove(&(v.cell_addr(), matches!(what, Added::Lower)));
+                }
                 v.try_write(|c| match (what, c.solving.as_mut()) {
                     (Added::Lower, _) => drop(c.lower.pop()),
                     (Added::Upper, _) => c.above.pop_upper(),
@@ -3166,6 +3298,7 @@ impl Solving {
         if matches!(bound, Type::Bound(Bound::Concrete | Bound::Function)) {
             self.has_type_directed = true;
         }
+        self.bound_index.remove(&(v.cell_addr(), false));
         v.add_cell_constraint(bound);
         self.track(v)
     }
@@ -4345,6 +4478,12 @@ impl Solving {
                     for l in ls.iter() {
                         self.note_lower_negatives(&tv, l);
                     }
+                }
+                if new_above.is_some() {
+                    self.bound_index.remove(&(tv.cell_addr(), false));
+                }
+                if new_lower.is_some() {
+                    self.bound_index.remove(&(tv.cell_addr(), true));
                 }
                 tv.try_write(|c| {
                     if let Some(b) = new_binding {

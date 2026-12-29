@@ -1032,9 +1032,10 @@ fn flat(env: &Env, t: Type) -> Result<Type> {
 }
 
 /// The refusal of a value used as each of `ts`, which share no value.
-fn used_as(ts: &[Type]) -> String {
+pub(super) fn used_as(ts: &[Type]) -> String {
+    let _msg = Message::enter();
     let mut said: SmallVec<[String; 2]> = SmallVec::new();
-    for t in ts.iter().map(|t| t.to_string()) {
+    for t in ts.iter().map(|t| deep(&at_lower_bound(t)).to_string()) {
         if !said.contains(&t) {
             said.push(t)
         }
@@ -1440,11 +1441,21 @@ impl Solving {
         }
         self.one_at_every_call(w, &[])?;
         if let Err(first) = upper.iter().try_for_each(|u| {
-            self.relate_sub(env, a, u).inspect_err(|_| {
-                debug(|| {
-                    format!("'{} takes {a}, and is wanted as {u:?}", ShortName(&w.name))
+            self.relate_sub(env, a, u)
+                .map_err(|err| match err {
+                    SubErr::Error(e) if self.attempts == 0 && u.is_trait_ref(env) => {
+                        SubErr::Error(self.placed_at(w, e))
+                    }
+                    other => other,
                 })
-            })
+                .inspect_err(|_| {
+                    debug(|| {
+                        format!(
+                            "'{} takes {a}, and is wanted as {u:?}",
+                            ShortName(&w.name)
+                        )
+                    })
+                })
         }) {
             if let Type::Rigid(v) = a
                 && self.attempts == 0
@@ -1731,40 +1742,95 @@ impl Solving {
         Ok(one)
     }
 
-    /// The narrowest existing demand in `ts` that every other holds; nothing
-    /// demanded is bottom.
-    pub(super) fn meet(&mut self, env: &Env, ts: &[Type]) -> Result<Type> {
-        if ts.is_empty() {
+    /// Meet `(demand, from_call)` upper demands. When `read_only` is true,
+    /// candidate checks probe without committing solver writes. Call-derived
+    /// demands whose only common value is `null` (and null-only call demands
+    /// beside other demands) are refused as ambiguous unless a direct non-call
+    /// `null` demand is present.
+    pub(super) fn meet_demands(
+        &mut self,
+        env: &Env,
+        demands: &[(Type, bool)],
+        read_only: bool,
+    ) -> Result<Type> {
+        if demands.is_empty() {
             return Ok(Type::Bottom);
         }
+        let null_ty = Type::Primitive(Typ::Null.into());
+        let is_null_only = |t: &Type| {
+            let d = deep(t);
+            !matches!(d, Type::Bottom) && null_ty.contains(env, &d).unwrap_or(false)
+        };
+        let any_from_call = demands.iter().any(|(_, fc)| *fc);
+        let has_direct_null = demands.iter().any(|(d, fc)| !*fc && is_null_only(d));
+        let ts: SmallVec<[Type; 4]> = demands.iter().map(|(d, _)| d.clone()).collect();
+        let fits_all = |s: &mut Self, cand: &Type| {
+            s.trying(!read_only, |s| {
+                ts.iter().try_for_each(|o| s.constrain(env, cand, o))
+            })
+        };
         // Decided candidates come first, so that `i64` meets `['b, null]` as
         // `'b := i64`, and a demand is taken whole before a member of one.
         for free in [false, true] {
-            for t in ts.iter().filter(|t| t.has_free() == free) {
-                if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, t, o)))
+            for (t, from_call) in demands.iter().filter(|(t, _)| t.has_free() == free) {
+                if *from_call && demands.len() > 1 && !has_direct_null && is_null_only(t)
                 {
-                    return Ok(t.clone());
+                    continue;
+                }
+                if fits_all(self, t) {
+                    return Ok(deep(t));
                 }
             }
-            if let Some(m) = self.one_member(env, ts, free)?
-                && self
-                    .attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, &m, o)))
-            {
-                return Ok(m);
+            if let Some(m) = self.one_member(env, &ts, free)? {
+                let null_call_meet =
+                    any_from_call && !has_direct_null && is_null_only(&m);
+                if !null_call_meet && fits_all(self, &m) {
+                    return Ok(deep(&m));
+                }
             }
         }
         let apart = |a: &Type, b: &Type| {
             let (a, b) = (deep(a), deep(b));
             matches!(self.both(env, true, &a, &b), Type::Bottom)
         };
-        let pair = ts.iter().enumerate().find_map(|(i, a)| {
-            let b = ts[i + 1..].iter().find(|b| apart(a, b))?;
-            Some([a.clone(), b.clone()])
+        let shown: SmallVec<[&Type; 4]> = {
+            let filtered: SmallVec<[&Type; 4]> = demands
+                .iter()
+                .filter(|(d, fc)| !(*fc && is_null_only(d)))
+                .map(|(d, _)| d)
+                .collect();
+            if filtered.len() >= 2 { filtered } else { ts.iter().collect() }
+        };
+        let pair = shown.iter().enumerate().find_map(|(i, a)| {
+            let b = shown[i + 1..].iter().find(|b| apart(a, b))?;
+            Some([(*a).clone(), (*b).clone()])
         });
-        match pair {
-            Some(pair) => bail!(used_as(&pair)),
-            None => bail!(used_as(ts)),
+        if let Some(pair) = pair {
+            bail!(used_as(&pair));
         }
+        if any_from_call {
+            let _msg = Message::enter();
+            let mut said: SmallVec<[CompactString; 2]> = SmallVec::new();
+            for d in shown.iter().map(|d| format_compact!("{}", deep(&at_lower_bound(d))))
+            {
+                if !said.contains(&d) {
+                    said.push(d);
+                }
+            }
+            bail!(
+                "the type of this value is ambiguous between {}: annotate it",
+                said.join(" and ")
+            );
+        }
+        bail!(used_as(&ts))
+    }
+
+    /// The narrowest existing demand in `ts` that every other holds; nothing
+    /// demanded is bottom.
+    pub(super) fn meet(&mut self, env: &Env, ts: &[Type]) -> Result<Type> {
+        let demands: SmallVec<[(Type, bool); 4]> =
+            ts.iter().map(|t| (t.clone(), false)).collect();
+        self.meet_demands(env, &demands, false)
     }
 }
 
@@ -1892,6 +1958,16 @@ impl SubMode for Solving {
         {
             return match sub::holds(env, b, a)? {
                 true => Ok(Some(())),
+                false if self.attempts == 0 && b.is_trait_ref(env) => {
+                    let mismatch = TypeMismatch::noting(env, b, a);
+                    Err(match Type::bound_refusal(env, b, a, &mut Vec::new()) {
+                        Some(why) => SubErr::Error(Told::over(
+                            mismatch,
+                            &format_compact!("{why:#}"),
+                        )),
+                        None => SubErr::Error(mismatch),
+                    })
+                }
                 false => Err(self.mismatch(a, b)),
             };
         }

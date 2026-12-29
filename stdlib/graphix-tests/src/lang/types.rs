@@ -20809,7 +20809,7 @@ run!(
     let u: U = [1];
     Display::fmt(u)
 }"#,
-    refused("Display does not contain U");
+    refused("a Display call over U tests each member");
     FuseExpect::None
 );
 
@@ -20962,10 +20962,10 @@ run!(
     rev1228g_29_shaped_unbounded_error_union_callee_refused,
     r#"{
     let pair = |x: 'a| -> ['a, Error<`E>] x;
-    let f = |x| pair(x)$;
+    let f = |x| pair(x)?;
     f(error(`A))
 }"#,
-    refused("not known here");
+    refused("NoError");
     FuseExpect::None
 );
 
@@ -21003,8 +21003,8 @@ run!(
     let r = f(null, null);
     select r { null as _ => "got null" }
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    settles();
+    FuseExpect::Jit
 );
 
 run!(
@@ -21100,32 +21100,421 @@ run!(
     FuseExpect::None
 );
 
-// CR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, without the fix it
+// XCR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, without the fix it
 // is for: it allows 5 s, and the slow check took less. It is also a timer under the
 // whole suite's load, which can fail for no fault of the code. Count the solver's steps
 // at two sizes, as `rev1228g_31_..` does. (rev1229-36)
+// 2026-12-29 gemini: Replaced the 5s wall-clock timer in
+// rev1228g_50_doubled_call_chain_contracts_linearly with deterministic solver step
+// counting (begin_step_count/end_step_count) comparing N=50 and N=200 (fails at 14.95x
+// on ee2c0d2c3 contraction logic, passes linearly after fix).
 #[tokio::test(flavor = "current_thread")]
 async fn rev1228g_50_doubled_call_chain_contracts_linearly() -> Result<()> {
     use arcstr::ArcStr;
-    use compact_str::format_compact;
+    use graphix_compiler::{
+        expr::Load,
+        typ::bounds::{begin_step_count, end_step_count},
+    };
     use graphix_package_core::testing::init;
     use std::fmt::Write;
-    let mut body = String::from("{ let f = |g, x| { let a0 = g(x); let b0 = g(x); ");
-    const N: usize = 200;
-    for k in 1..=N {
-        let _ = write!(body, "let a{k} = g(a{}); let b{k} = g(b{}); ", k - 1, k - 1);
-    }
-    let _ = write!(body, "(a{N}, b{N}) }}; f(|v| v + 1, 0) }}");
+    let make = |n: usize| {
+        let mut body = String::from("{ let f = |g, x| { let a0 = g(x); let b0 = g(x); ");
+        for k in 1..=n {
+            let _ = write!(body, "let a{k} = g(a{}); let b{k} = g(b{}); ", k - 1, k - 1);
+        }
+        let _ = write!(body, "(a{n}, b{n}) }}; f(|v| v + 1, 0) }}");
+        body
+    };
     let (tx, _rx) = tokio::sync::mpsc::channel(100);
     let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let start = std::time::Instant::now();
-    let compiled = ctx.rt.compile(ArcStr::from(body.as_str())).await;
-    let elapsed = start.elapsed();
-    assert!(compiled.is_ok(), "compile failed: {:?}", compiled.err());
+    let measure = async |n: usize| -> Result<usize> {
+        let src = make(n);
+        begin_step_count();
+        let res = ctx.rt.check(Load::Text(ArcStr::from(src)), None).await;
+        let steps = end_step_count();
+        res.map_err(|e| anyhow::anyhow!("N={n} check failed: {e:#}"))?;
+        Ok(steps)
+    };
+    let steps_small = measure(50).await?;
+    let steps_big = measure(200).await?;
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "N={N} doubled call chain took {elapsed:?} ({})",
-        format_compact!("{elapsed:?}")
+        steps_small > 0 && steps_big > 0,
+        "expected non-zero solver steps: small={steps_small}, big={steps_big}"
     );
+    assert!(
+        steps_big <= steps_small * 6,
+        "doubled call chain did not scale linearly: N=50 took {steps_small} steps, N=200 took {steps_big} steps (ratio {:.2}x)",
+        steps_big as f64 / steps_small as f64
+    );
+    ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    rev1229_25_callee_nullable_and_result_strip_untyped_params,
+    r#"{
+    let get = |m, k| map::get(m, k)$;
+    let find = |xs, p| array::find(xs, p)$;
+    let find_map = |xs, p| array::find_map(xs, p)$;
+    let smallest = |xs| array::min(xs)$;
+    let biggest = |xs| array::max(xs)$;
+    let first = |l| list::head(l)$;
+    let last = |l| list::last(l)$;
+    let nth = |l, i| list::nth(l, i)$;
+    let un = |v: 'q| -> ['q, null] v;
+    let own = |c| un(c)$;
+    let chained = |a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ };
+    let nested = |a, b, c| opt::or(c, opt::or(a, b)$)$;
+    let mapped = |a| opt::map(a, |v| v + 1)$;
+    let filtered = |a| opt::filter(a, |v| v > 0)$;
+    let clamped = |x, lo, hi| math::clamp(x, lo, hi)$;
+    let state_or = |a| {
+        let mut y = null;
+        y <- a ~ opt::or(y, a)$;
+        y$
+    };
+    (
+        get({"a" => 1}, "a"),
+        find([1, 2], |x| x > 1),
+        find_map([1, 2], |x| select x > 1 { true => x * 10, false => null }),
+        smallest([3, 1, 2]),
+        biggest([1, 2]),
+        first([<1, 2>]),
+        last([<1, 2>]),
+        nth([<7, 8>], 1),
+        own(5),
+        chained(null, 1),
+        nested(null, 1, null),
+        mapped(4),
+        filtered(6),
+        clamped(5, 0, 2),
+        state_or(9)
+    )
+}"#,
+    prints("[i64:1, i64:2, i64:20, i64:1, i64:2, i64:1, i64:2, i64:8, i64:5, i64:1, i64:1, i64:5, i64:6, i64:2, i64:9]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_25_error_beside_opt_or_strip_passes,
+    r#"{
+    let f = |a, b, c| (select c { true => opt::or(a, b), false => error(`E) })$;
+    f(null, 1, true)
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_25_error_beside_opt_or_raise_refused,
+    r#"{
+    let f = |a, b, c| (select c { true => opt::or(a, b), false => error(`E) })?;
+    f(null, 1, true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_25_identity_callee_beside_null_stays_refused,
+    r#"{
+    let id = |x| x;
+    let f = |x, k| (select k { true => id(x), false => null })$;
+    f(error(`E), true)
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1229_29_with_update_258_records_and_order_independent() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::expr::Load;
+    use graphix_package_core::testing::init;
+    use std::fmt::Write;
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+
+    // 1. 129 kinds * 2 correlated records (258 records > 256) keep correlation.
+    let mut s_ty = String::from("[");
+    let mut t_ty = String::from("[");
+    for k in 0..129 {
+        if k > 0 {
+            s_ty.push_str(", ");
+            t_ty.push_str(", ");
+        }
+        let _ = write!(
+            s_ty,
+            "{{k: `K{k}, a: i64, b: i64, c: null}}, {{k: `K{k}, a: string, b: string, c: null}}"
+        );
+        let _ = write!(
+            t_ty,
+            "{{k: `K{k}, a: i64, b: i64, c: i64}}, {{k: `K{k}, a: string, b: string, c: i64}}"
+        );
+    }
+    s_ty.push(']');
+    t_ty.push(']');
+    let src_258 =
+        format!("{{ let s: {s_ty} = never(); let t: {t_ty} = {{s with c: 1}}; t }}");
+    ctx.rt
+        .check(Load::Text(ArcStr::from(src_258)), None)
+        .await
+        .map_err(|e| anyhow::anyhow!("258 records failed: {e:#}"))?;
+
+    // 2. Same writes with big (>32) kind first vs last give identical accepted verdict.
+    let prims = ["i64", "string", "bool", "null", "f64", "bytes", "u64"];
+    let mut big_writes = String::new();
+    let mut small_writes = String::new();
+    let mut idx = 0usize;
+    'outer: for a in prims {
+        for b in prims {
+            let _ = writeln!(
+                big_writes,
+                "let v{idx}: {{k: `Big, a: {a}, b: {b}, d: {a}, c: null}} = never(); s <- v{idx};"
+            );
+            idx += 1;
+            if idx == 36 {
+                break 'outer;
+            }
+        }
+    }
+    let mut out_ty = String::from(
+        "[{k: `Big, a: [i64, string, bool, null, f64, bytes, u64], b: [i64, string, bool, null, f64, bytes, u64], d: [i64, string, bool, null, f64, bytes, u64], c: i64}",
+    );
+    for k in 0..120 {
+        let _ = writeln!(
+            small_writes,
+            "let v{idx}: {{k: `K{k}, a: i64, b: i64, d: i64, c: null}} = never(); s <- v{idx};"
+        );
+        idx += 1;
+        let _ = writeln!(
+            small_writes,
+            "let v{idx}: {{k: `K{k}, a: string, b: string, d: string, c: null}} = never(); s <- v{idx};"
+        );
+        idx += 1;
+        let _ = write!(
+            out_ty,
+            ", {{k: `K{k}, a: i64, b: i64, d: i64, c: i64}}, {{k: `K{k}, a: string, b: string, d: string, c: i64}}"
+        );
+    }
+    out_ty.push(']');
+    for (label, first, second) in [
+        ("big-first", &big_writes, &small_writes),
+        ("big-last", &small_writes, &big_writes),
+    ] {
+        let src = format!(
+            "{{\nlet mut s = never();\n{first}{second}let t: {out_ty} = {{s with c: 1}};\nt\n}}"
+        );
+        ctx.rt
+            .check(Load::Text(ArcStr::from(src)), None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{label} failed: {e:#}"))?;
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1229_30_trait_bound_refusal_reports_at_method_call() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::expr::Load;
+    use graphix_package_core::testing::init;
+    let src = "{\n\
+        trait M { val f: fn(self) -> i64 };\n\
+        impl M for i64 { let f = |s| s };\n\
+        let z = str::parse(\"1\")$;\n\
+        let s: string = z;\n\
+        M::f(z)\n\
+    }\n";
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let err = ctx
+        .rt
+        .check(Load::Text(ArcStr::from(src)), None)
+        .await
+        .expect_err("expected trait bound refusal");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("string does not implement M"),
+        "expected 'string does not implement M', got:\n{msg}"
+    );
+    assert!(
+        msg.contains("line: 6") && !msg.contains("line: 4"),
+        "expected refusal at M::f(z) (line 6), not str::parse (line 4), got:\n{msg}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1229_31_disjoint_tag_union_helper_chain_scales_linearly() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::{
+        expr::Load,
+        typ::bounds::{begin_step_count, end_step_count},
+    };
+    use graphix_package_core::testing::init;
+    use std::fmt::Write;
+    let make_widget = |n: usize| {
+        let mut src = String::from(
+            "{ type W<'m> = [`Text(string), `Button(string, 'm), `Row(Array<W<'m>>)];\n\
+             let h0 = |w: W<'m>| select w { `Text(s) => 1, `Button(s, _) => 2, `Row(ws) => 3 };\n",
+        );
+        for k in 1..=n {
+            let _ = writeln!(src, "let h{k} = |w| h{}(w) + h{}(w);", k - 1, k - 1);
+        }
+        let _ = write!(src, "h{n}(`Row([`Button(\"a\", `Go)])) }}");
+        src
+    };
+    let make_result = |n: usize| {
+        let mut src = String::from(
+            "{ let h0 = 'a: NoError |r: Result<'a, 'e>| select r { error as _ => 0, _ => 1 };\n",
+        );
+        for k in 1..=n {
+            let _ = writeln!(src, "let h{k} = |r| h{}(r) + h{}(r);", k - 1, k - 1);
+        }
+        let _ = write!(src, "h{n}(1) }}");
+        src
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    for (name, build) in [
+        ("widget", make_widget as fn(usize) -> String),
+        ("result", make_result as fn(usize) -> String),
+    ] {
+        begin_step_count();
+        ctx.rt
+            .check(Load::Text(ArcStr::from(build(6))), None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{name} N=6 failed: {e:#}"))?;
+        let s6 = end_step_count();
+        begin_step_count();
+        ctx.rt
+            .check(Load::Text(ArcStr::from(build(12))), None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{name} N=12 failed: {e:#}"))?;
+        let s12 = end_step_count();
+        assert!(s6 > 0 && s12 > 0, "{name}: expected non-zero steps ({s6}, {s12})");
+        assert!(
+            s12 <= s6 * 4,
+            "{name} helper chain grew super-linearly: N=6 took {s6}, N=12 took {s12} (ratio {:.2}x)",
+            s12 as f64 / s6 as f64
+        );
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    rev1229_31_unbounded_var_beside_error_not_merged,
+    r#"{
+    let h = |x: ['a, Error<'b>]| -> (Array<'a>, Array<'b>) ([], []);
+    let f = |v| (h(v), h(v));
+    let r: ((Array<Error<`E>>, Array<string>), (Array<i64>, Array<`E>)) = f(error(`E));
+    (array::len(r.0.0), array::len(r.1.1))
+}"#,
+    prints("[i64:0, i64:0]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_32_annotated_call_demands_sharing_only_null_refused,
+    r#"{
+    let v = json::read(r"7")$;
+    let a: i64 = opt::or_default(v, 0);
+    let b: string = opt::or_default(v, "x");
+    (a, b)
+}"#,
+    refused("ambiguous between");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_32_null_default_does_not_hide_ambiguity_refused,
+    r#"{
+    let v = json::read(r"7")$;
+    (opt::or_default(v, 1), opt::or_default(v, "hi"), opt::or_default(v, null))
+}"#,
+    refused("ambiguous between");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_32_direct_nullable_annotations_still_meet_at_null,
+    r#"{
+    let v = json::read("null")$;
+    let a: [i64, null] = v;
+    let b: [string, null] = v;
+    (a, b)
+}"#,
+    prints("[null, null]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_33_sibling_demands_sharing_single_non_null_member,
+    r#"{
+    let h = |x: ['a, i64], y: 'a| x;
+    let v = json::read(r"7")$;
+    (h(v, null), h(v, "s"))
+}"#,
+    prints("[i64:7, i64:7]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_33_ambiguous_demand_prints_dereferenced_types_refused,
+    r#"{
+    let v = json::read("1")$;
+    (opt::or_default(v, [1]), opt::or_default(v, "hi"))
+}"#,
+    refused("ambiguous between [null, Array<i64>] and [null, string]");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_34_wrapper_over_field_of_select,
+    r#"{
+    let title = |over, r| {
+        let row = select (over, r) { (true, q) => q, (false, _) => {title: null} };
+        row.title
+    };
+    let show = |over, r| title(over, r);
+    let first = |over, r| {
+        let row = select (over, r) { (true, q) => q, (false, _) => (null, 0) };
+        row.0
+    };
+    let show_tup = |over, r| first(over, r);
+    (show(true, {title: "x"}), show_tup(true, ("y", 1)))
+}"#,
+    prints(r#"["x", "y"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_35_cyclic_read_write_order_independent,
+    r#"{
+    let or2 = |x: ['a, null], y: 'a| -> 'a select x { null as _ => y, v => v };
+    let order_a = {
+        let v = str::parse(r"[]")$;
+        let mut m0 = v;
+        let mut m1 = v;
+        m0 <- once(or2(m0, null));
+        m0 <- once(or2(m0, m1));
+        let q: Array<i64> = m1;
+        q
+    };
+    let order_b = {
+        let v = str::parse(r"[]")$;
+        let mut m0 = v;
+        let mut m1 = v;
+        m0 <- once(or2(m0, m1));
+        m0 <- once(or2(m0, null));
+        let q: Array<i64> = m1;
+        q
+    };
+    (order_a, order_b)
+}"#,
+    prints("[[], []]");
+    FuseExpect::Jit
+);

@@ -215,7 +215,7 @@ pub fn specialize_with(
 ) -> Type {
     let mut solving = Solving { scheming: true, ..Solving::default() };
     let mut selects: LPooled<AHashMap<SelectCopyKey, usize>> = LPooled::take();
-    solving.copy_with(
+    let out = solving.copy_with(
         t,
         None,
         Level::GENERIC.depth() - 1,
@@ -223,7 +223,9 @@ pub fn specialize_with(
         known,
         schemes,
         &mut selects,
-    )
+    );
+    solving.flush_copied_from(known);
+    out
 }
 
 impl Solving {
@@ -569,6 +571,8 @@ impl Solving {
     ) -> Type {
         let outer = std::mem::take(&mut self.copied);
         let outer_schemes = std::mem::take(&mut self.copied_schemes);
+        let outer_scheme_from = std::mem::take(&mut self.pending_scheme_from);
+        let outer_var_from = std::mem::take(&mut self.pending_var_from);
         let outer_parts = self.copied_parts.replace(PinnedNodeMap::new());
         let mut copied_selects: LPooled<AHashMap<SelectCopyKey, usize>> = LPooled::take();
         self.copy_frozen(t, at, copies);
@@ -842,8 +846,11 @@ impl Solving {
                 }
             }
         }
+        self.flush_copied_from(copies);
         self.copied = outer;
         self.copied_schemes = outer_schemes;
+        self.pending_scheme_from = outer_scheme_from;
+        self.pending_var_from = outer_var_from;
         self.copied_parts = outer_parts;
         if !self.deriving && !self.scheming && !at.is_generic() {
             self.mark_return_reads_type(&t);
@@ -1325,6 +1332,7 @@ impl Solving {
         if cur_graph.is_none() {
             self.copied_parts = parts;
         }
+        super::solver_step(made.len() + made_schemes.len());
 
         // Populate newly instantiated `SchemeGraph` slots.
         for (graph, slot_idx, n) in made_schemes {
@@ -1406,13 +1414,13 @@ impl Solving {
                 }
             }
             let mut sent_from: SmallVec<[TVar; 1]> = SmallVec::new();
+            let mut deferred_from = false;
             for fr in slot.from.iter() {
                 match fr {
-                    SchemeBind::Local(idx) => {
-                        if let Some(w) = copies.get(&graph.slot_addr(*idx)) {
-                            sent_from.push(w.clone());
-                        }
-                    }
+                    SchemeBind::Local(idx) => match copies.get(&graph.slot_addr(*idx)) {
+                        Some(w) => sent_from.push(w.clone()),
+                        None => deferred_from = true,
+                    },
                     SchemeBind::External(Type::TVar(u)) => {
                         sent_from.push(
                             copies
@@ -1422,12 +1430,16 @@ impl Solving {
                         );
                     }
                     SchemeBind::External(Type::Scheme(sr)) => {
-                        if let Some(w) = copies.get(&sr.slot_addr()) {
-                            sent_from.push(w.clone());
+                        match copies.get(&sr.slot_addr()) {
+                            Some(w) => sent_from.push(w.clone()),
+                            None => deferred_from = true,
                         }
                     }
                     SchemeBind::External(_) => (),
                 }
+            }
+            if deferred_from {
+                self.pending_scheme_from.push((graph.clone(), slot_idx, n.clone()));
             }
             if !self.has_type_directed
                 && declared
@@ -1652,6 +1664,9 @@ impl Solving {
                 };
                 let met = *met && !matches!(u, Use::Select(_) | Use::Method { .. });
                 let made = self.site().or_else(|| orig_made.clone());
+                for p in super::use_outs(&u) {
+                    self.sent(&p, &n);
+                }
                 known_mut(&n, |k| k.uses.push((u, met, made)));
             }
             self.track(&n);
@@ -1720,10 +1735,20 @@ impl Solving {
                     }
                 }
             }
-            let sent_from: SmallVec<[TVar; 1]> = from
-                .iter()
-                .map(|u| copies.get(&u.cell_addr()).cloned().unwrap_or_else(|| u.clone()))
-                .collect();
+            let mut sent_from: SmallVec<[TVar; 1]> = SmallVec::new();
+            let mut deferred_from = false;
+            for u in from.iter() {
+                match copies.get(&u.cell_addr()) {
+                    Some(w) => sent_from.push(w.clone()),
+                    None if quantified(u) || u.level().is_generic() => {
+                        deferred_from = true;
+                    }
+                    None => sent_from.push(u.clone()),
+                }
+            }
+            if deferred_from {
+                self.pending_var_from.push((v.clone(), n.clone()));
+            }
             if !self.has_type_directed
                 && declared
                     .iter()
@@ -1815,6 +1840,9 @@ impl Solving {
                 };
                 let met = *met && !matches!(u, Use::Select(_) | Use::Method { .. });
                 let made = self.site().or_else(|| orig_made.clone());
+                for p in super::use_outs(&u) {
+                    self.sent(&p, &n);
+                }
                 known_mut(&n, |k| k.uses.push((u, met, made)));
             }
             if !self.scheming {
@@ -1910,5 +1938,43 @@ impl Solving {
             n.generalize()
         }
         t
+    }
+
+    fn flush_copied_from(&mut self, copies: &AHashMap<usize, TVar>) {
+        let scheme_from = std::mem::take(&mut self.pending_scheme_from);
+        for (graph, slot_idx, n) in scheme_from {
+            let from = &graph.slots[slot_idx as usize].from;
+            for fr in from.iter() {
+                match fr {
+                    SchemeBind::Local(idx) => {
+                        if let Some(w) = copies.get(&graph.slot_addr(*idx)) {
+                            self.sent(&n, w);
+                        }
+                    }
+                    SchemeBind::External(Type::TVar(u)) => {
+                        let w = copies
+                            .get(&u.cell_addr())
+                            .cloned()
+                            .unwrap_or_else(|| u.clone());
+                        self.sent(&n, &w);
+                    }
+                    SchemeBind::External(Type::Scheme(sr)) => {
+                        if let Some(w) = copies.get(&sr.slot_addr()) {
+                            self.sent(&n, w);
+                        }
+                    }
+                    SchemeBind::External(_) => (),
+                }
+            }
+        }
+        let var_from = std::mem::take(&mut self.pending_var_from);
+        for (v, n) in var_from {
+            let from = known(&v, |k| k.from.clone());
+            for u in from.iter() {
+                if let Some(w) = copies.get(&u.cell_addr()) {
+                    self.sent(&n, w);
+                }
+            }
+        }
     }
 }

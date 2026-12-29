@@ -15118,3 +15118,108 @@ run!(
     prints("[i64:1, i64:1]");
     FuseExpect::Jit
 );
+
+run!(
+    rev1229_26_select_after_param_select_mut_state_routes,
+    r#"{
+    let f = |p| {
+        let mut sel = 0;
+        let a = select (p, sel, &mut sel) { (`Up, 0, r) => { *r <- p ~ 1; 0 }, _ => 2 };
+        select (sel, a) { (0, _) => "top", _ => "other" }
+    };
+    let g = |p| {
+        let mut sel = 0;
+        let a = select (p, &mut sel) { (`Up, r) => { *r <- p ~ 1; 1 }, _ => 2 };
+        select (sel, 0) { (0, _) => "top", _ => "other" }
+    };
+    (
+        array::group(f(`Up), |n, _| n == 2),
+        array::group(g(`Up), |n, _| n == 2)
+    )
+}"#,
+    prints(r#"[["top", "other"], ["top", "other"]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_26_select_after_param_select_missing_arm_refused,
+    r#"{
+    let g = |p| {
+        let mut sel = 0;
+        let _ = select (p, &mut sel) { (`Up, r) => { *r <- p ~ "bad"; 1 }, _ => 2 };
+        select (sel, 0) { (0, _) => "top", (i64, _) as _ => "other" }
+    };
+    g(`Up)
+}"#,
+    refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_27_two_selects_over_slice_of_mut_ref,
+    r#"{
+    let mut n = 1;
+    let a = select ([&mut n], n) { ([], 0) => 0, _ => 1 };
+    let b = select ([&mut n], n) { ([], 0) => 0, _ => 1 };
+    (a, b)
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_27_two_selects_mutually_reading_and_writing,
+    r#"{
+    let mut a = 0;
+    let mut b = 0;
+    let r = select (a, b, &mut b) { (0, 0, w) => { *w <- a ~ 1; 0 }, _ => 1 };
+    let q = select (b, a, &mut a) { (0, 0, w) => { *w <- b ~ 1; 0 }, _ => 1 };
+    array::group((r, q), |n, _| n == 2)
+}"#,
+    prints("[[i64:0, i64:0], [i64:1, i64:1]]");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_27_strip_after_param_select_reading_mut_state,
+    r#"{
+    let f = |p| {
+        let mut x = null;
+        x <- p ~ 3;
+        let _ = select (p, &mut x, x) { (`A, r, null) => { *r <- p ~ 4; 0 }, _ => 1 };
+        x$
+    };
+    array::group(f(`A), |n, _| n == 2)
+}"#,
+    prints("[i64:3, i64:4]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_28_same_alias_in_two_arms_with_mut_state,
+    r#"{
+    type At = `A;
+    let mut x = null;
+    let mut y: [i64, null] = 1;
+    let mut f = null;
+    f <- `B;
+    let flag = f$;
+    let b = 0 == 1;
+    let c = 0 == 2;
+    let s = select b {
+        true => (`A, 1, &mut y),
+        false => select c {
+            true => (`A, null, &mut y),
+            false => (flag, x, &mut x)
+        }
+    };
+    let _ = select s {
+        (At, i64, _) as _ => 0,
+        (At, null, _) as _ => 5,
+        (_, _, r) => { *r <- once(r) ~ 1; 0 }
+    };
+    x$
+}"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);

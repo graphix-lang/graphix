@@ -11,13 +11,13 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        Bound, FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar,
-        Type, TypeDefId,
+        FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar, Type,
+        TypeDefId,
         setops::strictly_identical,
         tvar::{AtLevel, Level, bind_epoch, printed_rigid_name},
     },
 };
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
-// CR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
+// XCR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
 // function with untyped parameters: `|m, k| map::get(m, k)$`, `|xs, p| array::find(xs,
 // p)$`, `|l| list::head(l)$`, `|a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ }` and
 // `y <- a ~ opt::or(y, a)$` all say `the type of the operand of ? or $ is not known
@@ -55,17 +55,29 @@ use triomphe::Arc;
 // design/review-2026-12-26/repro/rev1229-25-callee-null-result.gx,
 // rev1229-25-chained-default.gx, rev1229-25-callee-number-error.gx,
 // rev1229-25-error-beside-opt-or.gx (rev1229-25)
+// 2026-12-29 gemini: Record callee-introduced strip flags (STRIP_NULL/STRIP_ERROR) in
+// Solving::note_callee_strippable from the callee return type before caller args flow
+// in, and exempt copied(u) in shaped only for those flags so stdlib nullable/Result
+// callees strip cleanly on untyped params while bare identity callees beside null/Error
+// stay refused. Pinned by rev1229_25_callee_nullable_and_result_strip_untyped_params,
+// rev1229_25_error_beside_opt_or_strip_passes,
+// rev1229_25_error_beside_opt_or_raise_refused, and
+// rev1229_25_identity_callee_beside_null_stays_refused.
+pub(super) const STRIP_NULL: u8 = 1;
+pub(super) const STRIP_ERROR: u8 = 2;
+
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a
-/// variable of a called function's signature stands for itself, and an
-/// untyped parameter's own value is not known.
+/// variable of a called function's signature stands for itself when that
+/// callee's own return type introduced a stripped member, and an untyped
+/// parameter's own value is not known.
 pub(super) fn shaped(
     env: &Env,
     t: &Type,
     raises: bool,
     given: &AHashSet<usize>,
-    null_excluded: &AHashSet<usize>,
+    callee_strippable: &AHashMap<usize, u8>,
     min: u32,
 ) -> Result<Option<Type>> {
     let t = shallow(t);
@@ -135,13 +147,18 @@ pub(super) fn shaped(
         cells.push((v, inflow));
     }
     let exempt_copied = |u: &TVar, strip_errors: bool| -> bool {
-        if !copied(u) || !given.contains(&u.cell_addr()) {
+        if !copied(u) {
             return false;
         }
+        let flags = callee_strippable.get(&u.cell_addr()).copied().unwrap_or(0);
         if strip_errors {
-            u.cell_above().contains(&Type::Bound(Bound::NoError))
+            if raises {
+                flags & STRIP_ERROR != 0
+            } else {
+                flags & (STRIP_ERROR | STRIP_NULL) != 0
+            }
         } else {
-            null_excluded.contains(&u.cell_addr())
+            flags & STRIP_NULL != 0
         }
     };
     let try_mode = |strip_errors: bool| -> Result<Option<Type>> {
@@ -574,7 +591,7 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 impl WithShape {
     const EXACT: usize = 32;
     const KINDS: usize = 256;
-    // CR claude for claude: [bug/low] `{s with ..}` over more than 256 records loses
+    // XCR claude for claude: [bug/low] `{s with ..}` over more than 256 records loses
     // which fields go together, and whether it does depends on the order of the writes:
     // 129 kinds of two records are refused where 128 check, and the same writes check
     // with the 36-record kind first and are refused with it last. ee2c0d2c3 accepts all
@@ -585,7 +602,11 @@ impl WithShape {
     // exactly 128 kinds, one short of where it bites. probe:
     // design/review-2026-12-26/repro/rev1229-29-with-258-records.gx,
     // rev1229-29-with-big-first.gx, rev1229-29-with-big-last.gx (rev1229-29)
-    const MAX_HELD: usize = Self::KINDS;
+    // 2026-12-29 gemini: Removed order-dependent WithShape::MAX_HELD cap (keeping
+    // per-kind EXACT=32, KINDS=256, and hash dedup) and added per-cell BoundIndex in
+    // Solving::record so large lower-bound lists stay O(1) amortized. Pinned by
+    // rev1229_29_with_update_258_records_and_order_independent and
+    // rev1228g_31_with_many_kinds_and_variants_scales_linearly.
     const HASH_THRESHOLD: usize = 8;
     const JOINED_INDEX_THRESHOLD: usize = 4;
 
@@ -783,13 +804,8 @@ impl WithShape {
         (held_types, removed)
     }
 
-    pub(super) fn pop_joined(
-        &mut self,
-        removed: Vec<(RecordKind, Type)>,
-        was_capped: bool,
-    ) {
+    pub(super) fn pop_joined(&mut self, removed: Vec<(RecordKind, Type)>) {
         let Some((tags, _)) = self.joined.pop() else { return };
-        self.capped = was_capped;
         if tags.is_empty() {
             self.joined_all = self.joined.iter().rposition(|(t, _)| t.is_empty());
         } else if let Some(by) = &mut self.joined_by {
@@ -802,7 +818,6 @@ impl WithShape {
     }
 
     pub(super) fn absorb_from(&mut self, other: WithShape) {
-        self.capped |= other.capped;
         for (tags, j) in other.joined {
             let duplicate = if tags.is_empty() {
                 self.joined_all.is_some()
@@ -834,33 +849,23 @@ impl WithShape {
     }
 
     /// The kinds whose records one record is now to stand for; no tags, for all.
-    fn to_join(&self, arrived: &RecordTags) -> (SmallVec<[RecordTags; 1]>, bool) {
+    fn to_join(&self, arrived: &RecordTags) -> SmallVec<[RecordTags; 1]> {
         if self.joined_all.is_some() {
-            return (SmallVec::new(), false);
+            return SmallVec::new();
         }
         let Some(counts) = &self.counts else {
-            return (SmallVec::new(), false);
+            return SmallVec::new();
         };
         let total_kinds = counts.len() + self.joined.len();
         if total_kinds > Self::KINDS {
-            return (SmallVec::from_iter([RecordTags::new()]), false);
+            return SmallVec::from_iter([RecordTags::new()]);
         }
-        if self.held.len() > Self::MAX_HELD {
-            let mut out: SmallVec<[RecordTags; 1]> = counts
-                .iter()
-                .filter(|(t, n)| **n > 1 && !self.has_joined_exact(t))
-                .map(|(t, _)| t.clone())
-                .collect();
-            out.sort();
-            return (out, true);
-        }
-        let limit = if self.capped { 1 } else { Self::EXACT };
-        if counts.get(arrived).is_some_and(|&n| n > limit)
+        if counts.get(arrived).is_some_and(|&n| n > Self::EXACT)
             && !self.has_joined_exact(arrived)
         {
-            return (SmallVec::from_iter([arrived.clone()]), false);
+            return SmallVec::from_iter([arrived.clone()]);
         }
-        (SmallVec::new(), false)
+        SmallVec::new()
     }
 }
 
@@ -1571,7 +1576,7 @@ impl Solving {
             None => false,
         };
         shape.push_held(kind.clone(), updated.clone());
-        let (join, hit_cap) = shape.to_join(&kind.tags);
+        let join = shape.to_join(&kind.tags);
         if self.attempts > 0 {
             self.with_shapes_undo.push(WithShapeUndo::Held(
                 key.clone(),
@@ -1581,16 +1586,8 @@ impl Solving {
         }
         self.made_record(&updated, &kind);
         let alone = !join.iter().any(stands_for);
-        for (idx, tags) in join.into_iter().enumerate() {
-            self.join_records(
-                env,
-                &key,
-                tags,
-                fs,
-                out_v.level(),
-                out,
-                hit_cap && idx == 0,
-            )?
+        for tags in join {
+            self.join_records(env, &key, tags, fs, out_v.level(), out)?
         }
         match alone && !sent {
             true => self.constrain(env, &updated, out),
@@ -1600,7 +1597,6 @@ impl Solving {
 
     /// Give `out` one record that stands for all it holds of the kind `tags`,
     /// or for all it holds where `tags` is empty. `like` has its fields.
-    #[allow(clippy::too_many_arguments)]
     fn join_records(
         &mut self,
         env: &Env,
@@ -1609,7 +1605,6 @@ impl Solving {
         like: &[(ArcStr, Type, WrittenAt)],
         level: Level,
         out: &Type,
-        set_capped: bool,
     ) -> Result<()> {
         let mut cell = || {
             let _at = AtLevel::enter(level);
@@ -1621,17 +1616,9 @@ impl Solving {
         let joined = Type::Struct(TypSlice::from_iter(fs));
         let record_undo = self.attempts > 0;
         let shape = self.with_shapes.entry(key.clone()).or_default();
-        let was_capped = shape.capped;
-        if set_capped {
-            shape.capped = true;
-        }
         let (held, removed) = shape.take_for_join(&tags, joined.clone(), record_undo);
         if record_undo {
-            self.with_shapes_undo.push(WithShapeUndo::Joined(
-                key.clone(),
-                removed,
-                was_capped,
-            ))
+            self.with_shapes_undo.push(WithShapeUndo::Joined(key.clone(), removed))
         }
         self.made_record(&joined, &RecordKind { tags, joined: true });
         for r in held.iter() {
@@ -1690,6 +1677,62 @@ impl Solving {
         self.call_at(env, ft, args, out, &mut |_, e| e)
     }
 
+    /// Record copied cells of `rtype` that stand beside `null` or `Error` in
+    /// the callee's own return type before any caller arguments flow in.
+    fn note_callee_strippable(&mut self, env: &Env, rtype: &Type) {
+        if rtype.is_tvar_free() {
+            return;
+        }
+        let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+        if members_of(env, rtype, &mut members).is_err() {
+            return;
+        }
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut candidate_vars: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut has_null = false;
+        let mut has_err = false;
+        let mut idx = 0;
+        while idx < members.len() {
+            let m = members[idx].clone();
+            idx += 1;
+            if let Some(u) = open(&m) {
+                if !copied(u) || !seen.insert(u.cell_addr()) {
+                    continue;
+                }
+                let lowers = u.cell_lower();
+                let feds = feeders(u);
+                let mut sub: SmallVec<[Type; 4]> = SmallVec::new();
+                for l in lowers {
+                    let _ = members_of(env, &l, &mut sub);
+                }
+                for f in feds {
+                    if f.is_open() {
+                        sub.push(Type::TVar(f));
+                    }
+                }
+                let has_direct_strip = sub
+                    .iter()
+                    .any(|s| holds_null(s) || holds_errors(std::slice::from_ref(s)));
+                if !has_direct_strip {
+                    candidate_vars.push(u.cell_addr());
+                }
+                if has_direct_strip || sub.iter().any(|s| open(s).is_some()) {
+                    members.extend(sub);
+                }
+            } else {
+                has_null |= holds_null(&m);
+                has_err |= holds_errors(std::slice::from_ref(&m));
+            }
+        }
+        let flags = (if has_null { STRIP_NULL } else { 0 })
+            | (if has_err { STRIP_ERROR } else { 0 });
+        if flags != 0 {
+            for addr in candidate_vars {
+                *self.callee_strippable.entry(addr).or_insert(0) |= flags;
+            }
+        }
+    }
+
     /// [`Self::call`], a refusal of the argument at index `i` of `args`
     /// told through `at(i, ..)`.
     pub fn call_at(
@@ -1700,6 +1743,7 @@ impl Solving {
         out: &Type,
         at: &mut dyn FnMut(usize, anyhow::Error) -> anyhow::Error,
     ) -> Result<()> {
+        self.note_callee_strippable(env, &ft.rtype);
         let labeled = |a: &FnArgType| match &a.kind {
             FnArgKind::Labeled { name, default } => {
                 Some((name.clone(), default.is_some()))
@@ -2150,7 +2194,7 @@ mod test {
             // into its collapsed join cell `join_f5` (and downstream `f5_cell`).
             let waiting = s.waiting_cells(&env, mark);
             assert!(waiting.has(&join_f5), "join_f5 must be held in waiting");
-            let reaches = s.pending_reaches(&env, mark, None);
+            let reaches = s.pending_reaches(&env, mark, None, true, None);
             assert!(
                 reaches.get(&join_f5.cell_addr()).is_some_and(|fs| !fs.is_empty()),
                 "pending_reaches must propagate from collapsed out to join_f5"
@@ -2418,9 +2462,9 @@ mod test {
             }
             for shape in s.with_shapes.values() {
                 assert!(
-                    shape.held.len() <= WithShape::MAX_HELD,
-                    "held must stay capped at {}, got {}",
-                    WithShape::MAX_HELD,
+                    shape.held.len() <= KINDS * WithShape::EXACT,
+                    "held must stay bounded by {}, got {}",
+                    KINDS * WithShape::EXACT,
                     shape.held.len()
                 );
                 assert!(
@@ -2428,7 +2472,7 @@ mod test {
                     "128 distinct kinds must not collapse across tags"
                 );
             }
-            let max_out_lower = KINDS + UPDATES * (WithShape::MAX_HELD + KINDS * 2);
+            let max_out_lower = KINDS + UPDATES * (KINDS * WithShape::EXACT + KINDS * 2);
             assert!(
                 states[UPDATES].0.cell_lower().len() <= max_out_lower,
                 "final out cell lower bounds must stay bounded by {max_out_lower}, got {}",

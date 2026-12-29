@@ -54,6 +54,9 @@ struct Asking {
     /// What each cell answered, by whether an argument beside it was asked too: a
     /// cell is asked once a walk, as the ways to one double at each call.
     answers: LPooled<AHashMap<(usize, bool), Option<Type>>>,
+    /// Set when a recursive probe skipped a cell already on `cells` or in
+    /// `Solving::fixing`, so cycle-dependent partial answers are not cached.
+    hit_cycle: bool,
 }
 
 impl Asking {
@@ -1070,8 +1073,70 @@ impl Solving {
                 }
             }
         }
+        for id in 0..self.selects.len() {
+            if self.selects[id].waiting.is_empty() {
+                continue;
+            }
+            let polymorphic = self.selects[id].waiting.iter().any(|w| {
+                if w.has_scheme() || w.has_rigid() {
+                    return true;
+                }
+                let mut cs = SmallVec::new();
+                cells_of(w, true, &mut cs);
+                cs.iter().any(|c| quantified(c) || c.level().is_generic())
+            });
+            if !polymorphic {
+                self.force_route_select(env, id)?;
+            }
+        }
         self.judge(env)?;
         self.dead_arms(env)
+    }
+
+    /// Route any waiting scrutinee on select `id` by fixing every open cell
+    /// its arms look into, and refuse if anything still leaves the select
+    /// unrouted when its definition closes.
+    pub(super) fn force_route_select(&mut self, env: &Env, id: usize) -> Result<()> {
+        let waiting = std::mem::take(&mut self.selects[id].waiting);
+        for t in waiting {
+            loop {
+                let cells = self.looked(env, id, &deep(&t));
+                if cells.is_empty() {
+                    break;
+                }
+                let mut fixed = false;
+                for v in &cells {
+                    if !quantified(v) && !v.level().is_generic() && v.is_open() {
+                        self.fix(env, v)?;
+                        fixed |= v.is_bound();
+                    }
+                }
+                if !fixed {
+                    break;
+                }
+            }
+            let remaining = self.looked(env, id, &deep(&t));
+            if !remaining.is_empty() {
+                let made = self.selects[id].made.clone();
+                return Err(placed(
+                    &made,
+                    anyhow!(
+                        "the type of the select scrutinee is not known here: annotate it"
+                    ),
+                ));
+            }
+            self.select_route(env, id, &t)?;
+        }
+        if !self.selects[id].waiting.is_empty() {
+            let made = self.selects[id].made.clone();
+            return Err(placed(
+                &made,
+                anyhow!(
+                    "the type of the select scrutinee is not known here: annotate it"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Fix the cells met since `mark` that are at `min` or deeper and that
@@ -1091,11 +1156,14 @@ impl Solving {
         let res = (|| {
             loop {
                 loop {
-                    let p = self.fix_pending(env, min, closes, mark)?;
+                    let p = self.fix_pending(env, min, closes, mark, true)?;
                     let c = self.fix_cells(env, min, last, mark, false)?;
                     if !p && !c {
                         break;
                     }
+                }
+                if self.fix_pending(env, min, closes, mark, false)? {
+                    continue;
                 }
                 if !last {
                     break;
@@ -1137,64 +1205,24 @@ impl Solving {
         env: &Env,
         t: &Type,
         mark: ScopeMark,
-    ) -> (LPooled<AHashSet<usize>>, LPooled<AHashSet<usize>>) {
+    ) -> LPooled<AHashSet<usize>> {
         let mut given: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut null_excluded: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut unfiltered_given: LPooled<AHashSet<usize>> = LPooled::take();
         let mut passed_on: LPooled<AHashSet<usize>> = LPooled::take();
         let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
         let mut seen_neg = PinnedKeySet::new();
         let mut direct: SmallVec<[TVar; 8]> = SmallVec::new();
         negative_open_vars_in(env, t, &mut direct, &mut seen_cells, &mut seen_neg);
-        for v in &direct {
-            unfiltered_given.insert(v.cell_addr());
-        }
         let mut selects = self.selects_since(mark);
         selects.retain(|&id| self.select_pending(id));
         let held_start = mark.held.min(self.held.len());
         let mut held_idx: SmallVec<[usize; 4]> = (held_start..self.held.len()).collect();
-        let strip_start = mark.strips.min(self.strips.len());
-        let met_unfiltered =
-            |t: &Type,
-             direct: &mut SmallVec<[TVar; 8]>,
-             unfiltered: &mut AHashSet<usize>,
-             seen_cells: &mut AHashSet<usize>,
-             seen_neg: &mut PinnedKeySet<bool>| {
-                let start = direct.len();
-                direct.extend(open_cells(t));
-                negative_open_vars_in(env, t, direct, seen_cells, seen_neg);
-                for w in &direct[start..] {
-                    unfiltered.insert(w.cell_addr());
-                }
-            };
-        let record_target =
-            |u: &Type,
-             direct: &mut SmallVec<[TVar; 8]>,
-             null_excluded: &mut AHashSet<usize>,
-             unfiltered: &mut AHashSet<usize>,
-             seen_cells: &mut AHashSet<usize>,
-             seen_neg: &mut PinnedKeySet<bool>| {
-                let mut ms: SmallVec<[Type; 4]> = SmallVec::new();
-                if super::uses::members_of(env, u, &mut ms).is_ok()
-                    && ms.iter().any(super::uses::holds_null)
-                {
-                    for m in &ms {
-                        if let Some(w) = open(m) {
-                            null_excluded.insert(w.cell_addr());
-                            direct.push(w.clone());
-                            let start = direct.len();
-                            negative_open_vars_in(env, m, direct, seen_cells, seen_neg);
-                            for neg in &direct[start..] {
-                                unfiltered.insert(neg.cell_addr());
-                            }
-                        } else {
-                            met_unfiltered(m, direct, unfiltered, seen_cells, seen_neg);
-                        }
-                    }
-                } else {
-                    met_unfiltered(u, direct, unfiltered, seen_cells, seen_neg);
-                }
-            };
+        let met_target = |u: &Type,
+                          direct: &mut SmallVec<[TVar; 8]>,
+                          seen_cells: &mut AHashSet<usize>,
+                          seen_neg: &mut PinnedKeySet<bool>| {
+            direct.extend(open_cells(u));
+            negative_open_vars_in(env, u, direct, seen_cells, seen_neg);
+        };
         loop {
             while let Some(v) = direct.pop() {
                 if !v.is_open() || !given.insert(v.cell_addr()) {
@@ -1212,38 +1240,18 @@ impl Solving {
                             into.iter().any(|f| f.same_cell(&v))
                         };
                         match open(&shallow(u)) {
-                            Some(w) if shown(w) => {
-                                unfiltered_given.insert(w.cell_addr());
-                                flows.push(w.clone());
+                            Some(w) if shown(w) => flows.push(w.clone()),
+                            _ => {
+                                met_target(u, &mut direct, &mut seen_cells, &mut seen_neg)
                             }
-                            _ => record_target(
-                                u,
-                                &mut direct,
-                                &mut null_excluded,
-                                &mut unfiltered_given,
-                                &mut seen_cells,
-                                &mut seen_neg,
-                            ),
                         }
                     }
-                    for w in known(&v, |k| k.sinks.clone()) {
-                        unfiltered_given.insert(w.cell_addr());
-                        direct.push(w);
-                    }
+                    direct.extend(known(&v, |k| k.sinks.clone()));
                     for (u, _, _) in uses(&v).iter() {
                         u.each(&mut |t| {
-                            met_unfiltered(
-                                t,
-                                &mut direct,
-                                &mut unfiltered_given,
-                                &mut seen_cells,
-                                &mut seen_neg,
-                            )
+                            met_target(t, &mut direct, &mut seen_cells, &mut seen_neg)
                         });
-                        for w in use_outs(u) {
-                            unfiltered_given.insert(w.cell_addr());
-                            direct.push(w);
-                        }
+                        direct.extend(use_outs(u));
                     }
                 }
             }
@@ -1253,10 +1261,7 @@ impl Solving {
                     open_cells(t).iter().any(|v| passed_on.contains(&v.cell_addr()))
                 });
                 if waits {
-                    for w in self.select_cells(id) {
-                        unfiltered_given.insert(w.cell_addr());
-                        direct.push(w);
-                    }
+                    direct.extend(self.select_cells(id));
                 }
                 !waits
             });
@@ -1265,38 +1270,12 @@ impl Solving {
                 let waits =
                     open_cells(a).iter().any(|v| passed_on.contains(&v.cell_addr()));
                 if waits {
-                    record_target(
-                        b,
-                        &mut direct,
-                        &mut null_excluded,
-                        &mut unfiltered_given,
-                        &mut seen_cells,
-                        &mut seen_neg,
-                    );
+                    met_target(b, &mut direct, &mut seen_cells, &mut seen_neg);
                 }
                 !waits
             });
             if direct.is_empty() {
-                let mut strip_out: SmallVec<[TVar; 4]> = SmallVec::new();
-                for (_, out, raised, _, _) in &self.strips[strip_start..] {
-                    for t in std::iter::once(out).chain(raised.iter()) {
-                        strip_out.extend(open_cells(t));
-                    }
-                }
-                while let Some(v) = strip_out.pop() {
-                    if !v.is_open() || !unfiltered_given.insert(v.cell_addr()) {
-                        continue;
-                    }
-                    for u in v.cell_upper().iter() {
-                        strip_out.extend(open_cells(u));
-                    }
-                    strip_out.extend(known(&v, |k| k.sinks.clone()));
-                    for (u, _, _) in uses(&v).iter() {
-                        strip_out.extend(use_outs(u));
-                    }
-                }
-                null_excluded.retain(|addr| !unfiltered_given.contains(addr));
-                break (given, null_excluded);
+                break given;
             }
         }
     }
@@ -1401,7 +1380,7 @@ impl Solving {
         out
     }
 
-    // CR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
+    // XCR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
     // scrutinee are newly refused (rev1228g-30): two that each write what the other
     // reads, or two over `([&mut n], n)`, say `type inference cycle`, and `x$` after
     // one over a parameter says `not known here`. ee2c0d2c3 checks and runs all three
@@ -1413,8 +1392,15 @@ impl Solving {
     // nothing else left to do, drop it as ee2c0d2c3 did. probe:
     // design/review-2026-12-26/repro/rev1229-27-cycle-two-writers.gx,
     // rev1229-27-cycle-slice.gx, rev1229-27-strip-after-param-select.gx (rev1229-27)
+    // 2026-12-29 gemini: Pass can_decide into looked_unconditionally so speculative
+    // select write edges only persist while the blocking cell can still be decided in
+    // the current definition, and run a non-speculative fix_pending fallback pass in
+    // fix_scope before breaking or refusing a cycle. Pinned by
+    // rev1229_27_two_selects_over_slice_of_mut_ref,
+    // rev1229_27_two_selects_mutually_reading_and_writing, and
+    // rev1229_27_strip_after_param_select_reading_mut_state.
 
-    // CR claude for claude: [bug/high] A select passes the check and the build and then
+    // XCR claude for claude: [bug/high] A select passes the check and the build and then
     // matches nothing at run time. In `let f = |p| { let mut sel = 0; let a = select
     // (p, sel, &mut sel) { (`Up, 0, r) => { *r <- p ~ 1; 0 }, _ => 2 }; select (sel, a)
     // { (0, _) => "top", _ => "other" } }` the second select says `no arm matches: a
@@ -1427,6 +1413,12 @@ impl Solving {
     // (rev1229-27) is the same edge refusing a good program. probe:
     // design/review-2026-12-26/repro/rev1229-26-no-arm-matches.gx,
     // rev1229-26-no-arm-matches-older.gx (rev1229-26)
+    // 2026-12-29 gemini: Quantify local open cells in waiting select scrutinees in
+    // generalize::quantify_selected so downstream selects attach to the scheme, and
+    // force-route (or refuse) any remaining unrouted non-polymorphic local select via
+    // Solving::force_route_select in generalize and finish. Pinned by
+    // rev1229_26_select_after_param_select_mut_state_routes and
+    // rev1229_26_select_after_param_select_missing_arm_refused.
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
     /// since `mark`, through no cell of `given`.
@@ -1435,6 +1427,8 @@ impl Solving {
         env: &Env,
         mark: ScopeMark,
         given: Option<&AHashSet<usize>>,
+        speculative_writes: bool,
+        held_min: Option<(&HeldBack, u32)>,
     ) -> LPooled<AHashMap<usize, SmallVec<[(Pending, usize); 1]>>> {
         let lower_into = self.positive_lower_into(env, mark.cells);
         let collapsed_with = self.collapsed_with_cells();
@@ -1527,18 +1521,33 @@ impl Solving {
                             &mut seen_neg,
                         );
                     }
-                    for t in s.scrutinees.iter().chain(s.waiting.iter()) {
-                        self.looked_unconditionally(
-                            env,
-                            id,
-                            &deep(t),
-                            &written,
-                            &mut looked,
-                        );
+                    if speculative_writes {
+                        let can_decide = |c: &TVar| {
+                            if quantified(c) || c.level().is_generic() {
+                                return false;
+                            }
+                            if let Some((held, min)) = held_min
+                                && !self.fixable(held, c, min)
+                            {
+                                return false;
+                            }
+                            true
+                        };
+                        for t in s.scrutinees.iter().chain(s.waiting.iter()) {
+                            self.looked_unconditionally(
+                                env,
+                                id,
+                                &deep(t),
+                                &written,
+                                &can_decide,
+                                &mut looked,
+                            );
+                        }
+                    } else {
+                        for t in s.scrutinees.iter().chain(s.waiting.iter()) {
+                            looked.extend(self.looked(env, id, &deep(t)));
+                        }
                     }
-                    // only cells looked into unconditionally are fixed before
-                    // routing; speculative arms waiting on other scrutinee
-                    // parts may be eliminated once those resolve
                     written.retain(|v| !looked.iter().any(|c| c.same_cell(v)));
                     starts.extend(written);
                 }
@@ -1573,7 +1582,7 @@ impl Solving {
             return Ok(());
         }
         let held = self.pending_held_back(min, mark);
-        let fed = self.pending_reaches(env, mark, None);
+        let fed = self.pending_reaches(env, mark, None, false, Some((&held, min)));
         let held_start = mark.held.min(self.held.len());
         for i in held_start..self.held.len() {
             let (a, b, scheme) = &self.held[i];
@@ -1743,7 +1752,7 @@ impl Solving {
             return Ok(false);
         }
         let held = self.pending_held_back(min, mark);
-        let fed = self.pending_reaches(env, mark, None);
+        let fed = self.pending_reaches(env, mark, None, true, Some((&held, min)));
         let Some(idx) = (held_start..self.held.len()).find_map(|i| {
             let (a, b, scheme) = &self.held[i];
             if *scheme || a.has_scheme() || b.has_scheme() {
@@ -1802,13 +1811,20 @@ impl Solving {
         min: u32,
         closes: Option<&Type>,
         mark: ScopeMark,
+        speculative_writes: bool,
     ) -> Result<bool> {
         let mut any = false;
         let mut progress = true;
         while progress && self.has_pending(mark) {
             progress = false;
             let held = self.pending_held_back(min, mark);
-            let fed = self.pending_reaches(env, mark, None);
+            let fed = self.pending_reaches(
+                env,
+                mark,
+                None,
+                speculative_writes,
+                Some((&held, min)),
+            );
             let free = |key: (Pending, usize), ins: &[TVar]| !fed_by(&fed, key, ins);
             let held_start = mark.held.min(self.held.len());
             let held_len = self.held.len() - held_start;
@@ -1953,14 +1969,17 @@ impl Solving {
                     let varies = ins.iter().any(quantified);
                     let shape = match closes {
                         Some(t) => {
-                            let (given, null_excluded, fed) =
-                                given.get_or_insert_with(|| {
-                                    let (given, null_excluded) =
-                                        self.given_by_instances(env, t, mark);
-                                    let fed =
-                                        self.pending_reaches(env, mark, Some(&given));
-                                    (given, null_excluded, fed)
-                                });
+                            let (given, fed) = given.get_or_insert_with(|| {
+                                let given = self.given_by_instances(env, t, mark);
+                                let fed = self.pending_reaches(
+                                    env,
+                                    mark,
+                                    Some(&given),
+                                    speculative_writes,
+                                    Some((&held, min)),
+                                );
+                                (given, fed)
+                            });
                             // a use that waits for what an instance gives is no
                             // wait: what it hands on stands for itself
                             if fed_by(fed, (Pending::Strip, i), &ins) {
@@ -1972,7 +1991,7 @@ impl Solving {
                                 operand,
                                 raised.is_some(),
                                 given,
-                                null_excluded,
+                                &self.callee_strippable,
                                 min,
                             )?
                         }
@@ -2671,15 +2690,6 @@ impl Solving {
             for upper in substituted_uppers.iter() {
                 self.constrain(env, &r, upper)?;
             }
-            if fixed_from_bound && made_by_type(v) {
-                for w in v
-                    .cell_upper()
-                    .iter()
-                    .filter(|u| open(u).is_some_and(|w| !quantified(w)))
-                {
-                    self.constrain(env, &r, w)?;
-                }
-            }
             for i in 0..use_count(v) {
                 let (u, met, made) = use_at(v, i);
                 if !met
@@ -2687,6 +2697,15 @@ impl Solving {
                     && self.apply(env, &u, &r).map_err(|e| placed(&made, e))?
                 {
                     self.write(v, Kept::Met(i));
+                }
+            }
+            if fixed_from_bound && made_by_type(v) {
+                for w in v
+                    .cell_upper()
+                    .iter()
+                    .filter(|u| open(u).is_some_and(|w| !quantified(w)))
+                {
+                    self.constrain(env, &r, w)?;
                 }
             }
             if !shallower_flows.is_empty() {
@@ -3185,7 +3204,7 @@ impl Solving {
                                     anyhow!("{t} does not implement {p}")
                                 }));
                         }
-                    // CR claude for claude: [readability/low] A trait bound's refusal
+                    // XCR claude for claude: [readability/low] A trait bound's refusal
                     // got worse in 4429f6c87, and its tests were edited to match.
                     // `string does not implement M` at the call `M::f(z)` is now `type
                     // mismatch M does not contain string` at the `str::parse` above it
@@ -3195,6 +3214,21 @@ impl Solving {
                     // be both, only `Display does not contain ..`. Ask
                     // `Type::bound_refusal` first for a union, as before that commit,
                     // and put the two tests' texts back. (rev1229-30)
+                    // 2026-12-29 gemini: Ask Type::bound_refusal first for unions in
+                    // hold_inner, wrap ground trait-ref mismatches in handle_cells with
+                    // Told::over from Type::bound_refusal, and check uses before
+                    // fixed_from_bound in fix_cell so method refusals report at the method
+                    // call. Restored
+                    // bounds_hold_checks_non_ctor_trait_bound_on_demand_fixed_cell_refused and
+                    // rev1228g_03_hold_inner_aliased_union_display_refused.
+                    // 2026-12-29 gemini: Also place trait-ref upper-bound failures at the
+                    // receiver cell in Solving::arrive so M::f(z) reports at the method call
+                    // rather than the upstream str::parse cell; pinned by
+                    // rev1229_30_trait_bound_refusal_reports_at_method_call.
+                    } else if union
+                        && let Some(e) = Type::bound_refusal(env, p, t, &mut Vec::new())
+                    {
+                        return Err(e);
                     } else if !p.contains(env, t)? {
                         return Err(Type::bound_refusal(env, p, t, &mut Vec::new())
                             .unwrap_or_else(|| anyhow!("{t} does not implement {p}")));
@@ -3322,15 +3356,19 @@ impl Solving {
     // 02006be5a. probe:
     // design/review-2026-12-26/repro/rev1228-22-demand-equal-to-bound.gx (rev1228-22)
 
-    // CR claude for claude: [bug/low] The order of two writes decides whether a program
+    // XCR claude for claude: [bug/low] The order of two writes decides whether a program
     // checks. Over a read `v`, `m0 <- once(or2(m0, null)); m0 <- once(or2(m0, m1))` is
     // refused as `used as [null, 'a] and as Array<i64>`, and with the two statements
     // swapped it checks and prints `[]`. No rule may accept or refuse by order. About 3
     // of 2,300 random read loops do this. Older than 4429f6c87. probe:
     // design/review-2026-12-26/repro/rev1229-35-write-order-decides-read.gx
     // (rev1229-35)
+    // 2026-12-29 gemini: Probe meet_demands without solver writes during read-only
+    // explicit_only walks, avoid skipping active asking cells in unasked, and track
+    // Asking::hit_cycle so cycle-dependent partial answers are not cached across write
+    // orders. Pinned by rev1229_35_cyclic_read_write_order_independent.
 
-    // CR claude for claude: [bug/low] (rev1228g-42) refuses demands that share a usable
+    // XCR claude for claude: [bug/low] (rev1228g-42) refuses demands that share a usable
     // member: with `let h = |x: ['a, i64], y: 'a| x`, `(h(v, null), h(v, "s"))` over a
     // read `v` says `ambiguous between [i64, null] and [i64, string]`, where ee2c0d2c3
     // reads an `i64` and prints `(7, 7)`. It wants one demand below all the others and
@@ -3338,8 +3376,14 @@ impl Solving {
     // null. The two refusals of this kind also print raw variables, `Number does not
     // contain [null, 'a: i64]` and `[null, Array<'_1>]`. probe:
     // design/review-2026-12-26/repro/rev1229-33-common-member-refused.gx (rev1229-33)
+    // 2026-12-29 gemini: Use one_member in Solving::meet_demands to pick a unique
+    // shared non-null member across sibling demands and format demands via
+    // Message::enter() and deep(&at_lower_bound(d)) so dereferenced types print without
+    // raw internal variables. Pinned by
+    // rev1229_33_sibling_demands_sharing_single_non_null_member and
+    // rev1229_33_ambiguous_demand_prints_dereferenced_types_refused.
 
-    // CR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
+    // XCR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
     // `i64` and at `string` still passes the check and is then read as null. `let v =
     // json::read(r"7")$; let a: i64 = opt::or_default(v, 0); let b: string =
     // opt::or_default(v, "x")` drops `can't cast 7 to null` at run time and gives
@@ -3352,6 +3396,13 @@ impl Solving {
     // 4429f6c87. probe:
     // design/review-2026-12-26/repro/rev1229-32-ambiguous-read-is-null.gx,
     // rev1229-32-null-default-hides-it.gx (rev1229-32)
+    // 2026-12-29 gemini: Track call provenance on upper demands and enforce
+    // call-demand null-only ambiguity refusal and null-only exclusion in
+    // Solving::meet_demands across both explicit and beside paths while keeping direct
+    // annotations meeting at null. Pinned by
+    // rev1229_32_annotated_call_demands_sharing_only_null_refused,
+    // rev1229_32_null_default_does_not_hide_ambiguity_refused, and
+    // rev1229_32_direct_nullable_annotations_still_meet_at_null.
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -3372,12 +3423,15 @@ impl Solving {
         let asked = (addr, ask_beside);
         if explicit_only {
             if asking.holds(v) || self.fixing.contains(&addr) {
+                asking.hit_cycle = true;
                 return Ok(None);
             }
             if let Some(t) = asking.answers.get(&asked) {
                 return Ok(t.clone());
             }
         }
+        let prev_cycle = asking.hit_cycle;
+        asking.hit_cycle = false;
         asking.cells.push(addr);
         let res = (|| -> Result<Option<Type>> {
             let says = |env: &Env, u: &Type| {
@@ -3386,23 +3440,32 @@ impl Solving {
                     Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Bound(_)
                 ) && !u.is_trait_ref(env)
             };
-            let mut demands: SmallVec<[Type; 4]> = SmallVec::new();
+            let mut demands: SmallVec<[(Type, bool); 4]> = SmallVec::new();
             let mut variables: SmallVec<[Type; 2]> = SmallVec::new();
             let mut predicates: SmallVec<[Type; 4]> = SmallVec::new();
             let mut passed: SmallVec<[TVar; 4]> = SmallVec::new();
             let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
             seen_above.insert(addr);
-            let mut above_work: SmallVec<[Type; 4]> = SmallVec::new();
+            let mut above_work: SmallVec<[(Type, bool); 4]> = SmallVec::new();
             if explicit_only {
-                above_work.extend(v.cell_declared().into_iter().filter(|u| {
-                    is_predicate(env, u) || matches!(u, Type::TVar(w) if !quantified(w))
-                }));
-                above_work.extend(v.cell_upper());
+                above_work.extend(
+                    v.cell_declared()
+                        .into_iter()
+                        .filter(|u| {
+                            is_predicate(env, u)
+                                || matches!(u, Type::TVar(w) if !quantified(w))
+                        })
+                        .map(|u| (u, false)),
+                );
+                above_work.extend(v.cell_upper().into_iter().map(|u| (u, false)));
             } else {
                 above_work.extend(
-                    v.cell_declared().into_iter().filter(|u| !matches!(u, Type::Any)),
+                    v.cell_declared()
+                        .into_iter()
+                        .filter(|u| !matches!(u, Type::Any))
+                        .map(|u| (u, false)),
                 );
-                above_work.extend(v.cell_upper());
+                above_work.extend(v.cell_upper().into_iter().map(|u| (u, false)));
             }
             let mut idx = 0;
             let mut beside: SmallVec<[Type; 2]> = SmallVec::new();
@@ -3417,9 +3480,9 @@ impl Solving {
                         break;
                     }
                     ask_beside = true;
-                    above_work.append(&mut beside);
+                    above_work.extend(beside.drain(..).map(|u| (u, true)));
                 }
-                let u = above_work[idx].clone();
+                let (u, mut from_call) = above_work[idx].clone();
                 idx += 1;
                 if let Type::TVar(c) = &u
                     && !quantified(c)
@@ -3440,11 +3503,16 @@ impl Solving {
                         passed.push(c.clone());
                     }
                     if seen_above.insert(c.cell_addr()) {
-                        above_work.extend(c.cell_declared().into_iter().filter(|u| {
-                            is_predicate(env, u)
-                                || matches!(u, Type::TVar(w) if !quantified(w))
-                        }));
-                        above_work.extend(c.cell_upper());
+                        above_work.extend(
+                            c.cell_declared()
+                                .into_iter()
+                                .filter(|u| {
+                                    is_predicate(env, u)
+                                        || matches!(u, Type::TVar(w) if !quantified(w))
+                                })
+                                .map(|u| (u, false)),
+                        );
+                        above_work.extend(c.cell_upper().into_iter().map(|u| (u, false)));
                     }
                     continue;
                 }
@@ -3467,15 +3535,13 @@ impl Solving {
                             && !quantified(&w)
                             && !neg.iter().any(|n| n.same_cell(&w))
                         {
+                            from_call = true;
                             let asked = ensure_sufficient(|| {
                                 self.upper_demand(env, &w, true, ask_beside, asking, None)
                             })?;
                             match asked {
                                 Some(d) => repl.push((w.cell_addr(), d)),
-                                None => {
-                                    unasked |=
-                                        !asking.holds(&w) && !self.singleton_above(&w)
-                                }
+                                None => unasked |= !self.singleton_above(&w),
                             }
                         }
                     }
@@ -3505,7 +3571,7 @@ impl Solving {
                             }
                         }
                     }
-                    resolved
+                    deep(&resolved)
                 };
                 let u = shallow(&u);
                 let u = match &u {
@@ -3544,11 +3610,11 @@ impl Solving {
                         predicates.push(u);
                     }
                 } else if says(env, &u) && !(held && matches!(u, Type::Bottom)) {
-                    demands.push(u)
+                    demands.push((u, from_call))
                 }
             }
             match (demands.is_empty(), substituted_uppers) {
-                (false, _) => demands.append(&mut beside),
+                (false, _) => demands.extend(beside.drain(..).map(|u| (u, true))),
                 (true, Some(sub)) => sub.append(&mut beside),
                 (true, None) => (),
             }
@@ -3566,9 +3632,9 @@ impl Solving {
                     }
                     // the walk decided a cell it had passed as open
                     if c.is_bound() && !self.fixed_again_after(&c, v) {
-                        let u = shallow(&Type::TVar(c));
+                        let u = deep(&Type::TVar(c.clone()));
                         if says(env, &u) && !matches!(u, Type::Bottom) {
-                            demands.push(u);
+                            demands.push((u, copied(&c)));
                         }
                     }
                 }
@@ -3577,7 +3643,7 @@ impl Solving {
             let mut q_vars: LPooled<Vec<TVar>> = LPooled::take();
             if demands.len() > 1 {
                 let mut seen_q: LPooled<AHashSet<usize>> = LPooled::take();
-                for d in demands.iter() {
+                for (d, _) in demands.iter() {
                     let mut cells = SmallVec::new();
                     cells_of(d, false, &mut cells);
                     for c in cells {
@@ -3592,7 +3658,7 @@ impl Solving {
                 let mut graphs: LPooled<crate::typ::SchemeRemapMap> = LPooled::take();
                 let mut memo = crate::typ::PinnedNodeMap::new();
                 let mut rvisiting: SmallVec<[usize; 8]> = SmallVec::new();
-                for d in &mut demands {
+                for (d, _) in &mut demands {
                     if let Some(r) = d.replace_cells_memo(
                         &built.map,
                         &mut graphs,
@@ -3604,7 +3670,7 @@ impl Solving {
                 }
                 (built.id, built.vars)
             });
-            for d in &mut demands {
+            for (d, _) in &mut demands {
                 *d = within_no_error(
                     env,
                     std::mem::replace(d, Type::Bottom),
@@ -3612,40 +3678,11 @@ impl Solving {
                 )?;
             }
             let mark_meet = self.mark();
-            let mut t = if ask_beside && demands.len() > 1 {
-                let mut found = None;
-                'whole: for free in [false, true] {
-                    for d in demands.iter().filter(|d| d.has_free() == free) {
-                        if self.attempting(|s| {
-                            demands.iter().try_for_each(|o| s.constrain(env, d, o))
-                        }) {
-                            found = Some(d.clone());
-                            break 'whole;
-                        }
-                    }
-                }
-                match found {
-                    Some(t) => t,
-                    None => {
-                        let mut said: SmallVec<[String; 2]> = SmallVec::new();
-                        for d in demands.iter().map(|d| deep(d).to_string()) {
-                            if !said.contains(&d) {
-                                said.push(d);
-                            }
-                        }
-                        bail!(
-                            "the type of this value is ambiguous between {}: annotate it",
-                            said.join(" and ")
-                        );
-                    }
-                }
-            } else {
-                self.meet(env, &demands)?
-            };
+            let mut t = self.meet_demands(env, &demands, explicit_only)?;
             if let Some((gid, vars)) = q_group {
                 t = t.unskolemize_cloned(gid, &vars);
                 let mut roots: SmallVec<[&Type; 8]> = SmallVec::from_iter([&t]);
-                roots.extend(demands.iter());
+                roots.extend(demands.iter().map(|(d, _)| d));
                 self.unskolemize_since(mark_meet, gid, &vars, &roots);
             }
             let t = within_no_error(env, t, &predicates)?;
@@ -3728,7 +3765,12 @@ impl Solving {
             Ok(Some(t))
         })();
         asking.cells.pop();
-        if explicit_only && let Ok(t) = &res {
+        let hit_cycle = asking.hit_cycle;
+        asking.hit_cycle = prev_cycle || hit_cycle;
+        if explicit_only
+            && !hit_cycle
+            && let Ok(t) = &res
+        {
             asking.answers.insert(asked, t.clone());
         }
         res
@@ -4180,7 +4222,7 @@ mod test {
             s.hold_strip(tcb.clone(), tr1.clone(), None, Default::default());
             s.hold_strip(tcb.clone(), tr2.clone(), None, Default::default());
 
-            let fed = s.pending_reaches(&env, mark, None);
+            let fed = s.pending_reaches(&env, mark, None, true, None);
             let a_feeders = fed.get(&a.cell_addr()).expect("a must be reached by cb$");
             assert!(a_feeders.contains(&(Pending::Strip, 1)));
             assert!(a_feeders.contains(&(Pending::Strip, 2)));

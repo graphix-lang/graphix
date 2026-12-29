@@ -1308,8 +1308,8 @@ impl Solving {
                 left_selects.push(id);
             }
         }
-        for id in left_selects {
-            let of = self.selects[id].template.clone();
+        for id in &left_selects {
+            let of = self.selects[*id].template.clone();
             of.for_each_type_and_var(
                 &mut gen_here,
                 &mut |gh, ty| self.generalize_left_cells(ty, depth, gh),
@@ -1317,8 +1317,36 @@ impl Solving {
                     self.generalize_left_cells(&Type::TVar(c.clone()), depth, gh)
                 },
             );
-            for w in self.selects[id].waiting.clone() {
+            for w in self.selects[*id].waiting.clone() {
                 self.generalize_left_cells(&w, depth, &mut gen_here);
+            }
+        }
+        // Any select created in this definition that was not left to instances
+        // and does not wait on an outer scope or inner scheme must be routed on
+        // its fixed types or refused, never left stranded unrouted.
+        for &id in select_ids.iter() {
+            if left_selects.contains(&id) || self.selects[id].waiting.is_empty() {
+                continue;
+            }
+            let waits_outside = self.selects[id].waiting.iter().any(|w| {
+                if inner_generic(w, &gen_here) || own_declared(w) {
+                    return true;
+                }
+                if w.first_rigid(&|r| {
+                    !r.level().is_generic() && r.level().depth() <= depth
+                })
+                .is_some()
+                {
+                    return true;
+                }
+                let mut cs = SmallVec::new();
+                cells_of(w, true, &mut cs);
+                cs.iter().any(|c| {
+                    quantified(c) || c.level().is_generic() || c.level().depth() <= depth
+                })
+            });
+            if !waits_outside {
+                self.force_route_select(env, id)?;
             }
         }
         seed_ref_variances(env, &t_final);
@@ -1329,6 +1357,7 @@ impl Solving {
             }
         }
         self.contract(env, &t_final, &own, &newly, depth, mark);
+        self.bound_index.clear();
         Ok(())
     }
 
@@ -1498,7 +1527,7 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
-    // CR claude for claude: [bug/medium] A helper that only calls another is refused
+    // XCR claude for claude: [bug/medium] A helper that only calls another is refused
     // where the direct call is accepted. With `let title = |over, r| { let row = select
     // (over, r) { (true, q) => q, (false, _) => {title: null} }; row.title }`,
     // `title(true, {title: "x"})` prints `x`, and through `let show = |over, r|
@@ -1509,6 +1538,10 @@ impl Solving {
     // was not found, and this is only where the read's variable is made the scheme's.
     // It may be (fix27-a-02) again. Older than 4429f6c87. probe:
     // design/review-2026-12-26/repro/rev1229-34-wrapper-field-of-select.gx (rev1229-34)
+    // 2026-12-29 gemini: Defer unresolved scheme/var from-provenance edges during
+    // copy_in and flush them in flush_copied_from after Left::Waiting completes, and
+    // record self.sent for copied use outputs so wrapper calls keep select-field
+    // provenance. Pinned by rev1229_34_wrapper_over_field_of_select.
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the
@@ -1581,8 +1614,9 @@ impl Solving {
     // design/review-2026-12-26/repro/fix27-a-02-chained-selects-refused.gx
     // (fix27-a-02)
     /// Where a select waits on a value the scheme's variables decide, what
-    /// it binds is each instance's too: a value passes through a select as
-    /// it does through a bound. True if one was found.
+    /// it binds and any local open cells in its waiting scrutinees are each
+    /// instance's too: a value passes through a select (including `&mut`
+    /// targets it may write) as it does through a bound. True if one was found.
     fn quantify_selected(
         &mut self,
         depth: u32,
@@ -1597,11 +1631,6 @@ impl Solving {
             if self.selects[id].waiting.is_empty() {
                 continue;
             }
-            let mut binds = self.select_cells(id);
-            binds.retain(|c| open_own(c, depth) && c.is_owned());
-            if binds.is_empty() {
-                continue;
-            }
             let decided_by = |w: &Type| {
                 let mut cs = SmallVec::new();
                 cells_of(w, true, &mut cs);
@@ -1613,7 +1642,21 @@ impl Solving {
             if !self.selects[id].waiting.iter().any(decided_by) {
                 continue;
             }
-            for c in binds {
+            let mut to_quant = self.select_cells(id);
+            for w in &self.selects[id].waiting {
+                let mut cs = SmallVec::new();
+                cells_of(w, false, &mut cs);
+                for c in cs {
+                    if !to_quant.iter().any(|x| x.same_cell(&c)) {
+                        to_quant.push(c);
+                    }
+                }
+            }
+            to_quant.retain(|c| open_own(c, depth) && c.is_owned());
+            if to_quant.is_empty() {
+                continue;
+            }
+            for c in to_quant {
                 let added = self.quantify_in(&Type::TVar(c), depth, kept, Some(newly));
                 added.iter().for_each(|u| {
                     scheme.insert(u);

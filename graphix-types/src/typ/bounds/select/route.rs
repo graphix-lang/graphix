@@ -476,13 +476,17 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     undecided_in(t, &mut seen, out);
 }
 
-// CR claude for claude: [bug/low] Naming one alias in two arms' tests changes the
+// XCR claude for claude: [bug/low] Naming one alias in two arms' tests changes the
 // verdict: with `(At, i64, _)` and `(At, null, _)` the probe is refused, and with a
 // second alias of the same type in the second arm it checks. One memo serves every arm,
 // and `test_defs`, `test_refs` and `test_nodes` are not keyed by the arm, so the second
 // arm's test returns early, its open tag is missed, and the arm counts as
 // unconditional. Clear those maps for each arm. probe:
 // design/review-2026-12-26/repro/rev1229-28-alias-in-two-arms.gx (rev1229-28)
+// 2026-12-29 gemini: Clear test_nodes, test_defs, and test_refs in
+// LookedMemo::clear_test before each arm in looked_unconditionally so shared aliases
+// across arms are each inspected. Pinned by
+// rev1229_28_same_alias_in_two_arms_with_mut_state.
 #[derive(Default)]
 struct LookedMemo {
     form_by_node: LPooled<AHashMap<(usize, NodeKey), (Type, bool)>>,
@@ -502,6 +506,12 @@ struct LookedMemo {
 }
 
 impl LookedMemo {
+    fn clear_test(&mut self) {
+        self.test_nodes.clear();
+        self.test_defs.clear();
+        self.test_refs.clear();
+    }
+
     fn hash_ty(&mut self, env: &Env, t: &Type) -> Option<u64> {
         strict_hash_in(env, t, &mut self.hash_memo, &mut SmallVec::new())
     }
@@ -2291,13 +2301,14 @@ impl Solving {
 
     /// The cells of `written` that some arm of select `id` (or an open residue
     /// cell) looks into unconditionally on `t` — without also looking into any
-    /// non-`written` open cell that could still eliminate that arm.
+    /// non-`written` open cell that `can_decide` can still resolve here.
     pub(in crate::typ::bounds) fn looked_unconditionally(
         &self,
         env: &Env,
         id: usize,
         t: &Type,
         written: &[TVar],
+        can_decide: &dyn Fn(&TVar) -> bool,
         out: &mut SmallVec<[TVar; 4]>,
     ) {
         if !t.has_free_in_data() {
@@ -2308,12 +2319,17 @@ impl Solving {
         let mut arm_cells: SmallVec<[TVar; 4]> = SmallVec::new();
         for a in &select.template.arms {
             arm_cells.clear();
+            memo.clear_test();
             looked_in(env, &a.pat, t, &mut memo, &mut arm_cells);
             if !arm_cells.is_empty()
-                && arm_cells.iter().all(|c| written.iter().any(|w| w.same_cell(c)))
+                && arm_cells
+                    .iter()
+                    .all(|c| written.iter().any(|w| w.same_cell(c)) || !can_decide(c))
             {
                 for c in arm_cells.drain(..) {
-                    if !out.iter().any(|u| u.same_cell(&c)) {
+                    if written.iter().any(|w| w.same_cell(&c))
+                        && !out.iter().any(|u| u.same_cell(&c))
+                    {
                         out.push(c);
                     }
                 }

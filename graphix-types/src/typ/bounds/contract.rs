@@ -18,7 +18,7 @@ use crate::{
     expr::ModPath,
     stack::ensure_sufficient,
     typ::{
-        NodeKey, PinnedKeySet, PinnedNodeSet, RigidRef, TVar, Type,
+        AbstractId, NodeKey, PinnedKeySet, PinnedNodeSet, RigidRef, TVar, Type,
         setops::strictly_identical, tvar::CellFact,
     },
 };
@@ -323,7 +323,7 @@ impl Read {
     }
 }
 
-// CR claude for claude: [perf/medium] Check time doubles with each helper in a chain
+// XCR claude for claude: [perf/medium] Check time doubles with each helper in a chain
 // over a union with two open members. With ``type W<'m> = [`Text(string),
 // `Button(string, 'm), `Row(Array<W<'m>>)]`` and `h1 = |w| h0(w) + h0(w)` and so on, 14
 // helpers take 42 G instructions and 3.2 s, against 1.0 G and 0.1 s on ee2c0d2c3;
@@ -334,11 +334,121 @@ impl Read {
 // hold one value: their heads overlap, or one is a bare variable. Pin it by a count of
 // steps. probe: design/review-2026-12-26/repro/rev1229-31-helper-chain-exponential.gx
 // (rev1229-31)
-/// Whether `t` contains a union whose open-cell routing is ambiguous (two or
-/// more flattened union members hold open cells, or a parameterized trait /
-/// unresolvable alias appears under a union). Single-open-member unions such as
-/// `['a, null]` or `[Array<'a>, bytes]` route deterministically.
+// 2026-12-29 gemini: Classify flattened open union members by OpenHead in
+// has_ambiguous_union_cell so only overlapping heads or bare variables (checking
+// may_hold_error for Error) count as ambiguous, keeping disjoint-head unions and
+// Result<NoError, E> linear. Pinned by
+// rev1229_31_disjoint_tag_union_helper_chain_scales_linearly and
+// rev1229_31_unbounded_var_beside_error_not_merged.
+/// Whether `t` contains a union whose open-cell routing is ambiguous: two or
+/// more open flattened union members can hold one value (overlapping heads or
+/// a bare variable that may hold the other member), or a parameterized trait /
+/// unresolvable alias appears under a union. Disjoint-head unions such as
+/// `[`Text(string), `Button(string, 'm), `Row(Array<W<'m>>)]` or
+/// `Result<'a, 'b>` route deterministically.
 fn has_ambiguous_union_cell(env: &Env, t: &Type) -> bool {
+    #[derive(PartialEq, Eq, Hash)]
+    enum OpenHead {
+        Array,
+        List,
+        Map,
+        Error,
+        Fn,
+        ByRef,
+        Tuple(usize),
+        Variant(ArcStr, usize),
+        Struct(SmallVec<[ArcStr; 4]>),
+        Abstract(AbstractId),
+    }
+
+    fn open_members_overlap(env: &Env, open: &[Type]) -> bool {
+        if open.len() <= 1 {
+            return false;
+        }
+        let mut heads: LPooled<AHashSet<OpenHead>> = LPooled::take();
+        let mut any_wild = false;
+        let mut no_error_wild = 0usize;
+        let mut has_non_error = false;
+        for m in open {
+            match m {
+                Type::Array(_) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::Array) {
+                        return true;
+                    }
+                }
+                Type::List(_) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::List) {
+                        return true;
+                    }
+                }
+                Type::Map(_) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::Map) {
+                        return true;
+                    }
+                }
+                Type::Error(_) => {
+                    if !heads.insert(OpenHead::Error) {
+                        return true;
+                    }
+                }
+                Type::Fn(_) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::Fn) {
+                        return true;
+                    }
+                }
+                Type::ByRef(..) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::ByRef) {
+                        return true;
+                    }
+                }
+                Type::Tuple(ts) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::Tuple(ts.len())) {
+                        return true;
+                    }
+                }
+                Type::Variant(tag, ts, _) => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::Variant(tag.clone(), ts.len())) {
+                        return true;
+                    }
+                }
+                Type::Struct(fs) => {
+                    has_non_error = true;
+                    let names: SmallVec<[ArcStr; 4]> =
+                        fs.iter().map(|(n, ..)| n.clone()).collect();
+                    if !heads.insert(OpenHead::Struct(names)) {
+                        return true;
+                    }
+                }
+                Type::Abstract { id, .. } => {
+                    has_non_error = true;
+                    if !heads.insert(OpenHead::Abstract(*id)) {
+                        return true;
+                    }
+                }
+                Type::TVar(v) if !v.may_hold_error(env).unwrap_or(true) => {
+                    no_error_wild += 1;
+                }
+                Type::Rigid(r) if !r.may_hold_error(env).unwrap_or(true) => {
+                    no_error_wild += 1;
+                }
+                Type::Scheme(sr) if !sr.may_hold_error(env).unwrap_or(true) => {
+                    no_error_wild += 1;
+                }
+                _ => {
+                    any_wild = true;
+                }
+            }
+        }
+        any_wild || no_error_wild > 1 || (no_error_wild == 1 && has_non_error)
+    }
+
     fn go(
         env: &Env,
         t: &Type,
@@ -365,6 +475,7 @@ fn has_ambiguous_union_cell(env: &Env, t: &Type) -> bool {
                             Type::Set(inner) => {
                                 stack.extend(inner.iter().rev().cloned());
                             }
+                            Type::Settled(st) => stack.push(st.typ.clone()),
                             Type::Ref(r) => {
                                 if cur.is_trait_ref(env) {
                                     if !r.params.is_empty() {
@@ -386,16 +497,12 @@ fn has_ambiguous_union_cell(env: &Env, t: &Type) -> bool {
                             _ => flat.push(cur),
                         }
                     }
-                    let mut open_member: Option<Type> = None;
-                    for m in flat {
-                        if !m.is_tvar_free() {
-                            if open_member.is_some() {
-                                return true;
-                            }
-                            open_member = Some(m);
-                        }
+                    let open: SmallVec<[Type; 4]> =
+                        flat.into_iter().filter(|m| !m.is_tvar_free()).collect();
+                    if open_members_overlap(env, &open) {
+                        return true;
                     }
-                    open_member.is_some_and(|m| go(env, &m, seen, seen_refs))
+                    open.iter().any(|m| go(env, m, seen, seen_refs))
                 }
                 Type::Ref(r) => {
                     if s.is_trait_ref(env) {
@@ -873,6 +980,7 @@ impl Solving {
         let retired = self.retired_selects(&selects, newly);
         let pins = self.pins(&flows, t, &selects, &retired, depth, mark);
         loop {
+            super::solver_step(flows.own.len());
             flows.find(env, t);
             let names = Names::new(t);
             let mut one = flows.stand_ins(env, &flows.cycles(), &names.outer, &pins);
