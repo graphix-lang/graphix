@@ -1,14 +1,10 @@
 //! Free variable and connect reference walk over a lambda's defaults and body.
 
 use crate::{
-    BindId, PendingImport, SourcePosition,
-    env::{Env, Glob, Lexical, Unsettled},
+    BindId, SourcePosition,
+    env::{Env, Glob, ImportEntry},
     expr::{self, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, Sig, SigKind},
     ide::IdeMode,
-    node::module::{
-        compile_use_items_at, declared_modules, declares_module, drain_sig_uses_in,
-        install_uses_in, list_modules, sig_uses,
-    },
     typ::Type,
 };
 use ahash::{AHashMap, AHashSet};
@@ -17,7 +13,6 @@ use netidx_core::path::Path;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
-    fmt::Write,
     mem,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -255,25 +250,40 @@ impl<'a> SimpleFreeRefs<'a> {
                 self.block(&t.body);
                 self.block_with(&t.handler, None, Some(t.bind.name.as_str()));
             }
-            ExprKind::Seq(sq) => {
-                if let Some(a) = &sq.abort {
-                    self.expr(a);
+            ExprKind::Seq(sq) => match &sq.trigger {
+                Some(expr::SeqTrigger::Bind(b)) => {
+                    self.expr(&b.value);
+                    self.scoped(|w| {
+                        w.bound(&b.pattern);
+                        if let Some(a) = &sq.abort {
+                            w.expr(a);
+                        }
+                        if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                            w.expr(f);
+                        }
+                        w.block(&sq.body);
+                    });
                 }
-                if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
-                    self.expr(f);
-                }
-                match &sq.trigger {
-                    Some(expr::SeqTrigger::Bind(b)) => {
-                        self.expr(&b.value);
-                        self.block_with(&sq.body, Some(&b.pattern), None);
+                Some(expr::SeqTrigger::Expr(t)) => {
+                    self.expr(t);
+                    if let Some(a) = &sq.abort {
+                        self.expr(a);
                     }
-                    Some(expr::SeqTrigger::Expr(t)) => {
-                        self.expr(t);
-                        self.block(&sq.body);
+                    if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                        self.expr(f);
                     }
-                    None => self.block(&sq.body),
+                    self.block(&sq.body);
                 }
-            }
+                None => {
+                    if let Some(a) = &sq.abort {
+                        self.expr(a);
+                    }
+                    if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                        self.expr(f);
+                    }
+                    self.block(&sq.body);
+                }
+            },
             ExprKind::SeqMachine(m) => {
                 self.expr(&m.pc);
                 let nscopes = m.scopes.len().max(1);
@@ -341,13 +351,12 @@ impl<'a> SimpleFreeRefs<'a> {
 }
 
 /// Compiler-exact walker backed by a scratch [`Env`] and the compiler's own
-/// `use`-installation routines (`install_uses_in`, `WaitingUses::retry_in`,
-/// `compile_use_items_at`, `drain_sig_uses_in`) for lambdas containing `use`,
-/// `mod`, or `trait`.
+/// `use`-installation routines (`Env::walk_stmts_with_uses`,
+/// `Env::bind_sig_for_names`, `Env::export_sig_modules`) for lambdas containing
+/// `use`, `mod`, or `trait`.
 struct EnvFreeRefs<'a> {
     base_env: &'a Env,
     env: Env,
-    pending: LPooled<Vec<PendingImport>>,
     replace: bool,
     dummy_ori: Arc<Origin>,
     binds: LPooled<Vec<BindId>>,
@@ -361,7 +370,6 @@ impl<'a> EnvFreeRefs<'a> {
         Self {
             base_env,
             env,
-            pending: LPooled::take(),
             replace,
             dummy_ori: Arc::new(Origin::default()),
             binds: LPooled::take(),
@@ -375,18 +383,20 @@ impl<'a> EnvFreeRefs<'a> {
         }
     }
 
-    fn bind_local(&mut self, scope: &ModPath, name: &str) {
-        self.env.bind_variable(
+    fn bind_local(env: &mut Env, dummy_ori: &Arc<Origin>, scope: &ModPath, name: &str) {
+        env.bind_variable(
             scope,
             name,
             Type::Bottom,
             SourcePosition::NOWHERE,
-            self.dummy_ori.clone(),
+            dummy_ori.clone(),
         );
     }
 
     fn bind_pattern(&mut self, scope: &ModPath, p: &expr::StructurePattern) {
-        p.with_names(&mut |n| self.bind_local(scope, n.as_str()));
+        p.with_names(&mut |n| {
+            Self::bind_local(&mut self.env, &self.dummy_ori, scope, n.as_str())
+        });
     }
 
     fn note_ref(&mut self, scope: &ModPath, name: &ModPath) {
@@ -404,192 +414,49 @@ impl<'a> EnvFreeRefs<'a> {
         prefix_pat: Option<&expr::StructurePattern>,
         prefix_name: Option<&str>,
     ) {
-        let refs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
-        for e in refs.iter() {
-            declared_modules(e, &mut |name| {
-                self.env.lexical.modules.insert_cow(ModPath(scope.append(name)));
-            });
-        }
-        let (mut waiting_uses, reopened) = install_uses_in(
-            &mut self.env,
-            &mut self.pending,
-            self.replace,
+        let replace = self.replace;
+        let dummy_ori = self.dummy_ori.clone();
+        let mut env = mem::take(&mut self.env);
+        let mut noop =
+            |_: CompactString, _: ImportEntry, _: SourcePosition, _: &Arc<Origin>| {};
+        let _: Result<(), std::convert::Infallible> = env.walk_stmts_with_uses(
             scope,
             module,
-            &refs,
-        )
-        .map_or((None, None), |(wu, reopened)| (Some(wu), reopened));
-        let brings = waiting_uses.as_ref().is_some_and(|wu| wu.brings());
-        if let Some(pat) = prefix_pat {
-            self.bind_pattern(scope, pat);
-        }
-        if let Some(name) = prefix_name {
-            self.bind_local(scope, name);
-        }
-        let n = exprs.len();
-        for (i, e) in exprs.iter().enumerate() {
-            let declares_mod = declares_module(e);
-            if brings && declares_mod {
-                self.env.settle_statement(scope, i);
-            }
-            match &e.kind {
-                ExprKind::Use { reexport, names } => {
-                    if (module || i + 1 < n)
-                        && waiting_uses.as_ref().is_none_or(|wu| wu.is_waiting(i))
-                    {
-                        let _ = compile_use_items_at(
-                            &mut self.env,
-                            &mut self.pending,
-                            e.pos,
-                            &e.ori,
-                            scope,
-                            self.replace,
-                            *reexport,
-                            names,
-                        );
-                    }
+            replace,
+            exprs,
+            &dummy_ori,
+            |env| {
+                if let Some(pat) = prefix_pat {
+                    pat.with_names(&mut |n| {
+                        Self::bind_local(env, &dummy_ori, scope, n.as_str())
+                    });
                 }
-                ExprKind::Bind(b) => {
-                    if b.kind.is_rec() {
-                        self.bind_pattern(scope, &b.pattern);
-                        self.expr(scope, &b.value);
-                    } else {
-                        self.expr(scope, &b.value);
-                        self.bind_pattern(scope, &b.pattern);
-                    }
+                if let Some(name) = prefix_name {
+                    Self::bind_local(env, &dummy_ori, scope, name);
                 }
-                ExprKind::Trait(t) => {
-                    let tpath = ModPath(scope.append(&t.name));
-                    self.env.lexical.modules.insert_cow(tpath.clone());
-                    for m in t.methods.iter() {
-                        self.bind_local(&tpath, &m.name);
+            },
+            &mut noop,
+            |env, _, e| {
+                self.env = mem::take(env);
+                match &e.kind {
+                    ExprKind::Use { .. } => (),
+                    ExprKind::Bind(b) => {
+                        if b.kind.is_rec() {
+                            self.bind_pattern(scope, &b.pattern);
+                            self.expr(scope, &b.value);
+                        } else {
+                            self.expr(scope, &b.value);
+                            self.bind_pattern(scope, &b.pattern);
+                        }
                     }
-                    if brings {
-                        self.env.settle_statement(scope, i);
-                    }
-                    if let Some(wu) = waiting_uses.as_mut() {
-                        let _ = wu.retry_in(
-                            &mut self.env,
-                            &mut self.pending,
-                            self.replace,
-                            scope,
-                            i + 1,
-                        );
-                    }
-                    self.walk_trait_defaults(scope, t);
+                    ExprKind::Trait(t) => self.walk_trait_defaults(scope, t),
+                    _ => self.expr(scope, e),
                 }
-                _ => self.expr(scope, e),
-            }
-            if declares_mod {
-                if let Some(wu) = waiting_uses.as_mut() {
-                    let _ = wu.retry_in(
-                        &mut self.env,
-                        &mut self.pending,
-                        self.replace,
-                        scope,
-                        i + 1,
-                    );
-                }
-            }
-        }
-        if waiting_uses.is_some() {
-            self.env.close_list(scope, reopened);
-        }
-    }
-
-    fn bind_sig_for_names(&mut self, mod_scope: &ModPath, sig: &Sig, body: &[Expr]) {
-        let modules = list_modules(body.iter());
-        self.env.lexical.modules.insert_cow(mod_scope.clone());
-        for si in sig.items.iter() {
-            if let SigKind::Module(m) = &si.kind {
-                self.env.lexical.modules.insert_cow(ModPath(mod_scope.append(m)));
-            }
-        }
-        let mut later = Unsettled::default();
-        for (i, si) in sig.items.iter().enumerate() {
-            if let SigKind::Trait(t) = &si.kind {
-                later.traits.push((i, t.name.as_str().into()));
-            }
-        }
-        let reopened = self.env.open_list(mod_scope, later);
-        let mut uncompiled_traits: SmallVec<[&str; 4]> = sig
-            .items
-            .iter()
-            .filter_map(|si| match &si.kind {
-                SigKind::Trait(t) => Some(t.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let mut waiting_uses = sig_uses(sig);
-        let _ = drain_sig_uses_in(
-            &mut self.env,
-            &mut self.pending,
-            mod_scope,
-            &mut waiting_uses,
-            &uncompiled_traits,
-            &modules,
+                *env = mem::take(&mut self.env);
+                Ok(())
+            },
         );
-        for (i, si) in sig.items.iter().enumerate() {
-            if let SigKind::Trait(t) = &si.kind {
-                let tpath = ModPath(mod_scope.append(&t.name));
-                self.env.lexical.modules.insert_cow(tpath.clone());
-                for m in t.methods.iter() {
-                    self.bind_local(&tpath, &m.name);
-                }
-                self.env.settle_statement(mod_scope, i);
-                uncompiled_traits.retain(|name| *name != t.name.as_str());
-                if !waiting_uses.is_empty() {
-                    let _ = drain_sig_uses_in(
-                        &mut self.env,
-                        &mut self.pending,
-                        mod_scope,
-                        &mut waiting_uses,
-                        &uncompiled_traits,
-                        &modules,
-                    );
-                }
-            }
-        }
-        for si in waiting_uses.iter().map(|w| &sig.items[w.stmt]) {
-            if let SigKind::Use { reexport, names } = &si.kind {
-                let _ = compile_use_items_at(
-                    &mut self.env,
-                    &mut self.pending,
-                    si.pos,
-                    &si.ori,
-                    mod_scope,
-                    false,
-                    *reexport,
-                    names,
-                );
-            }
-        }
-        for si in sig.items.iter() {
-            if let SigKind::Bind(b) = &si.kind {
-                self.bind_local(mod_scope, &b.name);
-            }
-        }
-        self.env.close_list(mod_scope, reopened);
-    }
-
-    fn export_sig_modules(&mut self, inner: &Lexical, mod_scope: &ModPath, sig: &Sig) {
-        let mut sub: LPooled<String> = LPooled::take();
-        for si in sig.items.iter() {
-            if let SigKind::Module(m) = &si.kind {
-                let at = ModPath(mod_scope.append(m));
-                sub.clear();
-                let _ = write!(sub, "{}/", at.0);
-                let under =
-                    |path: &ModPath| *path == at || path.starts_with(sub.as_str());
-                self.env.lexical.modules.insert_cow(at.clone());
-                for p in inner.modules.iter().filter(|p| under(p)) {
-                    self.env.lexical.modules.insert_cow(p.clone());
-                }
-                for (p, binds) in inner.binds.iter().filter(|(p, _)| under(p)) {
-                    self.env.lexical.binds.insert_cow(p.clone(), binds.clone());
-                }
-            }
-        }
+        self.env = env;
     }
 
     fn walk_static_mod_with_sig(
@@ -602,11 +469,11 @@ impl<'a> EnvFreeRefs<'a> {
         let mod_scope = ModPath(scope.append(name));
         let mut inner_lexical = self.env.lexical.clone();
         inner_lexical.modules.insert_cow(mod_scope.clone());
-        self.bind_sig_for_names(&mod_scope, sig, exprs);
+        self.env.bind_sig_for_names(&mod_scope, sig, exprs, &self.dummy_ori);
         self.env.swap_lexical(&mut inner_lexical);
         self.walk_block_at(&mod_scope, exprs, true, None, None);
         self.env.swap_lexical(&mut inner_lexical);
-        self.export_sig_modules(&inner_lexical, &mod_scope, sig);
+        self.env.export_sig_modules(&inner_lexical, &mod_scope, sig);
     }
 
     // CR claude for claude: [dead/low] This, the `Trait` and `Impl` arms of `expr` and
@@ -679,7 +546,12 @@ impl<'a> EnvFreeRefs<'a> {
                     self.expr(scope, m);
                 }
                 let cscope = fresh_block(scope);
-                self.bind_local(&cscope, c.bind.name.as_str());
+                Self::bind_local(
+                    &mut self.env,
+                    &self.dummy_ori,
+                    &cscope,
+                    c.bind.name.as_str(),
+                );
                 self.expr(&cscope, &c.handler);
                 if let Some(a) = c.role.action() {
                     self.expr(&cscope, a);
@@ -698,29 +570,40 @@ impl<'a> EnvFreeRefs<'a> {
                 );
             }
             ExprKind::Seq(sq) => {
-                if let Some(a) = &sq.abort {
-                    self.expr(scope, a);
-                }
-                if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
-                    self.expr(scope, f);
-                }
                 let bscope = fresh_block(scope);
                 match &sq.trigger {
                     Some(expr::SeqTrigger::Bind(b)) => {
                         self.expr(scope, &b.value);
-                        self.walk_block_at(
-                            &bscope,
-                            &sq.body,
-                            false,
-                            Some(&b.pattern),
-                            None,
-                        );
+                        let tscope = fresh_block(scope);
+                        self.bind_pattern(&tscope, &b.pattern);
+                        if let Some(a) = &sq.abort {
+                            self.expr(&tscope, a);
+                        }
+                        if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                            self.expr(&tscope, f);
+                        }
+                        let body_scope = fresh_block(&tscope);
+                        self.walk_block_at(&body_scope, &sq.body, false, None, None);
                     }
                     Some(expr::SeqTrigger::Expr(t)) => {
                         self.expr(scope, t);
+                        if let Some(a) = &sq.abort {
+                            self.expr(scope, a);
+                        }
+                        if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                            self.expr(scope, f);
+                        }
                         self.walk_block_at(&bscope, &sq.body, false, None, None);
                     }
-                    None => self.walk_block_at(&bscope, &sq.body, false, None, None),
+                    None => {
+                        if let Some(a) = &sq.abort {
+                            self.expr(scope, a);
+                        }
+                        if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                            self.expr(scope, f);
+                        }
+                        self.walk_block_at(&bscope, &sq.body, false, None, None);
+                    }
                 }
             }
             ExprKind::SeqMachine(m) => {
@@ -773,7 +656,7 @@ impl<'a> EnvFreeRefs<'a> {
                 let tpath = ModPath(scope.append(&t.name));
                 self.env.lexical.modules.insert_cow(tpath.clone());
                 for m in t.methods.iter() {
-                    self.bind_local(&tpath, &m.name);
+                    Self::bind_local(&mut self.env, &self.dummy_ori, &tpath, &m.name);
                 }
                 self.walk_trait_defaults(scope, t);
             }
@@ -793,7 +676,7 @@ impl<'a> EnvFreeRefs<'a> {
                 ModuleKind::Dynamic { sig, source } => {
                     self.expr(scope, source);
                     let mod_scope = ModPath(scope.append(name));
-                    self.bind_sig_for_names(&mod_scope, sig, &[]);
+                    self.env.bind_sig_for_names(&mod_scope, sig, &[], &self.dummy_ori);
                     for si in sig.items.iter() {
                         if let SigKind::Trait(t) = &si.kind {
                             self.walk_trait_defaults(&mod_scope, t);

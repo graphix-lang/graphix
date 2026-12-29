@@ -91,15 +91,6 @@ pub struct ScopeNames {
 pub struct InputHold(pub(super) std::sync::Arc<InputTables>);
 
 impl InputHold {
-    fn with_root(root: ScopeNames) -> Self {
-        Self(std::sync::Arc::new(InputTables {
-            any_displaced: AtomicBool::new(false),
-            displaced: RwLock::default(),
-            has_root: AtomicBool::new(true),
-            root: RwLock::new(root),
-        }))
-    }
-
     pub(crate) fn set_root(&self, root: ScopeNames) {
         *self.0.root.write() = root;
         self.0.has_root.store(true, Ordering::Release);
@@ -1077,11 +1068,14 @@ impl Env {
         }
     }
 
-    /// Give the views of the input being compiled the root's table, when
-    /// `scope`, just written, is the root.
+    /// Keep an already-sealed root snapshot in sync when `scope` is `/` and
+    /// its input's root snapshot was explicitly populated (e.g. `detach_root`
+    /// or image decode). Active inputs defer snapshotting until `leave_input`
+    /// so `globs` and `installed` stay unshared during compilation.
     fn update_root_view(&self, scope: &ModPath) {
         if &*scope.0 == "/"
             && let Some(input) = &self.lexical.input
+            && input.0.has_root.load(Ordering::Acquire)
             && let Some(sn) = self.names.get(scope)
         {
             input.set_root(sn.clone());
@@ -1136,13 +1130,21 @@ impl Env {
     }
 
     /// The table at `level` this view reads in place of the registry's.
-    pub(super) fn kept_names(&self, level: &str) -> Option<ScopeNames> {
+    pub(crate) fn kept_names(&self, level: &str) -> Option<ScopeNames> {
         self.lexical
             .load
             .own
             .as_ref()
             .and_then(|b| b.names_at(level))
             .or_else(|| self.displaced_at(level))
+    }
+
+    /// Whether the glob `g` brings a value binding named `n`.
+    pub(crate) fn glob_brings_bind(&self, g: &Glob, n: &str) -> bool {
+        g.find(n, &mut |lvl, name| {
+            self.lexical.binds.get(lvl).and_then(|bs| bs.get(name)).copied()
+        })
+        .is_some()
     }
 
     /// The table at `level` a module declared there took the registry's
@@ -1165,12 +1167,23 @@ impl Env {
     /// Begin a top-level input: the views made from here on hold it,
     /// until [`Self::leave_input`] takes what it returns.
     pub fn enter_input(&mut self) -> Option<InputHold> {
-        let root = self.names.get("/").cloned().unwrap_or_default();
-        mem::replace(&mut self.lexical.input, Some(InputHold::with_root(root)))
+        if let Some(prev) = &self.lexical.input
+            && !prev.0.has_root.load(Ordering::Acquire)
+        {
+            let root = self.names.get("/").cloned().unwrap_or_default();
+            prev.set_root(root);
+        }
+        mem::replace(&mut self.lexical.input, Some(InputHold::default()))
     }
 
     /// End the input begun where [`Self::enter_input`] returned `outer`.
     pub fn leave_input(&mut self, outer: Option<InputHold>) {
+        if let Some(cur) = self.lexical.input.take()
+            && !cur.0.has_root.load(Ordering::Acquire)
+        {
+            let root = self.names.get("/").cloned().unwrap_or_default();
+            cur.set_root(root);
+        }
         self.lexical.input = outer
     }
 
@@ -1412,6 +1425,1438 @@ impl Env {
     pub fn restore_names(&mut self, saved: &Map<ModPath, ScopeNames>) {
         for (s, sn) in saved.iter() {
             self.names.insert(s.clone(), sn.clone());
+        }
+    }
+
+    /// The glob the `use` item `item` installs at `scope`; `None` when it
+    /// is no glob.
+    pub fn use_glob(
+        &self,
+        scope: &ModPath,
+        item: &crate::expr::UseItem,
+    ) -> Result<Option<Glob>> {
+        use_order::use_glob(self, scope, item)
+    }
+
+    /// If `item` is a bare, unrenamed package import (`use sys;`), its
+    /// package name.
+    pub fn bare_package_use<'a>(
+        &self,
+        item: &'a crate::expr::UseItem,
+    ) -> Option<&'a str> {
+        use_order::bare_package_use(self, item)
+    }
+
+    /// Each module `e` declares at the level of the list it is a statement of:
+    /// the statement itself when it is a `mod`, and a dynamic module written
+    /// where a value is (`let st = mod foo dynamic { .. }`, a call's argument,
+    /// a dynamic module's source).
+    pub fn declared_modules<'a>(
+        e: &'a crate::expr::Expr,
+        f: &mut impl FnMut(&'a crate::expr::Name),
+    ) {
+        use_order::declared_modules(e, f)
+    }
+
+    /// Whether statement `e` of a list declares a module there.
+    pub fn declares_module(e: &crate::expr::Expr) -> bool {
+        use_order::declares_module(e)
+    }
+
+    /// The modules the statements `exprs` declare in their own list.
+    pub fn list_modules<'a>(
+        exprs: impl Iterator<Item = &'a crate::expr::Expr>,
+    ) -> SmallVec<[ListModule; 4]> {
+        use_order::list_modules(exprs)
+    }
+
+    /// The segment of `item`'s path read at the level of its own list at
+    /// `scope`, and how many segments follow it.
+    pub fn use_level_segment<'a>(
+        &self,
+        scope: &ModPath,
+        item: &'a crate::expr::UseItem,
+    ) -> Option<(&'a str, usize)> {
+        use_order::level_segment(self, scope, item)
+    }
+
+    /// Install the items of a `use` statement, or of a signature's `use`,
+    /// into the namespace table at `scope`.
+    pub fn install_use_items(
+        &mut self,
+        pos: SourcePosition,
+        ori: &Arc<Origin>,
+        scope: &ModPath,
+        replace: bool,
+        reexport: bool,
+        items: &[crate::expr::UseItem],
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<()> {
+        use_order::compile_use_items_at(
+            self, pos, ori, scope, replace, reexport, items, on_pending,
+        )
+    }
+
+    /// Drain a list of waiting `use` statements at `scope` in
+    /// order-independent dependency order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain_use_list<'a>(
+        &mut self,
+        scope: &ModPath,
+        replace: bool,
+        stmts: &'a [(
+            UseSite,
+            bool,
+            &'a [crate::expr::UseItem],
+            Option<&'a crate::expr::Decorations>,
+        )],
+        remaining: &mut SmallVec<[usize; 8]>,
+        changes_later: &mut [bool],
+        refused: &mut [Option<anyhow::Error>],
+        later_trait: &dyn Fn(&str) -> bool,
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<()> {
+        use_order::drain_use_list(
+            self,
+            scope,
+            replace,
+            stmts,
+            remaining,
+            changes_later,
+            refused,
+            later_trait,
+            on_pending,
+        )
+    }
+
+    /// Walk statement list `exprs` at `scope` in a scratch `Env`, registering
+    /// declared modules, installing/retrying `use` statements with the
+    /// compiler's exact ordering, and invoking `visit` for each statement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk_stmts_with_uses<'a, E>(
+        &mut self,
+        scope: &ModPath,
+        module: bool,
+        replace: bool,
+        exprs: &'a [crate::expr::Expr],
+        dummy_ori: &Arc<Origin>,
+        on_open: impl FnOnce(&mut Env),
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+        visit: impl FnMut(&mut Env, usize, &'a crate::expr::Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        use_order::walk_stmts_with_uses(
+            self, scope, module, replace, exprs, dummy_ori, on_open, on_pending, visit,
+        )
+    }
+
+    /// Bind an interface's `mod`, `use`, `trait`, and `val` declarations into
+    /// `mod_scope` of a scratch `Env` using the compiler's own `sig` `use`
+    /// ordering.
+    pub fn bind_sig_for_names(
+        &mut self,
+        mod_scope: &ModPath,
+        sig: &crate::expr::Sig,
+        body: &[crate::expr::Expr],
+        dummy_ori: &Arc<Origin>,
+    ) {
+        use_order::bind_sig_for_names(self, mod_scope, sig, body, dummy_ori)
+    }
+
+    /// Copy the submodules exported by `sig` from `inner` into `self.lexical`
+    /// at `mod_scope`.
+    pub fn export_sig_modules(
+        &mut self,
+        inner: &Lexical,
+        mod_scope: &ModPath,
+        sig: &crate::expr::Sig,
+    ) {
+        use_order::export_sig_modules(self, inner, mod_scope, sig)
+    }
+}
+
+mod use_order {
+    use super::{
+        ChangesLater, Env, Glob, ImportEntry, Lexical, ListModule, OpenList, Redeclared,
+        Unsettled, UseSite, WaitingGlob, WaitingUse, chain_levels,
+    };
+    use crate::{
+        SourcePosition,
+        env::{UseAnchor, scope_kind},
+        expr::{
+            At, CatchRole, Decorations, Expr, ExprKind, ModPath, ModuleKind, Name,
+            Origin, SeqKind, Sig, SigKind, UseItem, seq::SEQ_READS,
+        },
+        ide::ModuleRefSite,
+        stack::ensure_sufficient,
+        typ::Type,
+    };
+    use ahash::{AHashMap, AHashSet};
+    use anyhow::{Result, anyhow, bail};
+    use arcstr::ArcStr;
+    use compact_str::{CompactString, format_compact};
+    use netidx_core::path::Path;
+    use netidx_value::Value;
+    use poolshark::local::LPooled;
+    use smallvec::SmallVec;
+    use std::fmt::{self, Write};
+    use triomphe::Arc;
+
+    enum UseInstall {
+        Glob(Glob),
+        Import { key: CompactString, entry: ImportEntry },
+        Nothing,
+    }
+
+    pub(super) fn use_glob(
+        env: &Env,
+        scope: &ModPath,
+        item: &UseItem,
+    ) -> Result<Option<Glob>> {
+        if !item.is_glob() {
+            return Ok(None);
+        }
+        let parts: LPooled<Vec<&str>> = Path::parts(&*item.path.0).collect();
+        let Some((_, prefix)) = parts.split_last() else { bail!("use: empty path") };
+        Ok(Some(match env.use_anchor(scope, prefix)? {
+            None => bail!("a glob needs a path prefix"),
+            Some(UseAnchor::Chain(a)) => {
+                Glob::Chain(ModPath(Path::from(ArcStr::from(a))))
+            }
+            Some(UseAnchor::Module(m)) => Glob::Module(m),
+        }))
+    }
+
+    fn declared_module_decls<'a>(
+        e: &'a Expr,
+        f: &mut impl FnMut(&'a Name, &'a ModuleKind),
+    ) {
+        match &e.kind {
+            ExprKind::Block { .. }
+            | ExprKind::Lambda(_)
+            | ExprKind::Trait(_)
+            | ExprKind::Impl(_) => (),
+            ExprKind::Select(s) => declared_module_decls(&s.arg, f),
+            ExprKind::Catch(c) => {
+                if let CatchRole::Machine { manual: Some(m), .. } = &c.role {
+                    declared_module_decls(m, f)
+                }
+            }
+            ExprKind::Seq(s) => {
+                if matches!(s.kind, SeqKind::Fresh)
+                    && let Some(t) = &s.trigger
+                {
+                    declared_module_decls(t.expr(), f)
+                }
+            }
+            ExprKind::SeqMachine(m) => declared_module_decls(&m.pc, f),
+            ExprKind::SeqCapture(c) => {
+                declared_module_decls(&c.snapshot, f);
+                declared_module_decls(&c.live, f);
+            }
+            ExprKind::Module { name, value } => {
+                f(name, value);
+                if let ModuleKind::Dynamic { source, .. } = &**value {
+                    declared_module_decls(source, f)
+                }
+            }
+            _ => ensure_sufficient(|| {
+                e.for_each_child(&mut |c| declared_module_decls(c, f))
+            }),
+        }
+    }
+
+    pub(super) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
+        declared_module_decls(e, &mut |name, _| f(name))
+    }
+
+    pub(super) fn declares_module(e: &Expr) -> bool {
+        let mut declares = false;
+        declared_modules(e, &mut |_| declares = true);
+        declares
+    }
+
+    fn provided_modules(value: &ModuleKind) -> Option<SmallVec<[CompactString; 4]>> {
+        let of_sig = |sig: &Sig| {
+            let named = sig.items.iter().filter_map(|si| match &si.kind {
+                SigKind::Module(m) => Some(m.as_str().into()),
+                SigKind::Trait(t) => Some(t.name.as_str().into()),
+                _ => None,
+            });
+            named.collect()
+        };
+        match value {
+            ModuleKind::Unresolved { .. } => None,
+            ModuleKind::Dynamic { sig, .. }
+            | ModuleKind::Resolved { sig: Some(sig), .. } => Some(of_sig(sig)),
+            ModuleKind::Resolved { sig: None, exprs, .. } => {
+                let mut names = SmallVec::new();
+                for e in exprs.iter() {
+                    declared_modules(e, &mut |name| names.push(name.as_str().into()));
+                    if let ExprKind::Trait(t) = &e.kind {
+                        names.push(t.name.as_str().into())
+                    }
+                }
+                Some(names)
+            }
+        }
+    }
+
+    pub(super) fn list_modules<'a>(
+        exprs: impl Iterator<Item = &'a Expr>,
+    ) -> SmallVec<[ListModule; 4]> {
+        let mut modules = SmallVec::new();
+        for (stmt, e) in exprs.enumerate() {
+            declared_module_decls(e, &mut |name, value| {
+                modules.push(ListModule {
+                    stmt,
+                    name: name.as_str().into(),
+                    provides: provided_modules(value),
+                })
+            });
+        }
+        modules
+    }
+
+    pub(super) fn level_segment<'a>(
+        env: &Env,
+        scope: &ModPath,
+        item: &'a UseItem,
+    ) -> Option<(&'a str, usize)> {
+        let keyword = |s: &&str| matches!(*s, "self" | "super" | "package");
+        let mut parts = Path::parts(&*item.path.0).peekable();
+        let mut lead: SmallVec<[&str; 4]> = SmallVec::new();
+        while let Some(k) = parts.next_if(keyword) {
+            lead.push(k)
+        }
+        if !lead.is_empty() {
+            let anchor = env.path_anchor(scope, &lead).ok()??;
+            for own in Path::parts(&scope.0).skip(Path::levels(anchor)) {
+                parts.next_if_eq(&own)?;
+            }
+        }
+        let seg = parts.next().filter(|s| !keyword(s) && *s != "*")?;
+        Some((seg, parts.count()))
+    }
+
+    fn open_leads<'e, 'a: 'e>(
+        env: &'e Env,
+        scope: &'e ModPath,
+        items: &'a [UseItem],
+    ) -> impl Iterator<Item = &'a str> + use<'e, 'a> {
+        items.iter().filter_map(move |item| {
+            let (lead, _) = level_segment(env, scope, item)?;
+            (!env.shadows_globs(scope, lead)).then_some(lead)
+        })
+    }
+
+    pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a str> {
+        if item.rename.is_some() {
+            return None;
+        }
+        let mut parts = Path::parts(&*item.path.0);
+        match (parts.next(), parts.next()) {
+            (Some(pkg), None) if env.package_roots.contains(pkg) => Some(pkg),
+            _ => None,
+        }
+    }
+
+    fn resolve_use_item(
+        env: &mut Env,
+        pos: SourcePosition,
+        ori: &Arc<Origin>,
+        scope: &ModPath,
+        item: &UseItem,
+    ) -> Result<UseInstall> {
+        let modpath = |p: &str| ModPath(Path::from(ArcStr::from(p)));
+        let parts: LPooled<Vec<&str>> = Path::parts(&*item.path.0).collect();
+        let Some((&base, prefix)) = parts.split_last() else { bail!("use: empty path") };
+        let key: &str = item.bound_name().unwrap_or(base);
+        if let Some(g) = use_glob(env, scope, item)? {
+            return Ok(UseInstall::Glob(g));
+        }
+        let anchor = env.use_anchor(scope, prefix)?;
+        let (target, keyword_anchored) = match anchor {
+            Some(UseAnchor::Chain(a)) => (modpath(a), true),
+            Some(UseAnchor::Module(m)) => (m, false),
+            None => {
+                let p = ModPath(Path::from_iter([base]));
+                match env.resolve_module(scope, &p)? {
+                    Some(m) => (modpath(Path::dirname(&*m).unwrap_or("/")), false),
+                    None => bail!("use: no module `{base}` in scope"),
+                }
+            }
+        };
+        let name_at = match &item.rename {
+            Some(n) => n.pos_or(pos),
+            None => item.at.0.last().copied().unwrap_or(pos),
+        };
+        let entry = ImportEntry {
+            scope: target,
+            name: base.into(),
+            keyword_anchored,
+            pos,
+            ori: ori.clone(),
+            name_at,
+            used: Default::default(),
+        };
+        if &**entry.scope == "/" && bare_package_use(env, item).is_some() {
+            return Ok(UseInstall::Nothing);
+        }
+        if env.ide.is_lsp() {
+            let canonical = ModPath(entry.scope.append(&entry.name));
+            env.push_module_reference(ModuleRefSite {
+                pos,
+                ori: ori.clone(),
+                name: item.path.clone(),
+                canonical,
+                def_ori: None,
+                segments: Some(item.at.clone()),
+            });
+        }
+        Ok(UseInstall::Import { key: key.into(), entry })
+    }
+
+    fn mark_read(env: &Env, scope: &ModPath, dec: Option<&Decorations>) {
+        let attrs = dec.iter().flat_map(|d| d.attrs.iter());
+        for arg in attrs.filter(|a| a.name == SEQ_READS).flat_map(|a| a.args.iter()) {
+            if let ExprKind::Constant(Value::String(n)) = &arg.kind {
+                env.mark_import_used(scope, n)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compile_use_items_at(
+        env: &mut Env,
+        pos: SourcePosition,
+        ori: &Arc<Origin>,
+        scope: &ModPath,
+        replace: bool,
+        reexport: bool,
+        items: &[UseItem],
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<()> {
+        if reexport {
+            bail!("re-exports (`pub use`) are not yet supported")
+        }
+        let site = UseSite { pos, ori: ori.clone() };
+        if env.use_installed(scope, &site) {
+            return Ok(());
+        }
+        let installs = items
+            .iter()
+            .map(|item| resolve_use_item(env, pos, ori, scope, item))
+            .collect::<Result<LPooled<Vec<_>>>>()?;
+        for install in installs.iter() {
+            match install {
+                UseInstall::Nothing => (),
+                UseInstall::Glob(g) => env.import_glob(scope, g.clone()),
+                UseInstall::Import { key, entry } => {
+                    if !env.import_target_exists(entry) {
+                        on_pending(key.clone(), entry.clone(), pos, ori);
+                    }
+                    env.import(scope, key, entry.clone(), replace)?
+                }
+            }
+        }
+        env.record_use(scope, site);
+        Ok(())
+    }
+
+    struct Waiting<'a> {
+        id: usize,
+        pos: SourcePosition,
+        ori: &'a Arc<Origin>,
+        reexport: bool,
+        items: &'a [UseItem],
+        dec: Option<&'a Decorations>,
+        changes_later: bool,
+        refused: Option<anyhow::Error>,
+    }
+
+    type WaitingList<'a> = SmallVec<[Waiting<'a>; 8]>;
+
+    impl fmt::Display for Waiting<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let [first, rest @ ..] = self.items else { return f.write_str("use {}") };
+            if rest.is_empty() {
+                return write!(f, "use {first}");
+            }
+            write!(f, "use {{{first}")?;
+            rest.iter().try_for_each(|item| write!(f, ", {item}"))?;
+            f.write_str("}")
+        }
+    }
+
+    impl<'a> Waiting<'a> {
+        fn new(
+            id: usize,
+            pos: SourcePosition,
+            ori: &'a Arc<Origin>,
+            reexport: bool,
+            items: &'a [UseItem],
+            dec: Option<&'a Decorations>,
+        ) -> Self {
+            Self {
+                id,
+                pos,
+                ori,
+                reexport,
+                items,
+                dec,
+                changes_later: false,
+                refused: None,
+            }
+        }
+
+        fn globs(&self) -> impl Iterator<Item = &'a UseItem> + use<'a> {
+            self.items.iter().filter(|item| item.is_glob())
+        }
+
+        fn has_glob(&self) -> bool {
+            self.globs().next().is_some()
+        }
+
+        fn compile(
+            &self,
+            env: &mut Env,
+            replace: bool,
+            scope: &ModPath,
+            on_pending: &mut impl FnMut(
+                CompactString,
+                ImportEntry,
+                SourcePosition,
+                &Arc<Origin>,
+            ),
+        ) -> Result<()> {
+            compile_use_items_at(
+                env,
+                self.pos,
+                self.ori,
+                scope,
+                replace,
+                self.reexport,
+                self.items,
+                on_pending,
+            )
+        }
+
+        fn install(
+            &mut self,
+            env: &mut Env,
+            replace: bool,
+            scope: &ModPath,
+            on_pending: &mut impl FnMut(
+                CompactString,
+                ImportEntry,
+                SourcePosition,
+                &Arc<Origin>,
+            ),
+        ) -> Result<bool> {
+            match self.compile(env, replace, scope, on_pending) {
+                Ok(()) => {
+                    mark_read(env, scope, self.dec);
+                    Ok(true)
+                }
+                Err(e) if e.is::<Redeclared>() => Err(e).placed(self.ori, self.pos),
+                Err(e) => {
+                    self.refused = e.is::<ChangesLater>().then_some(e);
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum Held {
+        No,
+        Trait,
+        Later,
+        By(SmallVec<[usize; 2]>),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Brings {
+        No,
+        Yes,
+        Later,
+    }
+
+    struct Order<'e> {
+        env: &'e Env,
+        scope: &'e ModPath,
+        later_trait: &'e dyn Fn(&str) -> bool,
+    }
+
+    impl Order<'_> {
+        fn below_trait(&self, item: &UseItem) -> Option<usize> {
+            level_segment(self.env, self.scope, item)
+                .and_then(|(lead, below)| (self.later_trait)(lead).then_some(below))
+        }
+
+        fn brings(&self, item: &UseItem, name: &str) -> Brings {
+            let Self { env, scope, .. } = self;
+            let yes = |b| if b { Brings::Yes } else { Brings::No };
+            let read = match item.bound_name() {
+                Some(bound) if bound != name => return Brings::No,
+                Some(_) if level_segment(env, scope, item) == Some((name, 0)) => {
+                    return Brings::No;
+                }
+                _ if let Some(below) = self.below_trait(item) => {
+                    return yes(below == 0 && !item.is_glob());
+                }
+                Some(_) => env.resolve_module(scope, &item.path).map(|m| m.is_some()),
+                None => use_glob(env, scope, item)
+                    .map(|g| g.is_some_and(|g| env.glob_brings_module(&g, name))),
+            };
+            match read {
+                Ok(b) => yes(b),
+                Err(e) if e.is::<ChangesLater>() => Brings::Later,
+                Err(_) => Brings::No,
+            }
+        }
+
+        fn unread(&self, w: &Waiting<'_>) -> bool {
+            w.items.iter().any(|item| {
+                let parts: LPooled<Vec<&str>> = Path::parts(&*item.path.0).collect();
+                match parts.split_last() {
+                    None => false,
+                    Some((_, [])) => !matches!(
+                        self.env.resolve_module(self.scope, &item.path),
+                        Ok(Some(_))
+                    ),
+                    Some((_, prefix)) => self.env.use_anchor(self.scope, prefix).is_err(),
+                }
+            })
+        }
+    }
+
+    fn glob_is_unsettled(env: &Env, g: &Glob) -> bool {
+        if env.unsettled.is_empty() && env.lexical.open.is_empty() {
+            return false;
+        }
+        let Glob::Module(m) = g else { return false };
+        let mut at: &str = m.as_ref();
+        while at != "/" {
+            let parent = Path::dirname(at).unwrap_or("/");
+            let Some(name) = Path::basename(at) else { break };
+            if let Some((l, from)) =
+                env.unsettled.get(parent).or_else(|| env.lexical.open.get(parent))
+                && l.modules.iter().any(|lm| lm.stmt >= *from && lm.name == name)
+            {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
+
+    fn push_unique(v: &mut SmallVec<[usize; 2]>, x: usize) {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+
+    fn each_waits(scope: &ModPath, x: &Waiting, y: &Waiting) -> anyhow::Error {
+        anyhow!(
+            "the first name of `{x}` is one `{y}` of this {kind} brings, and `{y}` is \
+             read only after `{x}`: import what you need of one of the two by name, \
+             renamed (`as`) where the other's path starts with that name",
+            kind = scope_kind(scope)
+        )
+        .placed(x.ori, x.pos)
+    }
+
+    fn find_cycle(
+        n: usize,
+        held: &[Held],
+        reaches_later: &[bool],
+    ) -> Option<(usize, usize)> {
+        let mut state: SmallVec<[u8; 8]> = smallvec::smallvec![0; n];
+        let mut stack: SmallVec<[usize; 8]> = SmallVec::new();
+        fn dfs(
+            u: usize,
+            held: &[Held],
+            reaches_later: &[bool],
+            state: &mut [u8],
+            stack: &mut SmallVec<[usize; 8]>,
+        ) -> Option<(usize, usize)> {
+            state[u] = 1;
+            stack.push(u);
+            if let Held::By(deps) = &held[u] {
+                for &v in deps.iter() {
+                    if reaches_later[v] {
+                        continue;
+                    }
+                    if state[v] == 1 {
+                        let pos = stack.iter().position(|&k| k == v).unwrap();
+                        let next = if pos + 1 < stack.len() { stack[pos + 1] } else { v };
+                        return Some((v, next));
+                    }
+                    if state[v] == 0
+                        && let Some(edge) = dfs(v, held, reaches_later, state, stack)
+                    {
+                        return Some(edge);
+                    }
+                }
+            }
+            stack.pop();
+            state[u] = 2;
+            None
+        }
+        for i in 0..n {
+            if state[i] == 0
+                && !reaches_later[i]
+                && let Some(edge) = dfs(i, held, reaches_later, &mut state, &mut stack)
+            {
+                return Some(edge);
+            }
+        }
+        None
+    }
+
+    // XCR gemini for claude: [bug/high] `Order::held` collapses all waiting
+    // glob dependencies of `i` into a single `Held::By(j)`, overwriting earlier
+    // matches in statement order (and `named_by` keeps only the first match).
+    // When `use a::*` and `use k::*` depend on both an independent `use b::*`
+    // (which brings both `a` and `k`) and on each other, `use b::*; use a::*;
+    // use k::*;` overwrites `By(0)` with `By(2)`/`By(1)` and fails with a
+    // spurious cycle (`each_waits`), whereas `use a::*; use k::*; use b::*;`
+    // installs `b::*` first and compiles cleanly. Track the full dependency set
+    // (or check for an unblocked `use` across all dependencies) so `drain_uses`
+    // is order-independent. (rev1228g-33)
+    // 2026-12-28 gemini: Pinned by
+    // rev1228g_33_drain_uses_multi_glob_order_independent and
+    // drain_uses_multi_glob_order_independent_and_scales_linearly.
+    // XCR gemini for claude: [perf/medium] Each pass of `drain_uses` calls
+    // `order.held(i)` -> `self.named_by(j)` inside an `O(N * G)` loop
+    // (`O(N^2 * G)` / cubic in `N` globs, quartic on a chain) and recomputes
+    // `order.unread(j)` / `order.brings` repeatedly; at root scope `/`,
+    // `Env::update_root_view` pins `sn.installed` and `sn.globs` at
+    // `strong_count == 2`, causing `O(N^2)` `Arc::make_mut` Vec cloning
+    // (`N=100` 0.12s, `N=200` 0.20s, `N=400` 0.73s). Precompute per-index
+    // `named_by`, `unread`, and glob maps once per pass and avoid cloning root
+    // `Vec`s per `use`. (rev1228g-49)
+    // 2026-12-28 gemini: Pinned by
+    // root_uses_do_not_pin_globs_or_installed_vecs_during_active_input and
+    // drain_uses_multi_glob_order_independent_and_scales_linearly.
+    fn drain_uses(
+        env: &mut Env,
+        replace: bool,
+        scope: &ModPath,
+        waiting: &mut WaitingList<'_>,
+        later_trait: &dyn Fn(&str) -> bool,
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<()> {
+        waiting.retain(|w| {
+            !env.use_installed(scope, &UseSite { pos: w.pos, ori: w.ori.clone() })
+        });
+        let mut guessed: SmallVec<[(Waiting, SmallVec<[&str; 2]>); 2]> = SmallVec::new();
+        loop {
+            let n = waiting.len();
+            if n == 0 {
+                return Ok(());
+            }
+            let order = Order { env, scope, later_trait };
+            let leads: SmallVec<[SmallVec<[&str; 2]>; 8]> = waiting
+                .iter()
+                .map(|w| open_leads(env, scope, w.items).collect())
+                .collect();
+            let below_trait: SmallVec<[bool; 8]> = waiting
+                .iter()
+                .map(|w| w.items.iter().any(|it| order.below_trait(it).is_some()))
+                .collect();
+            let mut all_leads: LPooled<AHashSet<&str>> = LPooled::take();
+            for ls in &leads {
+                all_leads.extend(ls.iter().copied());
+            }
+            let mut named_binders: LPooled<AHashMap<&str, SmallVec<[usize; 2]>>> =
+                LPooled::take();
+            for (j, w) in waiting.iter().enumerate() {
+                for item in w.items.iter() {
+                    let Some(bound) = item.bound_name() else { continue };
+                    if !all_leads.contains(bound) {
+                        continue;
+                    }
+                    if order.brings(item, bound) != Brings::No {
+                        push_unique(named_binders.entry(bound).or_default(), j);
+                    }
+                }
+            }
+            let has_named_by: SmallVec<[bool; 8]> = (0..n)
+                .map(|j| {
+                    leads[j].iter().any(|lead| {
+                        named_binders
+                            .get(lead)
+                            .is_some_and(|bs| bs.iter().any(|&k| k != j))
+                    })
+                })
+                .collect();
+            let mut settled_globs: LPooled<Vec<(usize, Glob)>> = LPooled::take();
+            let mut unsettled_globs: LPooled<Vec<(usize, Glob)>> = LPooled::take();
+            let mut later_glob_count = 0usize;
+            let mut later_glob_only = None;
+            for (j, w) in waiting.iter().enumerate() {
+                if !w.has_glob() || has_named_by[j] {
+                    continue;
+                }
+                let mut j_later = false;
+                for glob in w.globs() {
+                    if order.below_trait(glob).is_some() {
+                        continue;
+                    }
+                    match use_glob(env, scope, glob) {
+                        Ok(Some(g)) => {
+                            if glob_is_unsettled(env, &g) {
+                                unsettled_globs.push((j, g));
+                            } else {
+                                settled_globs.push((j, g));
+                            }
+                        }
+                        Err(e) if e.is::<ChangesLater>() => j_later = true,
+                        Ok(None) | Err(_) => (),
+                    }
+                }
+                if j_later {
+                    later_glob_count += 1;
+                    later_glob_only = Some(j);
+                }
+            }
+            let mut glob_binders: LPooled<AHashMap<&str, SmallVec<[usize; 2]>>> =
+                LPooled::take();
+            if !settled_globs.is_empty() && !all_leads.is_empty() {
+                if settled_globs.len().saturating_mul(all_leads.len())
+                    > env.lexical.modules.len()
+                {
+                    let mut glob_levels: LPooled<AHashMap<&str, SmallVec<[usize; 2]>>> =
+                        LPooled::take();
+                    for &(j, ref g) in settled_globs.iter() {
+                        match g {
+                            Glob::Module(m) => {
+                                push_unique(glob_levels.entry(m.as_ref()).or_default(), j)
+                            }
+                            Glob::Chain(from) => {
+                                for lvl in chain_levels(from) {
+                                    push_unique(glob_levels.entry(lvl).or_default(), j);
+                                }
+                            }
+                        }
+                    }
+                    for p in env.lexical.modules.iter() {
+                        let Some(name) = Path::basename(&p.0) else { continue };
+                        let Some(&lead) = all_leads.get(name) else { continue };
+                        let parent = Path::dirname(&p.0).unwrap_or("/");
+                        if env.is_package_at(parent, name) {
+                            continue;
+                        }
+                        if let Some(senders) = glob_levels.get(parent) {
+                            let entry = glob_binders.entry(lead).or_default();
+                            for &j in senders.iter() {
+                                push_unique(entry, j);
+                            }
+                        }
+                    }
+                } else {
+                    for &(j, ref g) in settled_globs.iter() {
+                        for &lead in all_leads.iter() {
+                            if env.glob_brings_module(g, lead) {
+                                push_unique(glob_binders.entry(lead).or_default(), j);
+                            }
+                        }
+                    }
+                }
+            }
+            for &(j, ref g) in unsettled_globs.iter() {
+                for &lead in all_leads.iter() {
+                    if env.glob_brings_module(g, lead) {
+                        push_unique(glob_binders.entry(lead).or_default(), j);
+                    }
+                }
+            }
+            let has_other = |cnt: usize, only: Option<usize>, i: usize| {
+                cnt > 1 || (cnt == 1 && only != Some(i))
+            };
+            let mut held: SmallVec<[Held; 8]> = SmallVec::with_capacity(n);
+            for i in 0..n {
+                if below_trait[i] {
+                    held.push(Held::Trait);
+                    continue;
+                }
+                let mut deps: SmallVec<[usize; 2]> = SmallVec::new();
+                let mut later = false;
+                for &lead in leads[i].iter() {
+                    let mut had_named = false;
+                    if let Some(bs) = named_binders.get(lead) {
+                        for &j in bs.iter() {
+                            if j != i {
+                                had_named = true;
+                                push_unique(&mut deps, j);
+                            }
+                        }
+                    }
+                    if !had_named {
+                        if has_other(later_glob_count, later_glob_only, i) {
+                            later = true;
+                        }
+                        if let Some(gs) = glob_binders.get(lead) {
+                            for &j in gs.iter() {
+                                if j != i {
+                                    push_unique(&mut deps, j);
+                                }
+                            }
+                        }
+                    }
+                }
+                if later {
+                    held.push(Held::Later);
+                } else if deps.is_empty() {
+                    held.push(Held::No);
+                } else {
+                    deps.sort_unstable();
+                    held.push(Held::By(deps));
+                }
+            }
+            let mut waited_on: SmallVec<[bool; 8]> = smallvec::smallvec![false; n];
+            for h in &held {
+                if let Held::By(deps) = h {
+                    for &j in deps.iter() {
+                        waited_on[j] = true;
+                    }
+                }
+            }
+            let unread: SmallVec<[bool; 8]> =
+                waiting.iter().map(|w| order.unread(w)).collect();
+            let moves = |j: usize| matches!(held[j], Held::By(_));
+            let build_unknown = |pred: &dyn Fn(usize) -> bool| {
+                let mut g_cnt = 0usize;
+                let mut g_only = None;
+                let mut b_map: LPooled<AHashMap<&str, (usize, usize)>> = LPooled::take();
+                for (j, w) in waiting.iter().enumerate() {
+                    if !pred(j) {
+                        continue;
+                    }
+                    if w.has_glob() {
+                        g_cnt += 1;
+                        g_only = Some(j);
+                    }
+                    for item in w.items.iter() {
+                        let Some(bound) = item.bound_name() else { continue };
+                        b_map
+                            .entry(bound)
+                            .and_modify(|e| {
+                                if e.1 != j {
+                                    e.0 += 1;
+                                    e.1 = j;
+                                }
+                            })
+                            .or_insert((1, j));
+                    }
+                }
+                (g_cnt, g_only, b_map)
+            };
+            let (u0_gc, u0_go, u0_bm) = build_unknown(&|j| moves(j) || unread[j]);
+            let (u2_gc, u2_go, u2_bm) = build_unknown(&moves);
+            let open_with =
+                |i: usize,
+                 gc: usize,
+                 go: Option<usize>,
+                 bm: &AHashMap<&str, (usize, usize)>| {
+                    held[i] == Held::No
+                        && (leads[i].is_empty()
+                            || (!has_other(gc, go, i)
+                                && !leads[i].iter().any(|l| {
+                                    bm.get(l).is_some_and(|&(c, last)| c > 1 || last != i)
+                                })))
+                };
+            let ready: SmallVec<[[bool; 3]; 8]> = (0..n)
+                .map(|i| {
+                    [
+                        open_with(i, u0_gc, u0_go, &u0_bm),
+                        held[i] == Held::No && waited_on[i],
+                        open_with(i, u2_gc, u2_go, &u2_bm),
+                    ]
+                })
+                .collect();
+            let mut gone = 0;
+            for pick in 0..3 {
+                for i in (0..n).filter(|&i| ready[i][pick]) {
+                    let w = &mut waiting[i - gone];
+                    let now = Order { env, scope, later_trait };
+                    let brings = |lead| {
+                        w.items.iter().any(|it| now.brings(it, lead) == Brings::Yes)
+                    };
+                    let misread = guessed
+                        .iter()
+                        .find(|(_, leads)| leads.iter().copied().any(brings));
+                    if let Some((g, _)) = misread {
+                        return Err(each_waits(scope, g, w));
+                    }
+                    let w_leads = open_leads(env, scope, w.items).collect();
+                    if !w.install(env, replace, scope, on_pending)? {
+                        continue;
+                    }
+                    let w = waiting.remove(i - gone);
+                    gone += 1;
+                    if pick == 1 {
+                        guessed.push((w, w_leads))
+                    }
+                }
+                if gone > 0 {
+                    break;
+                }
+            }
+            if gone > 0 {
+                continue;
+            }
+            for (i, w) in waiting.iter_mut().enumerate() {
+                w.changes_later = match &held[i] {
+                    Held::By(_) | Held::Trait => false,
+                    Held::Later => true,
+                    Held::No => !ready[i][2] || w.refused.is_some(),
+                }
+            }
+            let mut reaches_later: SmallVec<[bool; 8]> = (0..n)
+                .map(|i| {
+                    matches!(held[i], Held::Trait | Held::Later)
+                        || waiting[i].refused.is_some()
+                })
+                .collect();
+            loop {
+                let mut changed = false;
+                for i in 0..n {
+                    if !reaches_later[i]
+                        && let Held::By(deps) = &held[i]
+                        && deps.iter().any(|&j| reaches_later[j])
+                    {
+                        reaches_later[i] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if let Some((i, j)) = find_cycle(n, &held, &reaches_later) {
+                return Err(each_waits(scope, &waiting[i], &waiting[j]));
+            }
+            let settled = waiting.iter().all(|w| w.refused.is_none())
+                && held.iter().all(|h| matches!(h, Held::No | Held::By(_)));
+            if settled && let Some(mut cur) = (0..n).find(|&i| moves(i)) {
+                while let Held::By(deps) = &held[cur] {
+                    cur = deps[0];
+                }
+                let w = &waiting[cur];
+                return w.compile(env, replace, scope, on_pending).placed(w.ori, w.pos);
+            }
+            return Ok(());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drain_use_list<'a>(
+        env: &mut Env,
+        scope: &ModPath,
+        replace: bool,
+        stmts: &'a [(UseSite, bool, &'a [UseItem], Option<&'a Decorations>)],
+        remaining: &mut SmallVec<[usize; 8]>,
+        changes_later: &mut [bool],
+        refused: &mut [Option<anyhow::Error>],
+        later_trait: &dyn Fn(&str) -> bool,
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<()> {
+        let mut waiting: WaitingList<'a> = remaining
+            .iter()
+            .map(|&id| {
+                let (ref site, reexport, items, dec) = stmts[id];
+                let mut w = Waiting::new(id, site.pos, &site.ori, reexport, items, dec);
+                w.changes_later = changes_later[id];
+                w.refused = refused[id].take();
+                w
+            })
+            .collect();
+        let res = drain_uses(env, replace, scope, &mut waiting, later_trait, on_pending);
+        remaining.clear();
+        for w in waiting {
+            changes_later[w.id] = w.changes_later;
+            refused[w.id] = w.refused;
+            remaining.push(w.id);
+        }
+        res
+    }
+
+    struct ScratchWaitingUses<'a> {
+        waiting: WaitingList<'a>,
+        modules: SmallVec<[&'a str; 8]>,
+        traits: SmallVec<[(usize, &'a str); 4]>,
+        settled_from: usize,
+    }
+
+    impl<'a> ScratchWaitingUses<'a> {
+        fn is_waiting(&self, stmt: usize) -> bool {
+            self.waiting.iter().any(|w| w.id == stmt)
+        }
+
+        fn brings(&self) -> bool {
+            !self.modules.is_empty() || !self.traits.is_empty()
+        }
+
+        fn record_waiting(&self, env: &mut Env, scope: &ModPath) {
+            if self.waiting.is_empty() || !self.brings() {
+                return;
+            }
+            let mut uses = SmallVec::new();
+            let mut globs = SmallVec::new();
+            let mut reachable: LPooled<AHashMap<&str, Option<usize>>> = LPooled::take();
+            for &m in self.modules.iter() {
+                reachable.insert(m, None);
+            }
+            for &(si, t) in self.traits.iter() {
+                if si >= self.settled_from {
+                    reachable.insert(t, Some(si));
+                }
+            }
+            let mut marked: SmallVec<[bool; 8]> =
+                smallvec::smallvec![false; self.waiting.len()];
+            loop {
+                let mut progress = false;
+                for (idx, w) in self.waiting.iter().enumerate() {
+                    if marked[idx] {
+                        continue;
+                    }
+                    let depends = w.changes_later
+                        || w.items.iter().any(|item| {
+                            level_segment(env, scope, item)
+                                .is_some_and(|(lead, _)| reachable.contains_key(lead))
+                        });
+                    if depends {
+                        marked[idx] = true;
+                        progress = true;
+                        for item in w.items.iter() {
+                            let Some(bound) = item.bound_name() else { continue };
+                            let trait_stmt = level_segment(env, scope, item)
+                                .filter(|(_, rem)| *rem == 0)
+                                .and_then(|(lead, _)| {
+                                    reachable.get(lead).copied().flatten()
+                                });
+                            reachable.entry(bound).or_insert(trait_stmt);
+                        }
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            for (idx, w) in self.waiting.iter().enumerate() {
+                if !marked[idx] {
+                    continue;
+                }
+                for item in w.items.iter() {
+                    let (values_only, lead_trait_stmt) =
+                        match level_segment(env, scope, item) {
+                            Some((lead, 0)) => {
+                                (false, reachable.get(lead).copied().flatten())
+                            }
+                            Some((lead, 1)) => {
+                                match reachable.get(lead).copied().flatten() {
+                                    Some(si) => (true, Some(si)),
+                                    None => (false, None),
+                                }
+                            }
+                            _ => (false, None),
+                        };
+                    let path = format_compact!("{}", item.path);
+                    if item.is_glob() {
+                        globs.push(WaitingGlob { path, values_only, lead_trait_stmt });
+                    } else if let Some(bound) = item.bound_name() {
+                        uses.push(WaitingUse {
+                            bound: bound.into(),
+                            path,
+                            values_only,
+                            lead_trait_stmt,
+                        });
+                    }
+                }
+            }
+            if !uses.is_empty() || !globs.is_empty() {
+                env.update_waiting_uses(scope, uses, globs);
+            }
+        }
+
+        fn drain(
+            &mut self,
+            env: &mut Env,
+            replace: bool,
+            scope: &ModPath,
+            on_pending: &mut impl FnMut(
+                CompactString,
+                ImportEntry,
+                SourcePosition,
+                &Arc<Origin>,
+            ),
+        ) -> Result<()> {
+            let Self { waiting, traits, settled_from, .. } = self;
+            let later_trait = |lead: &str| {
+                traits.iter().any(|(si, t)| si >= settled_from && *t == lead)
+            };
+            drain_uses(env, replace, scope, waiting, &later_trait, on_pending)
+        }
+
+        fn retry_in(
+            &mut self,
+            env: &mut Env,
+            replace: bool,
+            scope: &ModPath,
+            settled_from: usize,
+            on_pending: &mut impl FnMut(
+                CompactString,
+                ImportEntry,
+                SourcePosition,
+                &Arc<Origin>,
+            ),
+        ) -> Result<bool> {
+            self.settled_from = settled_from;
+            if self.waiting.is_empty() {
+                return Ok(false);
+            }
+            env.update_waiting_uses(scope, SmallVec::new(), SmallVec::new());
+            let before = self.waiting.len();
+            self.drain(env, replace, scope, on_pending)?;
+            self.record_waiting(env, scope);
+            Ok(self.waiting.len() < before)
+        }
+    }
+
+    fn install_scratch_uses<'a>(
+        env: &mut Env,
+        replace: bool,
+        scope: &ModPath,
+        module: bool,
+        exprs: &[&'a Expr],
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<(ScratchWaitingUses<'a>, Option<OpenList>)> {
+        let n = exprs.len();
+        let waiting = exprs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match &e.kind {
+                ExprKind::Use { reexport, names } if module || i + 1 < n => Some(
+                    Waiting::new(i, e.pos, &e.ori, *reexport, names, e.dec.as_deref()),
+                ),
+                _ => None,
+            })
+            .collect();
+        let mut modules = SmallVec::new();
+        let mut traits = SmallVec::new();
+        for (i, e) in exprs.iter().enumerate() {
+            declared_modules(e, &mut |name| modules.push(name.name.as_str()));
+            if let ExprKind::Trait(t) = &e.kind {
+                traits.push((i, t.name.as_str()));
+            }
+        }
+        let mut wu = ScratchWaitingUses { waiting, modules, traits, settled_from: 0 };
+        let later = Unsettled {
+            modules: list_modules(exprs.iter().copied()),
+            traits: wu.traits.iter().map(|&(i, t)| (i, t.into())).collect(),
+            ..Unsettled::default()
+        };
+        let reopened = env.open_list(scope, later);
+        if let Err(e) = wu.drain(env, replace, scope, on_pending) {
+            env.close_list(scope, reopened);
+            return Err(e);
+        }
+        wu.record_waiting(env, scope);
+        Ok((wu, reopened))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn walk_stmts_with_uses<'a, E>(
+        env: &mut Env,
+        scope: &ModPath,
+        module: bool,
+        replace: bool,
+        exprs: &'a [Expr],
+        dummy_ori: &Arc<Origin>,
+        on_open: impl FnOnce(&mut Env),
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+        mut visit: impl FnMut(&mut Env, usize, &'a Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let refs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
+        for e in refs.iter() {
+            declared_modules(e, &mut |name| {
+                env.lexical.modules.insert_cow(ModPath(scope.append(name)));
+            });
+        }
+        let (mut waiting_uses, reopened) =
+            install_scratch_uses(env, replace, scope, module, &refs, on_pending)
+                .map_or((None, None), |(wu, reopened)| (Some(wu), reopened));
+        let brings = waiting_uses.as_ref().is_some_and(|wu| wu.brings());
+        on_open(env);
+        let n = exprs.len();
+        let mut err = None;
+        for (i, e) in exprs.iter().enumerate() {
+            let declares_mod = declares_module(e);
+            if brings && declares_mod {
+                env.settle_statement(scope, i);
+            }
+            if let ExprKind::Use { reexport, names } = &e.kind
+                && (module || i + 1 < n)
+                && waiting_uses.as_ref().is_none_or(|wu| wu.is_waiting(i))
+            {
+                let _ = compile_use_items_at(
+                    env, e.pos, &e.ori, scope, replace, *reexport, names, on_pending,
+                );
+            }
+            if let ExprKind::Trait(t) = &e.kind {
+                let tpath = ModPath(scope.append(&t.name));
+                env.lexical.modules.insert_cow(tpath.clone());
+                for m in t.methods.iter() {
+                    env.bind_variable(
+                        &tpath,
+                        &m.name,
+                        Type::Bottom,
+                        SourcePosition::NOWHERE,
+                        dummy_ori.clone(),
+                    );
+                }
+                if brings {
+                    env.settle_statement(scope, i);
+                }
+                if let Some(wu) = waiting_uses.as_mut() {
+                    let _ = wu.retry_in(env, replace, scope, i + 1, on_pending);
+                }
+            }
+            if let Err(e) = visit(env, i, e) {
+                err = Some(e);
+                break;
+            }
+            if declares_mod && let Some(wu) = waiting_uses.as_mut() {
+                let _ = wu.retry_in(env, replace, scope, i + 1, on_pending);
+            }
+        }
+        if waiting_uses.is_some() {
+            env.close_list(scope, reopened);
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn bind_sig_for_names(
+        env: &mut Env,
+        mod_scope: &ModPath,
+        sig: &Sig,
+        body: &[Expr],
+        dummy_ori: &Arc<Origin>,
+    ) {
+        let modules = list_modules(body.iter());
+        env.lexical.modules.insert_cow(mod_scope.clone());
+        for si in sig.items.iter() {
+            if let SigKind::Module(m) = &si.kind {
+                env.lexical.modules.insert_cow(ModPath(mod_scope.append(m)));
+            }
+        }
+        let mut later = Unsettled::default();
+        for (i, si) in sig.items.iter().enumerate() {
+            if let SigKind::Trait(t) = &si.kind {
+                later.traits.push((i, t.name.as_str().into()));
+            }
+        }
+        let reopened = env.open_list(mod_scope, later);
+        let mut uncompiled_traits: SmallVec<[&str; 4]> = sig
+            .items
+            .iter()
+            .filter_map(|si| match &si.kind {
+                SigKind::Trait(t) => Some(t.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut waiting: WaitingList<'_> = sig
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, si)| match &si.kind {
+                SigKind::Use { reexport, names } => {
+                    Some(Waiting::new(i, si.pos, &si.ori, *reexport, names, None))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut noop =
+            |_: CompactString, _: ImportEntry, _: SourcePosition, _: &Arc<Origin>| {};
+        let mut drain_sig = |env: &mut Env,
+                             waiting: &mut WaitingList<'_>,
+                             uncompiled: &[&str]| {
+            let later = Unsettled { modules: modules.clone(), ..Unsettled::default() };
+            let r = env.open_list(mod_scope, later);
+            let later_trait = |lead: &str| uncompiled.contains(&lead);
+            let _ = drain_uses(env, false, mod_scope, waiting, &later_trait, &mut noop);
+            env.close_list(mod_scope, r);
+        };
+        drain_sig(env, &mut waiting, &uncompiled_traits);
+        for (i, si) in sig.items.iter().enumerate() {
+            if let SigKind::Trait(t) = &si.kind {
+                let tpath = ModPath(mod_scope.append(&t.name));
+                env.lexical.modules.insert_cow(tpath.clone());
+                for m in t.methods.iter() {
+                    env.bind_variable(
+                        &tpath,
+                        &m.name,
+                        Type::Bottom,
+                        SourcePosition::NOWHERE,
+                        dummy_ori.clone(),
+                    );
+                }
+                env.settle_statement(mod_scope, i);
+                uncompiled_traits.retain(|name| *name != t.name.as_str());
+                if !waiting.is_empty() {
+                    drain_sig(env, &mut waiting, &uncompiled_traits);
+                }
+            }
+        }
+        for si in waiting.iter().map(|w| &sig.items[w.id]) {
+            if let SigKind::Use { reexport, names } = &si.kind {
+                let _ = compile_use_items_at(
+                    env, si.pos, &si.ori, mod_scope, false, *reexport, names, &mut noop,
+                );
+            }
+        }
+        for si in sig.items.iter() {
+            if let SigKind::Bind(b) = &si.kind {
+                env.bind_variable(
+                    mod_scope,
+                    &b.name,
+                    Type::Bottom,
+                    SourcePosition::NOWHERE,
+                    dummy_ori.clone(),
+                );
+            }
+        }
+        env.close_list(mod_scope, reopened);
+    }
+
+    pub(super) fn export_sig_modules(
+        env: &mut Env,
+        inner: &Lexical,
+        mod_scope: &ModPath,
+        sig: &Sig,
+    ) {
+        let mut sub: LPooled<String> = LPooled::take();
+        for si in sig.items.iter() {
+            if let SigKind::Module(m) = &si.kind {
+                let at = ModPath(mod_scope.append(m));
+                sub.clear();
+                let _ = write!(sub, "{}/", at.0);
+                let under =
+                    |path: &ModPath| *path == at || path.starts_with(sub.as_str());
+                env.lexical.modules.insert_cow(at.clone());
+                for p in inner.modules.iter().filter(|p| under(p)) {
+                    env.lexical.modules.insert_cow(p.clone());
+                }
+                for (p, binds) in inner.binds.iter().filter(|(p, _)| under(p)) {
+                    env.lexical.binds.insert_cow(p.clone(), binds.clone());
+                }
+            }
         }
     }
 }

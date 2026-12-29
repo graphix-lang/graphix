@@ -510,3 +510,186 @@ async fn scoping_and_struct_order_compile_and_eval_pins() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn drain_uses_multi_glob_order_independent_and_scales_linearly() -> Result<()> {
+    use std::time::Instant;
+
+    let make_mod = |name: &str, exprs: Arc<[Expr]>| {
+        Expr::new(
+            ExprKind::Module {
+                name: crate::expr::Name::from(ArcStr::from(name)),
+                value: Arc::new(ModuleKind::Resolved {
+                    exprs,
+                    sig: None,
+                    from_interface: false,
+                }),
+            },
+            crate::SourcePosition { line: 1, column: 1 },
+        )
+    };
+    let parse_stmts = |s: &str| {
+        parser::parse(Origin::new(None, Source::Unspecified, ArcStr::from(s)))
+            .expect("parses")
+    };
+
+    // rev1228g-33: all 6 permutations of `use b::*; use a::*; use k::*;` where `b`
+    // brings both `a` and `k` while outer `a` and `k` mutually bring each other.
+    let perms = [
+        "use b::*; use a::*; use k::*;",
+        "use b::*; use k::*; use a::*;",
+        "use a::*; use b::*; use k::*;",
+        "use a::*; use k::*; use b::*;",
+        "use k::*; use b::*; use a::*;",
+        "use k::*; use a::*; use b::*;",
+    ];
+    for uses_str in perms {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let b_mod = make_mod(
+            "b",
+            Arc::from_iter([
+                make_mod("a", parse_stmts("let v = 10")),
+                make_mod("k", parse_stmts("let w = 20")),
+            ]),
+        );
+        let a_mod =
+            make_mod("a", Arc::from_iter([make_mod("k", parse_stmts("let v = 1"))]));
+        let k_mod =
+            make_mod("k", Arc::from_iter([make_mod("a", parse_stmts("let w = 2"))]));
+        let body = parse_stmts(&format!("{{ {uses_str} (v, w) }}"));
+        let mut all: Vec<Expr> = vec![b_mod, a_mod, k_mod];
+        all.extend(body.iter().cloned());
+        let exprs: Arc<[Expr]> = Arc::from_iter(all);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: exprs.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(Origin::default());
+        crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            wrapped,
+            &exprs,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("permutation `{uses_str}` failed: {e:#}"));
+    }
+
+    // Genuine cycle `{ use a::*; use k::*; ... }` (without `b::*`) is still refused.
+    {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let a_mod =
+            make_mod("a", Arc::from_iter([make_mod("k", parse_stmts("let v = 1"))]));
+        let k_mod =
+            make_mod("k", Arc::from_iter([make_mod("a", parse_stmts("let w = 2"))]));
+        let body = parse_stmts("{ use a::*; use k::*; (v, w) }");
+        let mut all: Vec<Expr> = vec![a_mod, k_mod];
+        all.extend(body.iter().cloned());
+        let exprs: Arc<[Expr]> = Arc::from_iter(all);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: exprs.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(Origin::default());
+        let err = crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            wrapped,
+            &exprs,
+            None,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is read only after"), "expected cycle refusal, got: {msg}");
+    }
+
+    // rev1228g-49: 400 root globs install cleanly and fast without O(N^3) drain or
+    // O(N^2) root Vec cloning.
+    {
+        let n = 400usize;
+        let mut state = crate::rt::GXRt::new_state()?;
+        let outer = state.cx.env.enter_input();
+        let mut use_exprs: Vec<Expr> = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let mname = format!("m{i}");
+            let mpath = ModPath::from([mname.as_str()]);
+            state.cx.env.lexical.modules.insert_cow(mpath.clone());
+            state.cx.env.bind_variable(
+                &mpath,
+                &format!("v{i}"),
+                Type::Primitive(netidx_value::Typ::I64.into()),
+                crate::SourcePosition::NOWHERE,
+                Arc::new(Origin::default()),
+            );
+            let ori = Origin::new(
+                None,
+                Source::Unspecified,
+                ArcStr::from(format!("use {mname}::*")),
+            );
+            let mut parsed = parser::parse(ori)?;
+            use_exprs.push(parsed[0].clone());
+            let _ = &mut parsed;
+        }
+        use_exprs.push(parse_stmts("v0 + v399")[0].clone());
+        let refs: Vec<&Expr> = use_exprs.iter().collect();
+        let t0 = Instant::now();
+        let (wu, reopened) = crate::node::module::install_uses(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            true,
+            &refs,
+        )?;
+        let elapsed = t0.elapsed();
+        state.cx.env.close_list(&ModPath::root(), reopened);
+        assert!(!wu.is_waiting(0));
+        state.cx.env.leave_input(outer);
+        assert!(elapsed.as_secs_f64() < 2.0, "400 root globs took too long: {elapsed:?}");
+    }
+
+    // rev1228g-25 & rev1228g-26: 2-hop chained alias and inner glob shadowing outer
+    // alias emit zero unused-import warnings under WarningsAreErrors.
+    {
+        let mut state = crate::rt::GXRt::new_state()?;
+        let a_mod =
+            make_mod("a", Arc::from_iter([make_mod("b", parse_stmts("let x = 10"))]));
+        let c_mod =
+            make_mod("c", Arc::from_iter([make_mod("b", parse_stmts("let x = 20"))]));
+        let body = parse_stmts(
+            r#"
+            let mut x = 1;
+            let f1 = |p: i64| on p {
+                let g = |z: i64| { use self::a as p2; use p2::b as q; use q::x; x + z };
+                g(p)
+            };
+            use a::b;
+            let f2 = |p: i64| on p {
+                let g = |z: i64| { use c::*; use b::x; x + z };
+                g(p)
+            };
+            (f1(1), f2(1), b::x, x)
+            "#,
+        );
+        let mut all: Vec<Expr> = vec![a_mod, c_mod];
+        all.extend(body.iter().cloned());
+        let exprs: Arc<[Expr]> = Arc::from_iter(all);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: exprs.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(Origin::default());
+        let flags = CFlag::CheckOnly | CFlag::WarningsAreErrors;
+        crate::compile_script(
+            &mut state.view(),
+            flags,
+            &Scope::root(),
+            wrapped,
+            &exprs,
+            None,
+        )?;
+    }
+
+    Ok(())
+}

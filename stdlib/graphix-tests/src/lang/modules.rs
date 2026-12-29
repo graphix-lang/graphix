@@ -5605,3 +5605,363 @@ run!(
     is(Value::String("i1-d2-b3-g4-true".into()));
     FuseExpect::Jit
 );
+
+// rev1228g-01 & x-scoping-06: dynamic module glob in an `on` / `seq` lambda shadows
+// outer open `let mut acc` so widening `acc` never causes unsound JIT dereference.
+run!(
+    rev1228g_01_dynamic_mod_glob_in_on_and_seq_lambda_no_unsound_capture,
+    r###"{
+        let mut acc = {a: ["s"]};
+        let f_on = |p| on p {
+            let g = |z| {
+                let st = mod m dynamic {
+                    sig { val acc: {a: Array<string>} };
+                    source r#"let acc = {a: ["dyn"]}"#
+                };
+                use m::*;
+                (st, acc.a, z)
+            };
+            g(p)
+        };
+        let f_seq = |p| seq p {
+            let g = |z| {
+                let st = mod m dynamic {
+                    sig { val acc: {a: Array<string>} };
+                    source r#"let acc = {a: ["dyn"]}"#
+                };
+                use m::*;
+                (st, acc.a, z)
+            };
+            g(p)
+        };
+        let mut t = 0;
+        t <- select t { 0 => 1, 1 => 2, _ => never() };
+        acc <- select t { 1 => {a: [4702111234474983745]}, _ => never() };
+        let r_on = f_on(t);
+        let r_seq = f_seq(t);
+        select (t, r_on, r_seq) {
+            (2, (null, a1, 2), (null, a2, 2)) => "[a1[0]$]-[a2[0]$]-[acc.a[0]$]",
+            _ => never()
+        }
+    }"###,
+    is(Value::String("dyn-dyn-4702111234474983745".into()));
+    FuseExpect::Jit
+);
+
+// rev1228g-01 & fix27-f-02 case 1: `use a::a; use a::*;` in `on`, `seq`, and `seqq`
+// lambdas reads inner `a::a::acc` instead of outer open `let mut acc`.
+run!(
+    rev1228g_01_self_alias_glob_in_on_seq_seqq_lambda,
+    is(Value::String("inner-inner-inner-inner-4702111234474983745".into())),
+    "/test.gx" => r#"
+        mod a;
+        let mut acc = {a: ["s"]};
+        let f_plain = |p| {
+            let g = |z| { use a::a; use a::*; (acc.a, z) };
+            g(p)
+        };
+        let f_on = |p| on p {
+            let g = |z| { use a::a; use a::*; (acc.a, z) };
+            g(p)
+        };
+        let f_seq = |p| seq p {
+            let g = |z| { use a::a; use a::*; (acc.a, z) };
+            g(p)
+        };
+        let f_seqq = |p| seqq p {
+            let g = |z| { use a::a; use a::*; (acc.a, z) };
+            g(p)
+        };
+        let mut t = 0;
+        t <- select t { 0 => 1, 1 => 2, _ => never() };
+        acc <- select t { 1 => {a: [4702111234474983745]}, _ => never() };
+        let r0 = f_plain(t);
+        let r1 = f_on(t);
+        let r2 = f_seq(t);
+        let r3 = f_seqq(t);
+        let result = select (t, r0, r1, r2, r3) {
+            (2, (a0, 2), (a1, 2), (a2, 2), (a3, 2)) =>
+                "[a0[0]$]-[a1[0]$]-[a2[0]$]-[a3[0]$]-[acc.a[0]$]",
+            _ => never()
+        }
+    "#,
+    "/test/a.gx" => r#"
+        mod a;
+        let w = 1
+    "#,
+    "/test/a/a.gx" => r#"
+        let acc = {a: ["inner"]}
+    "#;
+    FuseExpect::Jit
+);
+
+// rev1228g-01 & fix27-f-02 case 2: `use c::*; use b::*;` (glob through glob, both
+// statement orders) in `on`, `seq`, and `seqq` lambdas reads `c::b::acc` instead of
+// outer open `let mut acc`.
+run!(
+    rev1228g_01_glob_through_glob_in_on_seq_seqq_lambda,
+    is(Value::String("inner-inner-inner-inner-4702111234474983745".into())),
+    "/test.gx" => r#"
+        mod b;
+        mod c;
+        let mut acc = {a: ["s"]};
+        let f_on = |p| on p {
+            let g = |z| { use c::*; use b::*; (acc.a, z) };
+            g(p)
+        };
+        let f_on_rev = |p| on p {
+            let g = |z| { use b::*; use c::*; (acc.a, z) };
+            g(p)
+        };
+        let f_seq = |p| seq p {
+            let g = |z| { use c::*; use b::*; (acc.a, z) };
+            g(p)
+        };
+        let f_seqq = |p| seqq p {
+            let g = |z| { use b::*; use c::*; (acc.a, z) };
+            g(p)
+        };
+        let mut t = 0;
+        t <- select t { 0 => 1, 1 => 2, _ => never() };
+        acc <- select t { 1 => {a: [4702111234474983745]}, _ => never() };
+        let r0 = f_on(t);
+        let r1 = f_on_rev(t);
+        let r2 = f_seq(t);
+        let r3 = f_seqq(t);
+        let result = select (t, r0, r1, r2, r3) {
+            (2, (a0, 2), (a1, 2), (a2, 2), (a3, 2)) =>
+                "[a0[0]$]-[a1[0]$]-[a2[0]$]-[a3[0]$]-[acc.a[0]$]",
+            _ => never()
+        }
+    "#,
+    "/test/b.gx" => r#"
+        let z = 4
+    "#,
+    "/test/c.gx" => r#"
+        mod b;
+        let w = 3
+    "#,
+    "/test/c/b.gx" => r#"
+        let acc = {a: ["inner"]}
+    "#;
+    FuseExpect::Jit
+);
+
+// rev1228g-25: 2-hop chained module aliases (`use self::a as p; use p::b as q; use q::x`
+// and `use sys as s; use s::fs as f; use f::read_all`) inside `on` and `seq` lambdas.
+run!(
+    rev1228g_25_two_hop_chained_module_alias_in_on_and_seq_lambda,
+    is(Value::String("11-12-13".into())),
+    "/test.gx" => r#"
+        mod a;
+        let mut x = 1;
+        let read_all = 99;
+        let f_on = |p| on p {
+            let g = |z| {
+                use self::a as p2;
+                use p2::b as q;
+                use q::x;
+                use sys as s;
+                use s::fs as f;
+                use f::read_all;
+                let _ = |path: string| read_all(path);
+                x + z
+            };
+            g(p)
+        };
+        let f_seq = |p| seq p {
+            let g = |z| {
+                use self::a as p2;
+                use p2::b as q;
+                use q::x;
+                x + z
+            };
+            g(p)
+        };
+        let r1 = f_on(1);
+        let r2 = f_seq(2);
+        let r3 = f_on(3);
+        let result = "[r1]-[r2]-[r3]"
+    "#,
+    "/test/a.gx" => r#"
+        mod b;
+        let w = 0
+    "#,
+    "/test/a/b.gx" => r#"
+        let x = 10
+    "#;
+    FuseExpect::Jit
+);
+
+// rev1228g-26: inner glob `use c::*` shadows outer explicit `use a::b` for both
+// `use b::x; x` and qualified `b::x` inside `on` and `seq` lambdas.
+run!(
+    rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda,
+    is(Value::String("21-22-23-11".into())),
+    "/test.gx" => r#"
+        mod a;
+        mod c;
+        use a::b;
+        let f_on_use = |p| on p {
+            let g = |z| { use c::*; use b::x; x + z };
+            g(p)
+        };
+        let f_on_qual = |p| on p {
+            let g = |z| { use c::*; b::x + z };
+            g(p)
+        };
+        let f_seq = |p| seq p {
+            let g = |z| { use c::*; use b::x; x + z };
+            g(p)
+        };
+        let f_outer = |p| on p {
+            let g = |z| b::x + z;
+            g(p)
+        };
+        let result = "[f_on_use(1)]-[f_on_qual(2)]-[f_seq(3)]-[f_outer(1)]"
+    "#,
+    "/test/a.gx" => r#"
+        mod b;
+        let w = 0
+    "#,
+    "/test/a/b.gx" => r#"
+        let x = 10
+    "#,
+    "/test/c.gx" => r#"
+        mod b;
+        let w = 0
+    "#,
+    "/test/c/b.gx" => r#"
+        let x = 20
+    "#;
+    FuseExpect::Jit
+);
+
+// rev1228g-33: multi-glob `drain_uses` is order-independent when an independent glob
+// `use b::*` breaks a mutual dependency between outer `a` and `k`.
+run!(
+    rev1228g_33_drain_uses_multi_glob_order_independent,
+    is(Value::String("10-20-10-20".into())),
+    "/test.gx" => r#"
+        mod a;
+        mod b;
+        mod k;
+        let r1 = { use b::*; use a::*; use k::*; "[v]-[w]" };
+        let r2 = { use a::*; use k::*; use b::*; "[v]-[w]" };
+        let result = "[r1]-[r2]"
+    "#,
+    "/test/a.gx" => r#"
+        mod k;
+        let z = 0
+    "#,
+    "/test/a/k.gx" => r#"
+        let v = 1
+    "#,
+    "/test/k.gx" => r#"
+        mod a;
+        let z = 0
+    "#,
+    "/test/k/a.gx" => r#"
+        let w = 2
+    "#,
+    "/test/b.gx" => r#"
+        mod a;
+        mod k;
+        let z = 0
+    "#,
+    "/test/b/a.gx" => r#"
+        let v = 10
+    "#,
+    "/test/b/k.gx" => r#"
+        let w = 20
+    "#;
+    FuseExpect::Jit
+);
+
+// x-scoping-06: dynamic module glob (`let st = mod m dynamic` and bare `mod m dynamic`)
+// with a different type from outer `n` shadows outer `n` in `on`, `seq`, and plain lambdas.
+run!(
+    x_scoping_06_dynamic_mod_glob_in_on_and_seq_shadows_different_typed_outer,
+    r##"{
+        let n = 5;
+        let in_on = on 1 {
+            let f = |z| {
+                let st = mod m dynamic { sig { val n: string }; source "let n = \"dyn\"" };
+                use m::*;
+                (st, n, z)
+            };
+            f(0)
+        };
+        let in_seq = seq 1 {
+            let f = |z| {
+                let st = mod m dynamic { sig { val n: string }; source "let n = \"dyn\"" };
+                use m::*;
+                (st, n, z)
+            };
+            f(0)
+        };
+        select (in_on, in_seq) {
+            ((null, s1, 0), (null, s2, 0)) => "[s1]-[s2]-[n]",
+            _ => never()
+        }
+    }"##,
+    is(Value::String("dyn-dyn-5".into()));
+    FuseExpect::Jit
+);
+
+// rev1228g-01: when an `on` lambda genuinely captures an outer open `let mut`
+// through a 2-hop alias, an explicit generic is refused and an unannotated binding
+// stays monomorphic across a widening write in both JIT and node-walk.
+run!(
+    rev1228g_01_explicit_generic_on_lambda_capturing_open_mut_via_alias_refused,
+    refused("a generic function cannot capture"),
+    "/test.gx" => r#"
+        mod a;
+        let mut acc = {a: ["s"]};
+        let f = |p: 'a| on p {
+            let g = |z| { use self::a as q; use self::acc as b; (q::w, b.a, z) };
+            g(p)
+        };
+        let result = f(1)
+    "#,
+    "/test/a.gx" => r#"
+        let w = 1
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    rev1228g_01_unannotated_on_lambda_capturing_open_mut_via_self_alias_widens_safely,
+    is(Value::String("4702111234474983745".into())),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |p| on p {
+            let g = |z| { use self::acc as b; (b.a, z) };
+            g(p)
+        };
+        let mut t = 0;
+        t <- select t { 0 => 1, 1 => 2, _ => never() };
+        acc <- select t { 1 => {a: [4702111234474983745]}, _ => never() };
+        let r = f(t);
+        let result = select (t, r) {
+            (2, (a0, 2)) => "[a0[0]$]",
+            _ => never()
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+// `on let x = trig` keeps `x` bound locally while `{ use self::x; x }` reads outer `self::x`.
+run!(
+    on_let_trigger_with_inner_use_self_shadowed_name,
+    is(Value::String("10-1".into())),
+    "/test.gx" => r#"
+        let x = 1;
+        let f = |p| on let x = p {
+            let g = |z| { use self::x; x + z };
+            "[x]-[g(0)]"
+        };
+        let result = f(10)
+    "#;
+    FuseExpect::Jit
+);

@@ -2131,3 +2131,58 @@ fn an_imported_view_ignores_scope_internal_imports_and_never_fabricates_modules(
     assert!(!view.lexical.modules.contains(&blk));
     assert!(view.lexical.binds.get(&blk).is_some_and(|v| v.get("x").is_some()));
 }
+
+#[test]
+fn root_uses_do_not_pin_globs_or_installed_vecs_during_active_input() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let pos = SourcePosition::default();
+    let ori = Arc::new(Origin::default());
+
+    let o1 = env.enter_input();
+    for i in 0..256usize {
+        let m = ModPath::from([format_compact!("m{i}")]);
+        env.lexical.modules.insert_cow(m.clone());
+        env.import_glob(&root, Glob::Module(m));
+        env.record_use(
+            &root,
+            UseSite {
+                pos: SourcePosition { line: (i + 1) as i32, column: 1 },
+                ori: ori.clone(),
+            },
+        );
+        let sn = env.names.get(&root).expect("root scope names");
+        assert_eq!(
+            Arc::strong_count(&sn.globs),
+            1,
+            "active input must not pin root globs at strong_count > 1 (i={i})"
+        );
+        assert_eq!(
+            Arc::strong_count(&sn.installed),
+            1,
+            "active input must not pin root installed at strong_count > 1 (i={i})"
+        );
+    }
+    let view1 = env.lexical.clone();
+    env.leave_input(o1);
+
+    let o2 = env.enter_input();
+    let extra = ModPath::from(["extra"]);
+    env.lexical.modules.insert_cow(extra.clone());
+    at(&mut env, &extra, "only_in_input2");
+    env.import_glob(&root, Glob::Module(extra));
+    env.record_use(&root, UseSite { pos, ori });
+    let sn = env.names.get(&root).expect("root scope names");
+    assert_eq!(Arc::strong_count(&sn.globs), 1);
+    assert_eq!(Arc::strong_count(&sn.installed), 1);
+    assert!(
+        env.lookup_bind(&root, &ModPath::from(["only_in_input2"])).unwrap().is_some()
+    );
+
+    let mut old = env.clone();
+    old.lexical = view1;
+    assert!(
+        old.lookup_bind(&root, &ModPath::from(["only_in_input2"])).unwrap().is_none()
+    );
+    env.leave_input(o2);
+}

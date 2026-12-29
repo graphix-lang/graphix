@@ -47,6 +47,7 @@ struct DefGate {
     /// definition's.
     declared: LPooled<Vec<TVar>>,
     closing: Closing,
+    pre_checked: LPooled<AHashSet<BindId>>,
     ide_bind_mark: usize,
     ide_field_ref_mark: usize,
     ide_held_mark: usize,
@@ -74,74 +75,43 @@ pub(in crate::node) fn has_declared_tvar(t: &Type, level: Level) -> bool {
     named.values().any(|tv| tv.level() == level)
 }
 
-/// If `def` (a source expression lambda) captures an outer binding (excluding
-/// `own_ids`) whose type holds an open non-generic cell at `around` or
-/// shallower that cannot be settled immediately, return that binding's name.
-// CR gemini for claude: [bug/critical] `open_outer_capture` runs
-// `writes::free_binds` (`EnvFreeRefs`) on the unlowered `ExprKind::Seq` AST
-// using the real module/glob resolver, while `expr/seq/rewrite.rs` lowers
-// `on`/`seq`/`seqq` with its ad-hoc `LocalScope`. Wherever `LocalScope` fails
-// to see an inner binding that `EnvFreeRefs` resolves — `mod m dynamic`
-// (`x-scoping-06`) or `use a::a; use a::*;` / glob-through-glob (`fix27-f-02`)
-// — `open_outer_capture` omits the outer open `let mut` and allows `DefGate` to
-// generalize the function, then `rewrite.rs` captures the outer `let mut` as a
-// sample (`#on_acc = p ~! acc`). `DefGate::close` seals the return type before
-// a later widening write (`acc <- t ~ {a: [4702111234474983745]}`), causing
-// native JIT code to dereference `0x4141414141414141` as an `ArcStr` pointer
-// and die with SIGSEGV (exit -11) while `--check` passes and `--no-fusion`
-// runs. Unify `expr/seq/rewrite.rs` with the compiler's own `use`/module
-// resolution (or re-check captures on the lowered AST before generalizing).
-// See (fix27-f-02), (x-scoping-06). (rev1228g-01)
-pub(in crate::node) fn open_outer_capture(
+fn check_open_capture_ids(
     ctx: &mut CompileCtx,
     def: &LambdaDef,
+    ids: &[BindId],
     own_ids: &[BindId],
     around: Level,
 ) -> Result<Option<(BindId, CompactString)>> {
-    let Some(body) = def.origin.body_expr() else { return Ok(None) };
     let depth = around.depth();
     let mut candidates: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
     let mut written_hit: Option<(BindId, CompactString)> = None;
-    let replace = matches!(
-        &def.origin,
-        DefOrigin::Source { flags, .. } if flags.contains(CFlag::ReplaceImports)
-    );
-    ctx.with_restored(def.env.clone(), |ctx| {
-        let ids = crate::node::writes::free_binds(
-            &ctx.env,
-            &def.scope.lexical,
-            &def.argspec,
-            body,
-            replace,
-        );
-        for id in ids.iter().copied() {
-            if !own_ids.contains(&id)
-                && let Some(bind) = ctx.env.by_id.get(&id)
-            {
-                let bind_name = crate::node::exprs::display_bind_name(&bind.name);
-                let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
-                    .unwrap_or_else(|| bind.typ.clone());
-                // CR claude for claude: [bug/low] A name an annotated destructuring
-                // `let mut` binds keeps an open cell, bounded above and below by its
-                // part of the annotation, so once it is written a generic function
-                // cannot capture it, and is told to annotate what is annotated. A
-                // single annotated name has the written type itself and is
-                // captured. Count a cell whose bounds meet as decided, or give the
-                // name its part as its type. probe:
-                // design/review-2026-12-26/repro/fix27-h-02-annotated-destructure-capture.gx
-                // (fix27-h-02)
-                if bounds::has_open_cell_at_or_below(&typ, depth) {
-                    if ctx.var_written(id)
-                        && !matches!(bind.binder, Some(crate::env::Binder::SeqTrigger))
-                    {
-                        written_hit = Some((id, bind_name));
-                        return;
-                    }
-                    candidates.push((id, bind_name, typ));
+    for id in ids.iter().copied() {
+        if !own_ids.contains(&id)
+            && let Some(bind) = ctx.env.by_id.get(&id)
+        {
+            let bind_name = crate::node::exprs::display_bind_name(&bind.name);
+            let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
+                .unwrap_or_else(|| bind.typ.clone());
+            // CR claude for claude: [bug/low] A name an annotated destructuring
+            // `let mut` binds keeps an open cell, bounded above and below by its
+            // part of the annotation, so once it is written a generic function
+            // cannot capture it, and is told to annotate what is annotated. A
+            // single annotated name has the written type itself and is
+            // captured. Count a cell whose bounds meet as decided, or give the
+            // name its part as its type. probe:
+            // design/review-2026-12-26/repro/fix27-h-02-annotated-destructure-capture.gx
+            // (fix27-h-02)
+            if bounds::has_open_cell_at_or_below(&typ, depth) {
+                if ctx.var_written(id)
+                    && !matches!(bind.binder, Some(crate::env::Binder::SeqTrigger))
+                {
+                    written_hit = Some((id, bind_name));
+                    break;
                 }
+                candidates.push((id, bind_name, typ));
             }
         }
-    });
+    }
     if let Some(hit) = written_hit {
         return Ok(Some(hit));
     }
@@ -197,6 +167,58 @@ pub(in crate::node) fn open_outer_capture(
     Ok(None)
 }
 
+fn free_capture_ids(ctx: &mut CompileCtx, def: &LambdaDef) -> LPooled<Vec<BindId>> {
+    let Some(body) = def.origin.body_expr() else { return LPooled::take() };
+    let replace = matches!(
+        &def.origin,
+        DefOrigin::Source { flags, .. } if flags.contains(CFlag::ReplaceImports)
+    );
+    ctx.with_restored(def.env.clone(), |ctx| {
+        crate::node::writes::free_binds(
+            &ctx.env,
+            &def.scope.lexical,
+            &def.argspec,
+            body,
+            replace,
+        )
+    })
+}
+
+/// If `def` (a source expression lambda) captures an outer binding (excluding
+/// `own_ids`) whose type holds an open non-generic cell at `around` or
+/// shallower that cannot be settled immediately, return that binding's name.
+// XCR gemini for claude: [bug/critical] `open_outer_capture` runs
+// `writes::free_binds` (`EnvFreeRefs`) on the unlowered `ExprKind::Seq` AST
+// using the real module/glob resolver, while `expr/seq/rewrite.rs` lowers
+// `on`/`seq`/`seqq` with its ad-hoc `LocalScope`. Wherever `LocalScope` fails
+// to see an inner binding that `EnvFreeRefs` resolves — `mod m dynamic`
+// (`x-scoping-06`) or `use a::a; use a::*;` / glob-through-glob (`fix27-f-02`)
+// — `open_outer_capture` omits the outer open `let mut` and allows `DefGate` to
+// generalize the function, then `rewrite.rs` captures the outer `let mut` as a
+// sample (`#on_acc = p ~! acc`). `DefGate::close` seals the return type before
+// a later widening write (`acc <- t ~ {a: [4702111234474983745]}`), causing
+// native JIT code to dereference `0x4141414141414141` as an `ArcStr` pointer
+// and die with SIGSEGV (exit -11) while `--check` passes and `--no-fusion`
+// runs. Unify `expr/seq/rewrite.rs` with the compiler's own `use`/module
+// resolution (or re-check captures on the lowered AST before generalizing).
+// See (fix27-f-02), (x-scoping-06). (rev1228g-01)
+// 2026-12-28 gemini: Pinned by
+// rev1228g_01_dynamic_mod_glob_in_on_and_seq_lambda_no_unsound_capture,
+// rev1228g_01_self_alias_glob_in_on_seq_seqq_lambda,
+// rev1228g_01_glob_through_glob_in_on_seq_seqq_lambda,
+// rev1228g_01_explicit_generic_on_lambda_capturing_open_mut_via_alias_refused,
+// and
+// rev1228g_01_unannotated_on_lambda_capturing_open_mut_via_self_alias_widens_safely.
+pub(in crate::node) fn open_outer_capture(
+    ctx: &mut CompileCtx,
+    def: &LambdaDef,
+    own_ids: &[BindId],
+    around: Level,
+) -> Result<Option<(BindId, CompactString)>> {
+    let ids = free_capture_ids(ctx, def);
+    check_open_capture_ids(ctx, def, &ids, own_ids, around)
+}
+
 impl DefGate {
     fn open(
         ctx: &mut CompileCtx,
@@ -234,16 +256,20 @@ impl DefGate {
             );
         }
         let binding_names = binding == LambdaBinding::Named;
-        if binding_names
-            && !eta
-            && let Some((cap_id, cap)) = open_outer_capture(ctx, def, &[], around)?
-        {
-            let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
-            bailat!(
-                spec,
-                "a generic function cannot capture `{cap}` whose type is not yet \
-                 decided: annotate `{cap}` where it is bound"
-            );
+        let mut pre_checked: LPooled<AHashSet<BindId>> = LPooled::take();
+        if binding_names && !eta {
+            let ids = free_capture_ids(ctx, def);
+            if let Some((cap_id, cap)) =
+                check_open_capture_ids(ctx, def, &ids, &[], around)?
+            {
+                let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
+                bailat!(
+                    spec,
+                    "a generic function cannot capture `{cap}` whose type is not yet \
+                     decided: annotate `{cap}` where it is bound"
+                );
+            }
+            pre_checked.extend(ids.iter().copied());
         }
         let mark = solving(|s| s.mark());
         let closing = match binding_names {
@@ -306,6 +332,7 @@ impl DefGate {
             _declaring: declaring,
             declared,
             closing,
+            pre_checked,
             ide_bind_mark,
             ide_field_ref_mark,
             ide_held_mark,
@@ -906,6 +933,28 @@ impl Lambda {
             res?;
             let inferred_throws = gate.thrown(ctx).normalize();
             ftyp.throws.check_contains(&ctx.env, &inferred_throws).at(spec)?;
+            if self.binding == LambdaBinding::Named && !self.eta {
+                let mut missed: SmallVec<[BindId; 4]> = SmallVec::new();
+                for (scope, name) in captures.iter() {
+                    if let Some(&id) =
+                        def.env.binds.get(scope).and_then(|bs| bs.get(name))
+                        && !gate.pre_checked.contains(&id)
+                    {
+                        missed.push(id);
+                    }
+                }
+                if !missed.is_empty()
+                    && let Some((cap_id, cap)) =
+                        check_open_capture_ids(ctx, def, &missed, &[], self.around)?
+                {
+                    let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
+                    bailat!(
+                        spec,
+                        "a generic function cannot capture `{cap}` whose type is not yet \
+                         decided: annotate `{cap}` where it is bound"
+                    );
+                }
+            }
             Ok(())
         });
         if res.is_ok() {

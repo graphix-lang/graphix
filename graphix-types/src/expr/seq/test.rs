@@ -472,3 +472,82 @@ fn nested_trys_without_local_decls_share_one_scope() {
     });
     assert_eq!(let_scopes, 2);
 }
+
+#[test]
+fn rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let a = ModPath::from(["a"]);
+    let a_a = ModPath::from(["a", "a"]);
+    let b = ModPath::from(["b"]);
+    let c = ModPath::from(["c"]);
+    let c_b = ModPath::from(["c", "b"]);
+    let a_b = ModPath::from(["a", "b"]);
+    for m in [&root, &a, &a_a, &b, &c, &c_b, &a_b] {
+        env.lexical.modules.insert_cow(m.clone());
+    }
+    env.bind_variable(&root, "v", Type::Bottom, Default::default(), ori.clone());
+    env.bind_variable(&a_a, "v", Type::Bottom, Default::default(), ori.clone());
+    env.bind_variable(&c_b, "v", Type::Bottom, Default::default(), ori.clone());
+    env.bind_variable(&a_b, "v", Type::Bottom, Default::default(), ori.clone());
+
+    let res = Resolve::new(&env, &root);
+
+    // fix27-f-02 case 1: `{ use a::a; use a::*; v }`
+    let e1 = parse_one("on k { let g = || { use a::a; use a::*; v }; g() }").unwrap();
+    let l1 = desugar(&e1, &env, &root).unwrap().to_string();
+    assert!(l1.contains("a::a::v"), "expected a::a::v sample in {l1}");
+    assert!(
+        !l1.contains("#ons") || !l1.contains("~! v;"),
+        "must not sample outer v in {l1}"
+    );
+
+    // fix27-f-02 case 2: `{ use c::*; use b::*; v }`
+    let e2 = parse_one("on k { let g = || { use c::*; use b::*; v }; g() }").unwrap();
+    let l2 = desugar(&e2, &env, &root).unwrap().to_string();
+    assert!(l2.contains("c::b::v"), "expected c::b::v sample in {l2}");
+    assert!(!l2.contains("~! v;"), "must not sample outer v in {l2}");
+
+    // x-scoping-06: `let st = mod m dynamic { sig { val v: string }; ... }; use m::*; v`
+    let e3 = parse_one(
+        "on k { let g = || { let st = mod m dynamic { sig { val v: string }; source \"let v = \\\"d\\\"\" }; use m::*; (st, v) }; g() }",
+    )
+    .unwrap();
+    let l3 = desugar(&e3, &env, &root).unwrap().to_string();
+    assert!(!l3.contains("~! v;"), "dynamic mod sig val must shadow outer v in {l3}");
+
+    // rev1228g-25: 2-hop chained module alias
+    let e4 = parse_one(
+        "on k { let g = || { use self::a as p; use p::b as q; use q::v; v }; g() }",
+    )
+    .unwrap();
+    let l4 = desugar(&e4, &env, &root).unwrap().to_string();
+    assert!(l4.contains("a::b::v"), "expected a::b::v sample in {l4}");
+    assert!(!l4.contains("~! v;"), "must not sample outer v in {l4}");
+
+    // rev1228g-26: inner `use c::*` shadows outer `use a::b` for multi-segment `b::v`
+    let mut env_outer_alias = env.clone();
+    env_outer_alias
+        .import(
+            &root,
+            "b",
+            crate::env::ImportEntry {
+                scope: a.clone(),
+                name: "b".into(),
+                keyword_anchored: false,
+                pos: Default::default(),
+                ori: ori.clone(),
+                name_at: Default::default(),
+                used: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+    let e5 = parse_one("on k { let g = || { use c::*; use b::v; v }; g() }").unwrap();
+    let l5 = desugar(&e5, &env_outer_alias, &root).unwrap().to_string();
+    assert!(l5.contains("c::b::v"), "expected c::b::v sample in {l5}");
+    assert!(!l5.contains("a::b::v"), "must not resolve through outer use a::b in {l5}");
+
+    let _ = res;
+}
