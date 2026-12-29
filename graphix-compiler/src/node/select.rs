@@ -84,8 +84,9 @@ pub struct Select {
 #[derive(Debug)]
 struct LazyArmFacts {
     /// The seq machine's tracker, for a select of its world
-    /// ([`seq_world`]); a body's select holds none.
-    tracked: Option<TrackedFires>,
+    /// ([`seq_world`]); a body's select holds none. Boxed so non-seq selects
+    /// do not carry `TrackedFires` inline or on `Select::update`'s stack.
+    tracked: Option<Box<TrackedFires>>,
     /// Per arm: sleep on deselect? False only for a pure non-recursive
     /// body, which is neither slept nor updated while untaken.
     sleep_on_deselect: ArmMask,
@@ -162,11 +163,11 @@ impl LazyArmFacts {
         let consumers = arms.len() * (1 + usize::from(has_guards));
         let tracked = seq_world(flags).then(|| {
             let fill = |i: usize, r: &mut Refs| consumer_refs(arms, i, r);
-            if flags.contains(CFlag::SeqStep) {
+            Box::new(if flags.contains(CFlag::SeqStep) {
                 TrackedFires::new_step_select(&ctx.env, ctx.rt.cycle(), consumers, fill)
             } else {
                 TrackedFires::new(ctx.rt.cycle(), consumers, fill)
-            }
+            })
         });
         LazyArmFacts {
             tracked,
@@ -267,7 +268,7 @@ impl RefsSnap {
 /// Evaluate the taken arm. Only a select of the seq machine's world
 /// delivers anything to it.
 fn evaluate_arm(
-    tracked: &mut Option<TrackedFires>,
+    tracked: Option<&mut TrackedFires>,
     arm: &mut (PatternNode, Node),
     i: usize,
     ctx: &mut ExecCtx<'_>,
@@ -1024,7 +1025,7 @@ fn names_nothing(e: &Expr) -> bool {
 /// joined the arm.
 fn deselect(
     ctx: &mut ExecCtx<'_>,
-    tracked: &mut Option<TrackedFires>,
+    tracked: Option<&mut TrackedFires>,
     j: usize,
     arm: &mut (PatternNode, Node),
     sleep: bool,
@@ -1289,7 +1290,13 @@ impl Update for Select {
                 slept.set();
             }
             if let Some(j) = selected.take().or(held) {
-                deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
+                deselect(
+                    ctx,
+                    tracked.as_deref_mut(),
+                    j,
+                    &mut arms[j],
+                    sleep_on_deselect.get(j),
+                );
             }
             refs_snap.finish(ctx, *selected, consulted_guard_mask);
             return resident.set_bottom_as(arg_prod);
@@ -1427,13 +1434,19 @@ impl Update for Select {
                     slept.set();
                 }
                 if let Some(j) = selected.take().or(held) {
-                    deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
+                    deselect(
+                        ctx,
+                        tracked.as_deref_mut(),
+                        j,
+                        &mut arms[j],
+                        sleep_on_deselect.get(j),
+                    );
                 }
                 refs_snap.finish(ctx, *selected, consulted_guard_mask);
                 return resident.set_bottom_as(planes.all);
             }
             ChainOut::Quiet(i) => {
-                let (t, v) = evaluate_arm(tracked, &mut arms[i], i, ctx);
+                let (t, v) = evaluate_arm(tracked.as_deref_mut(), &mut arms[i], i, ctx);
                 planes.emit(t, v)
             }
             ChainOut::Taken(Some(i)) if *selected == Some(i) => {
@@ -1446,7 +1459,7 @@ impl Update for Select {
                 if arg_prod.triggers() || arg_prod.moved() {
                     arms[i].0.bind_event(ctx, v, arg_prod);
                 }
-                let (t, v) = evaluate_arm(tracked, &mut arms[i], i, ctx);
+                let (t, v) = evaluate_arm(tracked.as_deref_mut(), &mut arms[i], i, ctx);
                 planes.emit(t, v)
             }
             ChainOut::Taken(Some(i)) => {
@@ -1458,7 +1471,13 @@ impl Update for Select {
                     );
                 }
                 if let Some(j) = selected.replace(i).or(held.filter(|j| *j != i)) {
-                    deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
+                    deselect(
+                        ctx,
+                        tracked.as_deref_mut(),
+                        j,
+                        &mut arms[j],
+                        sleep_on_deselect.get(j),
+                    );
                 }
                 if tracked.is_none() {
                     set_arm_dormant(&arms[i], false);
@@ -1498,12 +1517,12 @@ impl Update for Select {
                     (false, false) => None,
                 };
                 let (t, v) = match view {
-                    Some(view) => {
-                        ctx.under(view, |ctx| evaluate_arm(tracked, &mut arms[i], i, ctx))
-                    }
-                    None => {
-                        ctx.enter_body(|ctx| evaluate_arm(tracked, &mut arms[i], i, ctx))
-                    }
+                    Some(view) => ctx.under(view, |ctx| {
+                        evaluate_arm(tracked.as_deref_mut(), &mut arms[i], i, ctx)
+                    }),
+                    None => ctx.enter_body(|ctx| {
+                        evaluate_arm(tracked.as_deref_mut(), &mut arms[i], i, ctx)
+                    }),
                 };
                 planes.emit(t, v)
             }
@@ -1516,7 +1535,13 @@ impl Update for Select {
                     ));
                 }
                 if let Some(j) = selected.take().or(held) {
-                    deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
+                    deselect(
+                        ctx,
+                        tracked.as_deref_mut(),
+                        j,
+                        &mut arms[j],
+                        sleep_on_deselect.get(j),
+                    );
                 }
                 refs_snap.finish(ctx, *selected, consulted_guard_mask);
                 return resident.set_bottom(false);

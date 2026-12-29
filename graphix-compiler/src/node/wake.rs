@@ -275,8 +275,28 @@ impl CatchUp {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn in_body_slow<T>(
+    ctx: &mut ExecCtx<'_>,
+    outer: Arc<CatchUp>,
+    f: impl FnOnce(&mut ExecCtx<'_>) -> T,
+) -> T {
+    let scope = CatchUp {
+        unseen: outer.unseen,
+        fresh: outer.fresh,
+        kind: CatchUpKind::Body,
+        outer: Some(outer.clone()),
+    };
+    ctx.catch_up = Some(Arc::new(scope));
+    let r = f(ctx);
+    ctx.catch_up = Some(outer);
+    r
+}
+
 /// Run `f`, the evaluation of a body: a body is driven by its binds, so
 /// the catch-up scope around it owes what it learns as it runs nothing.
+#[inline]
 pub(crate) fn in_body<T>(
     ctx: &mut ExecCtx<'_>,
     f: impl FnOnce(&mut ExecCtx<'_>) -> T,
@@ -294,16 +314,7 @@ pub(crate) fn in_body<T>(
         }
         _ => return f(ctx),
     };
-    let scope = CatchUp {
-        unseen: outer.unseen,
-        fresh: outer.fresh,
-        kind: CatchUpKind::Body,
-        outer: Some(outer.clone()),
-    };
-    ctx.catch_up = Some(Arc::new(scope));
-    let r = f(ctx);
-    ctx.catch_up = Some(outer);
-    r
+    in_body_slow(ctx, outer, f)
 }
 
 /// A call a seq step issues, run as a fresh frame: everything it reads

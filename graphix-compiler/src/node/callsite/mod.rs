@@ -160,9 +160,9 @@ pub(crate) struct Arg {
     pub id: BindId,
     pub node: Option<Node>,
     pub stage: ArgStage,
-    /// Shared active flag when this argument was compiled as a [`ClockedDefault`];
-    /// survives temporary swaps in `fuse_fed`.
-    pub clocked_default: Option<TArc<AtomicBool>>,
+    /// Whether this argument was compiled as an active [`ClockedDefault`];
+    /// refreshed after `typecheck1` so it survives temporary swaps in `fuse_fed`.
+    pub clocked_default: bool,
     /// The argument's expression, which a reference to it shows.
     pub spec: TArc<Expr>,
 }
@@ -177,8 +177,16 @@ impl Arg {
         let clocked_default = node
             .as_ref()
             .and_then(|n| n.downcast_ref::<ClockedDefault>())
-            .map(ClockedDefault::active_flag);
+            .is_some_and(ClockedDefault::is_active);
         Arg { id, node, stage, clocked_default, spec }
+    }
+
+    pub(super) fn refresh_clocked_default(&mut self) {
+        self.clocked_default = self
+            .node
+            .as_ref()
+            .and_then(|n| n.downcast_ref::<ClockedDefault>())
+            .is_some_and(ClockedDefault::is_active);
     }
 }
 
@@ -1005,11 +1013,7 @@ impl CallSite {
     }
 
     pub(crate) fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
-        if self
-            .args
-            .values()
-            .any(|a| a.clocked_default.as_ref().is_some_and(|f| f.load(Relaxed)))
-        {
+        if self.args.values().any(|a| a.clocked_default) {
             return Err(fusion::blocker(&self.spec, "call has a clocked default".into()));
         }
         if let Some(f) = self.callee.apply() {

@@ -827,6 +827,7 @@ impl CallSite {
                         ctx.leave_default(def.id, l)
                     }
                     res?;
+                    arg.refresh_clocked_default();
                 }
             }
             Ok(())
@@ -1852,6 +1853,7 @@ impl CallSite {
             if let Some(n) = arg.node.as_mut() {
                 wrap!(n, n.typecheck1(ctx))?;
             }
+            arg.refresh_clocked_default();
         }
         if self.ftype.is_none() {
             return Ok(None);

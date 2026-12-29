@@ -30,8 +30,6 @@ use arcstr::ArcStr;
 use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use triomphe::Arc as TArc;
 
 /// Wraps a compiled omitted labeled default of a lambda defined in an `on`
 /// block so derefs inside it receive a call-clock pulse whenever the call's
@@ -44,9 +42,6 @@ pub(crate) struct ClockedDefault {
     outer_reader: Option<crate::prune::Reader>,
     quiet_captures: Box<[BindId]>,
     quiet_on: Option<(Option<OnScope>, Option<OnScope>)>,
-    /// Shared with the owning `CallSite`'s `Arg` so `fuse_fed` sees whether
-    /// this wrapper is still active even while temporarily swapped for a feeder.
-    active: TArc<AtomicBool>,
     slept: WakeBit,
     inner: Node,
 }
@@ -65,15 +60,12 @@ impl ClockedDefault {
             ctx.record_reader(outer_id, reader.clone());
             reader
         });
-        let active =
-            TArc::new(AtomicBool::new(clock.is_some() || !quiet_captures.is_empty()));
         Node::new(Self {
             clock,
             outer,
             outer_reader,
             quiet_captures,
             quiet_on,
-            active,
             slept: WakeBit::default(),
             inner,
         })
@@ -81,10 +73,6 @@ impl ClockedDefault {
 
     pub(crate) fn is_active(&self) -> bool {
         self.clock.is_some() || !self.quiet_captures.is_empty()
-    }
-
-    pub(crate) fn active_flag(&self) -> TArc<AtomicBool> {
-        self.active.clone()
     }
 
     pub(crate) fn image_decode(
@@ -100,15 +88,12 @@ impl ClockedDefault {
             ctx.record_reader(outer_id, reader.clone());
             reader
         });
-        let active =
-            TArc::new(AtomicBool::new(clock.is_some() || !quiet_captures.is_empty()));
         Ok(Node::new(Self {
             clock,
             outer,
             outer_reader,
             quiet_captures,
             quiet_on: None,
-            active,
             slept: WakeBit::default(),
             inner,
         }))
@@ -223,7 +208,6 @@ impl Update for ClockedDefault {
             self.quiet_captures =
                 collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
         }
-        self.active.store(self.is_active(), Relaxed);
         Ok(())
     }
 
