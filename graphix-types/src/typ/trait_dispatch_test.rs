@@ -59,3 +59,97 @@ fn a_bound_of_a_recursive_type_is_asked_once() {
         assert!(steps < 20, "{def}: {steps}");
     }
 }
+
+#[test]
+fn display_holds_rejects_aliased_crossing_union_and_unbounded_nested_rigid() {
+    use crate::typ::{Bound, RigidRef, tvar::Level};
+    use arcstr::literal;
+
+    let (env, aliased_crossing): (Env, Type) =
+        Env::typed_at_root(&[("U", "[Array<i64>, Array<string>]")], "U").unwrap();
+    assert!(
+        !Type::trait_holds(CoreTrait::Display.id(), &env, &aliased_crossing).unwrap()
+    );
+
+    let (env, aliased_valid): (Env, Type) =
+        Env::typed_at_root(&[("U", "[i64, string]")], "U").unwrap();
+    assert!(Type::trait_holds(CoreTrait::Display.id(), &env, &aliased_valid).unwrap());
+
+    let any_rigid = Type::Rigid(RigidRef::single(
+        literal!("q"),
+        [Type::Any],
+        [],
+        Level::TOP,
+        true,
+        0,
+    ));
+    let nested_any = Type::Set(crate::TypSlice::from_iter([
+        Type::Tuple(crate::TypSlice::from_iter([
+            any_rigid,
+            Type::Primitive(netidx_value::Typ::I64.into()),
+        ])),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(!Type::trait_holds(CoreTrait::Display.id(), &env, &nested_any).unwrap());
+
+    let concrete_rigid = Type::Rigid(RigidRef::single(
+        literal!("q"),
+        [Type::Bound(Bound::Concrete)],
+        [],
+        Level::TOP,
+        true,
+        0,
+    ));
+    let nested_concrete = Type::Set(crate::TypSlice::from_iter([
+        Type::Tuple(crate::TypSlice::from_iter([
+            concrete_rigid,
+            Type::Primitive(netidx_value::Typ::I64.into()),
+        ])),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(!Type::trait_holds(CoreTrait::Display.id(), &env, &nested_concrete).unwrap());
+
+    let (env_fn, bad_ref): (Env, Type) =
+        Env::typed_at_root(&[("Bad", "fn(x: i64) -> i64")], "Bad").unwrap();
+    let multi_bad_rigid = Type::Rigid(RigidRef::single(
+        literal!("q"),
+        [
+            Type::Tuple(crate::TypSlice::from_iter([
+                bad_ref.clone(),
+                Type::Primitive(netidx_value::Typ::I64.into()),
+            ])),
+            bad_ref,
+        ],
+        [],
+        Level::TOP,
+        true,
+        0,
+    ));
+    let nested_multi_bad = Type::Set(crate::TypSlice::from_iter([
+        Type::Tuple(crate::TypSlice::from_iter([
+            multi_bad_rigid,
+            Type::Primitive(netidx_value::Typ::I64.into()),
+        ])),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(
+        !Type::trait_holds(CoreTrait::Display.id(), &env_fn, &nested_multi_bad).unwrap()
+    );
+
+    let data_rigid = Type::Rigid(RigidRef::single(
+        literal!("q"),
+        [Type::Bound(Bound::Data)],
+        [],
+        Level::TOP,
+        true,
+        0,
+    ));
+    let nested_data = Type::Set(crate::TypSlice::from_iter([
+        Type::Tuple(crate::TypSlice::from_iter([
+            data_rigid,
+            Type::Primitive(netidx_value::Typ::I64.into()),
+        ])),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(Type::trait_holds(CoreTrait::Display.id(), &env, &nested_data).unwrap());
+}

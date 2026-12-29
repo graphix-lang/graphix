@@ -607,8 +607,8 @@ run!(
         impl<'a, 'b> Show for ('a, 'b) { let show = |x| "tup" };
         type B<'a> = Abstract<Array<'a>>;
         impl<'a> Show for B<'a> { let show = |x| "box" };
-        let f = 'a: Show |x: ['a, null]| Show::show(x);
-        let g = |x: [Array<'a>, null]| Show::show(x);
+        let f = 'a: Data + Show |x: ['a, null]| Show::show(x);
+        let g = 'a: Data |x: [Array<'a>, null]| Show::show(x);
         let t: [(i64, i64), (string, string)] = (1, 1);
         let u: [(i64, [i64, string]), ([i64, string], [i64, string])] = (1, 1);
         let b: B<[i64, string]> = B([1]);
@@ -741,7 +741,7 @@ run!(
         let y: [(L<i64>, i64), (L<string>, string)] = l;
         let p: (P<string>, i64) = (("a", 1), 1);
         let z: [(P<i64>, i64), (P<string>, i64)] = p;
-        let g = |x: [W<'a>, W<i64>]| Show::show(x);
+        let g = 'a: Data |x: [W<'a>, W<i64>]| Show::show(x);
         let ws: W<string> = W(["a", "b"]);
         let wi: W<i64> = W([1]);
         let result = "[Show::show(x)] [Show::show(y)] [Show::show(z)] [g(ws)] [g(wi)]"
@@ -758,7 +758,7 @@ run!(
         trait Show { val show: fn(self) -> string };
         type W<'a> = Abstract<Array<'a>>;
         impl<'a> Show for W<'a> { let show = |x| "w [array::len(x.0)]" };
-        let g = |x: [W<'a>, W<i64>]| Show::show(x);
+        let g = 'a: Data |x: [W<'a>, W<i64>]| Show::show(x);
         let e = W([]);
         let wi: W<i64> = W([1]);
         let result = "[g(e)] [g(wi)]"
@@ -9366,12 +9366,12 @@ run!(
 run!(
     display_fmt_through_a_second_function_refused,
     r#"{
-        let show = 'q: Ordered + Display |x: ['q, null]| Display::fmt(x);
+        let show = 'q: Data + Display |x: ['q, null]| Display::fmt(x);
         let through = |x| show(x);
         let u: [Array<i64>, Array<string>] = [1];
         through(u)
     }"#,
-    refused("a Display call over [Array<i64>, Array<string>] tests each member");
+    refused("Display does not contain [Array<i64>, Array<string>]");
     FuseExpect::None
 );
 
@@ -9379,7 +9379,7 @@ run!(
     display_fmt_of_a_declared_variable,
     r#"{
         type W = Abstract<i64>;
-        let some = 'q: Ordered + Display |x: ['q, null]| Display::fmt(x);
+        let some = 'q: Data + Display |x: ['q, null]| Display::fmt(x);
         let number = 'q: Number |x: ['q, null]| Display::fmt(x);
         let few = 'q: [W, {x: i64}, (i64, string), Array<i64>] |x: 'q| Display::fmt(x);
         let tagged = 'q: [`N, `C([i64, string])] |x: 'q| Display::fmt(x);
@@ -9655,3 +9655,652 @@ run!(
     }"#,
     prints("[false, true]")
 );
+
+run!(
+    display_fmt_nested_rigid_in_union_refused,
+    r#"{
+        type P<'a> = Abstract<'a>;
+        let h = |x: [('q, i64), null]| Display::fmt(x);
+        impl<'a> Eq for P<'a> { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) };
+        let f = |v: i64| v;
+        let g = |v: i64| v + 1;
+        P(f) == P(g)
+    }"#,
+    refused("does not implement Display");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_ordered_rigid_in_union_refused,
+    r#"{
+        type Q<'b> = Abstract<('b, i64)>;
+        impl<'b> Ord for Q<'b> { let cmp = |a, b| Ord::cmp(a.0.1, b.0.1) };
+        let some = 'q: Ordered + Display |x: ['q, null]| Display::fmt(x);
+        let h = 'r: Ordered + Display |y: 'r| some(y);
+        h(Q((|v: i64| v, 1)))
+    }"#,
+    refused("does not implement Display");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_concrete_rigid_in_union_refused,
+    r#"{
+        let some = 'q: Concrete + Display |x: ['q, null]| Display::fmt(x);
+        some(|v: i64| v)
+    }"#,
+    refused("does not implement Display");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_nested_data_rigid_in_union_allowed,
+    r#"{
+        let h = 'q: Data |x: [('q, i64), null]| Display::fmt(x);
+        (h((1, 2)), h(("a", 2)), h(null))
+    }"#,
+    prints(r#"["(1, 2)", "(\"a\", 2)", "null"]"#)
+);
+
+run!(
+    display_fmt_type_ref_union_alias_refused,
+    r#"{
+        type U = [Array<i64>, Array<string>];
+        let u: U = [1];
+        Display::fmt(u)
+    }"#,
+    refused("Display does not contain U");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_type_ref_fn_union_alias_refused,
+    r#"{
+        type U = [fn(x: i64) -> i64, null];
+        let u: U = null;
+        Display::fmt(u)
+    }"#,
+    refused("Display does not contain U");
+    FuseExpect::None
+);
+
+run!(
+    user_trait_nested_rigid_in_union_refused,
+    r#"{
+        trait Show { #[pure] val show: fn(self) -> string };
+        impl<'a> Show for ('a, i64) { let show = |p| "pair" };
+        impl Show for null { let show = |_| "null" };
+        type P<'a> = Abstract<'a>;
+        let h = |x: [('q, i64), null]| Show::show(x);
+        impl<'a> Eq for P<'a> { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) };
+        let f = |v: i64| v;
+        let g = |v: i64| v + 1;
+        P(f) == P(g)
+    }"#,
+    refused("does not implement Show");
+    FuseExpect::None
+);
+
+run!(
+    user_trait_nested_rigid_in_rigid_union_bound_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a, 'b> Show for ('a, 'b) { let show = |p| "pair" };
+        impl Show for null { let show = |_| "null" };
+        let h = 'r: [('q, i64), null] |x: 'r| Show::show(x);
+        let f = |v: i64| v;
+        h((f, 1))
+    }"#,
+    refused("does not declare");
+    FuseExpect::None
+);
+
+run!(
+    user_trait_array_any_in_rigid_union_bound_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a> Show for Array<'a> { let show = |_| "arr" };
+        impl Show for null { let show = |_| "null" };
+        let h = 'r: [Array<Any>, null] |x: 'r| Show::show(x);
+        let u: [Array<fn(v: i64) -> i64>, null] = [|v: i64| v];
+        h(u)
+    }"#,
+    refused("does not declare");
+    FuseExpect::None
+);
+
+run!(
+    user_trait_nested_data_rigid_in_union_allowed,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a, 'b> Show for ('a, 'b) { let show = |p| "pair" };
+        impl Show for null { let show = |_| "null" };
+        let h = 'q: Data |x: [('q, i64), null]| Show::show(x);
+        let g = 'q: Data, 'r: [('q, i64), null] |x: 'r| Show::show(x);
+        let n: [(i64, i64), null] = null;
+        (h((1, 2)), h(n), g(("a", 2)), g(null))
+    }"#,
+    prints(r#"["pair", "null", "pair", "null"]"#)
+);
+
+run!(
+    display_fmt_mut_ref_crossing_union_impl_bound_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a: Display> Show for &mut 'a { let show = |r| Display::fmt(*r) };
+        let h = 'b: &mut [Array<i64>, Array<string>] |r: 'b| Show::show(r);
+        let mut u: [Array<i64>, Array<string>] = [1];
+        h(&mut u)
+    }"#,
+    refused("does not declare");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_type_ref_valid_union_alias_allowed,
+    r#"{
+        type U = [i64, string];
+        let u: U = 1;
+        Display::fmt(u)
+    }"#,
+    prints(r#""1""#)
+);
+
+run!(
+    pure_method_rigid_fn_bounded_param_reaches_state_refused,
+    r#"{
+        let apply = 'a: fn(x: i64) -> i64 |f: 'a, x: i64| array::fold([x], 0, |acc, v| acc + f(v));
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[apply(|x| count(x), w.0)]" };
+        "[W(1)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    pure_method_rigid_fn_bounded_param_pure_allowed,
+    r#"{
+        let apply = 'a: fn(x: i64) -> i64 |f: 'a, x: i64| array::fold([x], 0, |acc, v| acc + f(v));
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[apply(|x| x + 1, w.0)]" };
+        "[W(1)]"
+    }"#,
+    prints(r#""2""#)
+);
+
+run!(
+    pure_method_widened_self_reaches_impure_member_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[x]>" };
+        impl Show for string { let show = |s| "<[count(s)]>" };
+        trait Pair { val pair: fn(self, other: self) -> string };
+        impl<'a: Show> Pair for Array<'a> { let pair = |a, b| Show::show(b[0]$) };
+        type W = Abstract<i64>;
+        let y: Array<[i64, string]> = ["hi"];
+        impl Display for W { let fmt = |w| Pair::pair([w.0], y) };
+        "[W(1)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    pure_method_eq_widened_self_compares_ref_refused,
+    r#"{
+        let mut st = 1;
+        type D = Abstract<(i64, &i64)>;
+        impl Display for D { let fmt = |d| "[Eq::eq(d.0.0, d.0.1)]" };
+        "[D((1, &st))]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    pure_method_widened_self_empty_first_arg_allowed,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[x]>" };
+        trait Pair { val pair: fn(self, other: self) -> string };
+        impl<'a: Show> Pair for Array<'a> { let pair = |a, b| Show::show(b[0]$) };
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| Pair::pair([], [w.0]) };
+        "[W(7)]"
+    }"#,
+    prints(r#""<7>""#)
+);
+
+impl_calls_a_module_checked_beside_it! {
+    impl_leaves_out_fn_default_of_a_module_beside_it_refused:
+        "let h = |#f = |x| count(x), x| f(x)",
+        "val h: fn(?#f: fn(x: i64) -> i64, x: i64) -> i64;",
+        "b::h(n)" => refused(IMPURE_FMT), None;
+    impl_gives_fn_default_of_a_module_beside_it:
+        "let h = |#f = |x| count(x), x| f(x)",
+        "val h: fn(?#f: fn(x: i64) -> i64, x: i64) -> i64;",
+        "b::h(#f: |x| x + 1, n)" => prints("\"4 4\""), Jit;
+    impl_gives_pure_fn_to_a_module_beside_it:
+        "let apply = |f, x| f(x)",
+        "val apply: fn(f: fn(x: i64) -> i64, x: i64) -> i64;",
+        "b::apply(|x| x + 1, n)" => prints("\"4 4\""), Jit;
+    impl_hands_abstract_boxed_state_to_a_module_beside_it_refused:
+        "let call_box = |Box(f), x| f(x)",
+        "type Box<'a> = Abstract<'a>;\nval call_box: fn(b: Box<fn(x: i64) -> i64>, x: i64) -> i64;",
+        "b::call_box(b::Box(|x| count(x)), n)" => refused(IMPURE_FMT), None;
+}
+
+run!(
+    impl_hands_opaque_abstract_state_to_a_module_beside_it_refused,
+    refused(IMPURE_FMT),
+    "/test.gx" => "mod b;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/b.gxi" => "type Opq;\nval mk_opq: fn(f: fn(x: i64) -> i64) -> Opq;\nval call_opq: fn(o: Opq, x: i64) -> i64;",
+    "/test/b.gx" => "type Opq = Abstract<fn(x: i64) -> i64>;\nlet mk_opq = |f| Opq(f);\nlet call_opq = |Opq(f), x| f(x)",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => "use super::b;\nlet o = b::mk_opq(|x| count(x));\ntype W = Abstract<i64>;\nimpl Display for W { let fmt = |w| \"[b::call_opq(o, w.0)]\" };\nlet mk = |x: i64| W(x)"
+    ; FuseExpect::None
+);
+
+run!(
+    pure_method_rigid_discernible_helper_compares_refs_refused,
+    r#"{
+        let same = 'b: Discernible |x: 'b, y: 'b| x == y;
+        let mut st = 1;
+        type D = Abstract<&i64>;
+        impl Display for D { let fmt = |d| "[same(d.0, d.0)]" };
+        "[D(&st)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    pure_method_rigid_discernible_helper_compares_values_allowed,
+    r#"{
+        let same = 'b: Discernible |x: 'b, y: 'b| x == y;
+        type D = Abstract<i64>;
+        impl Display for D { let fmt = |d| "[same(d.0, d.0)]" };
+        "[D(3)]"
+    }"#,
+    prints(r#""true""#)
+);
+
+run!(
+    core_trait_capture_below_dynamic_module_use_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let p1 = P(1);
+        let p2 = P(11);
+        mod d dynamic {
+            sig { use core; use super::P; use super::p1; use super::p2; val r: bool };
+            source "let r = p1 == p2"
+        };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        d::r
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_dynamic_module_type_only_import_refused,
+    r#"{
+        type P = Abstract<i64>;
+        mod d dynamic {
+            sig { use core; use super::P; val r: bool };
+            source "let r = P(1) == P(11)"
+        };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        d::r
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_dynamic_module_trait_import_refused,
+    r#"{
+        trait T { val m: fn(self) -> bool };
+        type P = Abstract<i64>;
+        mod d dynamic {
+            sig { use core; use super::T; val r: bool };
+            source "let r = T::m(1)"
+        };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        impl T for i64 { let m = |x| P(x) == P(11) };
+        d::r
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_unrelated_dynamic_module_allowed,
+    r#"{
+        type P = Abstract<i64>;
+        mod d dynamic {
+            sig { use core; val r: i64 };
+            source "let r = 1 + 2"
+        };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        (d::r, P(1) == P(11), P(1) == P(2))
+    }"#,
+    prints("[i64:3, true, false]")
+);
+
+run!(
+    core_trait_capture_above_dynamic_module_use_allowed,
+    r#"{
+        type P = Abstract<i64>;
+        let p1 = P(1);
+        let p2 = P(11);
+        let k = 10;
+        mod d dynamic {
+            sig { use core; use super::P; use super::p1; use super::p2; val r: bool };
+            source "let r = p1 == p2"
+        };
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        (d::r, P(1) == P(2))
+    }"#,
+    prints("[true, false]")
+);
+
+run!(
+    pure_method_calls_trait_method_with_method_type_param,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[x]>" };
+        trait Helper { val go: fn<'b: Show>(self, x: 'b) -> string };
+        impl Helper for i64 { let go = |s, x| Show::show(x) };
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| Helper::go(w.0, w.0) };
+        "[W(7)]"
+    }"#,
+    prints(r#""<7>""#)
+);
+
+run!(
+    pure_method_calls_trait_method_with_impure_method_type_param_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[x]>" };
+        impl Show for string { let show = |s| "<[count(s)]>" };
+        trait Helper { val go: fn<'b: Show>(self, x: 'b) -> string };
+        impl Helper for i64 { let go = |s, x| Show::show(x) };
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| Helper::go(w.0, "hi") };
+        "[W(7)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+async fn private_ord_in_dynamic_module_first_load_does_not_warn(
+    mode: Mode,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(100);
+    let flags = mode.flags() | CFlag::WarningsAreErrors;
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(flags),
+    )
+    .await?;
+    let compiled = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let st = mod d dynamic {
+                    sig { use core; val r: bool };
+                    source "type P = Abstract<i64>; impl Ord for P { let cmp = |a, b| Ord::cmp(b.0, a.0) }; let r = P(1) < P(2)"
+                };
+                select st {
+                    null as _ => d::r,
+                    error as _ => true
+                }
+            }"#
+        ))
+        .await?;
+    let eid = compiled.exprs[0].id;
+    ctx.rt.wait_settled().await?;
+    let mut last = None;
+    while let Ok(mut batch) = rx.try_recv() {
+        for e in batch.drain(..) {
+            if let graphix_compiler::rt::GXEvent::Updated(id, v) = e
+                && id == eid
+            {
+                last = Some(v);
+            }
+        }
+    }
+    ctx.shutdown().await;
+    match last {
+        Some(Value::Bool(false)) => Ok(()),
+        other => anyhow::bail!("expected Value::Bool(false), got {other:?}"),
+    }
+}
+
+modes!(private_ord_in_dynamic_module_first_load_does_not_warn);
+
+async fn private_ord_in_static_module_with_gxi_does_not_warn(mode: Mode) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(100);
+    let flags = mode.flags() | CFlag::WarningsAreErrors;
+    let mut files = ahash::AHashMap::new();
+    files.insert(
+        netidx_core::path::Path::from("/test.gx"),
+        graphix_compiler::expr::VfsEntry::from(literal!("mod m;\nlet result = m::r")),
+    );
+    files.insert(
+        netidx_core::path::Path::from("/test/m.gxi"),
+        graphix_compiler::expr::VfsEntry::from(literal!("val r: bool;")),
+    );
+    files.insert(
+        netidx_core::path::Path::from("/test/m.gx"),
+        graphix_compiler::expr::VfsEntry::from(literal!(
+            "type P = Abstract<i64>;\nimpl Ord for P { let cmp = |a, b| Ord::cmp(b.0, a.0) };\nlet r = P(1) < P(2)"
+        )),
+    );
+    let root = graphix_compiler::expr::VfsResolver::new(files);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![root], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(flags),
+    )
+    .await?;
+    let compiled = ctx.rt.compile(literal!("{ mod test; test::result }")).await?;
+    let eid = compiled.exprs[0].id;
+    ctx.rt.wait_settled().await?;
+    let mut last = None;
+    while let Ok(mut batch) = rx.try_recv() {
+        for e in batch.drain(..) {
+            if let graphix_compiler::rt::GXEvent::Updated(id, v) = e
+                && id == eid
+            {
+                last = Some(v);
+            }
+        }
+    }
+    ctx.shutdown().await;
+    match last {
+        Some(Value::Bool(false)) => Ok(()),
+        other => anyhow::bail!("expected Value::Bool(false), got {other:?}"),
+    }
+}
+
+modes!(private_ord_in_static_module_with_gxi_does_not_warn);
+
+#[tokio::test(flavor = "current_thread")]
+async fn sibling_module_diamond_chain_display_check_is_linear() -> Result<()> {
+    const N: usize = 25;
+    let run_chain = |impure: bool| async move {
+        let (tx, _rx) = mpsc::channel(100);
+        let mut files = ahash::AHashMap::new();
+        let mut top = String::new();
+        for i in 0..N {
+            top.push_str(&format!("mod m{i};\n"));
+            files.insert(
+                netidx_core::path::Path::from(format!("/test/m{i}.gxi")),
+                graphix_compiler::expr::VfsEntry::from(ArcStr::from(
+                    "val a: fn(x: i64) -> i64;\nval b: fn(x: i64) -> i64;",
+                )),
+            );
+            let body = if i == 0 {
+                if impure {
+                    "let a = |x| count(x);\nlet b = |x| x + 1".to_string()
+                } else {
+                    "let a = |x| x + 1;\nlet b = |x| x + 2".to_string()
+                }
+            } else {
+                let p = i - 1;
+                format!(
+                    "use super::m{p};\nlet a = |x| m{p}::a(x) + m{p}::b(x);\nlet b = |x| m{p}::a(x) + m{p}::b(x)"
+                )
+            };
+            files.insert(
+                netidx_core::path::Path::from(format!("/test/m{i}.gx")),
+                graphix_compiler::expr::VfsEntry::from(ArcStr::from(body)),
+            );
+        }
+        top.push_str("mod last;\nlet result = last::run(1)");
+        files.insert(
+            netidx_core::path::Path::from("/test.gx"),
+            graphix_compiler::expr::VfsEntry::from(ArcStr::from(top)),
+        );
+        files.insert(
+            netidx_core::path::Path::from("/test/last.gxi"),
+            graphix_compiler::expr::VfsEntry::from(literal!(
+                "val run: fn(x: i64) -> string;"
+            )),
+        );
+        let prev = N - 1;
+        files.insert(
+            netidx_core::path::Path::from("/test/last.gx"),
+            graphix_compiler::expr::VfsEntry::from(ArcStr::from(format!(
+                "use super::m{prev};\ntype W = Abstract<i64>;\nimpl Display for W {{ let fmt = |w| \"[m{prev}::a(w.0) + m{prev}::b(w.0)]\" }};\nlet run = |x| \"[W(x)]\""
+            ))),
+        );
+        let root = graphix_compiler::expr::VfsResolver::new(files);
+        let ctx = TestCtx::start(config(tx, &crate::TEST_REGISTER, vec![root], |_| {})?)
+            .await?;
+        let t0 = std::time::Instant::now();
+        let res =
+            ctx.rt.check(Load::Text(literal!("{ mod test; test::result }")), None).await;
+        let elapsed = t0.elapsed();
+        ctx.shutdown().await;
+        Ok::<_, anyhow::Error>((res.map(|_| ()), elapsed))
+    };
+    let (ok_res, ok_elapsed) = run_chain(false).await?;
+    ok_res?;
+    assert!(
+        ok_elapsed < std::time::Duration::from_secs(10),
+        "pure N={N} diamond took {ok_elapsed:?}"
+    );
+    let (err_res, err_elapsed) = run_chain(true).await?;
+    let err = format!("{:#}", err_res.expect_err("impure N=25 diamond must be refused"));
+    assert!(err.contains(IMPURE_FMT), "unexpected error: {err}");
+    assert!(
+        err_elapsed < std::time::Duration::from_secs(10),
+        "impure N={N} diamond took {err_elapsed:?}"
+    );
+    Ok(())
+}
+
+run!(
+    pure_method_captures_impure_trait_initialized_binding_direct_refused,
+    r#"{
+        trait Gen { val gen: fn(self) -> i64 };
+        impl Gen for i64 { let gen = |x| count(x) };
+        let b = Gen::gen(1);
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[w.0 + b]" };
+        "[W(1)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    pure_method_captures_impure_trait_initialized_binding_through_helper_refused,
+    r#"{
+        trait Gen { val gen: fn(self) -> i64 };
+        impl Gen for i64 { let gen = |x| count(x) };
+        let b = Gen::gen(1);
+        let h = |x: i64| x + b;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[h(w.0)]" };
+        "[W(1)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    pure_method_captures_pure_trait_initialized_binding_allowed,
+    r#"{
+        trait Gen { val gen: fn(self) -> i64 };
+        impl Gen for i64 { let gen = |x| x + 1 };
+        let b = Gen::gen(1);
+        let h = |x: i64| x + b;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[h(w.0)]" };
+        "[W(1)]"
+    }"#,
+    prints(r#""3""#)
+);
+
+async fn pure_method_in_dynamic_module_captures_host_varying_helper_refused(
+    mode: Mode,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+        ctx.control.set_par_mode(mode.par())
+    })?)
+    .await?;
+    let compiled = ctx
+        .rt
+        .compile(literal!(
+            r##"{
+                let mut v = 10;
+                v <- 12;
+                let b = v + 0;
+                let h = |x: i64| x + b;
+                let st = mod d dynamic {
+                    sig { use core; use super::h; val out: string };
+                    source r#"type W = Abstract<i64>; impl Display for W { let fmt = |w| "FMT:[h(w.0)]" }; let out = "[W(0)]""#
+                };
+                select st {
+                    error as e => select e.0 { `DynamicLoadError(msg) => msg },
+                    null as _ => d::out
+                }
+            }"##
+        ))
+        .await?;
+    let eid = compiled.exprs[0].id;
+    ctx.rt.wait_settled().await?;
+    let mut val = None;
+    while let Ok(mut batch) = rx.try_recv() {
+        for e in batch.drain(..) {
+            if let graphix_compiler::rt::GXEvent::Updated(id, v) = e
+                && id == eid
+            {
+                val = Some(v);
+            }
+        }
+    }
+    ctx.shutdown().await;
+    match val {
+        Some(Value::String(s)) if s.contains(IMPURE_FMT) => Ok(()),
+        other => {
+            anyhow::bail!("expected DynamicLoadError mentioning #[pure], got {other:?}")
+        }
+    }
+}
+
+modes!(pure_method_in_dynamic_module_captures_host_varying_helper_refused);

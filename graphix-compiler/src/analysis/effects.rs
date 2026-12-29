@@ -19,18 +19,15 @@ use crate::{
     profile::{self, Phase},
     tracked::TrackedMap,
     typ::{
-        Bound, CoreTrait, FnArgKind, FnArgType, FnType, PinnedNodeSet, Type,
-        strictly_identical,
+        AbstractId, Bound, CoreTrait, FnArgKind, FnArgType, FnType, PinnedNodeSet, Type,
+        TypeDefId, strictly_identical,
     },
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{
-    cell::{OnceCell, RefCell},
-    mem,
-};
+use std::{cell::OnceCell, mem};
 
 /// The facts inferred for the instances of this analysis, by instance.
 pub(super) type InstanceFacts = LPooled<IntMap<LambdaInstanceId, LambdaFacts>>;
@@ -306,10 +303,58 @@ fn match_signature(
     match_scheme_args(&formal.rtype, &actual.rtype, env, out);
 }
 
-/// The implementations a trait call's judgement has been through, each at the
-/// receiver it was reached with.
+/// Canonical snapshot of [`Used`] for memoization and cycle detection.
+#[derive(Clone)]
+struct UsedKey {
+    vars: SmallVec<[(usize, Type); 4]>,
+    omits: SmallVec<[u32; 2]>,
+}
+
+impl UsedKey {
+    fn of(u: &Used) -> Self {
+        let mut vars: SmallVec<[(usize, Type); 4]> =
+            u.vars.iter().map(|(&k, v)| (k, v.clone())).collect();
+        vars.sort_unstable_by_key(|(k, _)| *k);
+        Self { vars, omits: u.omits.clone() }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.omits == other.omits
+            && self.vars.len() == other.vars.len()
+            && self
+                .vars
+                .iter()
+                .zip(other.vars.iter())
+                .all(|((s0, t0), (s1, t1))| s0 == s1 && strictly_identical(t0, t1))
+    }
+
+    fn fits(&self, limit: usize) -> bool {
+        let mut left = limit;
+        self.vars.iter().all(|(_, t)| within(t, &mut left))
+    }
+}
+
+enum Visit {
+    /// Cached result from an earlier completed evaluation.
+    Cached(LambdaFacts),
+    /// Active cycle back-edge: contributes `PURE` to the current fixpoint.
+    Cycle,
+    /// Exceeded depth or type-size limit.
+    Limit,
+    /// Fresh frame pushed onto the active stack; caller must leave on exit.
+    Enter(u64),
+}
+
+/// Active recursion frames and completed DAG memos shared across `open_facts`
+/// and `method_facts`.
 #[derive(Default)]
-struct Reached(LPooled<Vec<(LambdaId, Type)>>);
+struct Reached {
+    methods: LPooled<Vec<(LambdaId, Type)>>,
+    method_memo: LPooled<IntMap<LambdaId, SmallVec<[(Type, LambdaFacts); 1]>>>,
+    active: LPooled<Vec<(LambdaId, UsedKey)>>,
+    memo: LPooled<IntMap<LambdaId, SmallVec<[(UsedKey, LambdaFacts); 1]>>>,
+    cycles: u64,
+}
 
 impl Reached {
     /// A method that calls its trait at ever larger types reaches no end,
@@ -317,17 +362,55 @@ impl Reached {
     const MOST: usize = 256;
     const LARGEST: usize = 4096;
 
-    /// Whether `id` was not yet reached at `recv`; `None` past the most a
-    /// judgement goes through.
-    fn enter(&mut self, id: LambdaId, recv: &Type) -> Option<bool> {
-        if self.0.iter().any(|(i, t)| *i == id && strictly_identical(t, recv)) {
-            return Some(false);
+    fn enter_method(&mut self, id: LambdaId, call_key: &Type) -> Visit {
+        if let Some(entries) = self.method_memo.get(&id)
+            && let Some((_, f)) =
+                entries.iter().find(|(t, _)| strictly_identical(t, call_key))
+        {
+            return Visit::Cached(*f);
         }
-        if self.0.len() == Self::MOST || !within(recv, &mut { Self::LARGEST }) {
-            return None;
+        if self.methods.iter().any(|(i, t)| *i == id && strictly_identical(t, call_key)) {
+            self.cycles = self.cycles.wrapping_add(1);
+            return Visit::Cycle;
         }
-        self.0.push((id, recv.clone()));
-        Some(true)
+        if self.methods.len() == Self::MOST || !within(call_key, &mut { Self::LARGEST }) {
+            return Visit::Limit;
+        }
+        self.methods.push((id, call_key.clone()));
+        Visit::Enter(self.cycles)
+    }
+
+    fn leave_method(&mut self, id: LambdaId, facts: LambdaFacts, before_cycles: u64) {
+        if let Some((_, call_key)) = self.methods.pop()
+            && self.cycles == before_cycles
+        {
+            self.method_memo.entry(id).or_default().push((call_key, facts));
+        }
+    }
+
+    fn enter_open(&mut self, id: LambdaId, key: UsedKey) -> Visit {
+        if let Some(entries) = self.memo.get(&id)
+            && let Some((_, f)) = entries.iter().find(|(k, _)| k.same(&key))
+        {
+            return Visit::Cached(*f);
+        }
+        if self.active.iter().any(|(i, k)| *i == id && k.same(&key)) {
+            self.cycles = self.cycles.wrapping_add(1);
+            return Visit::Cycle;
+        }
+        if self.active.len() == Self::MOST || !key.fits(Self::LARGEST) {
+            return Visit::Limit;
+        }
+        self.active.push((id, key));
+        Visit::Enter(self.cycles)
+    }
+
+    fn leave_open(&mut self, id: LambdaId, facts: LambdaFacts, before_cycles: u64) {
+        if let Some((_, key)) = self.active.pop()
+            && self.cycles == before_cycles
+        {
+            self.memo.entry(id).or_default().push((key, facts));
+        }
     }
 }
 
@@ -423,7 +506,7 @@ enum Called<'a> {
     Unsaid,
 }
 
-// CR gemini for claude: [bug/critical] `asked_function` ignores `Type::Rigid`:
+// XCR gemini for claude: [bug/critical] `asked_function` ignores `Type::Rigid`:
 // `Type::holds_fn` walks only `r.lower()` (empty for a rigid) and `first_open`
 // passes `count_rigid = false`. For a declared function-bounded variable
 // (`let apply = 'a: fn(x: i64) -> i64 |f: 'a, x: i64| array::fold([x], 0,
@@ -432,24 +515,80 @@ enum Called<'a> {
 // callback inside `#[sync]`) passes both `--check` and `--expand` and executes
 // `count(x)` inside `Display::fmt` (`r=1`). Walk `r.bounds()` for `Type::Rigid`
 // in `asked_function`. (rev1228g-09)
+// 2026-12-28 gemini: Pinned by
+// lang::traits::pure_method_rigid_fn_bounded_param_reaches_state_refused and
+// pure_method_rigid_fn_bounded_param_pure_allowed.
 /// Whether `t` holds a function by what a check still open asks of it, a
 /// variable by its bounds and those of the variables among them.
 fn asked_function(t: &Type, env: &Env) -> bool {
-    let seen = RefCell::new(PinnedNodeSet::new());
+    let mut seen = PinnedNodeSet::new();
+    let mut seen_defs: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+    let mut seen_abs: LPooled<IntSet<AbstractId>> = LPooled::take();
     let mut next: LPooled<Vec<Type>> = LPooled::take();
     next.push(t.clone());
     while let Some(t) = next.pop() {
-        if matches!(t, Type::Bound(Bound::Function)) || t.holds_fn(env) {
-            return true;
-        }
-        let bounds = RefCell::new(&mut *next);
-        t.first_open(&|tv| {
-            if seen.borrow_mut().insert_id(tv.cell_addr()) {
-                bounds.borrow_mut().extend(tv.cell_lower());
-                bounds.borrow_mut().extend(tv.cell_above());
+        match &t {
+            Type::Fn(_) | Type::Bound(Bound::Function) => return true,
+            Type::Settled(s) => next.push(s.typ.clone()),
+            Type::TVar(tv) => {
+                if seen.insert_id(tv.cell_addr()) {
+                    match tv.binding() {
+                        Some(b) => next.push(b),
+                        None => {
+                            next.extend(tv.cell_lower());
+                            next.extend(tv.cell_above());
+                        }
+                    }
+                }
             }
-            false
-        });
+            Type::Rigid(r) => {
+                if seen.insert_id(r.slot_addr()) {
+                    next.extend(r.lower().iter().cloned());
+                    next.extend(r.bounds().iter().cloned());
+                }
+            }
+            Type::Scheme(sr) => {
+                if seen.insert_id(sr.slot_addr()) {
+                    next.extend(sr.lower().iter().cloned());
+                    next.extend(sr.bounds().iter().cloned());
+                }
+            }
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(filled) => next.push(filled),
+                None => {
+                    next.push((**c).clone());
+                    next.push((**a).clone());
+                }
+            },
+            Type::Ref(tr) => {
+                if env.trait_of_ref(tr).is_none() {
+                    next.extend(tr.params.iter().cloned());
+                    if let Some(def) = tr.resolve_in(env) {
+                        if seen_defs.insert(def.def_key()) {
+                            next.push(def.typ().clone());
+                        }
+                    } else if seen.visit_node(&t)
+                        && let Ok(body) = t.lookup_ref(env)
+                        && body != t
+                    {
+                        next.push(body);
+                    }
+                }
+            }
+            Type::Abstract { id, params } => {
+                next.extend(params.iter().cloned());
+                if seen_abs.insert(*id)
+                    && let Some(rep) = env.abstract_reps.get(id)
+                {
+                    next.push(rep.rep.clone());
+                }
+            }
+            other => {
+                if seen.visit_part(other) {
+                    other.for_each_child(&mut |c| next.push(c.clone()));
+                }
+            }
+        }
     }
     false
 }
@@ -494,7 +633,7 @@ impl<'a> Called<'a> {
                     .is_some_and(|i| own.contains(&(i as u32)))
             }
             Self::AnyFunction => may_be_function(typ, env),
-            Self::Unsaid => typ.holds_fn(env),
+            Self::Unsaid => asked_function(typ, env),
         }
     }
 }
@@ -584,7 +723,7 @@ impl<'a> Left<'a, '_> {
         }
     }
 
-    // CR gemini for claude: [bug/critical] `Left::compared` ignores
+    // XCR gemini for claude: [bug/critical] `Left::compared` ignores
     // `Type::Rigid` (`has_tvar()` checks `TypeFlags::TVAR`, not `RIGID`, and
     // `compared_ref` falls through to `false` for `Rigid`). So `let same =
     // 'b: Discernible |x: 'b, y: 'b| x == y` records no `OpenUse::Compared`,
@@ -594,8 +733,15 @@ impl<'a> Left<'a, '_> {
     // `Initializers::captures_varying` in this file for the companion purity
     // bypasses on trait-initialized and host-varying bindings. Check
     // `t.has_rigid()` / walk `Rigid` bounds in `Left::compared`. (rev1228g-12)
+    // 2026-12-28 gemini: Pinned by
+    // lang::traits::pure_method_rigid_discernible_helper_compares_refs_refused
+    // and pure_method_rigid_discernible_helper_compares_values_allowed.
     fn compared(&mut self, t: &Type, default: Option<u32>) {
-        if t.has_tvar() || t.compares_refs(&self.ctx.env) {
+        if t.has_tvar()
+            || t.has_rigid()
+            || t.has_scheme()
+            || t.compares_refs(&self.ctx.env)
+        {
             self.uses.add(OpenUse::Compared, t.clone(), default)
         }
     }
@@ -632,8 +778,8 @@ impl<'a> Left<'a, '_> {
                 self.uses.add(OpenUse::Omits(d.id, i), Type::Bottom, default)
             }
         } else if let Some(&tm) = method {
-            if let Some(recv) = trait_call_receiver_type(cs, tm, &ctx.env) {
-                self.uses.add(OpenUse::Method(tm), recv.clone(), default)
+            if trait_call_receiver_type(cs, tm, &ctx.env).is_some() {
+                self.uses.add(OpenUse::Method(tm), called_type(cs), default)
             }
         } else if let Some(name) = static_builtin(ctx, cs) {
             builtin_compared(cs, name, ctx).for_each(|t| self.compared(t, default))
@@ -798,7 +944,7 @@ pub(crate) fn def_body_facts(
         walk_body_pair(g, g.body(), ctx, &bind_reads, &mut |n| left.call(n, None));
     full = full.join(left.own_calls(sig));
     let body: OnceCell<LPooled<IntSet<BindId>>> = OnceCell::new();
-    // CR gemini for claude: [bug/critical] Sibling-module calls bypass `#[pure]`
+    // XCR gemini for claude: [bug/critical] Sibling-module calls bypass `#[pure]`
     // / `#[sync]` / core-trait checks in two ways: (1) here in `def_body_facts`,
     // `facts = facts.join(handed_facts(n, ctx, &guess))` is guarded by
     // `if of.is_none()`, so a non-recursive function's omitted function-valued
@@ -814,15 +960,18 @@ pub(crate) fn def_body_facts(
     // (rev1228g-11)
     // a default counts where a call leaves its label out, the body's own
     // calls included
+    // 2026-12-28 gemini: Pinned by
+    // lang::traits::impl_leaves_out_fn_default_of_a_module_beside_it_refused,
+    // impl_hands_abstract_boxed_state_to_a_module_beside_it_refused,
+    // impl_hands_opaque_abstract_state_to_a_module_beside_it_refused, and
+    // impl_gives_pure_fn_to_a_module_beside_it.
     for (i, n) in defaulted(sig).zip(defaults) {
         let of = (!left.omits.contains(&i)).then_some(i);
         let (_, mut facts) =
             walk_body_pair(g, n, ctx, &bind_reads, &mut |n| left.call(n, of));
         if left.calls.own.contains(&i) {
             left.handed(n, of);
-            if of.is_none() {
-                facts = facts.join(handed_facts(n, ctx, &guess))
-            }
+            facts = facts.join(handed_facts(n, ctx, &guess));
         }
         match of {
             None => full = full.join(facts),
@@ -1158,7 +1307,7 @@ fn trait_method_floor(env: &Env, tm: TraitMethodRef) -> LambdaFacts {
     }
 }
 
-// CR gemini for claude: [bug/critical] `trait_call_receiver_type` returns
+// XCR gemini for claude: [bug/critical] `trait_call_receiver_type` returns
 // arg 0's raw node type instead of the widened `self` parameter type on
 // `cs.ftype` (contrast `CallSite::resolve_trait_call`). Whenever a trait method
 // mentions `self` in another parameter (`fn(self, other: self)` or `Eq::eq`
@@ -1170,6 +1319,10 @@ fn trait_method_floor(env: &Env, tm: TraitMethodRef) -> LambdaFacts {
 // conversely, pure `Pair::pair([], [w.0])` sees `Array<Bottom>` on arg 0 and is
 // falsely refused as impure. Read `self`'s instantiated type from `cs.ftype`.
 // (rev1228g-10)
+// 2026-12-28 gemini: Pinned by
+// lang::traits::pure_method_widened_self_reaches_impure_member_refused,
+// pure_method_eq_widened_self_compares_ref_refused, and
+// pure_method_widened_self_empty_first_arg_allowed.
 fn trait_call_receiver_type<'a>(
     cs: &'a CallSite,
     tm: TraitMethodRef,
@@ -1178,37 +1331,130 @@ fn trait_call_receiver_type<'a>(
     let def = env.trait_def(tm.trait_id)?;
     let m = def.methods.get(tm.index)?;
     let pos = m.typ.args[..m.self_index?].iter().filter(|a| a.is_positional()).count();
+    if let Some(ftype) = cs.ftype()
+        && let Some(arg) = ftype.args.iter().filter(|a| a.is_positional()).nth(pos)
+    {
+        return Some(&arg.typ);
+    }
     Some(cs.args.get(&ArgKey::Positional(pos))?.node.as_ref()?.typ())
+}
+
+/// Replace the `self_pos`-th positional argument of `ft` with `recv`.
+fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Type {
+    let Some(pos) = self_pos else {
+        return recv.clone();
+    };
+    let mut seen_pos = 0usize;
+    let args = ft.args.iter().map(|a| {
+        let mut a = a.clone();
+        if a.is_positional() {
+            if seen_pos == pos {
+                a.typ = recv.clone();
+            }
+            seen_pos += 1;
+        }
+        a
+    });
+    Type::Fn(crate::TypArc::new(FnType {
+        args: crate::TypSlice::from_iter(args),
+        ..ft.clone()
+    }))
+}
+
+/// Populate `out` by matching `md.sig()` against `recv_whole` at `self_pos`
+/// and against all remaining parameters of `call_ft` (plus `rtype` when the
+/// call was not split across union members).
+fn match_method_call(
+    formal: &FnType,
+    self_pos: Option<usize>,
+    recv_whole: &Type,
+    call_ft: Option<&FnType>,
+    dispatched_by_member: bool,
+    env: &Env,
+    out: &mut AHashMap<usize, Type>,
+) {
+    if let Some(pos) = self_pos
+        && let Some(f) = formal_type_of_key(formal, &ArgKey::Positional(pos))
+    {
+        match_scheme_args(f, recv_whole, env, out);
+    }
+    let Some(actual) = call_ft else { return };
+    let mut pos_idx = 0usize;
+    for f in formal.args.iter() {
+        if let Some(label) = f.label() {
+            if let Some(a) = actual.args.iter().find(|a| a.label() == Some(label)) {
+                match_scheme_args(&f.typ, &a.typ, env, out);
+                if let (Some(fd), Some(ad)) = (f.kind.own_default(), a.kind.own_default())
+                {
+                    match_scheme_args(fd, ad, env, out);
+                }
+            }
+        } else {
+            if self_pos != Some(pos_idx)
+                && let Some(a) =
+                    actual.args.iter().filter(|a| a.is_positional()).nth(pos_idx)
+            {
+                match_scheme_args(&f.typ, &a.typ, env, out);
+            }
+            pos_idx += 1;
+        }
+    }
+    if !dispatched_by_member {
+        match_scheme_args(&formal.rtype, &actual.rtype, env, out);
+    }
+}
+
+/// Extract `(recv, call_ft)` from an `OpenUse::Method` type (either the full
+/// instantiated call signature `Type::Fn` or a bare receiver type).
+fn method_call_parts<'a>(
+    resolved: &'a Type,
+    self_pos: Option<usize>,
+) -> Option<(Type, Option<&'a crate::TypArc<FnType>>)> {
+    if let Type::Fn(ft) = resolved {
+        let pos = self_pos?;
+        let recv = ft.args.iter().filter(|a| a.is_positional()).nth(pos)?.typ.normalize();
+        Some((recv, Some(ft)))
+    } else {
+        Some((resolved.normalize(), None))
+    }
 }
 
 fn method_facts(
     tm: TraitMethodRef,
-    recv: &Type,
+    call_or_recv: &Type,
     ctx: &CompileCtx,
     unresolved: &Unresolved,
     seen: &mut Reached,
 ) -> LambdaFacts {
-    let floor = trait_method_floor(&ctx.env, tm);
-    let Some(def) = ctx.env.trait_def(tm.trait_id) else {
-        return floor;
-    };
-    let Some(m) = def.methods.get(tm.index) else {
-        return floor;
-    };
-    let recv = recv.resolve_tvars().normalize();
-    // the built-in equality, where no implementation stands
-    if CoreTrait::of_id(def.id) == Some(CoreTrait::Eq) && recv.compares_refs(&ctx.env) {
-        return LambdaFacts::READS_WRITTEN;
-    }
-    let undecided = recv.first_open(&|_| true).is_some();
-    if undecided || matches!(recv, Type::Any | Type::Bottom) {
-        return floor;
-    }
-    let self_pos = m
-        .self_index
-        .map(|idx| m.typ.args[..idx].iter().filter(|a| a.is_positional()).count());
-    let of_member =
-        |member: &Type, recv_whole: &Type, seen: &mut Reached| -> LambdaFacts {
+    crate::stack::ensure_sufficient(|| {
+        let floor = trait_method_floor(&ctx.env, tm);
+        let Some(def) = ctx.env.trait_def(tm.trait_id) else {
+            return floor;
+        };
+        let Some(m) = def.methods.get(tm.index) else {
+            return floor;
+        };
+        let self_pos = m
+            .self_index
+            .map(|idx| m.typ.args[..idx].iter().filter(|a| a.is_positional()).count());
+        let resolved = call_or_recv.resolve_tvars();
+        let Some((recv, call_ft)) = method_call_parts(&resolved, self_pos) else {
+            return floor;
+        };
+        // the built-in equality, where no implementation stands
+        if CoreTrait::of_id(def.id) == Some(CoreTrait::Eq) && recv.compares_refs(&ctx.env)
+        {
+            return LambdaFacts::READS_WRITTEN;
+        }
+        let undecided = recv.first_open(&|_| true).is_some();
+        if undecided || matches!(recv, Type::Any | Type::Bottom) {
+            return floor;
+        }
+        let of_member = |member: &Type,
+                         recv_whole: &Type,
+                         dispatched_by_member: bool,
+                         seen: &mut Reached|
+         -> LambdaFacts {
             let Ok(Some(im)) = ctx.env.find_impl(def.id, member) else {
                 return floor;
             };
@@ -1221,12 +1467,20 @@ fn method_facts(
             }
             match bound_def(bind, ctx) {
                 Some(md) => {
-                    match seen.enter(md.id, recv_whole) {
-                        Some(true) => (),
-                        Some(false) => return LambdaFacts::PURE,
-                        None => return floor,
-                    }
-                    // CR gemini for claude: [bug/high] `method_facts` only
+                    let call_key = match call_ft {
+                        Some(ft) if dispatched_by_member => {
+                            call_key_for_member(ft, self_pos, recv_whole)
+                        }
+                        Some(ft) => Type::Fn(ft.clone()),
+                        None => recv_whole.clone(),
+                    };
+                    let before_cycles = match seen.enter_method(md.id, &call_key) {
+                        Visit::Cached(f) => return f,
+                        Visit::Cycle => return LambdaFacts::PURE,
+                        Visit::Limit => return floor,
+                        Visit::Enter(c) => c,
+                    };
+                    // XCR gemini for claude: [bug/high] `method_facts` only
                     // substitutes `self` (`self_pos`) into `Used.vars` (and
                     // `OpenUse::Method` records only the receiver type). Any
                     // method-level type parameter (`trait Helper { val go:
@@ -1237,48 +1491,58 @@ fn method_facts(
                     // is falsely refused at `--check`. Match all method
                     // parameter types against the call site's `cs.ftype`.
                     // (rev1228g-34)
+                    // 2026-12-28 gemini: Pinned by
+                    // lang::traits::pure_method_calls_trait_method_with_method_type_param
+                    // and
+                    // pure_method_calls_trait_method_with_impure_method_type_param_refused.
                     let mut at = Used::default();
-                    if let Some(pos) = self_pos
-                        && let Some(formal) =
-                            formal_type_of_key(md.sig(), &ArgKey::Positional(pos))
-                    {
-                        match_scheme_args(formal, recv_whole, &ctx.env, &mut at.vars);
-                    }
-                    own_facts(md, ctx)
+                    match_method_call(
+                        md.sig(),
+                        self_pos,
+                        recv_whole,
+                        call_ft.map(|ft| &**ft),
+                        dispatched_by_member,
+                        &ctx.env,
+                        &mut at.vars,
+                    );
+                    let facts = own_facts(md, ctx)
                         .join(held_facts(md, m, &ctx.env))
                         .join(captured_param_facts(md, ctx, unresolved))
-                        .join(open_facts(md, &at, ctx, unresolved, seen))
+                        .join(open_facts(md, &at, ctx, unresolved, seen));
+                    seen.leave_method(md.id, facts, before_cycles);
+                    facts
                 }
                 None => floor,
             }
         };
-    if def.hole {
-        let Ok(Some((ctor, whole))) =
-            crate::node::traits::receiver_constructor(&ctx.env, &recv)
-        else {
-            return floor;
-        };
-        return of_member(&ctor, &whole, seen);
-    }
-    let mut self_t = recv;
-    while let Type::Ref(tr) = &self_t
-        && ctx.env.trait_of_ref(tr).is_none()
-    {
-        match self_t.lookup_ref(&ctx.env) {
-            Ok(next) => self_t = next,
-            Err(_) => return floor,
+        if def.hole {
+            let Ok(Some((ctor, whole))) =
+                crate::node::traits::receiver_constructor(&ctx.env, &recv)
+            else {
+                return floor;
+            };
+            return of_member(&ctor, &whole, false, seen);
         }
-    }
-    if Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t).unwrap_or(false) {
-        match Type::dispatch_members_of(&ctx.env, def.id, &self_t) {
-            Ok(members) => members
-                .iter()
-                .fold(LambdaFacts::PURE, |acc, mem| acc.join(of_member(mem, mem, seen))),
-            Err(_) => floor,
+        let mut self_t = recv;
+        while let Type::Ref(tr) = &self_t
+            && ctx.env.trait_of_ref(tr).is_none()
+        {
+            match self_t.lookup_ref(&ctx.env) {
+                Ok(next) => self_t = next,
+                Err(_) => return floor,
+            }
         }
-    } else {
-        of_member(&self_t, &self_t, seen)
-    }
+        if Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t).unwrap_or(false) {
+            match Type::dispatch_members_of(&ctx.env, def.id, &self_t) {
+                Ok(members) => members.iter().fold(LambdaFacts::PURE, |acc, mem| {
+                    acc.join(of_member(mem, mem, true, seen))
+                }),
+                Err(_) => floor,
+            }
+        } else {
+            of_member(&self_t, &self_t, false, seen)
+        }
+    })
 }
 
 /// The facts of the functions `d`, a body of method `m`, takes out of
@@ -1309,7 +1573,108 @@ fn calls_handed(d: &LambdaDef) -> bool {
     d.is_collection() || !d.param_calls.lock().own.is_empty()
 }
 
-// CR gemini for claude: [perf/medium] `open_facts` (on `OpenUse::Calls` /
+/// Whether comparing values of `t` meets a reference, including through an
+/// explicit non-`Any` bound on a declared or scheme variable.
+fn compares_refs_open(t: &Type, env: &Env) -> bool {
+    if t.compares_refs(env) {
+        return true;
+    }
+    if !t.has_rigid() && !t.has_scheme() {
+        return false;
+    }
+    let mut seen = PinnedNodeSet::new();
+    let mut stack: LPooled<Vec<Type>> = LPooled::take();
+    stack.push(t.clone());
+    while let Some(cur) = stack.pop() {
+        match &cur {
+            Type::ByRef(..) => return true,
+            Type::Settled(s) => stack.push(s.typ.clone()),
+            Type::TVar(tv) => {
+                if seen.insert_id(tv.cell_addr())
+                    && let Some(b) = tv.binding()
+                {
+                    stack.push(b);
+                }
+            }
+            Type::Rigid(r) => {
+                if seen.insert_id(r.slot_addr()) {
+                    for b in r.bounds().iter() {
+                        if !matches!(b, Type::Any) {
+                            if b.compares_refs(env) {
+                                return true;
+                            }
+                            stack.push(b.clone());
+                        }
+                    }
+                }
+            }
+            Type::Scheme(sr) => {
+                if seen.insert_id(sr.slot_addr()) {
+                    for b in sr.bounds().iter() {
+                        if !matches!(b, Type::Any) {
+                            if b.compares_refs(env) {
+                                return true;
+                            }
+                            stack.push(b.clone());
+                        }
+                    }
+                }
+            }
+            other => {
+                if seen.visit_part(other) {
+                    other.for_each_child(&mut |c| stack.push(c.clone()));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `d` calls a function destructured out of a wrapper parameter whose
+/// type hides it from an untracked sibling caller.
+fn calls_wrapped_param(d: &LambdaDef, env: &Env) -> bool {
+    let own = d.param_calls.lock();
+    if own.own.is_empty() {
+        return false;
+    }
+    let args = &d.sig().args;
+    own.own.iter().any(|&i| {
+        args.get(i as usize).is_some_and(|a| {
+            let mut cur = a.typ.clone();
+            let mut seen_defs: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+            loop {
+                match &cur {
+                    Type::Settled(s) => cur = s.typ.clone(),
+                    Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+                        if let Some(def) = tr.resolve_in(env)
+                            && !seen_defs.insert(def.def_key())
+                        {
+                            break;
+                        }
+                        match cur.lookup_ref(env) {
+                            Ok(e) if e != cur => cur = e,
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            matches!(
+                cur,
+                Type::Abstract { .. }
+                    | Type::Struct(_)
+                    | Type::Tuple(_)
+                    | Type::Variant(..)
+                    | Type::Array(_)
+                    | Type::List(_)
+                    | Type::Map(_)
+                    | Type::Error(_)
+            )
+        })
+    })
+}
+
+// XCR gemini for claude: [perf/medium] `open_facts` (on `OpenUse::Calls` /
 // `OpenUse::Hands`) and `default_reads` recurse without memoizing visited
 // `LambdaId`s (and without `stack::ensure_sufficient`). On a chain of `N`
 // sibling static modules where `m_i::a` and `m_i::b` each call both
@@ -1317,6 +1682,8 @@ fn calls_handed(d: &LambdaDef) -> bool {
 // time (`N=12` 0.09s, `N=16` 0.14s, `N=20` 0.84s; hangs by `N=30`). Memoize
 // visited `(LambdaId, Used)` / `LambdaId` and guard recursion with
 // `stack::ensure_sufficient`. (rev1228g-48)
+// 2026-12-28 gemini: Pinned by
+// lang::traits::sibling_module_diamond_chain_display_check_is_linear.
 /// The facts of what `d` does at types its check left open, used as `at`.
 fn open_facts(
     d: &LambdaDef,
@@ -1325,48 +1692,60 @@ fn open_facts(
     unresolved: &Unresolved,
     seen: &mut Reached,
 ) -> LambdaFacts {
-    let uses = match ctx.open_uses.lock().get(&d.id) {
-        Some(u) => u.clone(),
-        None => return LambdaFacts::PURE,
-    };
-    at.of(&uses).fold(LambdaFacts::PURE, |acc, (does, typ)| {
-        acc.join(match does {
-            OpenUse::Does(facts) => facts,
-            OpenUse::Reads(id) if ctx.var_written(id) => LambdaFacts::READS_WRITTEN,
-            OpenUse::Reads(_) | OpenUse::Omits(..) => LambdaFacts::PURE,
-            OpenUse::Calls(id) | OpenUse::Hands(id) if ctx.var_written(id) => {
-                LambdaFacts::ASYNC
-            }
-            OpenUse::Calls(id) | OpenUse::Hands(id) => match bound_def(id, ctx) {
-                None => match ctx.builtin_binding(id) {
-                    Some(b) => ctx.builtin_effect(b.name.as_str()).facts(),
-                    None => LambdaFacts::ASYNC,
-                },
-                Some(d) => {
-                    let hands = matches!(does, OpenUse::Hands(_));
-                    let calls_own = hands && calls_handed(d);
-                    own_facts(d, ctx)
-                        .join(captured_param_facts(d, ctx, unresolved))
-                        .join(open_facts(
-                            d,
-                            &Used::at(d, &typ, &ctx.env),
-                            ctx,
-                            unresolved,
-                            seen,
-                        ))
-                        .join(if calls_own {
-                            LambdaFacts::ASYNC
-                        } else {
-                            LambdaFacts::PURE
-                        })
+    crate::stack::ensure_sufficient(|| {
+        let uses = match ctx.open_uses.lock().get(&d.id) {
+            Some(u) => u.clone(),
+            None => return LambdaFacts::PURE,
+        };
+        let key = UsedKey::of(at);
+        let before_cycles = match seen.enter_open(d.id, key) {
+            Visit::Cached(f) => return f,
+            Visit::Cycle => return LambdaFacts::PURE,
+            Visit::Limit => return LambdaFacts::ASYNC,
+            Visit::Enter(c) => c,
+        };
+        let facts = at.of(&uses).fold(LambdaFacts::PURE, |acc, (does, typ)| {
+            acc.join(match does {
+                OpenUse::Does(facts) => facts,
+                OpenUse::Reads(id) if ctx.var_written(id) => LambdaFacts::READS_WRITTEN,
+                OpenUse::Reads(_) | OpenUse::Omits(..) => LambdaFacts::PURE,
+                OpenUse::Calls(id) | OpenUse::Hands(id) if ctx.var_written(id) => {
+                    LambdaFacts::ASYNC
                 }
-            },
-            OpenUse::Method(tm) => method_facts(tm, &typ, ctx, unresolved, seen),
-            OpenUse::Compared if typ.compares_refs(&ctx.env) => {
-                LambdaFacts::READS_WRITTEN
-            }
-            OpenUse::Compared => LambdaFacts::PURE,
-        })
+                OpenUse::Calls(id) | OpenUse::Hands(id) => match bound_def(id, ctx) {
+                    None => match ctx.builtin_binding(id) {
+                        Some(b) => ctx.builtin_effect(b.name.as_str()).facts(),
+                        None => LambdaFacts::ASYNC,
+                    },
+                    Some(d) => {
+                        let hands = matches!(does, OpenUse::Hands(_));
+                        let calls_own = (hands && calls_handed(d))
+                            || (!hands && calls_wrapped_param(d, &ctx.env));
+                        own_facts(d, ctx)
+                            .join(captured_param_facts(d, ctx, unresolved))
+                            .join(open_facts(
+                                d,
+                                &Used::at(d, &typ, &ctx.env),
+                                ctx,
+                                unresolved,
+                                seen,
+                            ))
+                            .join(if calls_own {
+                                LambdaFacts::ASYNC
+                            } else {
+                                LambdaFacts::PURE
+                            })
+                    }
+                },
+                OpenUse::Method(tm) => method_facts(tm, &typ, ctx, unresolved, seen),
+                OpenUse::Compared if compares_refs_open(&typ, &ctx.env) => {
+                    LambdaFacts::READS_WRITTEN
+                }
+                OpenUse::Compared => LambdaFacts::PURE,
+            })
+        });
+        seen.leave_open(d.id, facts, before_cycles);
+        facts
     })
 }
 
@@ -1386,21 +1765,88 @@ pub(crate) fn method_def_facts(
 }
 
 /// The bindings read by the defaults that calls within `d`, used as `at`, take.
-fn default_reads(d: &LambdaDef, at: &Used, ctx: &CompileCtx, out: &mut Vec<BindId>) {
-    let Some(open) = ctx.open_uses.lock().get(&d.id).cloned() else { return };
-    for (does, typ) in at.of(&open) {
-        match does {
-            OpenUse::Reads(id) => out.push(id),
-            OpenUse::Calls(id) | OpenUse::Hands(id) => {
-                if let Some(d) = bound_def(id, ctx) {
-                    default_reads(d, &Used::at(d, &typ, &ctx.env), ctx, out)
-                }
-            }
-            OpenUse::Method(_)
-            | OpenUse::Compared
-            | OpenUse::Does(_)
-            | OpenUse::Omits(..) => (),
+fn default_reads(
+    d: &LambdaDef,
+    at: &Used,
+    ctx: &CompileCtx,
+    seen: &mut IntMap<LambdaId, SmallVec<[UsedKey; 1]>>,
+    out: &mut Vec<BindId>,
+) {
+    crate::stack::ensure_sufficient(|| {
+        let key = UsedKey::of(at);
+        let entry = seen.entry(d.id).or_default();
+        if entry.iter().any(|k| k.same(&key)) {
+            return;
         }
+        entry.push(key);
+        let Some(open) = ctx.open_uses.lock().get(&d.id).cloned() else { return };
+        for (does, typ) in at.of(&open) {
+            match does {
+                OpenUse::Reads(id) => out.push(id),
+                OpenUse::Calls(id) | OpenUse::Hands(id) => {
+                    if let Some(d) = bound_def(id, ctx) {
+                        default_reads(d, &Used::at(d, &typ, &ctx.env), ctx, seen, out)
+                    }
+                }
+                OpenUse::Method(_)
+                | OpenUse::Compared
+                | OpenUse::Does(_)
+                | OpenUse::Omits(..) => (),
+            }
+        }
+    })
+}
+
+/// Collect the concrete impl method [`BindId`]s that a trait call `tm` at
+/// `call_or_recv` dispatches to.
+fn resolved_method_binds(
+    tm: TraitMethodRef,
+    call_or_recv: &Type,
+    ctx: &CompileCtx,
+    out: &mut Vec<BindId>,
+) {
+    let Some(def) = ctx.env.trait_def(tm.trait_id) else { return };
+    let Some(m) = def.methods.get(tm.index) else { return };
+    let self_pos = m
+        .self_index
+        .map(|idx| m.typ.args[..idx].iter().filter(|a| a.is_positional()).count());
+    let resolved = call_or_recv.resolve_tvars();
+    let Some((recv, _)) = method_call_parts(&resolved, self_pos) else { return };
+    if recv.first_open(&|_| true).is_some() || matches!(recv, Type::Any | Type::Bottom) {
+        return;
+    }
+    let mut push_member = |member: &Type| {
+        if let Ok(Some(im)) = ctx.env.find_impl(def.id, member)
+            && let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default)
+        {
+            out.push(bind);
+        }
+    };
+    if def.hole {
+        if let Ok(Some((ctor, _))) =
+            crate::node::traits::receiver_constructor(&ctx.env, &recv)
+        {
+            push_member(&ctor);
+        }
+        return;
+    }
+    let mut self_t = recv;
+    while let Type::Ref(tr) = &self_t
+        && ctx.env.trait_of_ref(tr).is_none()
+    {
+        match self_t.lookup_ref(&ctx.env) {
+            Ok(next) => self_t = next,
+            Err(_) => return,
+        }
+    }
+    if Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t).unwrap_or(false) {
+        if let Ok(members) = Type::dispatch_members_of(&ctx.env, def.id, &self_t) {
+            for mem in members.iter() {
+                push_member(mem);
+            }
+        }
+    } else {
+        push_member(&self_t);
     }
 }
 
@@ -1415,7 +1861,7 @@ impl<'a> Initializers<'a> {
         Self { roots, index: OnceCell::new() }
     }
 
-    // CR gemini for claude: [bug/critical] `Initializers::captures_varying`
+    // XCR gemini for claude: [bug/critical] `Initializers::captures_varying`
     // misses impure initializers and outer varying bindings: (1) it evaluates
     // initializers under `PROVEN` (`proven_only: true`), so `let b =
     // Gen::gen(1)` (impure trait calling `count(1)`) looks `PURE`; read through
@@ -1429,21 +1875,21 @@ impl<'a> Initializers<'a> {
     // runtime, and still runs (`FMT:12`). Check full (non-`PROVEN`) facts for
     // initializers and consult `ctx.bind_reads` for bindings outside
     // `self.roots`. See also (rev1228g-12). (rev1228g-58)
+    // 2026-12-28 gemini: Pinned by
+    // lang::traits::pure_method_captures_impure_trait_initialized_binding_{direct,through_helper}_refused,
+    // pure_method_captures_pure_trait_initialized_binding_allowed, and
+    // pure_method_in_dynamic_module_captures_host_varying_helper_refused.
     /// Whether `d`, or a function it names, reads a binding whose value the
     /// check proves can change: a written one, a dynamic module's export, or
-    /// one initialized from such a binding or by what is not pure. What the
-    /// check cannot resolve is the build's to judge.
+    /// one initialized from such a binding or by what is not pure.
     pub(crate) fn captures_varying(&self, d: &LambdaDef, ctx: &CompileCtx) -> bool {
-        const PROVEN: Unresolved<'static> = Unresolved {
-            params: &|_| false,
-            facts: LambdaFacts::PURE,
-            proven_only: true,
-            defers_open: true,
-        };
         let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
         let mut stack: LPooled<Vec<BindId>> = LPooled::take();
-        // what only a default reads is among the uses of the calls that take it
-        let read_by = |d: &LambdaDef, stack: &mut Vec<BindId>| {
+        let mut default_seen: LPooled<IntMap<LambdaId, SmallVec<[UsedKey; 1]>>> =
+            LPooled::take();
+        let read_by = |d: &LambdaDef,
+                       default_seen: &mut IntMap<LambdaId, SmallVec<[UsedKey; 1]>>,
+                       stack: &mut Vec<BindId>| {
             let open = ctx.open_uses.lock().get(&d.id).cloned().unwrap_or_default();
             let of_default = |id: BindId| {
                 let reads =
@@ -1455,9 +1901,14 @@ impl<'a> Initializers<'a> {
                     stack.push(id)
                 }
             });
-            default_reads(d, &Used::default(), ctx, stack);
+            for (does, typ) in Used::default().of(&open) {
+                if let OpenUse::Method(tm) = does {
+                    resolved_method_binds(tm, &typ, ctx, stack);
+                }
+            }
+            default_reads(d, &Used::default(), ctx, default_seen, stack);
         };
-        read_by(d, &mut stack);
+        read_by(d, &mut default_seen, &mut stack);
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
                 continue;
@@ -1465,8 +1916,13 @@ impl<'a> Initializers<'a> {
             if ctx.var_written(id) {
                 return true;
             }
+            for alias in ctx.static_callees.variable(id) {
+                if alias != id && !seen.contains(&alias) {
+                    stack.push(alias);
+                }
+            }
             if let Some(d) = bound_def(id, ctx) {
-                read_by(d, &mut stack);
+                read_by(d, &mut default_seen, &mut stack);
                 continue;
             }
             let (inits, exports) = self.index.get_or_init(|| {
@@ -1477,6 +1933,9 @@ impl<'a> Initializers<'a> {
                         NodeView::Bind(b) => b.pattern.ids(&mut |id| {
                             inits.insert(id, &b.node);
                         }),
+                        NodeView::Catch(c) => {
+                            exports.insert(c.bind_id);
+                        }
                         NodeView::Module(m) if is_dynamic_module(m) => {
                             m.exports(&mut |id| {
                                 exports.insert(id);
@@ -1490,11 +1949,26 @@ impl<'a> Initializers<'a> {
             if exports.contains(&id) {
                 return true;
             }
-            let Some(init) = inits.get(&id) else { continue };
+            let Some(init) = inits.get(&id) else {
+                let varies = {
+                    let br = ctx.bind_reads.lock();
+                    var_varies(id, &br, ctx)
+                };
+                if varies {
+                    return true;
+                }
+                continue;
+            };
             let mut known = LambdaFacts::PURE;
             fusion::for_each_node(init, &mut |n| {
+                if let NodeView::CallSite(cs) = n.view()
+                    && let NodeView::Ref(r) = cs.fnode().view()
+                    && let Some(&tm) = ctx.env.trait_methods.get(&r.id)
+                {
+                    resolved_method_binds(tm, &called_type(cs), ctx, &mut stack);
+                }
                 known = known.join(node_facts(n, ctx, OwnTargets::All, None, &mut |cs| {
-                    callee_facts(cs, None, ctx, &PROVEN, &mut |_| ())
+                    callee_facts(cs, None, ctx, &Unresolved::ASYNC, &mut |_| ())
                 }))
             });
             if !known.is_pure_function() {
@@ -1664,18 +2138,22 @@ fn callee_own_facts(
             return LambdaFacts::PURE;
         }
         if let Some(&tm) = ctx.env.trait_methods.get(&r.id) {
-            let recv = trait_call_receiver_type(cs, tm, &ctx.env);
+            let has_recv = trait_call_receiver_type(cs, tm, &ctx.env).is_some();
             if unresolved.defers_open {
-                return match recv {
-                    Some(_) => LambdaFacts::PURE,
-                    None => trait_method_floor(&ctx.env, tm),
+                return match has_recv {
+                    true => LambdaFacts::PURE,
+                    false => trait_method_floor(&ctx.env, tm),
                 };
             }
-            return match recv {
-                Some(recv) => {
-                    method_facts(tm, recv, ctx, unresolved, &mut Reached::default())
-                }
-                None => trait_method_floor(&ctx.env, tm),
+            return match has_recv {
+                true => method_facts(
+                    tm,
+                    &called_type(cs),
+                    ctx,
+                    unresolved,
+                    &mut Reached::default(),
+                ),
+                false => trait_method_floor(&ctx.env, tm),
             };
         }
         if !ctx.var_written(r.id) {

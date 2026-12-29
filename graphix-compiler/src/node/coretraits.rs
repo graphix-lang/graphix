@@ -12,6 +12,7 @@ use super::{
     bind::Bind,
     genn::SynthCall,
     lambda::LambdaDef,
+    module::Module,
     pattern::StructPatternNode,
     traits::{CanonicalTarget, Impl, resolve_target},
 };
@@ -21,7 +22,7 @@ use crate::{
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef, TraitMethodRef},
-    expr::{At, Expr, ExprId, ExprKind},
+    expr::{At, Expr, ExprId, ExprKind, ModPath, Origin},
     fusion::for_each_node,
     typ::{AbstractId, CoreTrait, FnType, TVar, TraitId, Type, TypeDefId, TypeFlags},
 };
@@ -30,6 +31,7 @@ use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
+use netidx_core::path::Path;
 use netidx_value::Value;
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
@@ -1057,11 +1059,12 @@ fn static_lambda_def<'a>(ctx: &'a CompileCtx, id: BindId) -> Option<&'a LambdaDe
     )
 }
 
-/// What a piece of text names of the types whose impls read a `let`, and the
-/// bindings it reads, whose own text may name more.
+/// What a piece of text names of the types whose impls read a `let`, the
+/// traits it reaches, and the bindings it reads, whose own text may name more.
 #[derive(Default)]
 struct Named {
     types: LPooled<IntSet<AbstractId>>,
+    traits: LPooled<Vec<TraitId>>,
     reads: LPooled<Vec<BindId>>,
 }
 
@@ -1077,7 +1080,7 @@ impl<'a> Site<'a> {
     }
 }
 
-// CR gemini for claude: [bug/critical] `only_builds` returns `true` for
+// XCR gemini for claude: [bug/critical] `only_builds` returns `true` for
 // `V::Module(_)` (and `name_node` ignores `Module`), treating a dynamic module
 // declaration as value-only under D102(a). Yet `mod d dynamic { sig { use core;
 // use super::P; use super::p1; use super::p2; val r: bool }; source "let r =
@@ -1086,8 +1089,13 @@ impl<'a> Site<'a> {
 // and `--expand` accept it and runtime silently outputs `true` instead of
 // `false` because `k` is bottom during cycle 0. Treat dynamic modules as a use
 // (not `only_builds`) and walk the types imported by their `sig`. (rev1228g-13)
+// 2026-12-28 gemini: Pinned by
+// lang::traits::core_trait_capture_below_dynamic_module_{use,type_only_import,trait_import}_refused,
+// core_trait_capture_below_unrelated_dynamic_module_allowed, and
+// core_trait_capture_above_dynamic_module_use_allowed.
 /// Whether `n` does no more than put its children's values together, so it
-/// can run no trait method. A map literal compares its keys.
+/// can run no trait method. A map literal compares its keys; a dynamic module
+/// loads and runs its body where it stands.
 fn only_builds(n: &Node) -> bool {
     use NodeView as V;
     match n.view() {
@@ -1104,10 +1112,35 @@ fn only_builds(n: &Node) -> bool {
         | V::Struct(_)
         | V::Array(_)
         | V::ListLit(_)
-        | V::Block(_)
-        | V::Module(_) => true,
+        | V::Block(_) => true,
+        V::Module(m) => !crate::analysis::is_dynamic_module(m),
         _ => false,
     }
+}
+
+/// Whether `m`'s `sig` imports `(scope, name)` directly or imports an ancestor
+/// module through which the guest body can name it.
+fn sig_reaches(
+    m: &Module,
+    probe: &mut crate::env::Bind,
+    scope: &ModPath,
+    name: &str,
+) -> bool {
+    probe.scope = scope.clone();
+    probe.name = CompactString::from(name);
+    if m.sig_may_import(probe) {
+        return true;
+    }
+    let mut cur: &str = scope.as_ref();
+    while let (Some(parent), Some(seg)) = (Path::dirname(cur), Path::basename(cur)) {
+        probe.scope = ModPath(Path::from(ArcStr::from(parent)));
+        probe.name = CompactString::from(seg);
+        if m.sig_may_import(probe) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
 }
 
 /// Whether `n` is a `trait` or an `impl`: standing there runs nothing, and its
@@ -1189,6 +1222,49 @@ impl<'a> Uses<'a, '_> {
         def.captured_ids(&mut |id| named.reads.push(id));
     }
 
+    fn name_dynamic_module(&self, m: &Module, named: &mut Named) {
+        let env = &self.ctx.env;
+        let mut probe = crate::env::Bind {
+            id: BindId::new(),
+            typ: Type::Bottom,
+            doc: None,
+            scope: ModPath::root(),
+            name: CompactString::default(),
+            pos: SourcePosition::default(),
+            ori: Arc::new(Origin::default()),
+            binder: None,
+            mutable: false,
+        };
+        for (&id, b) in env.by_id.iter() {
+            if sig_reaches(m, &mut probe, &b.scope, &b.name) {
+                named.reads.push(id);
+                self.name_type(&b.typ, named);
+            }
+        }
+        for (scope, defs) in env.lexical.typedefs.into_iter() {
+            for (name, td) in defs.into_iter() {
+                if *scope == m.scope.lexical || sig_reaches(m, &mut probe, scope, name) {
+                    self.name_type(td.typ(), named);
+                }
+            }
+        }
+        for (scope, traits) in env.lexical.traits.into_iter() {
+            for (name, &tid) in traits.into_iter() {
+                if *scope == m.scope.lexical || sig_reaches(m, &mut probe, scope, name) {
+                    named.traits.push(tid);
+                    if let Some(def) = env.trait_def(tid) {
+                        named.reads.extend(def.methods.iter().filter_map(|m| m.default));
+                    }
+                }
+            }
+        }
+        m.exports(&mut |id| {
+            if let Some(b) = env.by_id.get(&id) {
+                self.name_type(&b.typ, named);
+            }
+        });
+    }
+
     /// What `n` names itself, its children left out.
     fn name_node(&self, n: &Node, named: &mut Named) {
         match n.view() {
@@ -1196,8 +1272,12 @@ impl<'a> Uses<'a, '_> {
             | NodeView::Constant(_)
             | NodeView::Nop(_)
             | NodeView::Block(_)
-            | NodeView::Module(_)
             | NodeView::ExplicitParens(_) => (),
+            NodeView::Module(m) => {
+                if crate::analysis::is_dynamic_module(m) {
+                    self.name_dynamic_module(m, named);
+                }
+            }
             NodeView::Bind(b) => self.name_let(b, named),
             NodeView::Lambda(l) => {
                 if let Some(def) = l.def_value().downcast_ref::<LambdaDef>() {
@@ -1280,6 +1360,7 @@ impl<'a> Uses<'a, '_> {
     fn used(&mut self, named: &mut Named, site: &Site<'_>) -> Result<()> {
         let mut through = None;
         loop {
+            self.used_traits.extend(named.traits.drain(..));
             while let Some(id) = named.reads.pop() {
                 self.search_read(id, named);
             }
@@ -1416,8 +1497,12 @@ impl<'a> Uses<'a, '_> {
             });
             res?;
             self.name_node(n, &mut named);
-            // a list's statements each answered for themselves
-            let list = matches!(n.view(), NodeView::Block(_) | NodeView::Module(_));
+            // a static list's statements each answered for themselves
+            let list = matches!(n.view(), NodeView::Block(_))
+                || matches!(
+                    n.view(),
+                    NodeView::Module(m) if !crate::analysis::is_dynamic_module(m)
+                );
             if !builds && !list {
                 self.used(&mut named, &site)?;
             }
@@ -1425,6 +1510,7 @@ impl<'a> Uses<'a, '_> {
                 self.bind(b);
             }
             outer.types.extend(named.types.drain());
+            outer.traits.append(&mut named.traits);
             outer.reads.append(&mut named.reads);
             Ok(builds)
         })
@@ -1514,7 +1600,7 @@ pub(crate) fn check_core_impl_captures(
         impls: &mut Vec<&'a Impl>,
     ) {
         crate::stack::ensure_sufficient(|| match n.view() {
-            // CR gemini for claude: [bug/medium] `collect` looks up
+            // XCR gemini for claude: [bug/medium] `collect` looks up
             // `NodeView::TypeDef(td)` in outer `ctx.env.lexical.typedefs`,
             // which does not contain private `type P = Abstract<..>`
             // declarations inside a dynamic module (or a static module with a
@@ -1525,14 +1611,19 @@ pub(crate) fn check_core_impl_captures(
             // Abstract<i64>; impl Ord for P { ... }; let r = P(1) < P(2)" }`.
             // Record the `AbstractId` directly on `TypeDef` (or check the
             // module's own loaded env). (rev1228g-47)
+            // 2026-12-28 gemini: Pinned by
+            // lang::traits::private_ord_in_dynamic_module_first_load_does_not_warn
+            // and private_ord_in_static_module_with_gxi_does_not_warn.
             NodeView::TypeDef(td) => {
-                if let Some(def) = ctx
-                    .env
-                    .lexical
-                    .typedefs
-                    .get(&td.scope)
-                    .and_then(|m| m.get(td.name.as_str()))
-                    && let Type::Abstract { id, .. } = def.typ()
+                if let Some(Type::Abstract { id, .. }) =
+                    td.definition.as_deref().map(|d| d.typ()).or_else(|| {
+                        ctx.env
+                            .lexical
+                            .typedefs
+                            .get(&td.scope)
+                            .and_then(|m| m.get(td.name.as_str()))
+                            .map(|d| d.typ())
+                    })
                 {
                     declared.insert(*id);
                 }

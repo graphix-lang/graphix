@@ -5,7 +5,8 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Bound, CoreTrait, Indiscernible, Mutability, Open, PinnedKeySet, PinnedNodeMap,
-        SchemeRef, TraitId, Type, TypeDefId, setops::strictly_identical, sub,
+        PinnedNodeSet, SchemeRef, TraitId, Type, TypeDefId, setops::strictly_identical,
+        sub,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -964,6 +965,8 @@ impl Type {
                 let members = Self::dispatch_members_of(env, tid, c)?;
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
+                    || (members.len() > 1
+                        && members.iter().any(|m| Self::dispatch_member_holds_fn(env, m)))
                 {
                     return Ok(false);
                 }
@@ -1277,7 +1280,7 @@ impl Type {
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
                     || (members.len() > 1
-                        && members.iter().any(|m| m.dispatch_holds_fn(env)))
+                        && members.iter().any(|m| !Self::type_excludes_fn(env, m)))
                 {
                     return Ok(false);
                 }
@@ -1371,7 +1374,7 @@ impl Type {
         }
     }
 
-    // CR gemini for claude: [bug/critical] `display_holds` has two soundness
+    // XCR gemini for claude: [bug/critical] `display_holds` has two soundness
     // holes under D105(a)(1): (1) it only checks `matches!(m, Self::Rigid(_))`
     // at the top level of `members` and `dispatch_holds_fn` ignores
     // `Type::Rigid`, so `[('q, i64), null]` passes with `'q: Any`; in
@@ -1387,15 +1390,260 @@ impl Type {
     // identical unaliased union is refused. Walk nested `Type::Rigid` in
     // `dispatch_holds_fn`/`display_holds` and expand `Type::Ref` in
     // `hold_inner`. (rev1228g-03)
-    /// Whether `Display::fmt` takes `t` whatever its declared variables stand
-    /// for. A decided union it does not take is [`Self::bound_refusal`]'s.
-    fn display_holds(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+    // 2026-12-28 gemini: Pinned by
+    // typ::trait_dispatch::test::display_holds_rejects_aliased_crossing_union_and_unbounded_nested_rigid
+    // and
+    // lang::traits::display_fmt_{nested_rigid,ordered_rigid,concrete_rigid,type_ref_union_alias,type_ref_fn_union_alias,mut_ref_crossing_union_impl_bound}_refused.
+    // 2026-12-29 gemini: Also closed the matching user-trait holes in trait_holds_in and rigid_bound_implements_in (via dispatch_member_holds_fn /
+    // type_excludes_fn), pinned by lang::traits::user_trait_{nested_rigid_in_union,nested_rigid_in_rigid_union_bound,array_any_in_rigid_union_bound}_refused and
+    // user_trait_nested_data_rigid_in_union_allowed.
+    /// Whether every subtype of `b` has `!dispatch_holds_fn(env)`.
+    fn bound_excludes_fn(
+        env: &Env,
+        b: &Self,
+        memo: &mut AHashMap<u128, bool>,
+        active_refs: &mut SmallVec<[u128; 4]>,
+        seen_rigids: &mut SmallVec<[usize; 4]>,
+        cycles: &mut u64,
+    ) -> bool {
+        let mut b = b;
+        while let Self::Settled(s) = b {
+            b = &s.typ;
+        }
+        ensure_sufficient(|| match b {
+            Self::Bottom => true,
+            Self::Primitive(p) => {
+                !p.intersects(Typ::Array | Typ::Map | Typ::Error | Typ::Abstract)
+            }
+            Self::Bound(bound) => matches!(
+                bound,
+                Bound::Data
+                    | Bound::PackData
+                    | Bound::JsonData
+                    | Bound::TomlData
+                    | Bound::OneNumber
+            ),
+            Self::TVar(tv) => tv.binding().is_some_and(|t| {
+                Self::bound_excludes_fn(env, &t, memo, active_refs, seen_rigids, cycles)
+            }),
+            Self::App(c, a) => Self::app_filled(c, a).is_some_and(|t| {
+                Self::bound_excludes_fn(env, &t, memo, active_refs, seen_rigids, cycles)
+            }),
+            Self::Rigid(r) => {
+                let addr = r.slot_addr();
+                if seen_rigids.contains(&addr) {
+                    *cycles = cycles.wrapping_add(1);
+                    return false;
+                }
+                seen_rigids.push(addr);
+                let ok = r.bounds().iter().any(|c| {
+                    Self::bound_excludes_fn(
+                        env,
+                        c,
+                        memo,
+                        active_refs,
+                        seen_rigids,
+                        cycles,
+                    )
+                });
+                seen_rigids.pop();
+                ok
+            }
+            Self::Ref(tr) => {
+                if env.trait_of_ref(tr).is_some() {
+                    return false;
+                }
+                let key = sub::identity(env, b);
+                if let Some(&ans) = memo.get(&key) {
+                    return ans;
+                }
+                if active_refs.contains(&key) {
+                    *cycles = cycles.wrapping_add(1);
+                    return true;
+                }
+                let Ok(body) = b.lookup_ref(env) else { return false };
+                if body == *b {
+                    return false;
+                }
+                let before = *cycles;
+                active_refs.push(key);
+                let ans = Self::bound_excludes_fn(
+                    env,
+                    &body,
+                    memo,
+                    active_refs,
+                    seen_rigids,
+                    cycles,
+                );
+                active_refs.pop();
+                if *cycles == before {
+                    memo.insert(key, ans);
+                }
+                ans
+            }
+            Self::Abstract { params, .. } => params.iter().all(|p| {
+                Self::bound_excludes_fn(env, p, memo, active_refs, seen_rigids, cycles)
+            }),
+            Self::Array(e) | Self::List(e) | Self::Error(e) | Self::ByRef(_, e) => {
+                Self::bound_excludes_fn(env, e, memo, active_refs, seen_rigids, cycles)
+            }
+            Self::Map(m) => {
+                Self::bound_excludes_fn(
+                    env,
+                    &m.key,
+                    memo,
+                    active_refs,
+                    seen_rigids,
+                    cycles,
+                ) && Self::bound_excludes_fn(
+                    env,
+                    &m.value,
+                    memo,
+                    active_refs,
+                    seen_rigids,
+                    cycles,
+                )
+            }
+            Self::Set(ts) | Self::Tuple(ts) | Self::Variant(_, ts, _) => {
+                ts.iter().all(|t| {
+                    Self::bound_excludes_fn(
+                        env,
+                        t,
+                        memo,
+                        active_refs,
+                        seen_rigids,
+                        cycles,
+                    )
+                })
+            }
+            Self::Struct(fs) => fs.iter().all(|(_, t, _)| {
+                Self::bound_excludes_fn(env, t, memo, active_refs, seen_rigids, cycles)
+            }),
+            _ => false,
+        })
+    }
+
+    /// Whether every subtype of `t` has `!dispatch_holds_fn(env)`.
+    fn type_excludes_fn(env: &Env, t: &Self) -> bool {
+        let mut memo: LPooled<AHashMap<u128, bool>> = LPooled::take();
+        let mut active_refs: SmallVec<[u128; 4]> = SmallVec::new();
+        let mut seen_rigids: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut cycles = 0u64;
+        Self::bound_excludes_fn(
+            env,
+            t,
+            &mut memo,
+            &mut active_refs,
+            &mut seen_rigids,
+            &mut cycles,
+        )
+    }
+
+    /// Whether a union-dispatch member is/holds a function or contains a
+    /// `Type::Rigid` in a dispatch-tested position that can instantiate to one.
+    fn dispatch_member_holds_fn(env: &Env, m: &Self) -> bool {
+        m.dispatch_holds_fn(env) || Self::member_rigid_may_hold_fn(env, m)
+    }
+
+    /// Whether a `Type::Rigid` in a dispatch-tested position of `t` (same
+    /// positions [`Self::dispatch_holds_fn`] walks) can instantiate to a type
+    /// holding a function.
+    fn member_rigid_may_hold_fn(env: &Env, t: &Self) -> bool {
         if !t.has_rigid() {
-            return Ok(true);
+            return false;
+        }
+        fn walk(
+            env: &Env,
+            t: &Type,
+            seen: &mut PinnedNodeSet,
+            seen_refs: &mut AHashSet<u128>,
+        ) -> bool {
+            if !t.has_rigid() {
+                return false;
+            }
+            ensure_sufficient(|| match t {
+                Type::Settled(s) => walk(env, &s.typ, seen, seen_refs),
+                Type::TVar(tv) => {
+                    tv.binding().is_some_and(|b| walk(env, &b, seen, seen_refs))
+                }
+                Type::Rigid(_) => !Type::type_excludes_fn(env, t),
+                Type::Fn(_) => true,
+                Type::App(c, a) => {
+                    Type::app_filled(c, a).is_some_and(|f| walk(env, &f, seen, seen_refs))
+                }
+                Type::Ref(tr) => {
+                    if env.trait_of_ref(tr).is_some() {
+                        return false;
+                    }
+                    let key = sub::identity(env, t);
+                    if !seen_refs.insert(key) {
+                        return false;
+                    }
+                    match t.lookup_ref(env) {
+                        Ok(body) if body != *t => walk(env, &body, seen, seen_refs),
+                        _ => false,
+                    }
+                }
+                Type::Abstract { params, .. } => {
+                    params.iter().any(|p| walk(env, p, seen, seen_refs))
+                }
+                t => {
+                    if !seen.visit_part(t) {
+                        return false;
+                    }
+                    t.try_for_each_child(&mut |c| match walk(env, c, seen, seen_refs) {
+                        true => std::ops::ControlFlow::Break(()),
+                        false => std::ops::ControlFlow::Continue(()),
+                    })
+                    .is_break()
+                }
+            })
+        }
+        let mut seen = PinnedNodeSet::new();
+        let mut seen_refs: LPooled<AHashSet<u128>> = LPooled::take();
+        walk(env, t, &mut seen, &mut seen_refs)
+    }
+
+    /// Whether `Display::fmt` takes `t` whatever its declared variables stand
+    /// for.
+    fn display_holds(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+        let mut t = t;
+        while let Self::Settled(s) = t {
+            t = &s.typ;
+        }
+        match t {
+            Self::Bottom
+            | Self::Any
+            | Self::Fn(_)
+            | Self::Array(_)
+            | Self::List(_)
+            | Self::Map(_)
+            | Self::Error(_)
+            | Self::ByRef(..)
+            | Self::Tuple(_)
+            | Self::Struct(_)
+            | Self::Variant(..)
+            | Self::Abstract { .. }
+            | Self::Bound(_)
+            | Self::Hole
+            | Self::Param(_)
+            | Self::Local(_)
+            | Self::Scheme(_) => return Ok(true),
+            Self::Primitive(p) if p.len() <= 1 => return Ok(true),
+            Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => {
+                return Ok(env.trait_extends(o, tid));
+            }
+            Self::TVar(tv) => {
+                return match tv.binding() {
+                    Some(b) => Self::display_holds(tid, env, &b),
+                    None => Ok(true),
+                };
+            }
+            _ => (),
         }
         let members = Self::dispatch_members_of(env, tid, t)?;
         if members.len() > 1
-            && (members.iter().any(|m| m.dispatch_holds_fn(env))
+            && (members.iter().any(|m| Self::dispatch_member_holds_fn(env, m))
                 || Self::dispatch_collision(env, &members).is_some()
                 || Self::dispatch_crossing(env, &members)?.is_some())
         {
@@ -1444,7 +1692,7 @@ impl Type {
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
                     || (members.len() > 1
-                        && members.iter().any(|m| m.dispatch_holds_fn(env)))
+                        && members.iter().any(|m| Self::dispatch_member_holds_fn(env, m)))
                 {
                     return Ok(false);
                 }
