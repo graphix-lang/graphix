@@ -168,74 +168,10 @@ enum Collision {
     SharedTag(ArcStr),
     OpenBesideAbstract { tag: ArcStr, open_is_left: bool },
     OpenPair,
+    Bare,
 }
 
-type WirePairKey = (WireKey, bool, WireKey, bool);
-type BarePairKey = (WireKey, bool, WireKey, bool, BareMode);
-
-/// Matching regime for bare-abstract `PackData` collision checks.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum BareMode {
-    /// Outside marked composites and unwrapped abstracts: `in_own_class` keeps
-    /// disjoint classes apart.
-    OwnClass,
-    /// Inside an unwrapped bare abstract: primitives/arrays stay in `OwnClass`,
-    /// while marked composites switch to `Convert`.
-    InAbstract,
-    /// Inside a marked composite holding a bare abstract (or an abstract whose
-    /// `from_value` is custom or whose representation is a marked composite):
-    /// `in_own_class` rejects the abstract-bearing member, so `cast` converts.
-    Convert,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BareMeet {
-    Disjoint,
-    Overlap,
-    Collide,
-}
-
-impl Answer for BareMeet {
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Overlap => 0,
-            Self::Collide => 1,
-            Self::Disjoint => Self::LAST,
-        }
-    }
-}
-
-impl BareMeet {
-    fn container(self) -> Self {
-        match self {
-            Self::Collide => Self::Collide,
-            Self::Overlap | Self::Disjoint => Self::Overlap,
-        }
-    }
-
-    fn as_collide(self) -> Self {
-        match self {
-            Self::Disjoint => Self::Disjoint,
-            Self::Overlap | Self::Collide => Self::Collide,
-        }
-    }
-
-    fn or(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Collide, _) | (_, Self::Collide) => Self::Collide,
-            (Self::Overlap, _) | (_, Self::Overlap) => Self::Overlap,
-            (Self::Disjoint, Self::Disjoint) => Self::Disjoint,
-        }
-    }
-
-    fn product(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Disjoint, _) | (_, Self::Disjoint) => Self::Disjoint,
-            (Self::Collide, _) | (_, Self::Collide) => Self::Collide,
-            (Self::Overlap, Self::Overlap) => Self::Overlap,
-        }
-    }
-}
+type WirePairKey = (WireKey, bool, WireKey, bool, bool);
 
 /// An answer of a walk over types that name each other, which may rest on what
 /// was assumed of one in progress. Where that one's own answer is of a higher
@@ -346,7 +282,6 @@ impl<K: Clone + Eq + Hash + 'static, V: Answer> Answers<K, V> {
 /// The answers of a walk's `PackData` checks.
 struct WireCx {
     meets: Answers<WirePairKey, WireMeet>,
-    bare_meets: Answers<BarePairKey, BareMeet>,
     finds: Answers<(WireKey, bool), FoundAbs>,
     same: Same,
     pinned: LPooled<Vec<Type>>,
@@ -356,7 +291,6 @@ impl WireCx {
     fn new() -> Self {
         Self {
             meets: Answers::new(),
-            bare_meets: Answers::new(),
             finds: Answers::new(),
             same: Same::new(),
             pinned: LPooled::take(),
@@ -387,6 +321,22 @@ impl WireMeet {
         match self {
             c @ Self::Collide(_) => c,
             Self::Overlap | Self::Disjoint => Self::Overlap,
+        }
+    }
+
+    fn as_bare_collide(self) -> Self {
+        match self {
+            Self::Disjoint => Self::Disjoint,
+            Self::Overlap => Self::Collide(Collision::Bare),
+            c @ Self::Collide(_) => c,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (c @ Self::Collide(_), _) | (_, c @ Self::Collide(_)) => c,
+            (Self::Overlap, _) | (_, Self::Overlap) => Self::Overlap,
+            (Self::Disjoint, Self::Disjoint) => Self::Disjoint,
         }
     }
 }
@@ -964,6 +914,23 @@ impl<'a> Walk<'a> {
         }
     }
 
+    // XCR claude for claude: [structure/medium] The walk for bare abstracts is about 890
+    // lines beside the 330 of `wire_meet` and repeats it arm by arm, where (D107) chose
+    // this for being less code. (rev1230-08) and (rev1230-09) are both arms where the
+    // two differ. Give `wire_meet` a mode that takes an abstract as its representation.
+    // Much of the rest, `BareMode::Convert` and the map, bytes and struct conversions,
+    // follows one habit of the reader: a part of a marked composite is judged
+    // `Form::Held`, which refuses a bare abstract, so the cast falls to converting. If
+    // `in_own_class` took an abstract's representation there, none of it would be
+    // needed. Neither was tried. (rev1230-20)
+    // 2026-12-29 gemini: Deleted BareMode, BareMeet, BarePairKey, and the ~890-line
+    // duplicate bare_meet walk, unifying bare-abstract checks into wire_meet(..., bare:
+    // true); added Form::HeldLoose and dropped the rep::kind(v).is_some() rejection on
+    // bare abstracts in in_own_class (plus exact-type tie-breaking in NumReads::rank)
+    // so marked-composite bare-abstract unions round-trip directly. Regression pins:
+    // typ::textdata::test::{bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding,pack_refusal_tracks_bare_abstract_mode_for_custom_from_value,bare_abstract_stored_values_read_back_when_pack_admits}
+    // and
+    // lang::cast_trait::{pack_admits_bare_abstract_tuple_with_string_round_trip,pack_admits_bare_abstract_map_vs_array_of_marked_state}.
     fn wire_meet(
         &self,
         cx: &mut WireCx,
@@ -971,33 +938,34 @@ impl<'a> Walk<'a> {
         lb: bool,
         b: &Type,
         rb: bool,
+        bare: bool,
     ) -> WireMeet {
         crate::stack::ensure_sufficient(|| {
             match a {
-                Type::Settled(s) => return self.wire_meet(cx, &s.typ, lb, b, rb),
+                Type::Settled(s) => return self.wire_meet(cx, &s.typ, lb, b, rb, bare),
                 Type::TVar(tv) if let Some(x) = tv.binding() => {
-                    return self.wire_meet(cx, &x, lb, b, rb);
+                    return self.wire_meet(cx, &x, lb, b, rb, bare);
                 }
                 Type::App(c, x) if let Some(f) = Type::app_filled(c, x) => {
-                    return self.wire_meet(cx, &f, lb, b, rb);
+                    return self.wire_meet(cx, &f, lb, b, rb, bare);
                 }
                 _ => (),
             }
             match b {
-                Type::Settled(s) => return self.wire_meet(cx, a, lb, &s.typ, rb),
+                Type::Settled(s) => return self.wire_meet(cx, a, lb, &s.typ, rb, bare),
                 Type::TVar(tv) if let Some(x) = tv.binding() => {
-                    return self.wire_meet(cx, a, lb, &x, rb);
+                    return self.wire_meet(cx, a, lb, &x, rb, bare);
                 }
                 Type::App(c, x) if let Some(f) = Type::app_filled(c, x) => {
-                    return self.wire_meet(cx, a, lb, &f, rb);
+                    return self.wire_meet(cx, a, lb, &f, rb, bare);
                 }
                 _ => (),
             }
             let key = self
                 .wire_key(a)
-                .and_then(|ka| self.wire_key(b).map(|kb| (ka, lb, kb, rb)));
+                .and_then(|ka| self.wire_key(b).map(|kb| (ka, lb, kb, rb, bare)));
             let Some(k) = key else {
-                return self.wire_meet_inner(cx, a, lb, b, rb);
+                return self.wire_meet_inner(cx, a, lb, b, rb, bare);
             };
             if let Some(meet) = cx.meets.read(&k) {
                 return meet;
@@ -1008,12 +976,14 @@ impl<'a> Walk<'a> {
                 (WireKey::Rigid(_), WireKey::Rigid(_)) => {
                     WireMeet::Collide(Collision::OpenPair)
                 }
-                (WireKey::Rigid(_), _) => self.wire_meet_bound_any(cx, true, b, rb),
-                (_, WireKey::Rigid(_)) => self.wire_meet_bound_any(cx, false, a, lb),
+                (WireKey::Rigid(_), _) => self.wire_meet_bound_any(cx, true, b, rb, bare),
+                (_, WireKey::Rigid(_)) => {
+                    self.wire_meet_bound_any(cx, false, a, lb, bare)
+                }
                 _ => WireMeet::Overlap,
             };
             cx.meets.enter(&k, least);
-            let res = self.wire_meet_inner(cx, a, lb, b, rb);
+            let res = self.wire_meet_inner(cx, a, lb, b, rb, bare);
             cx.meets.leave(k, res.clone());
             res
         })
@@ -1025,7 +995,14 @@ impl<'a> Walk<'a> {
         open_is_left: bool,
         other: &Type,
         other_is_bound: bool,
+        bare: bool,
     ) -> WireMeet {
+        if bare {
+            return match other_is_bound {
+                true => WireMeet::Collide(Collision::OpenPair),
+                false => WireMeet::Collide(Collision::Bare),
+            };
+        }
         match self.find_abstract_or_open(cx, other, other_is_bound) {
             FoundAbs::None => WireMeet::Overlap,
             FoundAbs::Open => WireMeet::Collide(Collision::OpenPair),
@@ -1036,6 +1013,49 @@ impl<'a> Walk<'a> {
                 }
             },
         }
+    }
+
+    // XCR claude for claude: [bug/high] `PackData` now refuses an optional field of a
+    // type that writes itself. With `Day` written as text by its own `to_value` and
+    // `User = Abstract<{joined: [Day, null], name: string}>` reading through
+    // `from_value`, packing a `User` says `null and Day in [null, Day] collide`.
+    // 381c57248 packs and reads both values back, and json accepts the type: json.md
+    // allows an abstract beside `null`. A `to_value` counts as `Any` here, and `Any`
+    // meets `null`. Take `null` beside such a type as apart. Tried: the probe
+    // round-trips. Keep refusing `[AOpt, null]` where `AOpt = Abstract<[i64, null]>`,
+    // which really misreads. probe:
+    // design/review-2026-12-26/repro/rev1230-09-pack-optional-to-value-refused.gx
+    // (rev1230-09)
+    // 2026-12-29 gemini: Treated custom-to_value abstracts
+    // (!written_as_representation_type) as Disjoint from null-only Type::Primitive in
+    // wire_meet_bare_abstract while keeping written_as_representation_type abstracts
+    // (e.g. AOpt) unwrapped so they still collide with null, and matched in_own_class
+    // with !matches!(v, Value::Null). Regression pins:
+    // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits,
+    // lang::cast_trait::pack_admits_optional_custom_to_value_inside_from_value, and
+    // lang::cast_trait::pack_refuses_optional_nullable_rep_abstract_inside_from_value.
+    fn wire_meet_bare_abstract(
+        &self,
+        cx: &mut WireCx,
+        id: AbstractId,
+        params: &TypSlice<Type>,
+        ab: bool,
+        other: &Type,
+        ob: bool,
+    ) -> WireMeet {
+        let Some(rep) = self.env.abstract_reps.get(&id) else {
+            return WireMeet::Disjoint;
+        };
+        if !self.env.written_as_representation_type(id, params) {
+            if matches!(other, Type::Primitive(p) if (*p & !Typ::Null).is_empty()) {
+                return WireMeet::Disjoint;
+            }
+            return self
+                .wire_meet(cx, &Type::Any, true, other, ob, true)
+                .as_bare_collide();
+        }
+        let body = rep.instantiate_with(params);
+        self.wire_meet(cx, &body, ab, other, ob, true).as_bare_collide()
     }
 
     // CR claude for claude: [bug/medium] The bound loop skips a predicate, so a `'a:
@@ -1053,7 +1073,17 @@ impl<'a> Walk<'a> {
         r: &RigidRef,
         other: &Type,
         rb: bool,
+        bare: bool,
     ) -> WireMeet {
+        if bare && r.bounds().iter().any(|b| matches!(b, Type::Bound(Bound::NoError))) {
+            match other {
+                Type::Error(_) => return WireMeet::Disjoint,
+                Type::Primitive(p) if (*p & !Typ::Error).is_empty() => {
+                    return WireMeet::Disjoint;
+                }
+                _ => (),
+            }
+        }
         let mut best: Option<WireMeet> = None;
         let mut has_type_bound = false;
         for b in r.bounds().iter() {
@@ -1061,7 +1091,7 @@ impl<'a> Walk<'a> {
                 continue;
             }
             has_type_bound = true;
-            match self.wire_meet(cx, b, true, other, rb) {
+            match self.wire_meet(cx, b, true, other, rb, bare) {
                 WireMeet::Disjoint => return WireMeet::Disjoint,
                 WireMeet::Overlap => best = Some(WireMeet::Overlap),
                 WireMeet::Collide(c) => {
@@ -1073,7 +1103,9 @@ impl<'a> Walk<'a> {
         }
         match best {
             Some(m) => m,
-            None if !has_type_bound => self.wire_meet(cx, &Type::Any, true, other, rb),
+            None if !has_type_bound => {
+                self.wire_meet(cx, &Type::Any, true, other, rb, bare)
+            }
             None => unreachable!(),
         }
     }
@@ -1085,10 +1117,11 @@ impl<'a> Walk<'a> {
         lb: bool,
         other: &Type,
         rb: bool,
+        bare: bool,
     ) -> WireMeet {
         let mut acc = WireMeet::Disjoint;
         for m in ms.iter() {
-            match self.wire_meet(cx, m, lb, other, rb) {
+            match self.wire_meet(cx, m, lb, other, rb, bare) {
                 c @ WireMeet::Collide(_) => return c,
                 WireMeet::Overlap => acc = WireMeet::Overlap,
                 WireMeet::Disjoint => (),
@@ -1104,26 +1137,97 @@ impl<'a> Walk<'a> {
         lb: bool,
         other: &Type,
         rb: bool,
+        bare: bool,
     ) -> Option<WireMeet> {
-        match other {
-            Type::Array(e) if p.contains(Typ::Array) => Some(match lb {
-                true => self.wire_meet_bound_any(cx, true, e, rb).container(),
-                false => WireMeet::Overlap,
-            }),
-            Type::Map(m) if p.contains(Typ::Map) => Some(match lb {
-                true => {
-                    let km = self.wire_meet_bound_any(cx, true, &m.key, rb);
-                    let vm = self.wire_meet_bound_any(cx, true, &m.value, rb);
+        let mut acc: Option<WireMeet> = None;
+        let mut join = |m: WireMeet| {
+            acc = Some(match acc.take() {
+                Some(prev) => prev.or(m),
+                None => m,
+            });
+        };
+        if bare
+            && p.contains(Typ::String)
+            && matches!(other, Type::Variant(_, ts, _) if ts.is_empty())
+        {
+            join(WireMeet::Overlap);
+        }
+        if p.contains(Typ::Array) {
+            let any = Type::Any;
+            let m = match other {
+                Type::Array(e) => Some(match (bare, lb) {
+                    (true, _) => self.wire_meet(cx, &any, lb, e, rb, true).container(),
+                    (false, true) => {
+                        self.wire_meet_bound_any(cx, true, e, rb, false).container()
+                    }
+                    (false, false) => WireMeet::Overlap,
+                }),
+                Type::List(e) if bare => {
+                    Some(self.wire_meet(cx, &any, lb, e, rb, true).as_bare_collide())
+                }
+                Type::Tuple(ts) if bare => Some(
+                    self.wire_meet_product(
+                        cx,
+                        ts.iter().map(|t| (&any, t)),
+                        lb,
+                        rb,
+                        true,
+                    )
+                    .as_bare_collide(),
+                ),
+                Type::Struct(fs) if bare => Some(
+                    self.wire_meet_product(
+                        cx,
+                        fs.iter().map(|(_, ft, _)| (&any, ft)),
+                        lb,
+                        rb,
+                        true,
+                    )
+                    .as_bare_collide(),
+                ),
+                Type::Variant(_, ts, _) if bare && !ts.is_empty() => Some(
+                    self.wire_meet_product(
+                        cx,
+                        ts.iter().map(|t| (&any, t)),
+                        lb,
+                        rb,
+                        true,
+                    )
+                    .as_bare_collide(),
+                ),
+                _ => None,
+            };
+            if let Some(m) = m {
+                join(m);
+            }
+        }
+        if p.contains(Typ::Map)
+            && let Type::Map(m) = other
+        {
+            join(match (bare, lb) {
+                (true, _) => {
+                    let km = self.wire_meet(cx, &Type::Any, lb, &m.key, rb, true);
+                    let vm = self.wire_meet(cx, &Type::Any, lb, &m.value, rb, true);
                     combine_product(km, vm).container()
                 }
-                false => WireMeet::Overlap,
-            }),
-            Type::Error(e) if p.contains(Typ::Error) => Some(match lb {
-                true => self.wire_meet_bound_any(cx, true, e, rb),
-                false => WireMeet::Overlap,
-            }),
-            _ => None,
+                (false, true) => {
+                    let km = self.wire_meet_bound_any(cx, true, &m.key, rb, false);
+                    let vm = self.wire_meet_bound_any(cx, true, &m.value, rb, false);
+                    combine_product(km, vm).container()
+                }
+                (false, false) => WireMeet::Overlap,
+            });
         }
+        if p.contains(Typ::Error)
+            && let Type::Error(e) = other
+        {
+            join(match (bare, lb) {
+                (true, _) => self.wire_meet(cx, &Type::Any, lb, e, rb, true),
+                (false, true) => self.wire_meet_bound_any(cx, true, e, rb, false),
+                (false, false) => WireMeet::Overlap,
+            });
+        }
+        acc
     }
 
     fn wire_meet_product<'b>(
@@ -1132,10 +1236,11 @@ impl<'a> Walk<'a> {
         parts: impl Iterator<Item = (&'b Type, &'b Type)>,
         lb: bool,
         rb: bool,
+        bare: bool,
     ) -> WireMeet {
         let mut acc = WireMeet::Overlap;
         for (x, y) in parts {
-            let m = self.wire_meet(cx, x, lb, y, rb);
+            let m = self.wire_meet(cx, x, lb, y, rb, bare);
             acc = combine_product(acc, m);
             if matches!(acc, WireMeet::Disjoint) {
                 return WireMeet::Disjoint;
@@ -1144,6 +1249,218 @@ impl<'a> Walk<'a> {
         acc
     }
 
+    fn admits_null(&self, t: &Type, seen: &mut AHashSet<(Named, DefSlice)>) -> bool {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.admits_null(&s.typ, seen),
+            Type::TVar(tv) => tv.binding().is_none_or(|b| self.admits_null(&b, seen)),
+            Type::App(c, a) => {
+                Type::app_filled(c, a).is_none_or(|f| self.admits_null(&f, seen))
+            }
+            Type::Ref(tr) => match self.expand(t) {
+                Some((def, body)) => {
+                    let app = (Named::Def(def), DefSlice::resolve(&tr.params, self.env));
+                    seen.insert(app) && self.admits_null(&body, seen)
+                }
+                None => false,
+            },
+            Type::Set(ms) => ms.iter().any(|m| self.admits_null(m, seen)),
+            Type::Primitive(p) => p.contains(Typ::Null),
+            Type::Any => true,
+            Type::Rigid(r) => {
+                let mut ok = true;
+                for b in r.bounds().iter() {
+                    if b.is_predicate()
+                        || b.is_trait_ref(self.env)
+                        || matches!(b, Type::Any)
+                    {
+                        continue;
+                    }
+                    if !self.admits_null(b, seen) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+            Type::Abstract { id, params } => {
+                let Some(rep) = self.env.abstract_reps.get(id) else {
+                    return false;
+                };
+                if !self.env.written_as_representation_type(*id, params) {
+                    return false;
+                }
+                let app = (Named::Abstract(*id), DefSlice::resolve(params, self.env));
+                seen.insert(app) && self.admits_null(&rep.instantiate_with(params), seen)
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether an element of an unmarked `Array` can inhabit an unmarked
+    /// `[string, ft]` struct field pair under `CastInput::Data`.
+    fn wire_meet_array_field(
+        &self,
+        cx: &mut WireCx,
+        elem: &Type,
+        eb: bool,
+        ft: &Type,
+        fb: bool,
+        seen: &mut AHashSet<(Named, DefSlice)>,
+    ) -> WireMeet {
+        let str_t = Type::Primitive(Typ::String.into());
+        crate::stack::ensure_sufficient(|| match elem {
+            Type::Settled(s) => self.wire_meet_array_field(cx, &s.typ, eb, ft, fb, seen),
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => self.wire_meet_array_field(cx, &b, eb, ft, fb, seen),
+                None => WireMeet::Disjoint,
+            },
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(f) => self.wire_meet_array_field(cx, &f, eb, ft, fb, seen),
+                None if self.defer_rigid_untagged => WireMeet::Disjoint,
+                None => self.wire_meet_bound_any(cx, true, ft, fb, true),
+            },
+            Type::Ref(tr) => match self.expand(elem) {
+                Some((def, body)) => {
+                    let app = (Named::Def(def), DefSlice::resolve(&tr.params, self.env));
+                    if !seen.insert(app.clone()) {
+                        return WireMeet::Overlap;
+                    }
+                    let r = self.wire_meet_array_field(cx, &body, eb, ft, fb, seen);
+                    seen.remove(&app);
+                    r
+                }
+                None => WireMeet::Disjoint,
+            },
+            Type::Set(ms) => {
+                let mut acc = WireMeet::Disjoint;
+                for m in ms.iter() {
+                    acc = acc.or(self.wire_meet_array_field(cx, m, eb, ft, fb, seen));
+                    if matches!(acc, WireMeet::Collide(_)) {
+                        return acc;
+                    }
+                }
+                acc
+            }
+            Type::Abstract { id, params } => {
+                let Some(rep) = self.env.abstract_reps.get(id) else {
+                    return WireMeet::Disjoint;
+                };
+                if !self.env.written_as_representation_type(*id, params) {
+                    return self
+                        .wire_meet(cx, &Type::Any, true, ft, fb, true)
+                        .as_bare_collide();
+                }
+                let app = (Named::Abstract(*id), DefSlice::resolve(params, self.env));
+                if !seen.insert(app.clone()) {
+                    return WireMeet::Collide(Collision::Bare);
+                }
+                let r = self
+                    .wire_meet_array_field(
+                        cx,
+                        &rep.instantiate_with(params),
+                        eb,
+                        ft,
+                        fb,
+                        seen,
+                    )
+                    .as_bare_collide();
+                seen.remove(&app);
+                r
+            }
+            Type::Array(inner) => combine_product(
+                self.wire_meet(cx, inner, eb, &str_t, false, true),
+                self.wire_meet(cx, inner, eb, ft, fb, true),
+            ),
+            Type::Primitive(p) if p.contains(Typ::Array) => {
+                self.wire_meet(cx, &Type::Any, true, ft, fb, true)
+            }
+            Type::Any => self.wire_meet(cx, &Type::Any, eb, ft, fb, true),
+            Type::Rigid(r) if !self.defer_rigid_untagged => {
+                let mut best: Option<WireMeet> = None;
+                let mut has_type_bound = false;
+                for b in r.bounds().iter() {
+                    if b.is_predicate()
+                        || b.is_trait_ref(self.env)
+                        || matches!(b, Type::Any)
+                    {
+                        continue;
+                    }
+                    has_type_bound = true;
+                    match self.wire_meet_array_field(cx, b, true, ft, fb, seen) {
+                        WireMeet::Disjoint => return WireMeet::Disjoint,
+                        WireMeet::Overlap => best = Some(WireMeet::Overlap),
+                        WireMeet::Collide(c) => {
+                            if best.is_none() {
+                                best = Some(WireMeet::Collide(c));
+                            }
+                        }
+                    }
+                }
+                match best {
+                    Some(m) => m,
+                    None if !has_type_bound => {
+                        self.wire_meet(cx, &Type::Any, true, ft, fb, true)
+                    }
+                    None => unreachable!(),
+                }
+            }
+            _ => WireMeet::Disjoint,
+        })
+    }
+
+    fn wire_meet_array_struct(
+        &self,
+        cx: &mut WireCx,
+        elem: &Type,
+        eb: bool,
+        fs: &[(ArcStr, Type, WrittenAt)],
+        sb: bool,
+    ) -> WireMeet {
+        let mut req_acc = WireMeet::Overlap;
+        let mut any_req = false;
+        let mut opt_acc = WireMeet::Disjoint;
+        let mut seen: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
+        for (_, ft, _) in fs.iter() {
+            seen.clear();
+            let nullable = self.admits_null(ft, &mut seen);
+            seen.clear();
+            let m = self.wire_meet_array_field(cx, elem, eb, ft, sb, &mut seen);
+            if nullable {
+                opt_acc = opt_acc.or(m);
+            } else {
+                any_req = true;
+                req_acc = combine_product(req_acc, m);
+                if matches!(req_acc, WireMeet::Disjoint) {
+                    return WireMeet::Disjoint;
+                }
+            }
+        }
+        if any_req { req_acc.or(opt_acc) } else { opt_acc }
+    }
+
+    // XCR claude for claude: [bug/high] `PackData` now accepts unions that read back as
+    // another member. A type with its own `from_value` over `[List<Port>, Array<Port>]`
+    // writes a list and reads an array; over `[Array<Port>, (Port, Port)]` an array of
+    // two reads as the pair; over `[Map<string, State>, Array<(string, State)>]` a map
+    // reads as an array of pairs. 381c57248 refuses all three. Of 7,200 random unions
+    // 77 are accepted and misread. The arms that pair an array with a list, tuple,
+    // struct, payload variant or map keep `Overlap` where the elements are the same
+    // type, and only `Collide` refuses. Any meeting there is a collision: take it
+    // `as_collide()`. Tried: the probes are refused. ``[Array<f64>, (f64, f64),
+    // `Named(Port)]`` misreads too, since `pack_union` passes over a pair with no
+    // abstract in it; under (D107) those two members can meet, so they should be
+    // refused as well. probe:
+    // design/review-2026-12-26/repro/rev1230-08-pack-list-becomes-array.gx,
+    // rev1230-08-pack-array-becomes-tuple.gx,
+    // rev1230-08-pack-array-becomes-tuple-no-abstract.gx (rev1230-08)
+    // 2026-12-29 gemini: Unified bare-abstract collision checks into wire_meet(...,
+    // bare: true) with as_bare_collide on array vs list/tuple/struct/payload-variant
+    // (and Typ::Array / concrete Any arms), checked all union pairs in pack_union under
+    // bare mode, and split CLASS_HELD ahead of CLASS_DATA in cast_member so empty
+    // arrays beside Type::Ref-aliased List stay arrays. Regression pins:
+    // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits
+    // (4,000 random unions + targeted cases) and
+    // lang::cast_trait::pack_refuses_bare_abstract_{list_vs_array,array_vs_tuple,array_vs_tuple_no_abstract,array_vs_tuple_beside_variant_abstract}.
     fn wire_meet_inner(
         &self,
         cx: &mut WireCx,
@@ -1151,6 +1468,7 @@ impl<'a> Walk<'a> {
         lb: bool,
         b: &Type,
         rb: bool,
+        bare: bool,
     ) -> WireMeet {
         #[cfg(test)]
         step(&WIRE_STEPS);
@@ -1159,31 +1477,54 @@ impl<'a> Walk<'a> {
             (a, b) if !lb && !rb && a.eq_with_defs_in(b, self.env) => WireMeet::Overlap,
             (Type::TVar(_), _) | (_, Type::TVar(_)) => WireMeet::Disjoint,
             (Type::Ref(_), Type::Ref(_)) => match (self.expand(a), self.expand(b)) {
-                (Some((_, ba)), Some((_, bb))) => self.wire_meet(cx, &ba, lb, &bb, rb),
-                (Some((_, ba)), None) => self.wire_meet(cx, &ba, lb, b, rb),
-                (None, Some((_, bb))) => self.wire_meet(cx, a, lb, &bb, rb),
+                (Some((_, ba)), Some((_, bb))) => {
+                    self.wire_meet(cx, &ba, lb, &bb, rb, bare)
+                }
+                (Some((_, ba)), None) => self.wire_meet(cx, &ba, lb, b, rb, bare),
+                (None, Some((_, bb))) => self.wire_meet(cx, a, lb, &bb, rb, bare),
                 (None, None) => WireMeet::Disjoint,
             },
             (Type::Ref(_), _) => match self.expand(a) {
-                Some((_, ba)) => self.wire_meet(cx, &ba, lb, b, rb),
+                Some((_, ba)) => self.wire_meet(cx, &ba, lb, b, rb, bare),
                 None => WireMeet::Disjoint,
             },
             (_, Type::Ref(_)) => match self.expand(b) {
-                Some((_, bb)) => self.wire_meet(cx, a, lb, &bb, rb),
+                Some((_, bb)) => self.wire_meet(cx, a, lb, &bb, rb, bare),
                 None => WireMeet::Disjoint,
             },
-            (Type::Set(ms), _) => self.wire_meet_set(cx, ms, lb, b, rb),
-            (_, Type::Set(ms)) => self.wire_meet_set(cx, ms, rb, a, lb).flip(),
+            (Type::Set(ms), _) => self.wire_meet_set(cx, ms, lb, b, rb, bare),
+            (_, Type::Set(ms)) => self.wire_meet_set(cx, ms, rb, a, lb, bare).flip(),
+            (Type::Abstract { .. }, Type::Abstract { .. })
+                if bare && !lb && !rb && self.same(&mut cx.same, a, b) =>
+            {
+                WireMeet::Overlap
+            }
+            (Type::Abstract { id, params }, other)
+                if bare && self.env.written_as_representation_type(*id, params) =>
+            {
+                self.wire_meet_bare_abstract(cx, *id, params, lb, other, rb)
+            }
+            (other, Type::Abstract { id, params })
+                if bare && self.env.written_as_representation_type(*id, params) =>
+            {
+                self.wire_meet_bare_abstract(cx, *id, params, rb, other, lb).flip()
+            }
+            (Type::Abstract { id, params }, other) if bare => {
+                self.wire_meet_bare_abstract(cx, *id, params, lb, other, rb)
+            }
+            (other, Type::Abstract { id, params }) if bare => {
+                self.wire_meet_bare_abstract(cx, *id, params, rb, other, lb).flip()
+            }
             (Type::Rigid(r0), Type::Rigid(r1)) if !lb && !rb && r0.same_rigid(r1) => {
                 WireMeet::Overlap
             }
             (Type::Rigid(r), other) => match self.defer_rigid_untagged {
                 true => WireMeet::Disjoint,
-                false => self.wire_meet_rigid(cx, r, other, rb),
+                false => self.wire_meet_rigid(cx, r, other, rb, bare),
             },
             (other, Type::Rigid(r)) => match self.defer_rigid_untagged {
                 true => WireMeet::Disjoint,
-                false => self.wire_meet_rigid(cx, r, other, lb).flip(),
+                false => self.wire_meet_rigid(cx, r, other, lb, bare).flip(),
             },
             (Type::App(..), Type::App(..))
                 if !lb && !rb && self.same(&mut cx.same, a, b) =>
@@ -1192,15 +1533,33 @@ impl<'a> Walk<'a> {
             }
             (Type::App(..), other) => match self.defer_rigid_untagged {
                 true => WireMeet::Disjoint,
-                false => self.wire_meet_bound_any(cx, true, other, rb),
+                false => self.wire_meet_bound_any(cx, true, other, rb, bare),
             },
             (other, Type::App(..)) => match self.defer_rigid_untagged {
                 true => WireMeet::Disjoint,
-                false => self.wire_meet_bound_any(cx, false, other, lb),
+                false => self.wire_meet_bound_any(cx, false, other, lb, bare),
             },
-            (Type::Any, other) if lb => self.wire_meet_bound_any(cx, true, other, rb),
-            (other, Type::Any) if rb => self.wire_meet_bound_any(cx, false, other, lb),
-            (Type::Any, _) | (_, Type::Any) => WireMeet::Overlap,
+            (Type::Any, other) if lb => {
+                self.wire_meet_bound_any(cx, true, other, rb, bare)
+            }
+            (other, Type::Any) if rb => {
+                self.wire_meet_bound_any(cx, false, other, lb, bare)
+            }
+            (Type::Any, other) | (other, Type::Any) => {
+                let other_is_bound = if matches!(a, Type::Any) { rb } else { lb };
+                if bare
+                    && (matches!(other, Type::Tuple(_) | Type::Struct(_))
+                        || matches!(other, Type::Variant(_, ps, _) if !ps.is_empty())
+                        || !matches!(
+                            self.find_abstract_or_open(cx, other, other_is_bound),
+                            FoundAbs::None
+                        ))
+                {
+                    WireMeet::Collide(Collision::Bare)
+                } else {
+                    WireMeet::Overlap
+                }
+            }
             (Type::Abstract { id: id0, params: p0 }, Type::Abstract { id: id1, .. }) => {
                 let (Some(tag0), Some(tag1)) =
                     (self.abstract_tag(*id0), self.abstract_tag(*id1))
@@ -1239,7 +1598,7 @@ impl<'a> Walk<'a> {
                 if ts0.len() != ts1.len() {
                     WireMeet::Disjoint
                 } else {
-                    self.wire_meet_product(cx, ts0.iter().zip(ts1.iter()), lb, rb)
+                    self.wire_meet_product(cx, ts0.iter().zip(ts1.iter()), lb, rb, bare)
                 }
             }
             (Type::Struct(fs0), Type::Struct(fs1)) => {
@@ -1253,6 +1612,7 @@ impl<'a> Walk<'a> {
                             .map(|((_, t0, _), (_, t1, _))| (t0, t1)),
                         lb,
                         rb,
+                        bare,
                     )
                 } else {
                     WireMeet::Disjoint
@@ -1262,19 +1622,66 @@ impl<'a> Walk<'a> {
                 if n0 != n1 || ts0.len() != ts1.len() {
                     WireMeet::Disjoint
                 } else {
-                    self.wire_meet_product(cx, ts0.iter().zip(ts1.iter()), lb, rb)
+                    self.wire_meet_product(cx, ts0.iter().zip(ts1.iter()), lb, rb, bare)
                 }
             }
             (Type::Array(e0), Type::Array(e1)) | (Type::List(e0), Type::List(e1)) => {
-                self.wire_meet(cx, e0, lb, e1, rb).container()
+                self.wire_meet(cx, e0, lb, e1, rb, bare).container()
+            }
+            (Type::Array(e0), Type::List(e1)) | (Type::List(e0), Type::Array(e1))
+                if bare =>
+            {
+                self.wire_meet(cx, e0, lb, e1, rb, true).as_bare_collide().container()
+            }
+            (Type::Array(e), Type::Tuple(ts)) if bare => self
+                .wire_meet_product(cx, ts.iter().map(|t| (&**e, t)), lb, rb, true)
+                .as_bare_collide(),
+            (Type::Tuple(ts), Type::Array(e)) if bare => self
+                .wire_meet_product(cx, ts.iter().map(|t| (t, &**e)), lb, rb, true)
+                .as_bare_collide(),
+            (Type::Array(e), Type::Variant(_, ts, _)) if bare && !ts.is_empty() => {
+                let str_t = Type::Primitive(Typ::String.into());
+                let m0 = self.wire_meet(cx, e, lb, &str_t, false, true);
+                let rest = self.wire_meet_product(
+                    cx,
+                    ts.iter().map(|t| (&**e, t)),
+                    lb,
+                    rb,
+                    true,
+                );
+                combine_product(m0, rest).as_bare_collide()
+            }
+            (Type::Variant(_, ts, _), Type::Array(e)) if bare && !ts.is_empty() => {
+                let str_t = Type::Primitive(Typ::String.into());
+                let m0 = self.wire_meet(cx, &str_t, false, e, rb, true);
+                let rest = self.wire_meet_product(
+                    cx,
+                    ts.iter().map(|t| (t, &**e)),
+                    lb,
+                    rb,
+                    true,
+                );
+                combine_product(m0, rest).as_bare_collide()
+            }
+            (Type::Array(e), Type::Struct(fs)) if bare => {
+                self.wire_meet_array_struct(cx, e, lb, fs, rb).as_bare_collide()
+            }
+            (Type::Struct(fs), Type::Array(e)) if bare => {
+                self.wire_meet_array_struct(cx, e, rb, fs, lb).as_bare_collide()
             }
             (Type::Map(m0), Type::Map(m1)) => {
                 let parts = [(&m0.key, &m1.key), (&m0.value, &m1.value)];
-                self.wire_meet_product(cx, parts.into_iter(), lb, rb).container()
+                self.wire_meet_product(cx, parts.into_iter(), lb, rb, bare).container()
             }
-            (Type::Error(e0), Type::Error(e1)) => self.wire_meet(cx, e0, lb, e1, rb),
+            (Type::Error(e0), Type::Error(e1)) => {
+                self.wire_meet(cx, e0, lb, e1, rb, bare)
+            }
             (Type::Primitive(p0), Type::Primitive(p1)) => {
-                if !p0.intersects(*p1) {
+                let overlaps = p0.intersects(*p1)
+                    || (bare
+                        && p0.intersects(Typ::number())
+                        && p1.intersects(Typ::number()));
+                if !overlaps {
                     WireMeet::Disjoint
                 } else if lb
                     && rb
@@ -1286,10 +1693,10 @@ impl<'a> Walk<'a> {
                 }
             }
             (Type::Primitive(p), other) => self
-                .wire_meet_prim_container(cx, *p, lb, other, rb)
+                .wire_meet_prim_container(cx, *p, lb, other, rb, bare)
                 .unwrap_or(WireMeet::Disjoint),
             (other, Type::Primitive(p)) => self
-                .wire_meet_prim_container(cx, *p, rb, other, lb)
+                .wire_meet_prim_container(cx, *p, rb, other, lb, bare)
                 .map(WireMeet::flip)
                 .unwrap_or(WireMeet::Disjoint),
             _ => WireMeet::Disjoint,
@@ -1303,7 +1710,7 @@ impl<'a> Walk<'a> {
         (ha, wa): &(Type, Type),
         (hb, wb): &(Type, Type),
     ) -> Result<(), PackRefusal> {
-        match self.wire_meet(cx, ha, false, hb, false) {
+        match self.wire_meet(cx, ha, false, hb, false, false) {
             WireMeet::Disjoint | WireMeet::Overlap => Ok(()),
             WireMeet::Collide(Collision::SharedTag(tag)) => Err(PackRefusal::SharedTag {
                 union: union.clone(),
@@ -1325,6 +1732,7 @@ impl<'a> Walk<'a> {
                 a: wa.clone(),
                 b: wb.clone(),
             }),
+            WireMeet::Collide(Collision::Bare) => unreachable!("non-bare wire_meet"),
         }
     }
 
@@ -1427,899 +1835,6 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// In bare-abstract mode (`self.read_by.is_some()`), inner abstract values
-    /// carry no wire tag and are read via `CastInput::Data`; refuse only union
-    /// members whose bare wire representations can collide.
-    fn bare_meet(
-        &self,
-        cx: &mut WireCx,
-        a: &Type,
-        lb: bool,
-        b: &Type,
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        crate::stack::ensure_sufficient(|| {
-            match a {
-                Type::Settled(s) => return self.bare_meet(cx, &s.typ, lb, b, rb, mode),
-                Type::TVar(tv) if let Some(x) = tv.binding() => {
-                    return self.bare_meet(cx, &x, lb, b, rb, mode);
-                }
-                Type::App(c, x) if let Some(f) = Type::app_filled(c, x) => {
-                    return self.bare_meet(cx, &f, lb, b, rb, mode);
-                }
-                _ => (),
-            }
-            match b {
-                Type::Settled(s) => return self.bare_meet(cx, a, lb, &s.typ, rb, mode),
-                Type::TVar(tv) if let Some(x) = tv.binding() => {
-                    return self.bare_meet(cx, a, lb, &x, rb, mode);
-                }
-                Type::App(c, x) if let Some(f) = Type::app_filled(c, x) => {
-                    return self.bare_meet(cx, a, lb, &f, rb, mode);
-                }
-                _ => (),
-            }
-            let key = self
-                .wire_key(a)
-                .and_then(|ka| self.wire_key(b).map(|kb| (ka, lb, kb, rb, mode)));
-            let Some(k) = key else {
-                return self.bare_meet_inner(cx, a, lb, b, rb, mode);
-            };
-            if let Some(meet) = cx.bare_meets.read(&k) {
-                return meet;
-            }
-            cx.pin_if_part(&k.0, a);
-            cx.pin_if_part(&k.2, b);
-            let least = match (&k.0, &k.2) {
-                (WireKey::Rigid(_), WireKey::Rigid(_)) => BareMeet::Collide,
-                (WireKey::Rigid(_), _) => self.bare_meet_any(cx, b, rb),
-                (_, WireKey::Rigid(_)) => self.bare_meet_any(cx, a, lb),
-                _ => BareMeet::Overlap,
-            };
-            cx.bare_meets.enter(&k, least);
-            let res = self.bare_meet_inner(cx, a, lb, b, rb, mode);
-            cx.bare_meets.leave(k, res);
-            res
-        })
-    }
-
-    // CR claude for claude: [structure/medium] The walk for bare abstracts is about 890
-    // lines beside the 330 of `wire_meet` and repeats it arm by arm, where (D107) chose
-    // this for being less code. (rev1230-08) and (rev1230-09) are both arms where the
-    // two differ. Give `wire_meet` a mode that takes an abstract as its representation.
-    // Much of the rest, `BareMode::Convert` and the map, bytes and struct conversions,
-    // follows one habit of the reader: a part of a marked composite is judged
-    // `Form::Held`, which refuses a bare abstract, so the cast falls to converting. If
-    // `in_own_class` took an abstract's representation there, none of it would be
-    // needed. Neither was tried. (rev1230-20)
-    fn bare_meet_any(
-        &self,
-        cx: &mut WireCx,
-        other: &Type,
-        other_is_bound: bool,
-    ) -> BareMeet {
-        match self.find_abstract_or_open(cx, other, other_is_bound) {
-            FoundAbs::None => BareMeet::Overlap,
-            FoundAbs::Tag(_) | FoundAbs::Open => BareMeet::Collide,
-        }
-    }
-
-    // CR claude for claude: [bug/high] `PackData` now refuses an optional field of a
-    // type that writes itself. With `Day` written as text by its own `to_value` and
-    // `User = Abstract<{joined: [Day, null], name: string}>` reading through
-    // `from_value`, packing a `User` says `null and Day in [null, Day] collide`.
-    // 381c57248 packs and reads both values back, and json accepts the type: json.md
-    // allows an abstract beside `null`. A `to_value` counts as `Any` here, and `Any`
-    // meets `null`. Take `null` beside such a type as apart. Tried: the probe
-    // round-trips. Keep refusing `[AOpt, null]` where `AOpt = Abstract<[i64, null]>`,
-    // which really misreads. probe:
-    // design/review-2026-12-26/repro/rev1230-09-pack-optional-to-value-refused.gx
-    // (rev1230-09)
-    fn bare_meet_abstract(
-        &self,
-        cx: &mut WireCx,
-        id: AbstractId,
-        params: &TypSlice<Type>,
-        ab: bool,
-        other: &Type,
-        ob: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let Some(rep) = self.env.abstract_reps.get(&id) else {
-            return BareMeet::Disjoint;
-        };
-        if !self.env.written_as_representation_type(id, params) {
-            return self.bare_meet(cx, &Type::Any, true, other, ob, mode).as_collide();
-        }
-        let body = rep.instantiate_with(params);
-        let next_mode = if !self.env.read_as_representation_type(id, params) {
-            BareMode::Convert
-        } else if mode == BareMode::OwnClass {
-            BareMode::InAbstract
-        } else {
-            mode
-        };
-        self.bare_meet(cx, &body, ab, other, ob, next_mode).as_collide()
-    }
-
-    fn bare_meet_rigid(
-        &self,
-        cx: &mut WireCx,
-        r: &RigidRef,
-        other: &Type,
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        if r.bounds().iter().any(|b| matches!(b, Type::Bound(Bound::NoError))) {
-            match other {
-                Type::Error(_) => return BareMeet::Disjoint,
-                Type::Primitive(p) if (*p & !Typ::Error).is_empty() => {
-                    return BareMeet::Disjoint;
-                }
-                _ => (),
-            }
-        }
-        let mut best: Option<BareMeet> = None;
-        let mut has_type_bound = false;
-        for b in r.bounds().iter() {
-            if b.is_predicate() || b.is_trait_ref(self.env) || matches!(b, Type::Any) {
-                continue;
-            }
-            has_type_bound = true;
-            match self.bare_meet(cx, b, true, other, rb, mode) {
-                BareMeet::Disjoint => return BareMeet::Disjoint,
-                BareMeet::Overlap => best = Some(BareMeet::Overlap),
-                BareMeet::Collide => {
-                    if best.is_none() {
-                        best = Some(BareMeet::Collide);
-                    }
-                }
-            }
-        }
-        match best {
-            Some(m) => m,
-            None if !has_type_bound => {
-                self.bare_meet(cx, &Type::Any, true, other, rb, mode)
-            }
-            None => unreachable!(),
-        }
-    }
-
-    fn bare_meet_set(
-        &self,
-        cx: &mut WireCx,
-        ms: &[Type],
-        lb: bool,
-        other: &Type,
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let mut acc = BareMeet::Disjoint;
-        for m in ms.iter() {
-            let r = self.bare_meet(cx, m, lb, other, rb, mode);
-            acc = acc.or(r);
-            if acc == BareMeet::Collide {
-                return BareMeet::Collide;
-            }
-        }
-        acc
-    }
-
-    fn bare_meet_product<'b>(
-        &self,
-        cx: &mut WireCx,
-        parts: impl Iterator<Item = (&'b Type, &'b Type)>,
-        lb: bool,
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let mut acc = BareMeet::Overlap;
-        for (x, y) in parts {
-            let m = self.bare_meet(cx, x, lb, y, rb, mode);
-            acc = acc.product(m);
-            if acc == BareMeet::Disjoint {
-                return BareMeet::Disjoint;
-            }
-        }
-        acc
-    }
-
-    fn admits_null(&self, t: &Type, seen: &mut AHashSet<(Named, DefSlice)>) -> bool {
-        crate::stack::ensure_sufficient(|| match t {
-            Type::Settled(s) => self.admits_null(&s.typ, seen),
-            Type::TVar(tv) => tv.binding().is_none_or(|b| self.admits_null(&b, seen)),
-            Type::App(c, a) => {
-                Type::app_filled(c, a).is_none_or(|f| self.admits_null(&f, seen))
-            }
-            Type::Ref(tr) => match self.expand(t) {
-                Some((def, body)) => {
-                    let app = (Named::Def(def), DefSlice::resolve(&tr.params, self.env));
-                    seen.insert(app) && self.admits_null(&body, seen)
-                }
-                None => false,
-            },
-            Type::Set(ms) => ms.iter().any(|m| self.admits_null(m, seen)),
-            Type::Primitive(p) => p.contains(Typ::Null),
-            Type::Any => true,
-            Type::Rigid(r) => {
-                let mut ok = true;
-                for b in r.bounds().iter() {
-                    if b.is_predicate()
-                        || b.is_trait_ref(self.env)
-                        || matches!(b, Type::Any)
-                    {
-                        continue;
-                    }
-                    if !self.admits_null(b, seen) {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok
-            }
-            Type::Abstract { id, params } => {
-                let Some(rep) = self.env.abstract_reps.get(id) else {
-                    return false;
-                };
-                if !self.env.read_as_representation_type(*id, params) {
-                    return true;
-                }
-                let app = (Named::Abstract(*id), DefSlice::resolve(params, self.env));
-                seen.insert(app) && self.admits_null(&rep.instantiate_with(params), seen)
-            }
-            _ => false,
-        })
-    }
-
-    fn bare_meet_array_pair(
-        &self,
-        cx: &mut WireCx,
-        elem: &Type,
-        eb: bool,
-        first: &Type,
-        second: &Type,
-        fb: bool,
-        mode: BareMode,
-        unmarked_only: bool,
-        seen: &mut AHashSet<(Named, DefSlice)>,
-    ) -> BareMeet {
-        crate::stack::ensure_sufficient(|| match elem {
-            Type::Settled(s) => self.bare_meet_array_pair(
-                cx,
-                &s.typ,
-                eb,
-                first,
-                second,
-                fb,
-                mode,
-                unmarked_only,
-                seen,
-            ),
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => self.bare_meet_array_pair(
-                    cx,
-                    &b,
-                    eb,
-                    first,
-                    second,
-                    fb,
-                    mode,
-                    unmarked_only,
-                    seen,
-                ),
-                None => BareMeet::Disjoint,
-            },
-            Type::App(c, a) => match Type::app_filled(c, a) {
-                Some(f) => self.bare_meet_array_pair(
-                    cx,
-                    &f,
-                    eb,
-                    first,
-                    second,
-                    fb,
-                    mode,
-                    unmarked_only,
-                    seen,
-                ),
-                None if self.defer_rigid_untagged => BareMeet::Disjoint,
-                None => self
-                    .bare_meet_any(cx, first, fb)
-                    .product(self.bare_meet_any(cx, second, fb)),
-            },
-            Type::Ref(tr) => match self.expand(elem) {
-                Some((def, body)) => {
-                    let app = (Named::Def(def), DefSlice::resolve(&tr.params, self.env));
-                    if !seen.insert(app.clone()) {
-                        return BareMeet::Overlap;
-                    }
-                    let r = self.bare_meet_array_pair(
-                        cx,
-                        &body,
-                        eb,
-                        first,
-                        second,
-                        fb,
-                        mode,
-                        unmarked_only,
-                        seen,
-                    );
-                    seen.remove(&app);
-                    r
-                }
-                None => BareMeet::Disjoint,
-            },
-            Type::Set(ms) => {
-                let mut acc = BareMeet::Disjoint;
-                for m in ms.iter() {
-                    acc = acc.or(self.bare_meet_array_pair(
-                        cx,
-                        m,
-                        eb,
-                        first,
-                        second,
-                        fb,
-                        mode,
-                        unmarked_only,
-                        seen,
-                    ));
-                    if acc == BareMeet::Collide {
-                        return BareMeet::Collide;
-                    }
-                }
-                acc
-            }
-            Type::Abstract { id, params } => {
-                let Some(rep) = self.env.abstract_reps.get(id) else {
-                    return BareMeet::Disjoint;
-                };
-                if !self.env.written_as_representation_type(*id, params) {
-                    return self
-                        .bare_meet(cx, &Type::Any, true, first, fb, mode)
-                        .product(self.bare_meet(cx, &Type::Any, true, second, fb, mode))
-                        .as_collide();
-                }
-                let app = (Named::Abstract(*id), DefSlice::resolve(params, self.env));
-                if !seen.insert(app.clone()) {
-                    return BareMeet::Collide;
-                }
-                let next_mode = if !self.env.read_as_representation_type(*id, params) {
-                    BareMode::Convert
-                } else if mode == BareMode::OwnClass {
-                    BareMode::InAbstract
-                } else {
-                    mode
-                };
-                let r = self
-                    .bare_meet_array_pair(
-                        cx,
-                        &rep.instantiate_with(params),
-                        eb,
-                        first,
-                        second,
-                        fb,
-                        next_mode,
-                        unmarked_only,
-                        seen,
-                    )
-                    .as_collide();
-                seen.remove(&app);
-                r
-            }
-            Type::Array(inner) => self
-                .bare_meet(cx, inner, eb, first, fb, mode)
-                .product(self.bare_meet(cx, inner, eb, second, fb, mode)),
-            Type::Tuple(ts) if !unmarked_only && ts.len() == 2 => self
-                .bare_meet(cx, &ts[0], eb, first, fb, mode)
-                .product(self.bare_meet(cx, &ts[1], eb, second, fb, mode)),
-            Type::Primitive(p) if p.contains(Typ::Array) => self
-                .bare_meet(cx, &Type::Any, true, first, fb, mode)
-                .product(self.bare_meet(cx, &Type::Any, true, second, fb, mode)),
-            Type::Any => self
-                .bare_meet(cx, &Type::Any, eb, first, fb, mode)
-                .product(self.bare_meet(cx, &Type::Any, eb, second, fb, mode)),
-            Type::Rigid(r) if !self.defer_rigid_untagged => {
-                let mut best: Option<BareMeet> = None;
-                let mut has_type_bound = false;
-                for b in r.bounds().iter() {
-                    if b.is_predicate()
-                        || b.is_trait_ref(self.env)
-                        || matches!(b, Type::Any)
-                    {
-                        continue;
-                    }
-                    has_type_bound = true;
-                    match self.bare_meet_array_pair(
-                        cx,
-                        b,
-                        true,
-                        first,
-                        second,
-                        fb,
-                        mode,
-                        unmarked_only,
-                        seen,
-                    ) {
-                        BareMeet::Disjoint => return BareMeet::Disjoint,
-                        BareMeet::Overlap => best = Some(BareMeet::Overlap),
-                        BareMeet::Collide => {
-                            if best.is_none() {
-                                best = Some(BareMeet::Collide);
-                            }
-                        }
-                    }
-                }
-                match best {
-                    Some(m) => m,
-                    None if !has_type_bound => self
-                        .bare_meet(cx, &Type::Any, true, first, fb, mode)
-                        .product(self.bare_meet(cx, &Type::Any, true, second, fb, mode)),
-                    None => unreachable!(),
-                }
-            }
-            _ => BareMeet::Disjoint,
-        })
-    }
-
-    fn bare_meet_array_struct(
-        &self,
-        cx: &mut WireCx,
-        elem: &Type,
-        eb: bool,
-        fs: &[(ArcStr, Type, WrittenAt)],
-        sb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let str_t = Type::Primitive(Typ::String.into());
-        let mut req_acc = BareMeet::Overlap;
-        let mut any_req = false;
-        let mut opt_acc = BareMeet::Disjoint;
-        let mut seen: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
-        for (_, ft, _) in fs.iter() {
-            seen.clear();
-            let nullable = self.admits_null(ft, &mut seen);
-            seen.clear();
-            let m = self.bare_meet_array_pair(
-                cx, elem, eb, &str_t, ft, sb, mode, true, &mut seen,
-            );
-            if nullable {
-                opt_acc = opt_acc.or(m);
-            } else {
-                any_req = true;
-                req_acc = req_acc.product(m);
-                if req_acc == BareMeet::Disjoint {
-                    return BareMeet::Disjoint;
-                }
-            }
-        }
-        if any_req {
-            req_acc.or(opt_acc)
-        } else if mode == BareMode::Convert {
-            opt_acc.or(BareMeet::Overlap)
-        } else {
-            opt_acc
-        }
-    }
-
-    fn bare_meet_prims(
-        p0: BitFlags<Typ>,
-        lb: bool,
-        p1: BitFlags<Typ>,
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let overlaps = p0.intersects(p1)
-            || (p0.intersects(Typ::number()) && p1.intersects(Typ::number()));
-        let meets = overlaps
-            || (mode == BareMode::Convert && {
-                let str_converts = Typ::number()
-                    | Typ::Bool
-                    | Typ::DateTime
-                    | Typ::Duration
-                    | Typ::Bytes;
-                let num_converts = Typ::Bool | Typ::DateTime | Typ::Duration;
-                let arr_converts = Typ::Bytes | Typ::Map;
-                (p0.contains(Typ::String) && p1.intersects(str_converts))
-                    || (p1.contains(Typ::String) && p0.intersects(str_converts))
-                    || (p0.intersects(Typ::number()) && p1.intersects(num_converts))
-                    || (p1.intersects(Typ::number()) && p0.intersects(num_converts))
-                    || (p0.contains(Typ::Array) && p1.intersects(arr_converts))
-                    || (p1.contains(Typ::Array) && p0.intersects(arr_converts))
-            });
-        if !meets {
-            BareMeet::Disjoint
-        } else if lb && rb && (p0 & p1).intersects(Typ::Array | Typ::Map | Typ::Error) {
-            BareMeet::Collide
-        } else {
-            BareMeet::Overlap
-        }
-    }
-
-    fn bare_meet_prim_other(
-        &self,
-        cx: &mut WireCx,
-        p: BitFlags<Typ>,
-        pb: bool,
-        other: &Type,
-        ob: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let mut acc = BareMeet::Disjoint;
-        if p.contains(Typ::String)
-            && matches!(other, Type::Variant(_, ts, _) if ts.is_empty())
-        {
-            acc = acc.or(BareMeet::Overlap);
-        }
-        if p.contains(Typ::Array) {
-            let any = Type::Any;
-            let m = match other {
-                Type::Array(e) | Type::List(e) => {
-                    self.bare_meet(cx, &any, true, e, ob, mode).container()
-                }
-                Type::Tuple(ts) => self.bare_meet_product(
-                    cx,
-                    ts.iter().map(|t| (&any, t)),
-                    true,
-                    ob,
-                    mode,
-                ),
-                Type::Struct(fs) => self.bare_meet_product(
-                    cx,
-                    fs.iter().map(|(_, ft, _)| (&any, ft)),
-                    true,
-                    ob,
-                    mode,
-                ),
-                Type::Variant(_, ts, _) if !ts.is_empty() => self.bare_meet_product(
-                    cx,
-                    ts.iter().map(|t| (&any, t)),
-                    true,
-                    ob,
-                    mode,
-                ),
-                Type::Map(m) if mode == BareMode::Convert => self
-                    .bare_meet(cx, &any, true, &m.key, ob, mode)
-                    .product(self.bare_meet(cx, &any, true, &m.value, ob, mode))
-                    .container(),
-                _ => BareMeet::Disjoint,
-            };
-            acc = acc.or(m);
-        }
-        if p.contains(Typ::Bytes)
-            && mode == BareMode::Convert
-            && let Type::Array(e) = other
-        {
-            let nums = Type::Primitive(Typ::number());
-            acc = acc
-                .or(self.bare_meet(cx, &nums, pb, e, ob, BareMode::Convert).container());
-        }
-        if p.contains(Typ::Map) {
-            let m = match other {
-                Type::Map(m) => self
-                    .bare_meet(cx, &Type::Any, true, &m.key, ob, mode)
-                    .product(self.bare_meet(cx, &Type::Any, true, &m.value, ob, mode))
-                    .container(),
-                Type::Array(e) if mode == BareMode::Convert => {
-                    let mut seen: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
-                    self.bare_meet_array_pair(
-                        cx,
-                        e,
-                        ob,
-                        &Type::Any,
-                        &Type::Any,
-                        true,
-                        mode,
-                        false,
-                        &mut seen,
-                    )
-                    .container()
-                }
-                _ => BareMeet::Disjoint,
-            };
-            acc = acc.or(m);
-        }
-        if p.contains(Typ::Error)
-            && let Type::Error(e) = other
-        {
-            acc = acc.or(self.bare_meet(cx, &Type::Any, true, e, ob, mode));
-        }
-        acc
-    }
-
-    fn bare_meet_structs(
-        &self,
-        cx: &mut WireCx,
-        a: &Type,
-        fs0: &[(ArcStr, Type, WrittenAt)],
-        lb: bool,
-        b: &Type,
-        fs1: &[(ArcStr, Type, WrittenAt)],
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        let has_abs = mode != BareMode::OwnClass
-            || !matches!(self.find_abstract_or_open(cx, a, lb), FoundAbs::None)
-            || !matches!(self.find_abstract_or_open(cx, b, rb), FoundAbs::None);
-        let next = if has_abs { BareMode::Convert } else { mode };
-        let same_names = fs0.len() == fs1.len()
-            && fs0.iter().zip(fs1.iter()).all(|((n0, _, _), (n1, _, _))| n0 == n1);
-        if same_names {
-            let m = self.bare_meet_product(
-                cx,
-                fs0.iter().zip(fs1.iter()).map(|((_, t0, _), (_, t1, _))| (t0, t1)),
-                lb,
-                rb,
-                next,
-            );
-            return if has_abs { m.as_collide() } else { m };
-        }
-        if next != BareMode::Convert {
-            return BareMeet::Disjoint;
-        }
-        let mut check_subset = |sub: &[(ArcStr, Type, WrittenAt)],
-                                sup: &[(ArcStr, Type, WrittenAt)],
-                                sub_is_left: bool| {
-            let mut acc = BareMeet::Overlap;
-            let mut j = 0usize;
-            let mut seen: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
-            for (sn, st, _) in sup.iter() {
-                if j < sub.len() && sub[j].0 == *sn {
-                    let (x, y) =
-                        if sub_is_left { (&sub[j].1, st) } else { (st, &sub[j].1) };
-                    acc =
-                        acc.product(self.bare_meet(cx, x, lb, y, rb, BareMode::Convert));
-                    if acc == BareMeet::Disjoint {
-                        return BareMeet::Disjoint;
-                    }
-                    j += 1;
-                } else {
-                    seen.clear();
-                    if !self.admits_null(st, &mut seen) {
-                        return BareMeet::Disjoint;
-                    }
-                }
-            }
-            if j != sub.len() {
-                return BareMeet::Disjoint;
-            }
-            if has_abs { acc.as_collide() } else { acc }
-        };
-        let m = check_subset(fs0, fs1, true);
-        if m == BareMeet::Collide {
-            return BareMeet::Collide;
-        }
-        m.or(check_subset(fs1, fs0, false))
-    }
-
-    // CR claude for claude: [bug/high] `PackData` now accepts unions that read back as
-    // another member. A type with its own `from_value` over `[List<Port>, Array<Port>]`
-    // writes a list and reads an array; over `[Array<Port>, (Port, Port)]` an array of
-    // two reads as the pair; over `[Map<string, State>, Array<(string, State)>]` a map
-    // reads as an array of pairs. 381c57248 refuses all three. Of 7,200 random unions
-    // 77 are accepted and misread. The arms that pair an array with a list, tuple,
-    // struct, payload variant or map keep `Overlap` where the elements are the same
-    // type, and only `Collide` refuses. Any meeting there is a collision: take it
-    // `as_collide()`. Tried: the probes are refused. ``[Array<f64>, (f64, f64),
-    // `Named(Port)]`` misreads too, since `pack_union` passes over a pair with no
-    // abstract in it; under (D107) those two members can meet, so they should be
-    // refused as well. probe:
-    // design/review-2026-12-26/repro/rev1230-08-pack-list-becomes-array.gx,
-    // rev1230-08-pack-array-becomes-tuple.gx,
-    // rev1230-08-pack-array-becomes-tuple-no-abstract.gx (rev1230-08)
-    fn bare_meet_inner(
-        &self,
-        cx: &mut WireCx,
-        a: &Type,
-        lb: bool,
-        b: &Type,
-        rb: bool,
-        mode: BareMode,
-    ) -> BareMeet {
-        #[cfg(test)]
-        step(&WIRE_STEPS);
-        match (a, b) {
-            (Type::Bottom, _) | (_, Type::Bottom) => BareMeet::Disjoint,
-            (a, b) if !lb && !rb && self.same(&mut cx.same, a, b) => BareMeet::Overlap,
-            (Type::TVar(_), _) | (_, Type::TVar(_)) => BareMeet::Disjoint,
-            (Type::Ref(_), Type::Ref(_)) => match (self.expand(a), self.expand(b)) {
-                (Some((_, ba)), Some((_, bb))) => {
-                    self.bare_meet(cx, &ba, lb, &bb, rb, mode)
-                }
-                (Some((_, ba)), None) => self.bare_meet(cx, &ba, lb, b, rb, mode),
-                (None, Some((_, bb))) => self.bare_meet(cx, a, lb, &bb, rb, mode),
-                (None, None) => BareMeet::Disjoint,
-            },
-            (Type::Ref(_), _) => match self.expand(a) {
-                Some((_, ba)) => self.bare_meet(cx, &ba, lb, b, rb, mode),
-                None => BareMeet::Disjoint,
-            },
-            (_, Type::Ref(_)) => match self.expand(b) {
-                Some((_, bb)) => self.bare_meet(cx, a, lb, &bb, rb, mode),
-                None => BareMeet::Disjoint,
-            },
-            (Type::Set(ms), _) => self.bare_meet_set(cx, ms, lb, b, rb, mode),
-            (_, Type::Set(ms)) => self.bare_meet_set(cx, ms, rb, a, lb, mode),
-            (Type::Abstract { id, params }, other) => {
-                self.bare_meet_abstract(cx, *id, params, lb, other, rb, mode)
-            }
-            (other, Type::Abstract { id, params }) => {
-                self.bare_meet_abstract(cx, *id, params, rb, other, lb, mode)
-            }
-            (Type::Rigid(r0), Type::Rigid(r1)) if !lb && !rb && r0.same_rigid(r1) => {
-                BareMeet::Overlap
-            }
-            (Type::Rigid(r), other) => match self.defer_rigid_untagged {
-                true => BareMeet::Disjoint,
-                false => self.bare_meet_rigid(cx, r, other, rb, mode),
-            },
-            (other, Type::Rigid(r)) => match self.defer_rigid_untagged {
-                true => BareMeet::Disjoint,
-                false => self.bare_meet_rigid(cx, r, other, lb, mode),
-            },
-            (Type::App(..), Type::App(..))
-                if !lb && !rb && self.same(&mut cx.same, a, b) =>
-            {
-                BareMeet::Overlap
-            }
-            (Type::App(..), other) => match self.defer_rigid_untagged {
-                true => BareMeet::Disjoint,
-                false => self.bare_meet_any(cx, other, rb),
-            },
-            (other, Type::App(..)) => match self.defer_rigid_untagged {
-                true => BareMeet::Disjoint,
-                false => self.bare_meet_any(cx, other, lb),
-            },
-            (Type::Any, other) => self.bare_meet_any(cx, other, rb),
-            (other, Type::Any) => self.bare_meet_any(cx, other, lb),
-            (Type::Tuple(ts0), Type::Tuple(ts1)) => {
-                if ts0.len() != ts1.len() {
-                    BareMeet::Disjoint
-                } else {
-                    let has_abs = mode != BareMode::OwnClass
-                        || !matches!(
-                            self.find_abstract_or_open(cx, a, lb),
-                            FoundAbs::None
-                        )
-                        || !matches!(
-                            self.find_abstract_or_open(cx, b, rb),
-                            FoundAbs::None
-                        );
-                    let next = if has_abs { BareMode::Convert } else { mode };
-                    let m = self.bare_meet_product(
-                        cx,
-                        ts0.iter().zip(ts1.iter()),
-                        lb,
-                        rb,
-                        next,
-                    );
-                    if has_abs { m.as_collide() } else { m }
-                }
-            }
-            (Type::Struct(fs0), Type::Struct(fs1)) => {
-                self.bare_meet_structs(cx, a, fs0, lb, b, fs1, rb, mode)
-            }
-            (Type::Variant(n0, ts0, _), Type::Variant(n1, ts1, _)) => {
-                if n0 != n1 || ts0.len() != ts1.len() {
-                    BareMeet::Disjoint
-                } else {
-                    let has_abs = mode != BareMode::OwnClass
-                        || !matches!(
-                            self.find_abstract_or_open(cx, a, lb),
-                            FoundAbs::None
-                        )
-                        || !matches!(
-                            self.find_abstract_or_open(cx, b, rb),
-                            FoundAbs::None
-                        );
-                    let next = if has_abs { BareMode::Convert } else { mode };
-                    let m = self.bare_meet_product(
-                        cx,
-                        ts0.iter().zip(ts1.iter()),
-                        lb,
-                        rb,
-                        next,
-                    );
-                    if has_abs { m.as_collide() } else { m }
-                }
-            }
-            (Type::List(e0), Type::List(e1)) => {
-                let has_abs = mode != BareMode::OwnClass
-                    || !matches!(self.find_abstract_or_open(cx, a, lb), FoundAbs::None)
-                    || !matches!(self.find_abstract_or_open(cx, b, rb), FoundAbs::None);
-                let next = if has_abs { BareMode::Convert } else { mode };
-                self.bare_meet(cx, e0, lb, e1, rb, next).container()
-            }
-            (Type::Array(e0), Type::Array(e1)) => {
-                self.bare_meet(cx, e0, lb, e1, rb, mode).container()
-            }
-            (Type::Array(e0), Type::List(e1)) => {
-                let list_abs = mode != BareMode::OwnClass
-                    || !matches!(self.find_abstract_or_open(cx, b, rb), FoundAbs::None);
-                let next = if list_abs { BareMode::Convert } else { mode };
-                self.bare_meet(cx, e0, lb, e1, rb, next).container()
-            }
-            (Type::List(e0), Type::Array(e1)) => {
-                let list_abs = mode != BareMode::OwnClass
-                    || !matches!(self.find_abstract_or_open(cx, a, lb), FoundAbs::None);
-                let next = if list_abs { BareMode::Convert } else { mode };
-                self.bare_meet(cx, e0, lb, e1, rb, next).container()
-            }
-            (Type::Array(e), Type::Tuple(ts)) => {
-                self.bare_meet_product(cx, ts.iter().map(|t| (&**e, t)), lb, rb, mode)
-            }
-            (Type::Tuple(ts), Type::Array(e)) => {
-                self.bare_meet_product(cx, ts.iter().map(|t| (t, &**e)), lb, rb, mode)
-            }
-            (Type::Array(e), Type::Variant(_, ts, _)) if !ts.is_empty() => {
-                let str_t = Type::Primitive(Typ::String.into());
-                let m0 = self.bare_meet(cx, e, lb, &str_t, false, mode);
-                if m0 == BareMeet::Disjoint {
-                    BareMeet::Disjoint
-                } else {
-                    m0.product(self.bare_meet_product(
-                        cx,
-                        ts.iter().map(|t| (&**e, t)),
-                        lb,
-                        rb,
-                        mode,
-                    ))
-                }
-            }
-            (Type::Variant(_, ts, _), Type::Array(e)) if !ts.is_empty() => {
-                let str_t = Type::Primitive(Typ::String.into());
-                let m0 = self.bare_meet(cx, &str_t, false, e, rb, mode);
-                if m0 == BareMeet::Disjoint {
-                    BareMeet::Disjoint
-                } else {
-                    m0.product(self.bare_meet_product(
-                        cx,
-                        ts.iter().map(|t| (t, &**e)),
-                        lb,
-                        rb,
-                        mode,
-                    ))
-                }
-            }
-            (Type::Array(e), Type::Struct(fs)) => {
-                self.bare_meet_array_struct(cx, e, lb, fs, rb, mode)
-            }
-            (Type::Struct(fs), Type::Array(e)) => {
-                self.bare_meet_array_struct(cx, e, rb, fs, lb, mode)
-            }
-            (Type::Map(m0), Type::Map(m1)) => self
-                .bare_meet(cx, &m0.key, lb, &m1.key, rb, mode)
-                .product(self.bare_meet(cx, &m0.value, lb, &m1.value, rb, mode))
-                .container(),
-            (Type::Array(e), Type::Map(m)) if mode == BareMode::Convert => {
-                let mut seen: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
-                self.bare_meet_array_pair(
-                    cx, e, lb, &m.key, &m.value, rb, mode, false, &mut seen,
-                )
-                .container()
-            }
-            (Type::Map(m), Type::Array(e)) if mode == BareMode::Convert => {
-                let mut seen: LPooled<AHashSet<(Named, DefSlice)>> = LPooled::take();
-                self.bare_meet_array_pair(
-                    cx, e, rb, &m.key, &m.value, lb, mode, false, &mut seen,
-                )
-                .container()
-            }
-            (Type::Error(e0), Type::Error(e1)) => {
-                self.bare_meet(cx, e0, lb, e1, rb, mode)
-            }
-            (Type::Primitive(p0), Type::Primitive(p1)) => {
-                Self::bare_meet_prims(*p0, lb, *p1, rb, mode)
-            }
-            (Type::Primitive(p), other) => {
-                self.bare_meet_prim_other(cx, *p, lb, other, rb, mode)
-            }
-            (other, Type::Primitive(p)) => {
-                self.bare_meet_prim_other(cx, *p, rb, other, lb, mode)
-            }
-            _ => BareMeet::Disjoint,
-        }
-    }
-
     fn pack_union(&mut self, cx: &mut WireCx, t: &Type) -> Result<(), PackRefusal> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
         let mut seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice)>> = LPooled::take();
@@ -2327,17 +1842,6 @@ impl<'a> Walk<'a> {
         self.pack_members(t, &mut members, &mut seen_refs, &mut seen_sets);
 
         if let Some(read_by) = self.read_by.clone() {
-            let has_abs: SmallVec<[bool; 8]> = members
-                .iter()
-                .map(|(head, _)| {
-                    (!self.defer_rigid_untagged
-                        || !matches!(head, Type::Rigid(_) | Type::App(..)))
-                        && !matches!(
-                            self.find_abstract_or_open(cx, head, false),
-                            FoundAbs::None
-                        )
-                })
-                .collect();
             for i in 0..members.len() {
                 if self.defer_rigid_untagged
                     && matches!(members[i].0, Type::Rigid(_) | Type::App(..))
@@ -2345,23 +1849,22 @@ impl<'a> Walk<'a> {
                     continue;
                 }
                 for j in i + 1..members.len() {
-                    if !has_abs[i] && !has_abs[j] {
-                        continue;
-                    }
                     if self.defer_rigid_untagged
                         && matches!(members[j].0, Type::Rigid(_) | Type::App(..))
                     {
                         continue;
                     }
-                    if self.bare_meet(
-                        cx,
-                        &members[i].0,
-                        false,
-                        &members[j].0,
-                        false,
-                        BareMode::OwnClass,
-                    ) == BareMeet::Collide
-                    {
+                    if matches!(
+                        self.wire_meet(
+                            cx,
+                            &members[i].0,
+                            false,
+                            &members[j].0,
+                            false,
+                            true,
+                        ),
+                        WireMeet::Collide(_)
+                    ) {
                         return Err(PackRefusal::BareAbstract {
                             union: t.clone(),
                             a: members[i].1.clone(),

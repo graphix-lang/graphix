@@ -6,7 +6,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use arcstr::{ArcStr, literal};
-use netidx_value::{Map, Typ, Value};
+use netidx_value::{Map, Typ, ValArray, Value};
 use std::{borrow::Cow, time::Duration};
 use triomphe::Arc;
 
@@ -1834,4 +1834,425 @@ fn converting_union_keeps_arrays_and_lists_before_tuples_and_structs() {
         r#"[("a", 2)]"#,
     );
     check("[Array<i64>, (i64, i64)]", "[1, true]", "[1, 1]");
+}
+
+#[test]
+fn fields_changed_compares_dropped_fields_per_record_depth() {
+    use crate::rep;
+
+    let (env, _) = typed(&[], "null");
+    let cast_marked = |t_str: &str, v: Value, unnamed: Unnamed| {
+        let t = parsed(&env, t_str);
+        let out = t.cast_with(&env, None, v, CastInput::Marked, true, unnamed).unwrap();
+        format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &out })
+    };
+
+    let cfg = rep::structure([
+        (literal!("k"), Value::I64(2)),
+        (literal!("x"), Value::I64(3)),
+        (literal!("y"), Value::I64(4)),
+    ]);
+    let user = rep::structure([(literal!("cfg"), cfg), (literal!("id"), Value::I64(1))]);
+    let v_two_deep = rep::structure([(literal!("user"), user.clone())]);
+    assert_eq!(
+        cast_marked(
+            "[{user: {id: i64}}, {user: {id: i64, cfg: {k: i64}}}]",
+            v_two_deep,
+            Unnamed::Dropped
+        ),
+        "{user: {cfg: {k: 2}, id: 1}}"
+    );
+
+    let v_envelope =
+        rep::structure([(literal!("user"), user), (literal!("ver"), Value::I64(1))]);
+    assert_eq!(
+        cast_marked(
+            "[{ver: i64, user: {id: i64}}, {ver: i64, user: {id: i64, cfg: {k: i64}}}]",
+            v_envelope.clone(),
+            Unnamed::Dropped
+        ),
+        "{user: {cfg: {k: 2}, id: 1}, ver: 1}"
+    );
+
+    // Three levels deep: dropping `leaf` at depth 2 must lose to dropping 3 fields inside `leaf` at depth 3.
+    let leaf = rep::structure([
+        (literal!("a"), Value::I64(1)),
+        (literal!("b"), Value::I64(2)),
+        (literal!("c"), Value::I64(3)),
+        (literal!("d"), Value::I64(4)),
+    ]);
+    let deep3 = rep::structure([(
+        literal!("env"),
+        rep::structure([(
+            literal!("user"),
+            rep::structure([(literal!("id"), Value::I64(1)), (literal!("leaf"), leaf)]),
+        )]),
+    )]);
+    assert_eq!(
+        cast_marked(
+            "[{env: {user: {id: i64}}}, {env: {user: {id: i64, leaf: {a: i64}}}}]",
+            deep3,
+            Unnamed::Dropped
+        ),
+        "{env: {user: {id: 1, leaf: {a: 1}}}}"
+    );
+
+    // Randomized nested records (depths 1..4): the chosen member never drops
+    // more fields at the shallowest differing record depth than another
+    // `IsAFlags::Changed` member.
+    let mut seed = 0x243f6a8885a308d3u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    fn make_nested_val(next: &mut impl FnMut() -> usize, depth: usize) -> Value {
+        let mut fs: Vec<(ArcStr, Value)> = Vec::new();
+        fs.push((literal!("id"), Value::I64(1)));
+        let extras = 1 + (next() % 3);
+        for e in 0..extras {
+            fs.push((ArcStr::from(format!("x{e}")), Value::I64(e as i64)));
+        }
+        if depth > 0 {
+            fs.push((literal!("sub"), make_nested_val(next, depth - 1)));
+        }
+        fs.sort_by(|a, b| a.0.cmp(&b.0));
+        rep::structure(fs)
+    }
+    fn make_schema(
+        next: &mut impl FnMut() -> usize,
+        depth: usize,
+        max_extras: usize,
+    ) -> String {
+        let mut parts = vec!["id: i64".to_string()];
+        let keep_extras = next() % (max_extras + 1);
+        for e in 0..keep_extras {
+            parts.push(format!("x{e}: i64"));
+        }
+        if depth > 0 && next() % 3 != 0 {
+            parts.push(format!("sub: {}", make_schema(next, depth - 1, max_extras)));
+        }
+        format!("{{{}}}", parts.join(", "))
+    }
+    fn count_dropped_by_depth(
+        orig: &Value,
+        read: &Value,
+        depth: usize,
+        out: &mut Vec<usize>,
+    ) {
+        if let (Some(ofs), Some(rfs)) =
+            (rep::struct_fields(orig), rep::struct_fields(read))
+        {
+            let dropped = ofs.len() - rfs.len();
+            if dropped > 0 {
+                if out.len() <= depth {
+                    out.resize(depth + 1, 0);
+                }
+                out[depth] += dropped;
+            }
+            for rf in rfs {
+                if let Some((rn, rv)) = rep::field(rf)
+                    && let Some((_, ov)) = rep::field_named(ofs, rn)
+                {
+                    count_dropped_by_depth(ov, rv, depth + 1, out);
+                }
+            }
+        }
+    }
+    for _ in 0..1000 {
+        let depth = 1 + (next() % 3);
+        let v = make_nested_val(&mut next, depth);
+        let m1_s = make_schema(&mut next, depth, 2);
+        let m2_s = make_schema(&mut next, depth, 2);
+        if m1_s == m2_s {
+            continue;
+        }
+        let m1 = parsed(&env, &m1_s);
+        let m2 = parsed(&env, &m2_s);
+        let u = parsed(&env, &format!("[{m1_s}, {m2_s}]"));
+        let r1 = m1.cast_with(
+            &env,
+            None,
+            v.clone(),
+            CastInput::Marked,
+            true,
+            Unnamed::Dropped,
+        );
+        let r2 = m2.cast_with(
+            &env,
+            None,
+            v.clone(),
+            CastInput::Marked,
+            true,
+            Unnamed::Dropped,
+        );
+        let ru =
+            u.cast_with(&env, None, v.clone(), CastInput::Marked, true, Unnamed::Dropped);
+        if let (Ok(v1), Ok(v2), Ok(vu)) = (r1, r2, ru) {
+            let (mut d1, mut d2, mut du) = (Vec::new(), Vec::new(), Vec::new());
+            count_dropped_by_depth(&v, &v1, 0, &mut d1);
+            count_dropped_by_depth(&v, &v2, 0, &mut d2);
+            count_dropped_by_depth(&v, &vu, 0, &mut du);
+            let best = d1.min(d2);
+            assert_eq!(du, best, "union [{m1_s}, {m2_s}] on {v:?}: got {vu:?}");
+        }
+    }
+}
+
+#[test]
+fn strict_unmarked_union_refusal_names_unnamed_field() {
+    let (env, _) = typed(&[("A", "{id: i64}"), ("B", "{name: string}")], "null");
+    let doc = object(&[("id", Value::I64(1)), ("x", Value::I64(2))]);
+    for input in [
+        CastInput::Text { exact_floats: true },
+        CastInput::Text { exact_floats: false },
+        CastInput::Data,
+    ] {
+        for t_str in [
+            "[{id: i64}, null]",
+            "[A, B]",
+            "[{id: i64}, {id: i64, y: string}]",
+            "[{id: i64}, string]",
+            "[{id: string}, {name: string}]",
+        ] {
+            let t = parsed(&env, t_str);
+            let err = t
+                .cast_with(&env, None, doc.clone(), input, true, Unnamed::Refused)
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("the type names no field x"),
+                "{t_str} refused with: {msg}"
+            );
+        }
+        // Best struct (fewest dropped fields) wins for reporting the field name.
+        let doc3 =
+            object(&[("a", Value::I64(2)), ("id", Value::I64(1)), ("x", Value::I64(3))]);
+        let t = parsed(&env, "[{id: i64}, {id: i64, a: i64}]");
+        let err =
+            t.cast_with(&env, None, doc3, input, true, Unnamed::Refused).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("the type names no field x"), "got: {msg}");
+
+        // Non-struct inputs still report "no member admits it".
+        let t_opt = parsed(&env, "[{id: i64}, null]");
+        for bad in [Value::I64(42), Value::Array(ValArray::default())] {
+            let err = t_opt
+                .cast_with(&env, None, bad, input, true, Unnamed::Refused)
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("no member admits it"), "got: {msg}");
+        }
+    }
+}
+
+#[test]
+fn inline_generic_source_param_resolves_def_slice_once_per_allocation() {
+    use crate::rep;
+
+    let mut leaf = String::from("{");
+    for i in 0..30 {
+        if i > 0 {
+            leaf.push_str(", ");
+        }
+        leaf.push_str(&format!("f{i:02}: i64"));
+    }
+    leaf.push('}');
+    let mut big_i64 = leaf;
+    for _ in 0..3 {
+        big_i64 = format!("{{g0: {big_i64}, g1: {big_i64}}}");
+    }
+    let big_str = big_i64.replace("i64", "string");
+
+    let (env, _) = typed(&[("Opt<'a>", "[`Some(i64), `Phantom('a), `None]")], "null");
+    let src = parsed(&env, &format!("Array<Opt<{big_i64}>>"));
+    let dst = parsed(
+        &env,
+        &format!("[Array<[`Some(string), `Phantom({big_str}), `None]>, null]"),
+    );
+    let xs = Value::Array(ValArray::from_iter_exact(
+        (0..2000usize)
+            .map(|i| rep::make_variant(literal!("Some"), [Value::I64(i as i64)])),
+    ));
+
+    super::SRC_DEF_SLICE_RESOLVES.with(|n| n.set(0));
+    let res =
+        dst.cast_with(&env, Some(&src), xs, CastInput::Data, true, Unnamed::Refused);
+    let resolves = super::SRC_DEF_SLICE_RESOLVES.with(|n| n.get());
+    assert!(res.is_ok(), "{res:?}");
+    assert!(
+        resolves <= 2,
+        "expected DefSlice::resolve to be cached per params allocation, got {resolves}"
+    );
+}
+
+#[test]
+fn shared_abstract_dag_cast_is_linear_in_depth() {
+    use crate::{
+        BindId, SourcePosition,
+        abstract_value::{self, CastHook, ValueHookDispatch, with_value_hooks},
+        env::ImplDef,
+        expr::Origin,
+        rep,
+        typ::{CoreTrait, SchemeGraph},
+    };
+
+    let (mut env, _) = typed(
+        &[
+            ("A", "Abstract<T>"),
+            ("T", "[`Leaf(i64), `Node(A, A)]"),
+            ("GA<'a>", "Abstract<'a>"),
+            ("GT<'a>", "[`Leaf('a), `Node(GA<GT<'a>>, GA<GT<'a>>)]"),
+            ("CA", "Abstract<CT>"),
+            ("CT", "[`Leaf(i64), `Node(CA, CA)]"),
+            ("U", "[`Leaf(string), `Node(U, U)]"),
+        ],
+        "null",
+    );
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    for (name, has_param, has_to) in
+        [("A", false, false), ("GA", true, false), ("CA", false, true)]
+    {
+        let id = AbstractId::of(&root, name);
+        let (target, params) = if has_param {
+            let tv = TVar::empty_named(literal!("a"));
+            let raw =
+                Type::Abstract { id, params: TypSlice::from_iter([Type::TVar(tv)]) };
+            let sealed = SchemeGraph::seal_declared(&raw);
+            let sr = match &sealed {
+                Type::Abstract { params, .. } => match &params[0] {
+                    Type::Scheme(sr) => sr.clone(),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            (sealed, Arc::from_iter([sr]))
+        } else {
+            (Type::Abstract { id, params: TypSlice::from_iter([]) }, Arc::from_iter([]))
+        };
+        let mut methods = imhm::Map::new();
+        if has_to {
+            methods = methods
+                .insert(compact_str::CompactString::const_new("to_value"), BindId::new())
+                .0;
+        }
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target,
+            params,
+            scope: root.clone(),
+            methods,
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    }
+
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, g| {
+            if g.name == "CA" {
+                Some(CastHook::Ran(Some(g.payload.clone())))
+            } else {
+                Some(CastHook::Representation)
+            }
+        },
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+
+    let dst = parsed(&env, "U");
+    let depth = 24usize;
+    with_value_hooks(&hooks, || {
+        // Non-generic representation abstract.
+        let a_id = AbstractId::of(&root, "A");
+        let mut v = rep::make_variant(literal!("Leaf"), [Value::I64(1)]);
+        for _ in 0..depth {
+            let l = abstract_value::wrap(
+                a_id,
+                literal!("A"),
+                TypSlice::from_iter([]),
+                v.clone(),
+            );
+            let r = abstract_value::wrap(a_id, literal!("A"), TypSlice::from_iter([]), v);
+            v = rep::make_variant(literal!("Node"), [l, r]);
+        }
+        let src_t = parsed(&env, "T");
+        super::CAST_MEMBERS.with(|n| n.set(0));
+        let res =
+            dst.cast_with(&env, Some(&src_t), v, CastInput::Data, true, Unnamed::Refused);
+        let steps = super::CAST_MEMBERS.with(|n| n.get());
+        assert!(res.is_ok(), "non-generic: {res:?}");
+        assert!(steps <= 4 * depth, "non-generic depth {depth} took {steps} steps");
+
+        // Generic representation abstract.
+        let ga_id = AbstractId::of(&root, "GA");
+        let gt_i64 = parsed(&env, "GT<i64>");
+        let mut vg = rep::make_variant(literal!("Leaf"), [Value::I64(1)]);
+        for _ in 0..depth {
+            let l = abstract_value::wrap(
+                ga_id,
+                literal!("GA"),
+                TypSlice::from_iter([gt_i64.clone()]),
+                vg.clone(),
+            );
+            let r = abstract_value::wrap(
+                ga_id,
+                literal!("GA"),
+                TypSlice::from_iter([gt_i64.clone()]),
+                vg,
+            );
+            vg = rep::make_variant(literal!("Node"), [l, r]);
+        }
+        super::CAST_MEMBERS.with(|n| n.set(0));
+        let res = dst.cast_with(
+            &env,
+            Some(&gt_i64),
+            vg,
+            CastInput::Data,
+            true,
+            Unnamed::Refused,
+        );
+        let steps = super::CAST_MEMBERS.with(|n| n.get());
+        assert!(res.is_ok(), "generic: {res:?}");
+        assert!(steps <= 4 * depth, "generic depth {depth} took {steps} steps");
+
+        // Custom to_value returning shared payload.
+        let ca_id = AbstractId::of(&root, "CA");
+        let mut vc = rep::make_variant(literal!("Leaf"), [Value::I64(1)]);
+        for _ in 0..depth {
+            let l = abstract_value::wrap(
+                ca_id,
+                literal!("CA"),
+                TypSlice::from_iter([]),
+                vc.clone(),
+            );
+            let r =
+                abstract_value::wrap(ca_id, literal!("CA"), TypSlice::from_iter([]), vc);
+            vc = rep::make_variant(literal!("Node"), [l, r]);
+        }
+        let src_ct = parsed(&env, "CT");
+        super::CAST_MEMBERS.with(|n| n.set(0));
+        let res = dst.cast_with(
+            &env,
+            Some(&src_ct),
+            vc,
+            CastInput::Data,
+            true,
+            Unnamed::Refused,
+        );
+        let steps = super::CAST_MEMBERS.with(|n| n.get());
+        assert!(res.is_ok(), "custom to_value: {res:?}");
+        assert!(steps <= 4 * depth, "custom to_value depth {depth} took {steps} steps");
+    });
 }

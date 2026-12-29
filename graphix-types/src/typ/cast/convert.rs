@@ -1,4 +1,4 @@
-use super::{CastCx, CastInput, ref_key, shape::rep_head};
+use super::{CastCx, CastInput, ref_key, shape::rep_head, val_key};
 #[cfg(test)]
 use super::{LITERALS, OWN_CLASS_WALKS};
 use crate::{
@@ -192,8 +192,11 @@ pub(super) fn strip_abstract_markers(v: &Value) -> Option<Value> {
 /// value, at every depth of `v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Form {
-    /// Only a value of its own kind.
+    /// Only a value of its own kind (marked composites, no bare abstracts).
     Held,
+    /// Marked composites only (no unmarked tuples/structs/variants or bare
+    /// tags), while a bare abstract value may match its representation.
+    HeldLoose,
     /// Also the unmarked data one is written as, a string staying a
     /// string.
     Data,
@@ -203,14 +206,26 @@ pub(super) enum Form {
 }
 
 impl Form {
+    /// The form the parts of a held (marked) composite are judged in.
+    pub(super) fn held_child(self) -> Form {
+        match self {
+            Form::Held | Form::Data => Form::Held,
+            Form::HeldLoose | Form::Loose => Form::HeldLoose,
+        }
+    }
+
     /// The form the parts of `p` are judged in, `None` where `p` is data
     /// and `self` takes none.
     fn of(self, p: rep::Parts) -> Option<Form> {
         match (p.held(), self) {
-            (true, _) => Some(Form::Held),
-            (false, Form::Held) => None,
+            (true, _) => Some(self.held_child()),
+            (false, Form::Held | Form::HeldLoose) => None,
             (false, f) => Some(f),
         }
+    }
+
+    fn allows_bare_abstract(self) -> bool {
+        matches!(self, Form::HeldLoose | Form::Loose)
     }
 }
 
@@ -246,9 +261,8 @@ pub(super) fn in_own_class(
             v,
             Value::Array(_) | Value::Map(_) | Value::Error(_) | Value::Abstract(_)
         );
-        let key = kept
-            .then(|| t.part_key().map(|ta| (ta, (v as *const Value).addr(), form)))
-            .flatten();
+        let vk = val_key(v);
+        let key = kept.then(|| t.part_key().map(|ta| (ta, vk, form))).flatten();
         if let Some(k) = key
             && let Some((_, r)) = cx.own_class.get(&k)
         {
@@ -259,8 +273,7 @@ pub(super) fn in_own_class(
         let cuts = cx.cuts;
         let r = match t {
             Type::Ref(tr) => {
-                let Some(rk) = ref_key(tr).map(|k| (k, (v as *const Value).addr()))
-                else {
+                let Some(rk) = ref_key(tr).map(|k| (k, vk)) else {
                     return true;
                 };
                 let Some(expanded) = cx.expand(env, t, tr) else {
@@ -280,10 +293,12 @@ pub(super) fn in_own_class(
             Type::Array(e) => rep::array_elems(v)
                 .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x, form))),
             Type::List(e) if list::is_list(v) => {
-                list::heads(v).all(|x| in_own_class(env, cx, e, x, Form::Held))
+                let f = form.held_child();
+                list::heads(v).all(|x| in_own_class(env, cx, e, x, f))
             }
             Type::List(e) => {
-                rep::kind(v).is_none()
+                matches!(form, Form::Data | Form::Loose)
+                    && rep::kind(v).is_none()
                     && rep::array_elems(v).is_some_and(|a| {
                         a.iter().all(|x| in_own_class(env, cx, e, x, form))
                     })
@@ -297,16 +312,17 @@ pub(super) fn in_own_class(
             }),
             Type::Struct(fs) => rep::read_struct(v).is_some_and(|p| match p {
                 rep::Parts::Held(a) => {
+                    let f = form.held_child();
                     a.len() == fs.len()
-                        && fs.iter().zip(a).all(|((_, t, _), x)| {
-                            rep::field(x).is_some_and(|(_, x)| {
-                                in_own_class(env, cx, t, x, Form::Held)
+                        && fs.iter().zip(a).all(|((fn_, t, _), x)| {
+                            rep::field(x).is_some_and(|(n, x)| {
+                                n == fn_ && in_own_class(env, cx, t, x, f)
                             })
                         })
                 }
                 // data that names every field
                 rep::Parts::Data(a) => {
-                    form != Form::Held
+                    matches!(form, Form::Data | Form::Loose)
                         && a.len() == fs.len()
                         && fields_in_own_class(env, cx, fs, a, form)
                 }
@@ -332,9 +348,7 @@ pub(super) fn in_own_class(
                 _ => false,
             },
             Type::Error(e) => match v {
-                Value::Error(x) => {
-                    form == Form::Held || in_own_class(env, cx, e, x, form)
-                }
+                Value::Error(x) => in_own_class(env, cx, e, x, form),
                 _ => false,
             },
             Type::Abstract { id, params } => match v {
@@ -343,15 +357,13 @@ pub(super) fn in_own_class(
                     if let Some((name, _)) = rep::abstract_data(v) {
                         return *name == rep.name;
                     }
-                    // published data is the representation
-                    if form != Form::Loose
-                        || cx.input != CastInput::Data
-                        || rep::kind(v).is_some()
-                        || !env.read_as_representation_type(*id, params)
-                    {
+                    if !form.allows_bare_abstract() || cx.input != CastInput::Data {
                         return false;
                     }
-                    let at = (*id, params.clone(), (v as *const Value).addr());
+                    if !env.written_as_representation_type(*id, params) {
+                        return env.casts_type(*id, params) && !matches!(v, Value::Null);
+                    }
+                    let at = (*id, params.clone(), vk);
                     if cx.abstracts_active.len() >= abstract_value::MAX_DEPTH
                         || !cx.abstracts_active.insert(at.clone())
                     {

@@ -569,15 +569,155 @@ run!(pack_admits_bare_abstract_endpoint_round_trip, r#"{
             && xs[1] == Value::from(r#"[Endpoint(Port(80)), Endpoint("80"), Endpoint("http")]"#))
 }; FuseExpect::Jit);
 
-run!(pack_refuses_bare_abstract_tuple_with_string_inside_custom_from_value, r#"{
+run!(pack_admits_bare_abstract_tuple_with_string_round_trip, r#"{
     type Meters = Abstract<f64>;
     impl Cast for Meters {};
     type Box = Abstract<[(Meters, i64), (f64, string)]>;
     impl Cast for Box {
         let from_value = |v| select cast<[(Meters, i64), (f64, string)]>(v) { error as e => e, x => Box(x) }
     };
-    pack::write_bytes(Box((Meters(5.0), 1)))
+    let xs: Array<Box> = [Box((Meters(5.0), 1)), Box((5.0, "1"))];
+    let back: Array<Box> = pack::read(pack::write_bytes(xs)$)$;
+    (back == xs, "[back]")
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 2
+            && xs[0] == Value::Bool(true)
+            && xs[1] == Value::from(r#"[Box((Meters(5.0), 1)), Box((5.0, "1"))]"#))
+}; FuseExpect::Jit);
+
+run!(pack_refuses_bare_abstract_list_vs_array_and_array_vs_tuple, r#"{
+    type Port = Abstract<i64>;
+    impl Cast for Port {};
+    type Ports = Abstract<[List<Port>, Array<Port>]>;
+    impl Cast for Ports {
+        let from_value = |v| select cast<[List<Port>, Array<Port>]>(v) { error as e => e, x => Ports(x) }
+    };
+    pack::write_bytes(Ports([<Port(1), Port(2)>]))
 }"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_refuses_bare_abstract_array_vs_tuple_same_abstract, r#"{
+    type Port = Abstract<i64>;
+    impl Cast for Port {};
+    type Ports = Abstract<[Array<Port>, (Port, Port)]>;
+    impl Cast for Ports {
+        let from_value = |v| select cast<[Array<Port>, (Port, Port)]>(v) { error as e => e, x => Ports(x) }
+    };
+    pack::write_bytes(Ports([Port(80), Port(443)]))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_refuses_bare_abstract_array_vs_tuple_without_abstract, r#"{
+    type N = Abstract<[Array<f64>, (f64, f64)]>;
+    impl Cast for N {
+        let from_value = |v| select cast<[Array<f64>, (f64, f64)]>(v) { error as e => e, x => N(x) }
+    };
+    pack::write_bytes(N([1.0, 2.0]))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_refuses_bare_abstract_array_vs_tuple_beside_variant_abstract, r#"{
+    type Port = Abstract<i64>;
+    impl Cast for Port {};
+    type N = Abstract<[Array<f64>, (f64, f64), `Named(Port)]>;
+    impl Cast for N {
+        let from_value = |v| select cast<[Array<f64>, (f64, f64), `Named(Port)]>(v) { error as e => e, x => N(x) }
+    };
+    pack::write_bytes(N([1.0, 2.0]))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_admits_bare_abstract_map_vs_array_of_marked_state, r#"{
+    type State = Abstract<[`On, `Off]>;
+    impl Cast for State {};
+    type M = Abstract<[Map<string, State>, Array<(string, State)>]>;
+    impl Cast for M {
+        let from_value = |v| select cast<[Map<string, State>, Array<(string, State)>]>(v) { error as e => e, x => M(x) }
+    };
+    let xs: Array<M> = [M({"a" => State(`On)}), M([("a", State(`Off))])];
+    let back: Array<M> = pack::read(pack::write_bytes(xs)$)$;
+    back == xs
+}"#, is(Value::Bool(true)); FuseExpect::Jit);
+
+run!(pack_admits_optional_custom_to_value_inside_from_value, r#"{
+    type Day = Abstract<i64>;
+    impl Cast for Day {
+        let to_value = |d: Day| -> Any "day [d.0]";
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            s => select str::strip_prefix(#pfx: "day ", s) {
+                null as _ => error(`InvalidCast("not a day")),
+                n => select str::parse(n) {
+                    error as _ => error(`InvalidCast("not a day")),
+                    i64 as i => Day(i)
+                }
+            }
+        }
+    };
+    type User = Abstract<{joined: [Day, null], name: string}>;
+    impl Cast for User {
+        let from_value = |v| select cast<{joined: [Day, null], name: string}>(v) {
+            error as e => e,
+            {name: "", ..} => error(`InvalidCast("a user needs a name")),
+            x => User(x)
+        }
+    };
+    let us = [User({joined: Day(3), name: "ann"}), User({joined: null, name: "bob"})];
+    let back: Array<User> = pack::read(pack::write_bytes(us)$)$;
+    (back == us, "[back]")
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 2
+            && xs[0] == Value::Bool(true)
+            && xs[1] == Value::from(r#"[User({joined: Day(3), name: "ann"}), User({joined: null, name: "bob"})]"#))
+}; FuseExpect::Jit);
+
+run!(pack_refuses_optional_nullable_rep_abstract_inside_from_value, r#"{
+    type AOpt = Abstract<[i64, null]>;
+    impl Cast for AOpt {};
+    type Box = Abstract<[AOpt, null]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[AOpt, null]>(v) { error as e => e, x => Box(x) }
+    };
+    pack::write_bytes(Box(AOpt(null)))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_read_deeper_nested_records_keep_shallower_fields, r#"{
+    type U = [{user: {id: i64}}, {user: {id: i64, cfg: {k: i64}}}];
+    type U5 = [{ver: i64, user: {id: i64}}, {ver: i64, user: {id: i64, cfg: {k: i64}}}];
+    let r1: U = pack::read(pack::write_bytes({user: {id: 1, cfg: {k: 2, x: 3, y: 4}}})$)$;
+    let r2: U5 = pack::read(pack::write_bytes({ver: 1, user: {id: 1, cfg: {k: 2, x: 3, y: 4}}})$)$;
+    let r3: U = pack::read(pack::write_bytes({user: {id: 1, cfg: {k: 2, x: 3}}})$)$;
+    "[r1] | [r2] | [r3]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == "{user: {cfg: {k: 2}, id: 1}} | {user: {cfg: {k: 2}, id: 1}, ver: 1} | {user: {cfg: {k: 2}, id: 1}}")
+}; FuseExpect::Jit);
+
+run!(json_and_toml_strict_union_refusal_names_unnamed_field, r##"{
+    type S = [{id: i64}, null];
+    let j: Result<S, json::ReadError> = json::read(#strict: true, r#"{"id": 1, "x": 2}"#);
+    let t: Result<S, [`TomlError(string), `InvalidCast(string)]> = toml::read(#strict: true, "id = 1\nx = 2");
+    let g: Result<[{id: string}, {name: string}], pack::ReadError> =
+        pack::read(#strict: true, pack::write_bytes({id: 1, x: 2})$);
+    ("[j]", "[t]", "[g]")
+}"##, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 3
+            && matches!(&xs[0], Value::String(s) if s.contains("the type names no field x"))
+            && matches!(&xs[1], Value::String(s) if s.contains("the type names no field x"))
+            && matches!(&xs[2], Value::String(s) if s.contains("the type names no field x")))
+}; FuseExpect::Jit);
+
+run!(cast_shared_abstract_dag_is_linear_for_non_generic_and_generic, r#"{
+    type A = Abstract<T>;
+    impl Cast for A {};
+    type T = [`Leaf(i64), `Node(A, A)];
+    type GA<'a> = Abstract<'a>;
+    impl<'a> Cast for GA<'a> {};
+    type GT = [`Leaf(i64), `Node(GA<GT>, GA<GT>)];
+    type U = [`Leaf(string), `Node(U, U)];
+    let t = array::fold(array::init(20, |i| i), `Leaf(1), |acc: T, _| -> T `Node(A(acc), A(acc)));
+    let gt = array::fold(array::init(20, |i| i), `Leaf(1), |acc: GT, _| -> GT `Node(GA(acc), GA(acc)));
+    (is_err(cast<U>(t)), is_err(cast<U>(gt)))
+}"#, is(Value::Array([Value::Bool(false), Value::Bool(false)].into_iter().collect())); FuseExpect::Jit);
 
 run!(pack_read_strict_union_refusal_names_unnamed_field, r#"{
     type Err = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];

@@ -1,4 +1,4 @@
-use super::{CastCx, convert::names_tag, ref_key};
+use super::{CastCx, convert::names_tag, ref_key, val_key};
 #[cfg(test)]
 use super::{SHAPE_STEPS, WRITTEN_HOLDS};
 use crate::{
@@ -585,7 +585,7 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// CR claude for claude: [bug/high] A stored record whose nested record gained a field
+// XCR claude for claude: [bug/high] A stored record whose nested record gained a field
 // reads back as the older union member, and the whole nested record is lost.
 // `pack::read` of `{id: 1, cfg: {k: 2, x: 3, y: 4}}` as `[{id: i64}, {id: i64, cfg: {k:
 // i64}}]` gives `{id: 1}`; ee2c0d2c3 gives `{cfg: {k: 2}, id: 1}`, and one new nested
@@ -612,34 +612,59 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
 // records lose a shallower field than another member would. The design doc puts `holds
 // the rest as written` before the deeper count and the code after it; make them agree.
 // probe: design/review-2026-12-26/repro/rev1229-01-deeper-record-still-lost.gx
+// 2026-12-29 gemini: Replaced flat (outer, deep) counts in FieldsChanged with
+// canonicalized per-record-depth DepthCounts compared lexicographically outermost
+// first, shifted by one depth on nested Type::Struct, and aligned
+// design/distinct_composite_forms.md. Regression pins:
+// typ::cast::tests::fields_changed_compares_dropped_fields_per_record_depth and
+// lang::cast_trait::marked_cast_keeps_deeper_record_over_shallower_dropped_field.
+/// Per-record-depth field counts, canonicalized with no trailing zeros so
+/// lexicographical ordering compares shallower depths before deeper ones.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct DepthCounts(SmallVec<[usize; 4]>);
+
+impl DepthCounts {
+    pub(super) fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, other: &Self) {
+        for (i, &n) in other.0.iter().enumerate() {
+            if i < self.0.len() {
+                self.0[i] = self.0[i].saturating_add(n);
+            } else {
+                self.0.push(n);
+            }
+        }
+    }
+
+    fn nest(outer: usize, mut inner: Self) -> Self {
+        if inner.0.is_empty() {
+            if outer != 0 {
+                inner.0.push(outer);
+            }
+        } else {
+            inner.0.insert(0, outer);
+        }
+        inner
+    }
+}
+
 /// How many fields the records of marked data hold that a target does not name,
-/// and how many it names that they lack, keeping the outermost record's counts
-/// ahead of nested ones so dropping a whole nested record never beats dropping
-/// fields inside it.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// and how many it names that they lack, tracked per record depth outermost
+/// first so dropping a field in a shallower record never beats dropping fields
+/// inside a deeper one.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct FieldsChanged {
-    pub(super) outer_dropped: usize,
-    pub(super) deep_dropped: usize,
-    pub(super) outer_filled: usize,
-    pub(super) deep_filled: usize,
+    pub(super) dropped: DepthCounts,
+    pub(super) filled: DepthCounts,
 }
 
 impl FieldsChanged {
-    pub(super) fn dropped(self) -> (usize, usize) {
-        (self.outer_dropped, self.deep_dropped)
-    }
-
-    pub(super) fn filled(self) -> (usize, usize) {
-        (self.outer_filled, self.deep_filled)
-    }
-
-    fn add(self, other: Self) -> Self {
-        Self {
-            outer_dropped: self.outer_dropped.saturating_add(other.outer_dropped),
-            deep_dropped: self.deep_dropped.saturating_add(other.deep_dropped),
-            outer_filled: self.outer_filled.saturating_add(other.outer_filled),
-            deep_filled: self.deep_filled.saturating_add(other.deep_filled),
-        }
+    fn add(mut self, other: Self) -> Self {
+        self.dropped.add(&other.dropped);
+        self.filled.add(&other.filled);
+        self
     }
 }
 
@@ -667,12 +692,10 @@ pub(super) fn fields_changed(
             v,
             Value::Array(_) | Value::Map(_) | Value::Error(_) | Value::Abstract(_)
         );
-        let key = kept
-            .then(|| t.node_key().map(|tk| (tk, (v as *const Value).addr())))
-            .flatten();
+        let key = kept.then(|| t.node_key().map(|tk| (tk, val_key(v)))).flatten();
         if let Some(k) = key {
             if let Some((_, r)) = cx.fields_changed.get(&k) {
-                return *r;
+                return r.clone();
             }
             if !cx.fields_changed_active.insert(k) {
                 cx.fields_changed_cuts += 1;
@@ -680,7 +703,7 @@ pub(super) fn fields_changed(
             }
         }
         let cuts = cx.fields_changed_cuts;
-        let none = FieldsChanged::default();
+        let none = || FieldsChanged::default();
         let res = match t {
             Type::Ref(tr) => cx
                 .expand(env, t, tr)
@@ -691,20 +714,16 @@ pub(super) fn fields_changed(
             Type::Struct(ts) => (|| {
                 let have = rep::struct_fields(v)?;
                 let mut shared = 0usize;
-                let mut deep_dropped = 0usize;
+                let mut deep_dropped = DepthCounts::default();
                 let mut outer_filled = 0usize;
-                let mut deep_filled = 0usize;
+                let mut deep_filled = DepthCounts::default();
                 for (n, ft, _) in ts.iter() {
                     match rep::field_named(have, n) {
                         Some((_, fv)) => {
                             shared += 1;
                             let c = fields_changed(env, cx, ft, fv)?;
-                            deep_dropped = deep_dropped
-                                .saturating_add(c.outer_dropped)
-                                .saturating_add(c.deep_dropped);
-                            deep_filled = deep_filled
-                                .saturating_add(c.outer_filled)
-                                .saturating_add(c.deep_filled);
+                            deep_dropped.add(&c.dropped);
+                            deep_filled.add(&c.filled);
                         }
                         None => outer_filled += 1,
                     }
@@ -713,15 +732,13 @@ pub(super) fn fields_changed(
                     return None;
                 }
                 Some(FieldsChanged {
-                    outer_dropped: have.len() - shared,
-                    deep_dropped,
-                    outer_filled,
-                    deep_filled,
+                    dropped: DepthCounts::nest(have.len() - shared, deep_dropped),
+                    filled: DepthCounts::nest(outer_filled, deep_filled),
                 })
             })(),
             Type::Tuple(ts) => {
                 rep::tuple_elems(v).filter(|es| es.len() == ts.len()).and_then(|es| {
-                    ts.iter().zip(es).try_fold(none, |acc, (t, v)| {
+                    ts.iter().zip(es).try_fold(none(), |acc, (t, v)| {
                         Some(acc.add(fields_changed(env, cx, t, v)?))
                     })
                 })
@@ -729,22 +746,22 @@ pub(super) fn fields_changed(
             Type::Variant(tag, ts, _) => rep::variant(v)
                 .filter(|(t, es)| *t == tag && es.len() == ts.len())
                 .and_then(|(_, es)| {
-                    ts.iter().zip(es).try_fold(none, |acc, (t, v)| {
+                    ts.iter().zip(es).try_fold(none(), |acc, (t, v)| {
                         Some(acc.add(fields_changed(env, cx, t, v)?))
                     })
                 }),
             Type::Array(t) => rep::array_elems(v).and_then(|es| {
-                es.iter().try_fold(none, |acc, v| {
+                es.iter().try_fold(none(), |acc, v| {
                     Some(acc.add(fields_changed(env, cx, t, v)?))
                 })
             }),
             Type::List(t) => list::is_list(v).then_some(()).and_then(|()| {
-                list::heads(v).try_fold(none, |acc, head| {
+                list::heads(v).try_fold(none(), |acc, head| {
                     Some(acc.add(fields_changed(env, cx, t, head)?))
                 })
             }),
             Type::Map(m) => match v {
-                Value::Map(vs) => vs.into_iter().try_fold(none, |acc, (k, val)| {
+                Value::Map(vs) => vs.into_iter().try_fold(none(), |acc, (k, val)| {
                     let kc = fields_changed(env, cx, &m.key, k)?;
                     let vc = fields_changed(env, cx, &m.value, val)?;
                     Some(acc.add(kc).add(vc))
@@ -757,27 +774,27 @@ pub(super) fn fields_changed(
             },
             Type::Abstract { id, .. } => (names_tag(env, id, v)
                 || matches!(v, Value::Abstract(_)) && t.is_a(env, v))
-            .then_some(none),
+            .then(none),
             Type::Primitive(p) => match rep::kind(v) {
                 None => match v {
-                    Value::Null => p.contains(Typ::Null).then_some(none),
-                    Value::Error(_) => p.contains(Typ::Error).then_some(none),
-                    Value::Abstract(_) => p.contains(Typ::Abstract).then_some(none),
+                    Value::Null => p.contains(Typ::Null).then(none),
+                    Value::Error(_) => p.contains(Typ::Error).then(none),
+                    Value::Abstract(_) => p.contains(Typ::Abstract).then(none),
                     Value::Array(_) => {
-                        p.intersects(Typ::Array | Typ::Bytes | Typ::Map).then_some(none)
+                        p.intersects(Typ::Array | Typ::Bytes | Typ::Map).then(none)
                     }
-                    Value::Map(_) => p.intersects(Typ::Map | Typ::Array).then_some(none),
-                    _ => (!(*p & !(Typ::Null | Typ::Error)).is_empty()).then_some(none),
+                    Value::Map(_) => p.intersects(Typ::Map | Typ::Array).then(none),
+                    _ => (!(*p & !(Typ::Null | Typ::Error)).is_empty()).then(none),
                 },
                 Some(rep::Kind::Variant)
                     if p.contains(Typ::String)
                         && rep::variant(v).is_some_and(|(_, es)| es.is_empty()) =>
                 {
-                    Some(none)
+                    Some(none())
                 }
                 Some(_) => None,
             },
-            Type::Any | Type::TVar(_) | Type::App(..) => Some(none),
+            Type::Any | Type::TVar(_) | Type::App(..) => Some(none()),
             Type::Fn(_)
             | Type::ByRef(..)
             | Type::Bottom
@@ -792,7 +809,7 @@ pub(super) fn fields_changed(
         if let Some(k) = key {
             cx.fields_changed_active.remove(&k);
             if cx.fields_changed_cuts == cuts {
-                cx.fields_changed.insert(k, (t.clone(), res));
+                cx.fields_changed.insert(k, (t.clone(), res.clone()));
             }
         }
         res

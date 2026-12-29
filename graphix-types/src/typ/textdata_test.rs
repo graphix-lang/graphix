@@ -867,6 +867,10 @@ impl Gen {
                     }
                     Typ::Bytes => Value::Bytes(bytes::Bytes::from_static(&[5]).into()),
                     Typ::Array => Value::Array([Value::I64(5)].into()),
+                    Typ::Map => {
+                        Value::Map(Map::from_iter([(Value::from("k"), Value::I64(5))]))
+                    }
+                    Typ::Error => Value::Error(Value::I64(5).into()),
                     t => panic!("no value of {t:?}"),
                 }
             }
@@ -1206,6 +1210,19 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
             ("BoxTaggedNull", "Abstract<[`M(Meters), `F(Feet), null]>"),
             ("BoxErrTagged", "Abstract<[Error<`M(Meters)>, Error<`F(f64)>]>"),
             ("BoxDupAbs", "Abstract<[Meters, MetersAlias]>"),
+            ("Aopt", "Abstract<[i64, null]>"),
+            ("State", "Abstract<[`On, `Off]>"),
+            ("Port", "Abstract<i64>"),
+            ("BoxListPortArrPort", "Abstract<[List<Port>, Array<Port>]>"),
+            ("BoxArrPortTuplePort", "Abstract<[Array<Port>, (Port, Port)]>"),
+            ("BoxArrF64TupleF64", "Abstract<[Array<f64>, (f64, f64)]>"),
+            (
+                "BoxArrF64TupleF64Named",
+                "Abstract<[Array<f64>, (f64, f64), `Named(Port)]>",
+            ),
+            ("BoxAoptNull", "Abstract<[Aopt, null]>"),
+            ("BoxCustomNull", "Abstract<[Custom, null]>"),
+            ("BoxMapStateArr", "Abstract<[Map<string, State>, Array<(string, State)>]>"),
             ("BoxPlainUnion", "Abstract<[i64, string]>"),
         ],
         "i64",
@@ -1215,7 +1232,7 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
         &mut env,
         &[
             "Meters", "Feet", "Ai64", "Bu64", "Af32", "Adec", "Aarr", "AarrStr", "Astr",
-            "ErrAbs", "Outer",
+            "ErrAbs", "Outer", "Aopt", "State", "Port",
         ],
     );
 
@@ -1286,6 +1303,13 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
         "BoxTaggedNull",
         "BoxErrTagged",
         "BoxDupAbs",
+        "BoxListPortArrPort",
+        "BoxArrPortTuplePort",
+        "BoxArrF64TupleF64",
+        "BoxArrF64TupleF64Named",
+        "BoxAoptNull",
+        "BoxCustomNull",
+        "BoxMapStateArr",
         "BoxPlainUnion",
     ] {
         reg_cast(name, false, true);
@@ -1306,7 +1330,6 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
         "BoxDecF64",
         "BoxNumProd",
         "BoxTuple",
-        "BoxTupleStr",
         "BoxArrList",
         "BoxArrTuple",
         "BoxArrVar",
@@ -1327,6 +1350,11 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
         "BoxCustomVsErr",
         "BoxSameTag",
         "BoxErrSameTag",
+        "BoxListPortArrPort",
+        "BoxArrPortTuplePort",
+        "BoxArrF64TupleF64",
+        "BoxArrF64TupleF64Named",
+        "BoxAoptNull",
         "{a: SharedUnion, b: BoxAlias}",
     ] {
         assert!(check(bad).is_some(), "PackData should refuse {bad}");
@@ -1337,6 +1365,7 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
     }
     for ok in [
         "SharedUnion",
+        "BoxTupleStr",
         "BoxNull",
         "BoxResult",
         "BoxNullErr",
@@ -1344,6 +1373,8 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
         "BoxTaggedNull",
         "BoxErrTagged",
         "BoxDupAbs",
+        "BoxCustomNull",
+        "BoxMapStateArr",
         "BoxPlainUnion",
     ] {
         assert!(check(ok).is_none(), "PackData should admit {ok}");
@@ -1396,28 +1427,28 @@ fn bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding() {
             ("OkMergedTupleSameAbs", "Abstract<[(Meters, i64), (Meters, string)]>"),
             ("TMi", "(Meters, i64)"),
             ("TMs", "(Meters, string)"),
-            ("BadTupleFlip", "Abstract<[(Meters, i64), (string, f64)]>"),
-            ("BadTupleSameAbsStr", "Abstract<[TMi, TMs]>"),
+            ("OkTupleFlip", "Abstract<[(Meters, i64), (string, f64)]>"),
+            ("OkTupleSameAbsStr", "Abstract<[TMi, TMs]>"),
             (
-                "BadTupleSameAbsTwoPos",
+                "OkTupleSameAbsTwoPos",
                 "Abstract<[(Meters, i64, bool), (Meters, string, i64)]>",
             ),
-            ("BadSameTagStr", "Abstract<[`M(Meters), `M(string)]>"),
-            ("BadStructStr", "Abstract<[{a: Meters}, {a: string}]>"),
-            ("BadStructOpt", "Abstract<[{a: Meters}, {a: f64, b: [i64, null]}]>"),
-            ("BadListStr", "Abstract<[List<Meters>, List<string>]>"),
-            ("BadListArrStr", "Abstract<[List<Meters>, Array<string>]>"),
+            ("OkSameTagStr", "Abstract<[`M(Meters), `M(string)]>"),
+            ("OkStructStr", "Abstract<[{a: Meters}, {a: string}]>"),
+            ("OkStructOpt", "Abstract<[{a: Meters}, {a: f64, b: [i64, null]}]>"),
+            ("OkListStr", "Abstract<[List<Meters>, List<string>]>"),
+            ("OkListArrStr", "Abstract<[List<Meters>, Array<string>]>"),
             ("BadAarrArrStr", "Abstract<[Aarr, Array<string>]>"),
             ("BadAarrListStr", "Abstract<[Aarr, List<string>]>"),
-            ("BadATupleStr", "Abstract<[ATuple, (string, string)]>"),
+            ("OkATupleStr", "Abstract<[ATuple, (string, string)]>"),
             ("BadAVarStr", "Abstract<[AVar, string]>"),
             ("BadAlistArrStr", "Abstract<[Alist, Array<string>]>"),
-            ("BadInnerFromValStr", "Abstract<[InnerFromVal, string]>"),
+            ("OkInnerFromValStr", "Abstract<[InnerFromVal, string]>"),
             ("ArrM", "Array<Meters>"),
             ("BadArrStruct", "Abstract<[Array<Array<[string, Meters]>>, {a: f64}]>"),
             ("BadRecNull", "Abstract<[BadRecNull, null]>"),
             ("BadArrPrim", "Abstract<[ArrM, array]>"),
-            ("BadAbsAny", "Abstract<[(Meters, i64), (Any, string)]>"),
+            ("OkAbsAny", "Abstract<[(Meters, i64), (Any, string)]>"),
             ("BadUnionAbsTag", "Abstract<[StrOrInt, `Tag]>"),
         ],
         "i64",
@@ -1497,24 +1528,24 @@ fn bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding() {
         "OkWrapDisjoint",
         "OkUnionAbsDisjoint",
         "OkMergedTupleSameAbs",
-        "BadTupleFlip",
-        "BadTupleSameAbsStr",
-        "BadTupleSameAbsTwoPos",
-        "BadSameTagStr",
-        "BadStructStr",
-        "BadStructOpt",
-        "BadListStr",
-        "BadListArrStr",
+        "OkTupleFlip",
+        "OkTupleSameAbsStr",
+        "OkTupleSameAbsTwoPos",
+        "OkSameTagStr",
+        "OkStructStr",
+        "OkStructOpt",
+        "OkListStr",
+        "OkListArrStr",
         "BadAarrArrStr",
         "BadAarrListStr",
-        "BadATupleStr",
+        "OkATupleStr",
         "BadAVarStr",
         "BadAlistArrStr",
-        "BadInnerFromValStr",
+        "OkInnerFromValStr",
         "BadArrStruct",
         "BadRecNull",
         "BadArrPrim",
-        "BadAbsAny",
+        "OkAbsAny",
         "BadUnionAbsTag",
     ] {
         reg_from(name);
@@ -1545,6 +1576,17 @@ fn bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding() {
         "OkWrapDisjoint",
         "OkUnionAbsDisjoint",
         "OkMergedTupleSameAbs",
+        "OkTupleFlip",
+        "OkTupleSameAbsStr",
+        "OkTupleSameAbsTwoPos",
+        "OkSameTagStr",
+        "OkStructStr",
+        "OkStructOpt",
+        "OkListStr",
+        "OkListArrStr",
+        "OkATupleStr",
+        "OkInnerFromValStr",
+        "OkAbsAny",
     ] {
         assert!(check(ok).is_none(), "PackData should admit {ok}");
         WIRE_EVERY_PATH.with(|p| p.set(true));
@@ -1553,24 +1595,13 @@ fn bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding() {
         assert!(every.is_none(), "WIRE_EVERY_PATH should also admit {ok}");
     }
     for bad in [
-        "BadTupleFlip",
-        "BadTupleSameAbsStr",
-        "BadTupleSameAbsTwoPos",
-        "BadSameTagStr",
-        "BadStructStr",
-        "BadStructOpt",
-        "BadListStr",
-        "BadListArrStr",
         "BadAarrArrStr",
         "BadAarrListStr",
-        "BadATupleStr",
         "BadAVarStr",
         "BadAlistArrStr",
-        "BadInnerFromValStr",
         "BadArrStruct",
         "BadRecNull",
         "BadArrPrim",
-        "BadAbsAny",
         "BadUnionAbsTag",
     ] {
         assert!(check(bad).is_some(), "PackData should refuse {bad}");
@@ -1584,9 +1615,10 @@ fn bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding() {
 #[test]
 fn bare_abstract_stored_values_read_back_when_pack_admits() {
     use crate::{
-        BindId, SourcePosition,
+        BindId, CAST_ERR_TAG, SourcePosition,
         abstract_value::{CastHook, ValueHookDispatch, to_marked_data, with_value_hooks},
         env::ImplDef,
+        errf,
         expr::{ModPath, Origin},
         rep::{self, decode_marked_data, encode_marked_data},
         typ::CoreTrait,
@@ -1601,31 +1633,64 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
             ("Astr", "Abstract<string>"),
             ("Aarr", "Abstract<Array<i64>>"),
             ("ATuple", "Abstract<(i64, i64)>"),
+            ("Alist", "Abstract<List<i64>>"),
+            ("Amap", "Abstract<Map<string, i64>>"),
+            ("State", "Abstract<[`On, `Off]>"),
+            ("AOpt", "Abstract<[i64, null]>"),
+            ("Pos", "Abstract<i64>"),
+            ("Day", "Abstract<i64>"),
+            ("ToOnly", "Abstract<i64>"),
+            ("LPort", "List<Port>"),
+            ("LMeters", "List<Meters>"),
+            ("LStr", "List<string>"),
+            ("OptStruct", "{a: Meters, b: [i64, null]}"),
             ("Outer", "Abstract<i64>"),
         ],
         "i64",
     );
-    impl_cast(&mut env, &["Port", "Meters", "Feet", "Astr", "Aarr", "ATuple"]);
+    impl_cast(
+        &mut env,
+        &[
+            "Port", "Meters", "Feet", "Astr", "Aarr", "ATuple", "Alist", "Amap", "State",
+            "AOpt",
+        ],
+    );
     let root = ModPath::root();
     let ori = Arc::new(Origin::default());
     let pos = SourcePosition::default();
     let outer_id = AbstractId::of(&root, "Outer");
-    let mut from_methods = imhm::Map::new();
-    from_methods =
-        from_methods.insert(CompactString::const_new("from_value"), BindId::new()).0;
-    env.register_impl(Arc::new(ImplDef {
-        trait_id: CoreTrait::Cast.id(),
-        trait_anchor: BindId::new(),
-        target: Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) },
-        params: Arc::from_iter([]),
-        scope: root.clone(),
-        methods: from_methods,
-        declared: false,
-        load: None,
-        pos,
-        ori,
-    }))
-    .unwrap();
+    let pos_id = AbstractId::of(&root, "Pos");
+    let day_id = AbstractId::of(&root, "Day");
+    let to_only_id = AbstractId::of(&root, "ToOnly");
+
+    let mut reg_cast = |id: AbstractId, has_to: bool, has_from: bool| {
+        let mut methods = imhm::Map::new();
+        if has_to {
+            methods =
+                methods.insert(CompactString::const_new("to_value"), BindId::new()).0;
+        }
+        if has_from {
+            methods =
+                methods.insert(CompactString::const_new("from_value"), BindId::new()).0;
+        }
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract { id, params: crate::TypSlice::from_iter([]) },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods,
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    };
+    reg_cast(outer_id, false, true);
+    reg_cast(pos_id, false, true);
+    reg_cast(day_id, true, true);
+    reg_cast(to_only_id, true, false);
 
     let hooks = ValueHookDispatch {
         state: std::ptr::null_mut(),
@@ -1635,17 +1700,98 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
         cmp: |_, _, _| None,
         cmp_applies: |_, _| false,
         fmt: |_, _| None,
-        to_value: |_, _| Some(CastHook::Representation),
-        from_value: |_, _, _| Some(CastHook::Representation),
-        read_as_rep: |_, g| g.name != "Outer",
+        to_value: |_, g| {
+            if g.name == "Day" {
+                let Value::I64(n) = g.payload else { return Some(CastHook::Ran(None)) };
+                let s = format_compact!("day {n}");
+                Some(CastHook::Ran(Some(Value::String(ArcStr::from(s.as_str())))))
+            } else if g.name == "ToOnly" {
+                let Value::I64(n) = g.payload else { return Some(CastHook::Ran(None)) };
+                let s = format_compact!("{n}");
+                Some(CastHook::Ran(Some(Value::String(ArcStr::from(s.as_str())))))
+            } else {
+                Some(CastHook::Representation)
+            }
+        },
+        from_value: |_, t, v| {
+            if let Type::Abstract { id, .. } = t
+                && id.name().as_deref() == Some("Day")
+            {
+                let res = match v {
+                    Value::String(s) => {
+                        match s.strip_prefix("day ").and_then(|n| n.parse::<i64>().ok()) {
+                            Some(n) => crate::abstract_value::wrap(
+                                *id,
+                                literal!("Day"),
+                                crate::TypSlice::from_iter([]),
+                                Value::I64(n),
+                            ),
+                            None => errf!(CAST_ERR_TAG, "not a day"),
+                        }
+                    }
+                    _ => errf!(CAST_ERR_TAG, "not a day"),
+                };
+                return Some(CastHook::Ran(Some(res)));
+            }
+            Some(CastHook::Representation)
+        },
+        read_as_rep: |_, g| g.name != "Outer" && g.name != "Pos" && g.name != "Day",
     };
 
-    const ABS_LEAVES: &[&str] = &["Port", "Meters", "Feet", "Astr", "Aarr", "ATuple"];
-    const ALL_LEAVES: &[&str] = &[
-        "i64", "u64", "f64", "f32", "decimal", "string", "bool", "null", "duration",
-        "bytes", "`A", "`B", "Port", "Meters", "Feet", "Astr", "Aarr", "ATuple",
+    const ABS_LEAVES: &[&str] = &[
+        "Port",
+        "Meters",
+        "Feet",
+        "Astr",
+        "Aarr",
+        "ATuple",
+        "Alist",
+        "Amap",
+        "State",
+        "AOpt",
+        "Pos",
+        "Day",
+        "ToOnly",
+        "LPort",
+        "LMeters",
+        "LStr",
+        "OptStruct",
     ];
-    let fill = |g: &mut Gen, shape: &str, must_abs: bool| {
+    const ALL_LEAVES: &[&str] = &[
+        "i64",
+        "u64",
+        "f64",
+        "f32",
+        "decimal",
+        "string",
+        "bool",
+        "null",
+        "duration",
+        "bytes",
+        "`A",
+        "`B",
+        "Port",
+        "Meters",
+        "Feet",
+        "Astr",
+        "Aarr",
+        "ATuple",
+        "Alist",
+        "Amap",
+        "State",
+        "AOpt",
+        "Pos",
+        "Day",
+        "ToOnly",
+        "LPort",
+        "LMeters",
+        "LStr",
+        "OptStruct",
+        "Any",
+        "array",
+        "error",
+    ];
+    let fill = |g: &mut Gen, shape: &str, must_abs: bool, shared: &str| {
         let mut out = CompactString::default();
         let n = shape.matches('?').count();
         let force_at = if must_abs && n > 0 { Some(g.pick(n)) } else { None };
@@ -1654,6 +1800,8 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
             if c == '?' {
                 if force_at == Some(idx) {
                     out.push_str(g.one(ABS_LEAVES));
+                } else if g.pick(3) == 0 {
+                    out.push_str(shared);
                 } else {
                     out.push_str(g.one(ALL_LEAVES));
                 }
@@ -1665,15 +1813,160 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
         out
     };
 
+    let check_round_trip = |g: &mut Gen, env: &Env, u: &Type, tries: usize| {
+        for _ in 0..tries {
+            let inner_val = g.value(env, u);
+            let wrapped = crate::abstract_value::wrap(
+                outer_id,
+                literal!("Outer"),
+                crate::TypSlice::from_iter([]),
+                inner_val.clone(),
+            );
+            let marked = to_marked_data(&wrapped).unwrap();
+            let mut buf = Vec::new();
+            encode_marked_data(&marked, &mut buf).unwrap();
+            let decoded = decode_marked_data(&mut &*buf).unwrap();
+            let (_, bare) = rep::abstract_data(&decoded).unwrap();
+            let back = u.cast_value(env, bare.clone());
+            assert!(
+                identical(&inner_val, &back),
+                "bare-abstract {u}: wrote {inner_val:?}, bare {bare:?}, read {back:?}"
+            );
+        }
+    };
+
     let mut g = Gen(0x517cc1b727220a95);
     let (mut admitted, mut refused) = (0usize, 0usize);
     with_value_hooks(&hooks, || {
-        for _ in 0..2000 {
+        // Admitted bare-abstract unions that must round-trip cleanly.
+        for union_str in [
+            "[Day, null]",
+            "[ToOnly, null]",
+            "{joined: [Day, null], name: string}",
+            "[(Day, i64), (Day, string)]",
+            "[Map<string, Day>, Array<(string, Day)>]",
+            "[Map<string, ToOnly>, Array<(string, ToOnly)>]",
+            "[Map<string, State>, Array<(string, State)>]",
+            "[(Meters, i64), (f64, string)]",
+            "[(Meters, i64), (string, f64)]",
+            "[(Meters, i64), (Meters, string)]",
+            "[(i64, Port), (u64, Port)]",
+            "[(f64, Port), (f32, Port)]",
+            "[(f64, Port), (decimal, Port)]",
+            "[`M(Meters), `M(string)]",
+            "[{a: Meters}, {a: string}]",
+            "[{a: Meters}, {a: f64, b: [i64, null]}]",
+            "[List<Meters>, List<string>]",
+            "[List<Meters>, Array<string>]",
+            "[LPort, Array<string>]",
+            "[Array<LPort>, Array<Array<string>>]",
+            "[Error<LPort>, Error<Array<string>>]",
+            "[Map<string, LPort>, Map<string, Array<string>>]",
+            "[ATuple, (string, string)]",
+            "[Pos, string]",
+            "[(Meters, i64), (Any, string)]",
+        ] {
+            let u = parse_type(union_str).unwrap().scope_refs(&root).normalize();
+            u.seed_refs(&env);
+            let mut env = env.clone();
+            let mut rep = (**env.abstract_reps.get(&outer_id).unwrap()).clone();
+            rep.rep = u.clone();
+            env.abstract_reps.insert(outer_id, Arc::new(rep));
+            let outer_ty =
+                Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) };
+            assert!(outer_ty.pack_refusal(&env).is_none(), "should admit {union_str}");
+            check_round_trip(&mut g, &env, &u, 20);
+        }
+
+        // Empty unmarked array values beside a `Type::Ref` alias to `List<...>`
+        // must stay arrays instead of converting to empty lists.
+        for (union_str, inner_val) in [
+            ("[LPort, Array<string>]", Value::Array(netidx_value::ValArray::from([]))),
+            (
+                "[Array<LPort>, Array<Array<string>>]",
+                Value::Array(netidx_value::ValArray::from([Value::Array(
+                    netidx_value::ValArray::from([]),
+                )])),
+            ),
+            (
+                "[Error<LPort>, Error<Array<string>>]",
+                Value::Error(
+                    Arc::new(Value::Array(netidx_value::ValArray::from([]))).into(),
+                ),
+            ),
+            (
+                "[Map<string, LPort>, Map<string, Array<string>>]",
+                Value::Map(netidx_value::Map::from_iter([(
+                    Value::String(literal!("a")),
+                    Value::Array(netidx_value::ValArray::from([])),
+                )])),
+            ),
+        ] {
+            let u = parse_type(union_str).unwrap().scope_refs(&root).normalize();
+            u.seed_refs(&env);
+            let mut env = env.clone();
+            let mut rep = (**env.abstract_reps.get(&outer_id).unwrap()).clone();
+            rep.rep = u.clone();
+            env.abstract_reps.insert(outer_id, Arc::new(rep));
+            let outer_ty =
+                Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) };
+            assert!(outer_ty.pack_refusal(&env).is_none(), "should admit {union_str}");
+            let wrapped = crate::abstract_value::wrap(
+                outer_id,
+                literal!("Outer"),
+                crate::TypSlice::from_iter([]),
+                inner_val.clone(),
+            );
+            let marked = to_marked_data(&wrapped).unwrap();
+            let mut buf = Vec::new();
+            encode_marked_data(&marked, &mut buf).unwrap();
+            let decoded = decode_marked_data(&mut &*buf).unwrap();
+            let (_, bare) = rep::abstract_data(&decoded).unwrap();
+            let back = u.cast_value(&env, bare.clone());
+            assert!(
+                identical(&inner_val, &back),
+                "bare-abstract {u}: wrote {inner_val:?}, bare {bare:?}, read {back:?}"
+            );
+        }
+
+        // Colliding bare-abstract unions that must be refused.
+        for union_str in [
+            "[List<Port>, Array<Port>]",
+            "[Array<Port>, (Port, Port)]",
+            "[Array<f64>, (f64, f64)]",
+            "[Array<f64>, (f64, f64), `Named(Port)]",
+            "[AOpt, null]",
+            "[Array<string>, `A(string)]",
+            "[Array<Array<[string, Port]>>, {a: Port}]",
+            "[error, Error<List<Aarr>>]",
+            "[(Any, [i64, string]), (List<Port>, [i64, bool])]",
+            "[array, List<Port>]",
+            "[(array, [i64, string]), (Array<List<Port>>, [i64, bool])]",
+        ] {
+            let u = parse_type(union_str).unwrap().scope_refs(&root).normalize();
+            u.seed_refs(&env);
+            let mut env = env.clone();
+            let mut rep = (**env.abstract_reps.get(&outer_id).unwrap()).clone();
+            rep.rep = u.clone();
+            env.abstract_reps.insert(outer_id, Arc::new(rep));
+            let outer_ty =
+                Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) };
+            assert!(outer_ty.pack_refusal(&env).is_some(), "should refuse {union_str}");
+        }
+
+        // Randomized 2- and 3-member bare-abstract unions (including list/array/tuple/
+        // struct/variant/map/non-abstract mixes).
+        for _ in 0..4000 {
+            let shared = g.one(ALL_LEAVES);
+            let arity = if g.pick(3) == 0 { 3 } else { 2 };
             let s1 = g.shape(2);
-            let s2 = if g.pick(2) == 0 { s1.clone() } else { g.shape(2) };
-            let m1 = fill(&mut g, &s1, true);
-            let m2 = fill(&mut g, &s2, false);
-            let union_str = format_compact!("[{m1}, {m2}]");
+            let mut parts: SmallVec<[CompactString; 3]> = SmallVec::new();
+            for i in 0..arity {
+                let s = if i == 0 || g.pick(2) == 0 { s1.clone() } else { g.shape(2) };
+                let must_abs = i == 0 && g.pick(3) != 0;
+                parts.push(fill(&mut g, &s, must_abs, shared));
+            }
+            let union_str = format_compact!("[{}]", parts.join(", "));
             let u = parse_type(&union_str).unwrap().scope_refs(&root).normalize();
             u.seed_refs(&env);
             let mut env = env.clone();
@@ -1686,28 +1979,10 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
                 Some(_) => refused += 1,
                 None => {
                     admitted += 1;
-                    for _ in 0..6 {
-                        let inner_val = g.value(&env, &u);
-                        let wrapped = crate::abstract_value::wrap(
-                            outer_id,
-                            literal!("Outer"),
-                            crate::TypSlice::from_iter([]),
-                            inner_val.clone(),
-                        );
-                        let marked = to_marked_data(&wrapped).unwrap();
-                        let mut buf = Vec::new();
-                        encode_marked_data(&marked, &mut buf).unwrap();
-                        let decoded = decode_marked_data(&mut &*buf).unwrap();
-                        let (_, bare) = rep::abstract_data(&decoded).unwrap();
-                        let back = u.cast_value(&env, bare.clone());
-                        assert!(
-                            identical(&inner_val, &back),
-                            "bare-abstract {u}: wrote {inner_val:?}, bare {bare:?}, read {back:?}"
-                        );
-                    }
+                    check_round_trip(&mut g, &env, &u, 8);
                 }
             }
         }
     });
-    assert!(admitted > 400 && refused > 200, "{admitted} admitted, {refused} refused");
+    assert!(admitted > 800 && refused > 400, "{admitted} admitted, {refused} refused");
 }

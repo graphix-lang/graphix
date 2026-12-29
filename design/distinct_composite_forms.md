@@ -132,11 +132,16 @@ field with it, whose fields the record holds as they were written, at every
 depth. A field the record lacks must admit null, and one the member does not
 name is dropped, where the reader drops them (`Unnamed::Dropped`). Where
 there is such a member, the one that drops the fewest fields reads the
-record, counted in the outermost record of the value (`fields_changed`): of
-those one that holds the rest as they were written before one that converts
-them, then the one that fills the fewest. So `{id: 1, v: "05",
-x: true}` over `[{id: i64, v: i64}, {id: i64, v: string}]` keeps its string,
-and `{id: 1, v: 2, x: true}` over `[{id: i64, v: f64}, {id: i64}]` its `v`.
+record, counted per record depth outermost first (`fields_changed`, so
+dropping a field in a shallower record never beats dropping fields inside a
+deeper one): of those tied on dropped fields at every depth, one that holds
+the rest as they were written comes before one that converts them, then the
+one that fills the fewest (likewise per record depth, outermost first). So
+`{id: 1, v: "05", x: true}` over `[{id: i64, v: i64}, {id: i64, v: string}]`
+keeps its string, `{id: 1, v: 2, x: true}` over `[{id: i64, v: f64}, {id:
+i64}]` its `v`, `{outer: {id: 1, x: 2}}` over `[{outer: {id: i64}}, {outer:
+{id: i64, x: f64}}]` its `x`, and `{user: {id: 1, cfg: {k: 2, x: 3, y: 4}}}`
+over `[{user: {id: i64}}, {user: {id: i64, cfg: {k: i64}}}]` its `cfg`.
 Any other value converts, as all other data does.
 
 For other data, a union target tries the members of the value's own class

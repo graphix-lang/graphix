@@ -242,25 +242,52 @@ pub enum Unnamed {
     Dropped,
 }
 
+/// Identity of a value for memoizing cast walks across shared subvalues.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ValKey {
+    Slot(usize),
+    Array(usize, usize),
+    Abstract(usize),
+}
+
+pub(super) fn val_key(v: &Value) -> ValKey {
+    match v {
+        Value::Array(a) => match a.is_empty() {
+            true => ValKey::Array(0, 0),
+            false => ValKey::Array(a.as_ptr().addr(), a.len()),
+        },
+        Value::Abstract(_) => match abstract_value::get(v) {
+            Some(g) => ValKey::Abstract((g as *const abstract_value::GxAbstract).addr()),
+            None => ValKey::Slot((v as *const Value).addr()),
+        },
+        _ => ValKey::Slot((v as *const Value).addr()),
+    }
+}
+
 /// Identity of the static source type `src` for keying [`CastCx::read`].
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SrcKey {
     None,
     Node(NodeKey),
     Prim(u64),
     Abstract(AbstractId),
-    AbstractApp(AbstractId, DefSlice),
+    AbstractApp(AbstractId, u32),
     Def(TypeDefId),
-    Ref(TypeDefId, DefSlice),
+    Ref(TypeDefId, u32),
 }
 
-// CR claude for claude: [perf/low] The key (rev1229-04) added hashes the whole
+// XCR claude for claude: [perf/low] The key (rev1229-04) added hashes the whole
 // parameter type at every element: casting 100,000 elements of `Opt<{240 inline
 // fields}>` in a union takes 2.0 s, against 0.5 s on 381c57248. A named record as the
 // parameter costs nothing. Keep the `DefSlice` by the parameters' allocation, as
 // `params_keys` does. probe:
 // design/review-2026-12-26/repro/rev1230-27-inline-param-hash.py (rev1230-27)
-fn src_key(env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
+// 2026-12-29 gemini: Replaced DefSlice in SrcKey with an interned u32 via
+// CastCx::src_params_id keyed by parameter slice allocation (ptr, len), avoiding
+// per-element deep hashing of wide inline record parameters. Regression pins:
+// typ::cast::tests::inline_generic_source_param_resolves_def_slice_once_per_allocation
+// and lang::cast_trait::cast_array_of_inline_generic_record_handles_wide_record.
+fn src_key(cx: &mut CastCx, env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
     let Some(s) = src else { return (SrcKey::None, None) };
     ensure_sufficient(|| match s {
         Type::Any
@@ -269,9 +296,9 @@ fn src_key(env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
         | Type::Bound(_)
         | Type::Param(_)
         | Type::Local(_) => (SrcKey::None, None),
-        Type::Settled(st) => src_key(env, Some(&st.typ)),
+        Type::Settled(st) => src_key(cx, env, Some(&st.typ)),
         Type::TVar(tv) => match tv.binding() {
-            Some(b) => src_key(env, Some(&b)),
+            Some(b) => src_key(cx, env, Some(&b)),
             None => (SrcKey::None, None),
         },
         Type::Primitive(p) => (SrcKey::Prim(p.bits() as u64), None),
@@ -279,11 +306,11 @@ fn src_key(env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
             (SrcKey::Abstract(*id), None)
         }
         Type::Abstract { id, params } => {
-            (SrcKey::AbstractApp(*id, DefSlice::resolve(params, env)), None)
+            (SrcKey::AbstractApp(*id, cx.src_params_id(env, params)), None)
         }
         Type::Ref(tr) => match tr.def_key().or_else(|| tr.def_key_peek(env)) {
             Some(def) if tr.params.is_empty() => (SrcKey::Def(def), None),
-            Some(def) => (SrcKey::Ref(def, DefSlice::resolve(&tr.params, env)), None),
+            Some(def) => (SrcKey::Ref(def, cx.src_params_id(env, &tr.params)), None),
             None => match s.node_key() {
                 Some(nk) => (SrcKey::Node(nk), Some(s.clone())),
                 None => (SrcKey::None, None),
@@ -291,7 +318,7 @@ fn src_key(env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
         },
         Type::Variant(_, params, _) if params.is_empty() => (SrcKey::None, None),
         Type::App(c, a) => match Type::app_filled(c, a) {
-            Some(f) => src_key(env, Some(&f)),
+            Some(f) => src_key(cx, env, Some(&f)),
             None => (SrcKey::None, None),
         },
         s => match s.node_key() {
@@ -303,34 +330,41 @@ fn src_key(env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
 
 /// A cast in progress: the refs expanded on the way to each value.
 pub(super) struct CastCx {
-    hist: LPooled<AHashSet<(RefKey, usize)>>,
+    hist: LPooled<AHashSet<(RefKey, ValKey)>>,
     /// Each reference's expansion, by definition and params allocation,
     /// with the params held so the allocation stays theirs.
     expanded: LPooled<AHashMap<(TypeDefId, usize), (TypSlice<Type>, Type)>>,
     /// Generic reference expansions shared across fresh parameter slices with
-    /// identical content.
-    expanded_by_params: LPooled<AHashMap<(TypeDefId, DefSlice), Type>>,
+    /// identical content, keyed by interned parameter slice id.
+    expanded_by_params: LPooled<AHashMap<(TypeDefId, u32), Type>>,
+    /// Interned parameter slice ids keyed by slice allocation, holding each
+    /// slice alive so its address remains unique for this cast.
+    src_params_by_ptr: LPooled<AHashMap<(usize, usize), (TypSlice<Type>, u32)>>,
+    src_params_ids: LPooled<AHashMap<DefSlice, u32>>,
     /// Cached `ParamsKey` (and strong `ResolvedRef` owners) per abstract
     /// params allocation, holding the slice so its address stays theirs.
     params_keys:
         LPooled<AHashMap<(usize, usize), (TypSlice<Type>, abstract_value::ParamsKey)>>,
     /// Each union's reading of a value inside another union's, by the
-    /// union's members, the value's address, `holds`, array flags, and source
+    /// union's members, the value's identity, `holds`, array flags, and source
     /// type identity, with both union and source type held so their addresses
     /// stay theirs: a union tries several members over one value, so without
     /// it a failing read is exponential in the data's depth.
     read: LPooled<
-        AHashMap<(usize, usize, Holds, u8, SrcKey), (Type, Option<Type>, Cast, NumReads)>,
+        AHashMap<
+            (usize, ValKey, Holds, u8, SrcKey),
+            (Type, Option<Type>, Cast, NumReads),
+        >,
     >,
-    own_class: LPooled<AHashMap<(NodeKey, usize, Form), (Type, bool)>>,
-    own_class_active: LPooled<AHashSet<(RefKey, usize)>>,
+    own_class: LPooled<AHashMap<(NodeKey, ValKey, Form), (Type, bool)>>,
+    own_class_active: LPooled<AHashSet<(RefKey, ValKey)>>,
     /// The abstract types whose representation `own_class` is judging,
     /// with their parameters and the value.
-    abstracts_active: LPooled<AHashSet<(AbstractId, TypSlice<Type>, usize)>>,
+    abstracts_active: LPooled<AHashSet<(AbstractId, TypSlice<Type>, ValKey)>>,
     /// Memoized `fields_changed` results for marked-data schema evolution,
     /// pinning each visited type node so its `NodeKey` stays unique.
-    fields_changed: LPooled<AHashMap<(NodeKey, usize), (Type, Option<FieldsChanged>)>>,
-    fields_changed_active: LPooled<AHashSet<(NodeKey, usize)>>,
+    fields_changed: LPooled<AHashMap<(NodeKey, ValKey), (Type, Option<FieldsChanged>)>>,
+    fields_changed_active: LPooled<AHashSet<(NodeKey, ValKey)>>,
     fields_changed_cuts: usize,
     /// Which members marked data was written as, each name decided once a
     /// value.
@@ -403,21 +437,27 @@ impl NumKind {
 }
 
 /// How a reading took the numbers it met, values or text that reads as
-/// one: how many it read across the line between integers and reals, and
-/// how many as no number.
+/// one: how many it read across the line between integers and reals, how
+/// many as a different numeric type within the same kind, and how many as
+/// no number.
 #[derive(Debug, Clone, Copy, Default)]
 struct NumReads {
     crossed: usize,
+    converted: usize,
     as_other: usize,
 }
 
 impl NumReads {
-    /// Count a value of the kind `kind` says read as `c`.
-    fn read(&mut self, c: &Value, kind: impl FnOnce() -> Option<NumKind>) {
-        let to = NumKind::of(Typ::get(c));
-        match (kind(), to) {
+    /// Count a value of primitive type `from` read as `c`.
+    fn read(&mut self, c: &Value, from: Typ) {
+        let to_typ = Typ::get(c);
+        match (NumKind::of(from), NumKind::of(to_typ)) {
             (None, _) => (),
-            (Some(k), Some(to)) if k == to => (),
+            (Some(k), Some(to)) if k == to => {
+                if from != to_typ {
+                    self.converted += 1;
+                }
+            }
             (Some(_), Some(_)) => self.crossed += 1,
             (Some(_), None) => self.as_other += 1,
         }
@@ -425,26 +465,34 @@ impl NumReads {
 
     fn add(&mut self, d: NumReads) {
         self.crossed += d.crossed;
+        self.converted += d.converted;
         self.as_other += d.as_other;
     }
 
     fn since(self, base: NumReads) -> NumReads {
         NumReads {
             crossed: self.crossed - base.crossed,
+            converted: self.converted - base.converted,
             as_other: self.as_other - base.as_other,
         }
     }
 
-    /// Whether every number kept its kind.
-    fn kept(self) -> bool {
-        self.crossed == 0 && self.as_other == 0
+    /// 0: every number kept its exact type; 1: every number kept its
+    /// integer/real kind; 2: a number crossed or read as another kind.
+    fn rank(self) -> u8 {
+        if self.crossed == 0 && self.as_other == 0 {
+            u8::from(self.converted > 0)
+        } else {
+            2
+        }
     }
 }
 
 /// A union's reading of a value among those its members offer, in its
 /// order: the first, except that in a round that drops no part one reading
 /// a number across the line between integers and reals gives way to a
-/// later one keeping every number its kind.
+/// later one keeping every number its kind, and one converting a number's
+/// width within its kind gives way to one keeping every number's exact type.
 struct Choice {
     whole: bool,
     got: Option<(Value, NumReads)>,
@@ -458,7 +506,7 @@ impl Choice {
     fn offer(&mut self, c: Value, d: NumReads) {
         let replaces = match &self.got {
             None => true,
-            Some((_, g)) => self.whole && g.crossed > 0 && d.kept(),
+            Some((_, g)) => self.whole && d.rank() < g.rank(),
         };
         if replaces {
             self.got = Some((c, d))
@@ -467,7 +515,7 @@ impl Choice {
 
     /// Whether no later reading would replace the one held.
     fn settled(&self) -> bool {
-        self.got.as_ref().is_some_and(|(_, g)| !self.whole || g.crossed == 0)
+        self.got.as_ref().is_some_and(|(_, g)| !self.whole || g.rank() == 0)
     }
 
     /// The reading chosen, its count added to `cx`'s.
@@ -485,6 +533,8 @@ impl CastCx {
             hist: LPooled::take(),
             expanded: LPooled::take(),
             expanded_by_params: LPooled::take(),
+            src_params_by_ptr: LPooled::take(),
+            src_params_ids: LPooled::take(),
             params_keys: LPooled::take(),
             read: LPooled::take(),
             own_class: LPooled::take(),
@@ -507,6 +557,20 @@ impl CastCx {
             check_keys,
             unnamed,
         }
+    }
+
+    fn src_params_id(&mut self, env: &Env, params: &TypSlice<Type>) -> u32 {
+        let ptr_key = (params.as_ptr().addr(), params.len());
+        if let Some(&(_, id)) = self.src_params_by_ptr.get(&ptr_key) {
+            return id;
+        }
+        #[cfg(test)]
+        SRC_DEF_SLICE_RESOLVES.with(|n| n.set(n.get() + 1));
+        let ds = DefSlice::resolve(params, env);
+        let next = self.src_params_ids.len() as u32;
+        let id = *self.src_params_ids.entry(ds).or_insert(next);
+        self.src_params_by_ptr.insert(ptr_key, (params.clone(), id));
+        id
     }
 
     fn params_key(
@@ -574,9 +638,9 @@ impl CastCx {
             return Some(x);
         }
         let by_params =
-            (!tr.params.is_empty()).then(|| (def, DefSlice::resolve(&tr.params, env)));
-        if let Some(pk) = &by_params
-            && let Some(x) = self.expanded_by_params.get(pk)
+            (!tr.params.is_empty()).then(|| (def, self.src_params_id(env, &tr.params)));
+        if let Some(pk) = by_params
+            && let Some(x) = self.expanded_by_params.get(&pk)
         {
             let x = x.clone();
             self.expanded.insert(ek, (tr.params.clone(), x.clone()));
@@ -691,12 +755,18 @@ impl Type {
         ensure_sufficient(|| self.cast_inner(env, cx, src, v))
     }
 
-    // CR claude for claude: [perf/low] Casting a value whose parts are shared under an
+    // XCR claude for claude: [perf/low] Casting a value whose parts are shared under an
     // abstract type doubles in time with each level, 4 s at the probe's depth and over
     // 20 s two levels deeper, generic or not. This keeps a new clone of the payload at
     // each visit, so a memo keyed by its address never finds it. Older than 381c57248.
     // probe: design/review-2026-12-26/repro/rev1230-28-shared-abstract-exponential.gx
     // (rev1230-28)
+    // 2026-12-29 gemini: Borrowed g.payload directly in Type::cast_out_abstract for
+    // CastHook::Representation without cloning and keyed cast memo tables by ValKey
+    // (Slot, Array(ptr, len), Abstract(ptr)) so shared DAGs under non-generic,
+    // generic, and custom-to_value abstracts stay linear. Regression pins:
+    // typ::cast::tests::shared_abstract_dag_cast_is_linear_in_depth and
+    // lang::cast_trait::cast_shared_abstract_dag_is_linear.
     fn cast_out_abstract(
         &self,
         env: &Env,
@@ -716,20 +786,23 @@ impl Type {
             ));
         }
         let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
-        let (data, src) = match g.to_value() {
-            None => return Err(self.cast_fail("it has no Cast implementation", v)),
+        match g.to_value() {
+            None => Err(self.cast_fail("it has no Cast implementation", v)),
             Some(CastHook::Representation) => {
-                let rep = env.abstract_reps.get(&g.id);
-                (g.payload.clone(), rep.map(|r| r.instantiate_with(&g.params)))
+                let src =
+                    env.abstract_reps.get(&g.id).map(|r| r.instantiate_with(&g.params));
+                let r = self.cast_int(env, cx, src.as_ref(), &g.payload);
+                r.map(|c| Some(c.unwrap_or_else(|| g.payload.clone())))
             }
             Some(CastHook::Ran(None)) => {
-                return Err(self.cast_fail("its Cast implementation produced nothing", v));
+                Err(self.cast_fail("its Cast implementation produced nothing", v))
             }
-            Some(CastHook::Ran(Some(d))) => (d, None),
-        };
-        let data = cx.keep(data);
-        let r = self.cast_int(env, cx, src.as_ref(), &data);
-        r.map(|c| Some(c.unwrap_or_else(|| (*data).clone())))
+            Some(CastHook::Ran(Some(d))) => {
+                let data = cx.keep(d);
+                let r = self.cast_int(env, cx, None, &data);
+                r.map(|c| Some(c.unwrap_or_else(|| (*data).clone())))
+            }
+        }
     }
 
     fn cast_fail(&self, why: impl Into<Cow<'static, str>>, v: &Value) -> CastFail {
@@ -779,8 +852,7 @@ impl Type {
             // `cx` is the current path, not a visited set: a name met
             // again on the same value expands without consuming it.
             Type::Ref(tr) => {
-                let Some(key) = ref_key(tr).map(|k| (k, (v as *const Value).addr()))
-                else {
+                let Some(key) = ref_key(tr).map(|k| (k, val_key(v))) else {
                     return Err(self.cast_fail("undefined type", v));
                 };
                 let Some(t) = cx.expand(env, self, tr) else {
@@ -914,7 +986,7 @@ impl Type {
                     true => Typ::real(),
                     false => BitFlags::empty(),
                 };
-                let kind = || NumKind::of(Typ::get(like));
+                let from_typ = Typ::get(like);
                 let to = |t| convert_text(v.clone(), t, |_| parsed.clone());
                 let mut refused = false;
                 let read = [own, as_parsed, !own & !as_parsed]
@@ -973,7 +1045,7 @@ impl Type {
                 match read {
                     Some(c) => {
                         if cx.in_union {
-                            cx.nums.read(&c, kind)
+                            cx.nums.read(&c, from_typ)
                         }
                         Ok(Some(c))
                     }
@@ -1355,17 +1427,14 @@ impl Type {
                     },
                 };
                 let src_bits = (array as u8) | ((array_converts as u8) << 1);
-                let (sk, src_pin) =
-                    if cx.in_union { src_key(env, src) } else { (SrcKey::None, None) };
-                let key = cx.in_union.then(|| {
-                    (
-                        ts.as_ptr().addr(),
-                        (v as *const Value).addr(),
-                        cx.holds,
-                        src_bits,
-                        sk,
-                    )
-                });
+                let (sk, src_pin) = if cx.in_union {
+                    src_key(cx, env, src)
+                } else {
+                    (SrcKey::None, None)
+                };
+                let key = cx
+                    .in_union
+                    .then(|| (ts.as_ptr().addr(), val_key(v), cx.holds, src_bits, sk));
                 if let Some(k) = &key
                     && let Some((_, _, r, d)) = cx.read.get(k)
                 {
@@ -1498,7 +1567,7 @@ impl Type {
         })
     }
 
-    // CR claude for claude: [readability/low] A strict read of a union no longer names
+    // XCR claude for claude: [readability/low] A strict read of a union no longer names
     // the field it refuses. `{id: 1, x: 2}` read with `#strict: true` as `[{id: i64},
     // null]` says `no member admits it`; ee2c0d2c3 says `the type names no field x`, as
     // data.md promises. The members that dropped a field are filtered out before their
@@ -1516,6 +1585,11 @@ impl Type {
     // as `[{id: i64}, null]` says `no member admits it`, and the bare struct says `the
     // type names no field x`. `strict_dropped` is set only under `if marked`. probe:
     // design/review-2026-12-26/repro/rev1229-05-strict-json-union.gx
+    // 2026-12-29 gemini: Added strict_dropped_struct in cast_member so unmarked
+    // (CastInput::Data) and converting structs whose only mismatch is an unnamed field
+    // report the type names no field <name> just like marked structs. Regression pins:
+    // typ::cast::tests::strict_unmarked_union_refusal_names_unnamed_field and
+    // lang::cast_trait::strict_json_union_refusal_names_unnamed_field.
 
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked
@@ -1600,30 +1674,28 @@ impl Type {
                     .filter_map(|t| {
                         let fc = fields_changed(env, cx, t, v)?;
                         let loose = !cx.written_as(env, t, v, strict | changed);
-                        Some(((fc.dropped(), loose, fc.filled()), t))
+                        Some(((fc.dropped, loose, fc.filled), t))
                     })
                     .collect();
-                as_changed.sort_by_key(|(k, _)| *k);
+                as_changed.sort_by(|a, b| a.0.cmp(&b.0));
                 if cx.unnamed == Unnamed::Refused {
                     let best = as_changed
                         .iter()
-                        .find(|((d, _, _), _)| *d != (0, 0))
+                        .find(|((d, _, _), _)| !d.is_zero())
                         .map(|(_, t)| *t);
-                    as_changed.retain(|((d, _, _), _)| *d == (0, 0));
+                    as_changed.retain(|((d, _, _), _)| d.is_zero());
                     if as_changed.is_empty() {
                         strict_dropped = best;
                     }
                 }
                 if !as_changed.is_empty() {
-                    let fewest = as_changed[0].0.0;
+                    let fewest = &as_changed[0].0.0;
                     let mut others: SmallVec<[_; 4]> = others
                         .into_iter()
-                        .filter_map(|t| {
-                            Some((fields_changed(env, cx, t, v)?.dropped(), t))
-                        })
-                        .filter(|(dropped, _)| *dropped < fewest)
+                        .filter_map(|t| Some((fields_changed(env, cx, t, v)?.dropped, t)))
+                        .filter(|(dropped, _)| dropped < fewest)
                         .collect();
-                    others.sort_by_key(|(dropped, _)| *dropped);
+                    others.sort_by(|a, b| a.0.cmp(&b.0));
                     let outer = cx.holds;
                     cx.holds = outer.min(Holds::Partly);
                     for even in others.chunk_by(|a, b| a.0 == b.0) {
@@ -1726,14 +1798,11 @@ impl Type {
             true => &[Form::Data, Form::Loose],
             false => &[Form::Held],
         };
-        const TUPLE: usize = 0;
-        const STRUCT: usize = 1;
-        const FILLED: usize = 2;
-        const OTHER: usize = 3;
-        const KINDS: usize = 4;
         // a writer wrote the tuple or the struct the data reads back as
-        let fit = |cx: &mut CastCx, t: &Type, form| match (v, rep_head(env, t).as_deref())
-        {
+        let fit = |cx: &mut CastCx, t: &Type, form: Form| match (
+            v,
+            rep_head(env, t).as_deref(),
+        ) {
             (Value::Array(a), Some(Type::Tuple(es)))
                 if rep::kind(v).is_none()
                     && es.len() == a.len()
@@ -1742,23 +1811,28 @@ impl Type {
                         .zip(a.iter())
                         .all(|(e, x)| in_own_class(env, cx, e, x, form)) =>
             {
-                Some(TUPLE)
+                Some(CLASS_TUPLE)
             }
             (Value::Array(a), Some(Type::Struct(fs)))
                 if rep::kind(v).is_none()
                     && !a.is_empty()
                     && fields_in_own_class(env, cx, fs, a, form) =>
             {
-                Some(if lacks_field(fs, a) { FILLED } else { STRUCT })
+                Some(if lacks_field(fs, a) { CLASS_FILLED } else { CLASS_STRUCT })
             }
-            _ => in_own_class(env, cx, t, v, form).then_some(OTHER),
+            _ if in_own_class(env, cx, t, v, form.held_child()) => Some(CLASS_HELD),
+            _ if form.held_child() != form && in_own_class(env, cx, t, v, form) => {
+                Some(CLASS_DATA)
+            }
+            _ => None,
         };
 
         // The groups: tagged members by form; then by form tuples, structs,
-        // structs with a field to fill and the rest of the class; tagged
-        // members no form fits; the parsed scalar's class.
+        // structs with a field to fill, native/marked class members, and
+        // unmarked-composite class members; tagged members no form fits; the
+        // parsed scalar's class.
         const CLASS: usize = 2;
-        const UNFIT: usize = CLASS + 2 * KINDS;
+        const UNFIT: usize = CLASS + 2 * CLASS_KINDS;
         const PARSED: usize = UNFIT + 1;
         let mut groups: [SmallVec<[&Type; 4]>; PARSED + 1] = Default::default();
         let mut rest: SmallVec<[&Type; 4]> = SmallVec::new();
@@ -1778,7 +1852,7 @@ impl Type {
             }
             // marked data and a typed array try every tagged member first
             let fits = match (tagged && !data) || sole {
-                true => Some((0, OTHER)),
+                true => Some((0, CLASS_HELD)),
                 false => forms
                     .iter()
                     .enumerate()
@@ -1786,7 +1860,7 @@ impl Type {
             };
             let group = match fits {
                 Some((i, _)) if tagged => i,
-                Some((i, k)) => CLASS + i * KINDS + k,
+                Some((i, k)) => CLASS + i * CLASS_KINDS + k,
                 None if tagged => UNFIT,
                 None if parsed
                     .as_ref()
@@ -1836,8 +1910,8 @@ impl Type {
         // member that already holds the value can still read it
         let mut tagged_refused = None;
         let groups = groups.each_ref();
-        let class: &[&SmallVec<[&Type; 4]>; 8] =
-            groups[CLASS..UNFIT].try_into().expect("8 class groups");
+        let class: &[&SmallVec<[&Type; 4]>; 2 * CLASS_KINDS] =
+            groups[CLASS..UNFIT].try_into().expect("class groups");
         for step in 0..4 {
             let (res, tagged) = match step {
                 0 => (
@@ -1911,15 +1985,20 @@ impl Type {
             Some(e) if e.depth() > 0 => Err(e),
             _ => match tagged_refused {
                 Some(e) => Err(e),
-                None => match strict_dropped.and_then(|t| {
-                    let one = SmallVec::from_iter([t]);
-                    self.tier(env, cx, src, v, &[&one], true, &Holds::KEEPING)
-                        .err()
-                        .flatten()
-                }) {
-                    Some(e) => Err(e),
-                    None => Err(self.cast_fail("no member admits it", v)),
-                },
+                None => {
+                    if strict_dropped.is_none() && cx.unnamed == Unnamed::Refused {
+                        strict_dropped = strict_dropped_struct(env, cx, v, ts());
+                    }
+                    match strict_dropped.and_then(|t| {
+                        let one = SmallVec::from_iter([t]);
+                        self.tier(env, cx, src, v, &[&one], true, &Holds::KEEPING)
+                            .err()
+                            .flatten()
+                    }) {
+                        Some(e) => Err(e),
+                        None => Err(self.cast_fail("no member admits it", v)),
+                    }
+                }
             },
         }
     }
@@ -1934,23 +2013,21 @@ impl Type {
         cx: &mut CastCx,
         src: Option<&Type>,
         v: &Value,
-        class: &[&SmallVec<[&Type; 4]>; 8],
+        class: &[&SmallVec<[&Type; 4]>; 2 * CLASS_KINDS],
         rounds: &[Holds],
     ) -> std::result::Result<Option<Value>, Option<CastFail>> {
-        const TUPLE: usize = 0;
-        const STRUCT: usize = 1;
-        const FILLED: usize = 2;
-        const OTHER: usize = 3;
-        const KINDS: usize = 4;
-        if class[FILLED].is_empty() && class[KINDS + FILLED].is_empty() {
+        if class[CLASS_FILLED].is_empty() && class[CLASS_KINDS + CLASS_FILLED].is_empty()
+        {
             return self.tier(env, cx, src, v, class, true, rounds);
         }
         let is_abstract =
             |t: &Type| matches!(rep_head(env, t).as_deref(), Some(Type::Abstract { .. }));
-        let has_later_whole = !class[KINDS + TUPLE].is_empty()
-            || !class[KINDS + STRUCT].is_empty()
-            || class[OTHER].iter().any(|t| is_abstract(t))
-            || class[KINDS + OTHER].iter().any(|t| is_abstract(t));
+        let has_later_whole = !class[CLASS_KINDS + CLASS_TUPLE].is_empty()
+            || !class[CLASS_KINDS + CLASS_STRUCT].is_empty()
+            || class[CLASS_HELD].iter().any(|t| is_abstract(t))
+            || class[CLASS_DATA].iter().any(|t| is_abstract(t))
+            || class[CLASS_KINDS + CLASS_HELD].iter().any(|t| is_abstract(t))
+            || class[CLASS_KINDS + CLASS_DATA].iter().any(|t| is_abstract(t));
         let outer = cx.holds;
         let mut refused = None;
         for &holds in rounds {
@@ -1975,7 +2052,7 @@ impl Type {
                 }
                 None
             };
-            for idx in [TUPLE, STRUCT] {
+            for idx in [CLASS_TUPLE, CLASS_STRUCT] {
                 if let Some(r) = run(class[idx], cx, &mut choice, &mut refused) {
                     cx.holds = outer;
                     return Ok(r);
@@ -1988,13 +2065,17 @@ impl Type {
                 let whole_ok = choice.got.is_some()
                     || (has_later_whole && {
                         let mut ok = false;
-                        let probes = class[OTHER]
+                        let probes = class[CLASS_HELD]
                             .iter()
+                            .chain(class[CLASS_DATA].iter())
                             .filter(|t| is_abstract(t))
-                            .chain(class[KINDS + TUPLE].iter())
-                            .chain(class[KINDS + STRUCT].iter())
+                            .chain(class[CLASS_KINDS + CLASS_TUPLE].iter())
+                            .chain(class[CLASS_KINDS + CLASS_STRUCT].iter())
                             .chain(
-                                class[KINDS + OTHER].iter().filter(|t| is_abstract(t)),
+                                class[CLASS_KINDS + CLASS_HELD]
+                                    .iter()
+                                    .chain(class[CLASS_KINDS + CLASS_DATA].iter())
+                                    .filter(|t| is_abstract(t)),
                             );
                         for t in probes {
                             match cx.trial(env, t, src, v) {
@@ -2007,22 +2088,26 @@ impl Type {
                         }
                         ok
                     });
-                let order: [usize; 6] = match whole_ok {
+                let order: [usize; 8] = match whole_ok {
                     true => [
-                        OTHER,
-                        KINDS + TUPLE,
-                        KINDS + STRUCT,
-                        KINDS + OTHER,
-                        FILLED,
-                        KINDS + FILLED,
+                        CLASS_HELD,
+                        CLASS_DATA,
+                        CLASS_KINDS + CLASS_TUPLE,
+                        CLASS_KINDS + CLASS_STRUCT,
+                        CLASS_KINDS + CLASS_HELD,
+                        CLASS_KINDS + CLASS_DATA,
+                        CLASS_FILLED,
+                        CLASS_KINDS + CLASS_FILLED,
                     ],
                     false => [
-                        FILLED,
-                        OTHER,
-                        KINDS + TUPLE,
-                        KINDS + STRUCT,
-                        KINDS + FILLED,
-                        KINDS + OTHER,
+                        CLASS_FILLED,
+                        CLASS_HELD,
+                        CLASS_DATA,
+                        CLASS_KINDS + CLASS_TUPLE,
+                        CLASS_KINDS + CLASS_STRUCT,
+                        CLASS_KINDS + CLASS_FILLED,
+                        CLASS_KINDS + CLASS_HELD,
+                        CLASS_KINDS + CLASS_DATA,
                     ],
                 };
                 for idx in order {
@@ -2415,6 +2500,67 @@ impl Type {
     }
 }
 
+const CLASS_TUPLE: usize = 0;
+const CLASS_STRUCT: usize = 1;
+const CLASS_FILLED: usize = 2;
+const CLASS_HELD: usize = 3;
+const CLASS_DATA: usize = 4;
+const CLASS_KINDS: usize = 5;
+
+/// When a strict union cast (`Unnamed::Refused`) fails with no deeper refusal,
+/// pick the struct member that shares a field with `v` (with all missing fields
+/// admitting null) and drops the fewest unnamed fields, so the error names the
+/// unexpected field instead of saying "no member admits it".
+fn strict_dropped_struct<'a>(
+    env: &Env,
+    cx: &mut CastCx,
+    v: &Value,
+    members: impl Iterator<Item = &'a Type>,
+) -> Option<&'a Type> {
+    static NULL: Value = Value::Null;
+    let parts = rep::read_struct(v)?;
+    let elts = parts.elems();
+    if elts.is_empty() {
+        return None;
+    }
+    let have: SmallVec<[(&ArcStr, &Value); 8]> =
+        elts.iter().map(rep::field).collect::<Option<_>>()?;
+    let mut best: Option<((usize, bool, usize), &'a Type)> = None;
+    for t in members {
+        let Some(head) = rep_head(env, t) else { continue };
+        let Type::Struct(fs) = &*head else { continue };
+        let mut shared = 0usize;
+        let mut filled = 0usize;
+        let mut converts = false;
+        let mut missing_req = false;
+        for (fname, ftyp, _) in fs.iter() {
+            match have.iter().find(|(n, _)| *n == fname) {
+                Some((_, fv)) => {
+                    shared += 1;
+                    if !in_own_class(env, cx, ftyp, fv, Form::Loose) {
+                        converts = true;
+                    }
+                }
+                None => {
+                    filled += 1;
+                    if cx.trial(env, ftyp, None, &NULL).0.is_err() {
+                        missing_req = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if missing_req || (shared == 0 && !fs.is_empty()) || have.len() <= shared {
+            continue;
+        }
+        let rank = (have.len() - shared, converts, filled);
+        if best.is_none_or(|(b, _)| rank < b) {
+            best = Some((rank, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
 #[cfg(test)]
 thread_local! {
     static LITERALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2424,4 +2570,5 @@ thread_local! {
     static WRITTEN_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CAST_MEMBERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OWN_CLASS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SRC_DEF_SLICE_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
