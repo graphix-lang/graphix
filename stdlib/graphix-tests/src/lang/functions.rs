@@ -2177,6 +2177,68 @@ run!(
 );
 
 run!(
+    nested_block_tree_under_instance_cap_stays_native,
+    r#"{
+        let t0 = |x: i64| -> i64 x + 1;
+        let t1 = |x: i64| -> i64 t0(x) + t0(x + 1);
+        let t2 = |x: i64| -> i64 t1(x) + t1(x + 1);
+        let t3 = |x: i64| -> i64 t2(x) + t2(x + 1);
+        let t4 = |x: i64| -> i64 t3(x) + t3(x + 1);
+        let t5 = |x: i64| -> i64 t4(x) + t4(x + 1);
+        let t6 = |x: i64| -> i64 t5(x) + t5(x + 1);
+        let t7 = |x: i64| -> i64 t6(x) + t6(x + 1);
+        let t8 = |x: i64| -> i64 t7(x) + t7(x + 1);
+        let t9 = |x: i64| -> i64 t8(x) + t8(x + 1);
+        let scene = |x: i64| -> i64 { let a = t9(x) + t0(x); let b = t0(x); a + b };
+        let frame = |x: i64| -> i64 { let a = scene(x); let b = t0(x); a + b };
+        let view = |x: i64| -> i64 { let a = frame(x); let b = t0(x); a + b };
+        let k = 1;
+        #[native] view(k)
+    }"#,
+    is(Value::I64(3336));
+    FuseExpect::Jit
+);
+
+run!(
+    nested_block_eight_cube_scene_stays_native,
+    r#"{
+        type V = (f64, f64, f64);
+        let sum = |a: Array<f64>| -> f64 array::fold(a, 0.0, |s, x| s + x);
+        let norm = |v: V| -> f64 sum([v.0 * v.0, v.1 * v.1, v.2 * v.2]);
+        let edge = |p: V, q: V| -> f64 norm((p.0 - q.0, p.1 - q.1, p.2 - q.2));
+        let tri = |a: V, b: V, c: V| -> f64 edge(a, b) + edge(b, c) + edge(c, a);
+        let quad = |a: V, b: V, c: V, d: V| -> f64 tri(a, b, c) + tri(c, d, a);
+        let cube = |o: V, s: f64| -> f64 {
+            let p = |i: f64, j: f64, k: f64| -> V (o.0 + i * s, o.1 + j * s, o.2 + k * s);
+            quad(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0))
+                + quad(p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))
+                + quad(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(0.0, 0.0, 1.0))
+                + quad(p(0.0, 1.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))
+                + quad(p(0.0, 0.0, 0.0), p(0.0, 1.0, 0.0), p(0.0, 1.0, 1.0), p(0.0, 0.0, 1.0))
+                + quad(p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(1.0, 0.0, 1.0))
+        };
+        let scene = |t: f64| -> f64 {
+            let v = cube((t, 0.0, 0.0), 1.0)
+                + cube((t, 1.0, 0.0), 1.0)
+                + cube((t, 2.0, 0.0), 1.0)
+                + cube((t, 3.0, 0.0), 1.0)
+                + cube((t, 4.0, 0.0), 1.0)
+                + cube((t, 5.0, 0.0), 1.0)
+                + cube((t, 6.0, 0.0), 1.0)
+                + cube((t, 7.0, 0.0), 1.0);
+            let e = norm((t, 1.0, 2.0));
+            v + e
+        };
+        let frame = |t: f64| -> f64 { let v = scene(t); let e = norm((t, 1.0, 2.0)); v + e };
+        let view = |t: f64| -> f64 { let v = frame(t); let e = norm((t, 1.0, 2.0)); v + e };
+        let xs = array::init(4, |i| cast<f64>(i)$);
+        #[native] array::fold(xs, 0.0, |acc, t| acc + view(t))
+    }"#,
+    is(Value::F64(1638.0));
+    FuseExpect::Jit
+);
+
+run!(
     trait_walk_through_qop_sample_block_and_call_stays_native,
     r#"{
         trait Sum { val sum: fn(self) -> i64 };
@@ -3087,6 +3149,69 @@ async fn nested_callback_through_getter_and_setter_closures_preserves_state(
             let open = select step { 2 | 3 => false, _ => true };
             panel(open, |x| panel(true, |x| count(x), x), step)
         }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let call = |f: fn() -> fn(x: i64) -> i64| f();
+                select open { true => call(|| body)(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let thunk = || body;
+                let call = |f: fn() -> fn(x: i64) -> i64| f();
+                select open { true => call(thunk)(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let run = select (|| body, 1) { (f, _) => f() };
+                select open { true => run(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64
+                select open {
+                    true => (select (|| body, 1) { (f, _) => f() })(x),
+                    false => -1
+                };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let run = fresh once(x) { body };
+                select open { true => run(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let view = fresh once(x) { {f: body, k: 1} };
+                select open { true => view.f(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64
+                select open { true => (fresh once(x) { body })(x), false => -1 };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
     ];
     for (idx, code) in getter_cases.iter().enumerate() {
         let (values, _) = run_delta(code, mode).await?;
@@ -3097,24 +3222,40 @@ async fn nested_callback_through_getter_and_setter_closures_preserves_state(
         );
     }
 
-    let setter = r#"{
-        type F = fn(x: i64) -> i64;
-        let panel = |open: bool, body: F, x: i64| -> i64 {
-            let mut g: [F, null] = null;
-            let put = |f: F| g <- f;
-            put(once(x) ~ body);
-            select open { true => g$(x), false => -1 }
-        };
-        let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
-        let open = select step { 9 | 10 => false, _ => true };
-        panel(open, |x| panel(true, |x| count(x), x), step)
-    }"#;
-    let (values, _) = run_delta(setter, mode).await?;
-    assert_eq!(
-        as_i64s(&values),
-        [1, 2, 3, 4, 5, 6, 7, -1, -1, 8, 9, 10, 11, 12],
-        "setter closure failed in {mode:?}"
-    );
+    let setter_cases = [
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let panel = |open: bool, body: F, x: i64| -> i64 {
+                let mut g: [F, null] = null;
+                let put = |f: F| g <- f;
+                put(once(x) ~ body);
+                select open { true => g$(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let panel = |open: bool, body: F, x: i64| -> i64 {
+                let mut g: [F, null] = null;
+                let put = |h: fn() -> F| g <- h();
+                put(once(x) ~ (|| body));
+                select open { true => g$(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+    ];
+    for (idx, setter) in setter_cases.iter().enumerate() {
+        let (values, _) = run_delta(setter, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, 3, 4, 5, 6, 7, -1, -1, 8, 9, 10, 11, 12],
+            "setter closure case {idx} failed in {mode:?}"
+        );
+    }
     Ok(())
 }
 
@@ -3155,6 +3296,64 @@ async fn rec_or_handed_through_curried_getter_deletes_after_write(
             own_slot <- select step { 3 => inner_own, _ => never() };
             h_own(open, inner_own, step)
         }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            let mut own: F = |x| x;
+            let g = (|| own, 1);
+            let get = || select g { (h, _) => h() };
+            let h = |open: bool, body: F, x: i64| -> i64 {
+                let f = select x < 0 { true => get(), false => body };
+                select open { true => f(x), false => -1 }
+            };
+            let inner = |x: i64| -> i64 h(true, |y| count(y), x);
+            own <- select step { 3 => inner, _ => never() };
+            h(open, inner, step)
+        }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            let mut own: F = |x| x;
+            let tabs = [|| own];
+            let view = || array::fold(tabs, |x: i64| x, |acc, t| t());
+            let h = |open: bool, body: F, x: i64| -> i64 {
+                let f = select x < 0 { true => view(), false => body };
+                select open { true => f(x), false => -1 }
+            };
+            let inner = |x: i64| -> i64 h(true, |y| count(y), x);
+            own <- select step { 3 => inner, _ => never() };
+            h(open, inner, step)
+        }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            let mut own: F = |x| x;
+            let get = || || own;
+            let call = |f: fn() -> fn() -> F| f()();
+            let h = |open: bool, body: F, x: i64| -> i64 {
+                let f = select x < 0 { true => call(get), false => body };
+                select open { true => f(x), false => -1 }
+            };
+            let inner = |x: i64| -> i64 h(true, |y| count(y), x);
+            own <- select step { 3 => inner, _ => never() };
+            h(open, inner, step)
+        }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            let mut own: F = |x| x;
+            let h = |open: bool, body: F, x: i64| -> i64 {
+                let f = select x < 0 { true => fresh once(x) { own }, false => body };
+                select open { true => f(x), false => -1 }
+            };
+            let inner = |x: i64| -> i64 h(true, |y| count(y), x);
+            own <- select step { 3 => inner, _ => never() };
+            h(open, inner, step)
+        }"#,
     ];
     for (idx, code) in cases.iter().enumerate() {
         let (values, _) = run_delta(code, mode).await?;
@@ -3168,6 +3367,51 @@ async fn rec_or_handed_through_curried_getter_deletes_after_write(
 }
 
 modes!(rec_or_handed_through_curried_getter_deletes_after_write);
+
+async fn nested_callback_three_deep_map_and_deref_engines_agree(
+    mode: Mode,
+) -> Result<()> {
+    let cases = [
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let runs = array::map([0], |i| body);
+                let mut run: [fn(x: i64) -> i64, null] = null;
+                array::map([&mut run], |r| *r <- once(x) ~ runs[0]$);
+                let get = || run$;
+                select open { true => get()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 7 | 8 | 12 => false, _ => true };
+            let open2 = select step { 10 | 11 => false, _ => true };
+            panel(open, |x| panel(open2, |x| panel(true, |x| count(x), x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let b = body;
+                let runs = array::map([0], |i| b);
+                let mut run: [fn(x: i64) -> i64, null] = null;
+                array::map([&mut run], |r| *r <- once(x) ~ runs[0]$);
+                let get = || run$;
+                select open { true => get()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 7 | 8 | 12 => false, _ => true };
+            let open2 = select step { 10 | 11 => false, _ => true };
+            panel(open, |x| panel(open2, |x| panel(true, |x| count(x), x), x), step)
+        }"#,
+    ];
+    for (idx, code) in cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, 3, 4, -1, -1, 5, -1, -1, -1, 6, 7, 8],
+            "3-deep map+deref case {idx} failed in {mode:?}"
+        );
+    }
+    Ok(())
+}
+
+modes!(nested_callback_three_deep_map_and_deref_engines_agree);
 
 // Nested HOF calls where the callback arrives inside a struct, behind a `&`
 // reference, or invoked through a nested closure pause and resume rather than

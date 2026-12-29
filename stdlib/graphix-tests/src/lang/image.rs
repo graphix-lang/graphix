@@ -2612,6 +2612,35 @@ async fn stmt_instance_cap_bounds_distinct_helper_and_chain_nests() -> Result<()
         assert!(ns <= 8500, "{label} built {ns} static instances");
         assert_eq!(ns, np, "{label} cap was not deterministic: serial={ns}, par={np}");
     }
+
+    // 4. Nested blocks inside instantiations draw sequentially from the full
+    //    8,192 budget without splitting per wave: a 1,030-instance tree stays
+    //    uncapped and deterministic across serial vs parallel elaboration.
+    let nested_tree = r#"{
+        let t0 = |x: i64| -> i64 x + 1;
+        let t1 = |x: i64| -> i64 t0(x) + t0(x + 1);
+        let t2 = |x: i64| -> i64 t1(x) + t1(x + 1);
+        let t3 = |x: i64| -> i64 t2(x) + t2(x + 1);
+        let t4 = |x: i64| -> i64 t3(x) + t3(x + 1);
+        let t5 = |x: i64| -> i64 t4(x) + t4(x + 1);
+        let t6 = |x: i64| -> i64 t5(x) + t5(x + 1);
+        let t7 = |x: i64| -> i64 t6(x) + t6(x + 1);
+        let t8 = |x: i64| -> i64 t7(x) + t7(x + 1);
+        let t9 = |x: i64| -> i64 t8(x) + t8(x + 1);
+        let scene = |x: i64| -> i64 { let a = t9(x) + t0(x); let b = t0(x); a + b };
+        let frame = |x: i64| -> i64 { let a = scene(x); let b = t0(x); a + b };
+        let view = |x: i64| -> i64 { let a = frame(x); let b = t0(x); a + b };
+        let k = 1;
+        view(k)
+    }"#;
+    let serial = session(nested_tree, None, ParMode::Off).await?;
+    let par = session(nested_tree, None, ParMode::Force).await?;
+    let ns = instance_count(&serial.image.expect("serial image"));
+    let np = instance_count(&par.image.expect("parallel image"));
+    assert_eq!(serial.values, vec![Value::I64(3336)]);
+    assert_eq!(par.values, vec![Value::I64(3336)]);
+    assert!(ns >= 1020 && ns < 1200, "nested-block tree built {ns} instances");
+    assert_eq!(ns, np, "nested-block tree not deterministic: serial={ns}, par={np}");
     Ok(())
 }
 
@@ -2760,6 +2789,41 @@ async fn a_restored_capped_recursion_matches_cold_and_keeps_cap_state() -> Resul
             capped > 0,
             "restored program image lost CallSite::capped state (flags={flags:?})"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_callback_three_deep_map_and_deref_warm_image_parity() -> Result<()> {
+    let program = r#"{
+        let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+            let runs = array::map([0], |i| body);
+            let mut run: [fn(x: i64) -> i64, null] = null;
+            array::map([&mut run], |r| *r <- once(x) ~ runs[0]$);
+            let get = || run$;
+            select open { true => get()(x), false => -1 }
+        };
+        let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let open = select step { 7 | 8 | 12 => false, _ => true };
+        let open2 = select step { 10 | 11 => false, _ => true };
+        panel(open, |x| panel(open2, |x| panel(true, |x| count(x), x), x), step)
+    }"#;
+    let expected: Vec<Value> = [1, 2, 3, 4, -1, -1, 5, -1, -1, -1, 6, 7, 8]
+        .into_iter()
+        .map(Value::I64)
+        .collect();
+    for flags in [BitFlags::empty(), CFlag::FusionDisabled.into()] {
+        let (cold, mut cold_rx, image) =
+            start_cold(program, flags, vec![], |_| {}).await?;
+        let cold_vals = first_values(&cold.rt, &mut cold_rx).await?;
+        cold.shutdown().await;
+        let (warm, mut warm_rx) = start_warm(image, flags, vec![], None, |_| {}).await?;
+        assert!(warm.rt.env_stats().await?.restored);
+        let _prog = warm.rt.program().await?.expect("program restored");
+        let warm_vals = first_values(&warm.rt, &mut warm_rx).await?;
+        warm.shutdown().await;
+        assert_eq!(cold_vals, expected, "cold mismatch for flags={flags:?}");
+        assert_eq!(warm_vals, expected, "warm mismatch for flags={flags:?}");
     }
     Ok(())
 }

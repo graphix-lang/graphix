@@ -54,7 +54,6 @@ use netidx_core::{
 };
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
-pub(crate) use seq_plan::def_called_captures;
 use seq_plan::{mark_impure_binds, plan_machines, record_bind_reads};
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,31 +107,6 @@ fn varies_hit(deps: &BindReads, root_epoch: u64, fork_stamp: u64) -> Option<bool
     }
 }
 
-/// Cap on tracked curried call depth in `BindReads` / `Calls::names` /
-/// `ExecCtx::search` so cyclic bindings terminate in bounded work.
-pub(crate) const MAX_CALL_DEPTH: u8 = 4;
-
-pub(crate) fn dedup_called(v: &mut Vec<(BindId, u8)>) {
-    v.retain(|(_, d)| *d > 0);
-    v.sort_unstable_by_key(|&(id, _)| id);
-    let mut write = 0;
-    for read in 0..v.len() {
-        let (id, d) = v[read];
-        let d = d.min(MAX_CALL_DEPTH);
-        if write > 0 && v[write - 1].0 == id {
-            v[write - 1].1 = v[write - 1].1.max(d);
-        } else {
-            v[write] = (id, d);
-            write += 1;
-        }
-    }
-    v.truncate(write);
-}
-
-pub(crate) fn called_depth(slice: &[(BindId, u8)], id: BindId) -> u8 {
-    slice.binary_search_by_key(&id, |&(b, _)| b).map_or(0, |i| slice[i].1)
-}
-
 /// Direct reads, lambda captures, and initializer purity of a binding
 /// (including its static callees), kept on [`CompileCtx`] for transitive read
 /// closure in `seq`/`seqq` planning and `#[pure]` verification.
@@ -143,9 +117,11 @@ pub(crate) struct BindReads {
     impure: bool,
     dyn_export: bool,
     untraced: bool,
+    calls_fn: bool,
     ids: Box<[BindId]>,
     captures: Box<[BindId]>,
-    called_ids: Box<[(BindId, u8)]>,
+    fn_captures: Box<[BindId]>,
+    writes: Box<[BindId]>,
     varies_epoch: u64,
     varies: bool,
 }
@@ -157,9 +133,11 @@ impl PartialEq for BindReads {
             && self.impure == other.impure
             && self.dyn_export == other.dyn_export
             && self.untraced == other.untraced
+            && self.calls_fn == other.calls_fn
             && self.ids == other.ids
             && self.captures == other.captures
-            && self.called_ids == other.called_ids
+            && self.fn_captures == other.fn_captures
+            && self.writes == other.writes
     }
 }
 
@@ -172,22 +150,14 @@ impl SameValue for BindReads {
 }
 
 fn merge_id_slices(a: &[BindId], b: &[BindId]) -> Box<[BindId]> {
+    if a.is_empty() && b.is_empty() {
+        return Box::new([]);
+    }
     let mut merged: LPooled<Vec<BindId>> = LPooled::take();
     merged.extend_from_slice(a);
     merged.extend_from_slice(b);
     merged.sort_unstable();
     merged.dedup();
-    merged.drain(..).collect()
-}
-
-fn merge_called_slices(a: &[(BindId, u8)], b: &[(BindId, u8)]) -> Box<[(BindId, u8)]> {
-    if a.is_empty() && b.is_empty() {
-        return Box::new([]);
-    }
-    let mut merged: LPooled<Vec<(BindId, u8)>> = LPooled::take();
-    merged.extend_from_slice(a);
-    merged.extend_from_slice(b);
-    dedup_called(&mut merged);
     merged.drain(..).collect()
 }
 
@@ -199,9 +169,11 @@ impl BindReads {
             impure: self.impure || other.impure,
             dyn_export: self.dyn_export || other.dyn_export,
             untraced: self.untraced || other.untraced,
+            calls_fn: self.calls_fn || other.calls_fn,
             ids: merge_id_slices(&self.ids, &other.ids),
             captures: merge_id_slices(&self.captures, &other.captures),
-            called_ids: merge_called_slices(&self.called_ids, &other.called_ids),
+            fn_captures: merge_id_slices(&self.fn_captures, &other.fn_captures),
+            writes: merge_id_slices(&self.writes, &other.writes),
             varies_epoch: 0,
             varies: false,
         }
@@ -212,23 +184,34 @@ impl BindReads {
     }
 }
 
+fn encode_bind_ids(s: &[BindId], buf: &mut impl BufMut) -> Result<(), PackError> {
+    encode_varint(s.len() as u64, buf);
+    for id in s.iter() {
+        id.encode(buf)?;
+    }
+    Ok(())
+}
+
+fn decode_bind_ids(buf: &mut impl Buf) -> Result<Box<[BindId]>, PackError> {
+    let n = decode_varint(buf)? as usize;
+    let mut v = Vec::with_capacity(crate::image::prealloc(n));
+    for _ in 0..n {
+        v.push(BindId::decode(buf)?);
+    }
+    Ok(v.into_boxed_slice())
+}
+
 impl Pack for BindReads {
     fn encoded_len(&self) -> usize {
-        let called_len = if self.called_ids.is_empty() {
-            0
-        } else {
-            varint_len(self.called_ids.len() as u64)
-                + self
-                    .called_ids
-                    .iter()
-                    .map(|(id, _)| id.encoded_len() + 1)
-                    .sum::<usize>()
+        let slice_len = |s: &[BindId]| {
+            varint_len(s.len() as u64)
+                + s.iter().map(|id| id.encoded_len()).sum::<usize>()
         };
-        1 + varint_len(self.ids.len() as u64)
-            + self.ids.iter().map(|id| id.encoded_len()).sum::<usize>()
-            + varint_len(self.captures.len() as u64)
-            + self.captures.iter().map(|id| id.encoded_len()).sum::<usize>()
-            + called_len
+        let opt_len = |s: &[BindId]| if s.is_empty() { 0 } else { slice_len(s) };
+        1 + slice_len(&self.ids)
+            + slice_len(&self.captures)
+            + opt_len(&self.fn_captures)
+            + opt_len(&self.writes)
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
@@ -237,65 +220,39 @@ impl Pack for BindReads {
             | (self.impure as u8) << 2
             | (self.dyn_export as u8) << 3
             | (self.untraced as u8) << 4
-            | ((!self.called_ids.is_empty()) as u8) << 5;
+            | (self.calls_fn as u8) << 5
+            | ((!self.fn_captures.is_empty()) as u8) << 6
+            | ((!self.writes.is_empty()) as u8) << 7;
         buf.put_u8(bits);
-        encode_varint(self.ids.len() as u64, buf);
-        for id in self.ids.iter() {
-            id.encode(buf)?;
+        encode_bind_ids(&self.ids, buf)?;
+        encode_bind_ids(&self.captures, buf)?;
+        if !self.fn_captures.is_empty() {
+            encode_bind_ids(&self.fn_captures, buf)?;
         }
-        encode_varint(self.captures.len() as u64, buf);
-        for id in self.captures.iter() {
-            id.encode(buf)?;
-        }
-        if !self.called_ids.is_empty() {
-            encode_varint(self.called_ids.len() as u64, buf);
-            for (id, d) in self.called_ids.iter() {
-                id.encode(buf)?;
-                buf.put_u8(*d);
-            }
+        if !self.writes.is_empty() {
+            encode_bind_ids(&self.writes, buf)?;
         }
         Ok(())
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let bits = u8::decode(buf)?;
-        if bits > 63 {
-            return Err(PackError::InvalidFormat);
-        }
-        let n = decode_varint(buf)? as usize;
-        let mut ids = Vec::with_capacity(crate::image::prealloc(n));
-        for _ in 0..n {
-            ids.push(BindId::decode(buf)?);
-        }
-        let nc = decode_varint(buf)? as usize;
-        let mut captures = Vec::with_capacity(crate::image::prealloc(nc));
-        for _ in 0..nc {
-            captures.push(BindId::decode(buf)?);
-        }
-        let called_ids = if bits & 32 != 0 {
-            let nk = decode_varint(buf)? as usize;
-            let mut v = Vec::with_capacity(crate::image::prealloc(nk));
-            for _ in 0..nk {
-                let id = BindId::decode(buf)?;
-                let d = u8::decode(buf)?;
-                if d == 0 || d > MAX_CALL_DEPTH {
-                    return Err(PackError::InvalidFormat);
-                }
-                v.push((id, d));
-            }
-            v.into_boxed_slice()
-        } else {
-            Box::new([])
-        };
+        let ids = decode_bind_ids(buf)?;
+        let captures = decode_bind_ids(buf)?;
+        let fn_captures =
+            if bits & 64 != 0 { decode_bind_ids(buf)? } else { Box::new([]) };
+        let writes = if bits & 128 != 0 { decode_bind_ids(buf)? } else { Box::new([]) };
         Ok(Self {
             all: bits & 1 != 0,
             refs: bits & 2 != 0,
             impure: bits & 4 != 0,
             dyn_export: bits & 8 != 0,
             untraced: bits & 16 != 0,
-            ids: ids.into_boxed_slice(),
-            captures: captures.into_boxed_slice(),
-            called_ids,
+            calls_fn: bits & 32 != 0,
+            ids,
+            captures,
+            fn_captures,
+            writes,
             varies_epoch: 0,
             varies: false,
         })
@@ -326,36 +283,17 @@ pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     Ok(due)
 }
 
-/// [`analyze`] for a callee bound at runtime (`CallSite::bind`), whose
-/// body compiled after the program-wide pass, seeded with the outer
-/// `(callee, self_bind)` pair. A definition assertion first reached
-/// here is checked here; the program already runs, so a failure is
-/// reported as an unhandled error is. The passed `#[tail_recursive]`s
-/// are for [`check_bound_tail_loops`].
-pub(crate) fn analyze_bound_callee(
-    g: &GXLambda,
-    self_bind: Option<BindId>,
-    ctx: &CompileCtx,
-) -> TailLoops {
-    analyze_bound(g, self_bind, None, ctx)
-}
-
-/// [`analyze_bound_callee`] for a runtime-bound call at `site`, giving `g`'s
-/// formals the reads of `site`'s arguments (or prototype arguments for a
-/// collection slot).
+/// [`analyze`] for a callee bound at runtime (`CallSite::bind`) or resolved as
+/// a deferred collection (`CallSite::resolve_deferred_collection`), seeded with
+/// `(g, self_bind)` and giving `g`'s formals the reads of `site`'s arguments
+/// (or prototype arguments for a collection slot). A definition assertion first
+/// reached here is checked here; the program already runs, so a failure is
+/// reported as an unhandled error is. The passed `#[tail_recursive]`s are for
+/// [`check_bound_tail_loops`].
 pub(crate) fn analyze_bound_call(
     g: &GXLambda,
     self_bind: Option<BindId>,
     site: &CallSite,
-    ctx: &CompileCtx,
-) -> TailLoops {
-    analyze_bound(g, self_bind, Some(site), ctx)
-}
-
-fn analyze_bound(
-    g: &GXLambda,
-    self_bind: Option<BindId>,
-    site: Option<&CallSite>,
     ctx: &CompileCtx,
 ) -> TailLoops {
     let _profile = profile::phase(Phase::Analysis);
@@ -365,7 +303,7 @@ fn analyze_bound(
     {
         graph.add_self_bind(sb, g.instance_id());
     }
-    let mut recorded = record_bind_reads(&graph, site.map(|s| (g, s)), ctx);
+    let mut recorded = record_bind_reads(&graph, Some((g, site)), ctx);
     let mut facts = infer_effects(&graph, ctx);
     while mark_impure_binds(&mut recorded, &facts, ctx) {
         facts = infer_effects(&graph, ctx);
@@ -404,7 +342,7 @@ pub fn build_only_refusal(msg: &str) -> bool {
 }
 
 impl CompileCtx {
-    // CR claude for claude: [bug/medium] A callback that comes back out of the
+    // XCR claude for claude: [bug/medium] A callback that comes back out of the
     // function's own closure is taken for a recursion, and loses its state when it is
     // hidden. With `let get = || body; select open { true => get()(x), false => -1 }`,
     // a `panel` nested in itself prints `1 2 -1 -1 1 2`; it should be `1 2 -1 -1 3 4`.
@@ -434,26 +372,39 @@ impl CompileCtx {
     // design/review-2026-12-26/repro/rev1229-48-thunk-argument-loses-state.gx,
     // rev1229-48-pattern-loses-state.gx, rev1229-48-fresh-loses-state.gx,
     // rev1229-48-fresh-struct-loses-state.gx
-    /// Each binding the value of `id` may be read from, paired with the call
-    /// depth at which it is invoked to produce a callee (`0` = value only), and
-    /// whether `id` may also be a function made where `id` is bound or written.
+    // 2026-12-29 gemini: Fixed: replaced depth-tracked name-chasing capture walks with
+    // the type-based rule (may_hold_fn_producer,
+    // BindReads::{calls_fn,fn_captures,writes}, CompileCtx::each_value_read,
+    // Calls::names, ExecCtx::search), covering thunks, select patterns, fresh blocks
+    // (plain & struct), and setter closures while keeping direct-callee search O(1). Pin:
+    // lang::functions::nested_callback_through_getter_and_setter_closures_preserves_state
+    // (all 4 modes).
+    /// Whether the binding `id` has a type that may hold a function returning
+    /// something that may hold a function.
+    pub(crate) fn bind_may_produce_fn(&self, id: BindId) -> bool {
+        self.env.by_id.get(&id).is_none_or(|b| may_hold_fn_producer(&b.typ, &self.env))
+    }
+
+    /// Each binding the value of `id` may be read from, paired with whether it
+    /// may be invoked to produce a callee, and whether `id` may also be a
+    /// function made where `id` is bound or written.
     pub(crate) fn each_value_read(
         &self,
         id: BindId,
-        call_depth: u8,
-        f: &mut dyn FnMut(BindId, u8),
+        called: bool,
+        f: &mut dyn FnMut(BindId, bool),
     ) -> bool {
         let map = self.bind_reads.lock();
         let Some(reads) = map.get(&id) else { return false };
-        for &dep in reads.ids.iter() {
-            let cd = called_depth(&reads.called_ids, dep);
-            f(dep, call_depth.saturating_add(cd).min(MAX_CALL_DEPTH));
+        let call_deps = called || reads.calls_fn;
+        for &dep in reads.ids.iter().chain(reads.writes.iter()) {
+            let dep_called = call_deps && self.bind_may_produce_fn(dep);
+            f(dep, dep_called);
         }
-        if call_depth > 0 || self.var_written(id) {
-            let rem = call_depth.saturating_sub(1);
-            for &dep in reads.captures.iter() {
-                let cd = called_depth(&reads.called_ids, dep);
-                f(dep, rem.saturating_add(cd).min(MAX_CALL_DEPTH));
+        if call_deps {
+            for &dep in reads.fn_captures.iter() {
+                let dep_called = self.bind_may_produce_fn(dep);
+                f(dep, dep_called);
             }
         }
         reads.untraced || !reads.captures.is_empty()
@@ -718,11 +669,15 @@ fn formal_type_of_key<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
     }
 }
 
-// CR claude for claude: [bug/low] `NoFun` is missing here, so the purity check takes a
+// XCR claude for claude: [bug/low] `NoFun` is missing here, so the purity check takes a
 // `'a: NoFun` value for a function that may be called; `Data` or `Discernible` in its
 // place passes. It shows as a false refusal only until (rev1230-03) is fixed. Add it
 // beside `Data`. probe:
 // design/review-2026-12-26/repro/rev1230-21-nofun-counts-as-function (rev1230-21)
+// 2026-12-29 gemini: Fixed: added Bound::NoFun beside Bound::Data in
+// analysis::rules_out_function so may_be_function returns false for NoFun-bounded type
+// variables while may_hold_fn remains true. Pin:
+// analysis::test::may_be_function_excludes_nofun_bound.
 fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
     t.with_deref(|inner| match inner {
         Some(
@@ -744,6 +699,7 @@ fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bo
                 Bound::Ordered
                     | Bound::Discernible
                     | Bound::Data
+                    | Bound::NoFun
                     | Bound::PackData
                     | Bound::JsonData
                     | Bound::TomlData
@@ -765,6 +721,97 @@ fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bo
         },
         _ => false,
     })
+}
+
+/// Whether a value of type `t` may be or contain a function whose return type
+/// may hold a function. Ordinary callbacks returning non-function data return
+/// `false`.
+pub(crate) fn may_hold_fn_producer(t: &Type, env: &Env) -> bool {
+    fn walk(
+        t: &Type,
+        env: &Env,
+        seen: &mut AHashSet<TypeDefId>,
+        seen_abs: &mut AHashSet<crate::typ::AbstractId>,
+        cells: &mut crate::typ::PinnedNodeSet,
+    ) -> bool {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Fn(ft) => ft.rtype.may_hold_fn(env),
+            Type::Any
+            | Type::Hole
+            | Type::Param(_)
+            | Type::Local(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_) => true,
+            Type::Bottom | Type::Primitive(_) => false,
+            Type::Bound(b) => !matches!(
+                b,
+                Bound::Data
+                    | Bound::OneNumber
+                    | Bound::Ordered
+                    | Bound::PackData
+                    | Bound::JsonData
+                    | Bound::TomlData
+            ),
+            Type::TVar(tv) => {
+                if !cells.insert_id(tv.cell_addr()) {
+                    return false;
+                }
+                match tv.binding() {
+                    Some(b) => walk(&b, env, seen, seen_abs, cells),
+                    None => true,
+                }
+            }
+            Type::Settled(s) => walk(&s.typ, env, seen, seen_abs, cells),
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(f) => walk(&f, env, seen, seen_abs, cells),
+                None => true,
+            },
+            Type::Ref(_) => match t.lookup_ref_probe(env) {
+                Some((id, expanded)) => {
+                    if !seen.insert(id) {
+                        return false;
+                    }
+                    let r = walk(&expanded, env, seen, seen_abs, cells);
+                    seen.remove(&id);
+                    r
+                }
+                None => true,
+            },
+            Type::Abstract { id, params } => {
+                if params.iter().any(|p| walk(p, env, seen, seen_abs, cells)) {
+                    return true;
+                }
+                let Some(rep) = env.abstract_reps.get(id) else { return false };
+                if !seen_abs.insert(*id) {
+                    return false;
+                }
+                let r = walk(&rep.instantiate_with(params), env, seen, seen_abs, cells);
+                seen_abs.remove(id);
+                r
+            }
+            Type::ByRef(_, inner)
+            | Type::Array(inner)
+            | Type::List(inner)
+            | Type::Error(inner) => walk(inner, env, seen, seen_abs, cells),
+            Type::Tuple(ts) | Type::Set(ts) => {
+                ts.iter().any(|m| walk(m, env, seen, seen_abs, cells))
+            }
+            Type::Struct(fs) => {
+                fs.iter().any(|(_, m, _)| walk(m, env, seen, seen_abs, cells))
+            }
+            Type::Variant(_, ts, _) => {
+                ts.iter().any(|m| walk(m, env, seen, seen_abs, cells))
+            }
+            Type::Map(kv) => {
+                walk(&kv.key, env, seen, seen_abs, cells)
+                    || walk(&kv.value, env, seen, seen_abs, cells)
+            }
+        })
+    }
+    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+    let mut seen_abs: LPooled<AHashSet<crate::typ::AbstractId>> = LPooled::take();
+    let mut cells = crate::typ::PinnedNodeSet::new();
+    walk(t, env, &mut seen, &mut seen_abs, &mut cells)
 }
 
 pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {
@@ -1248,6 +1295,196 @@ mod test {
             steps_200 <= steps_50 * 8 + 100,
             "deref fn chain scaling superlinear: N=50 -> {steps_50}, N=200 -> {steps_200}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn connect_fn_chain_records_reads_linearly() -> anyhow::Result<()> {
+        let compile_chain = |n: usize, reversed: bool| -> anyhow::Result<(usize, bool)> {
+            let mut src = String::from(
+                "{ let k = 1; let cap = |x: i64| -> i64 x + 1; \
+                 let mut g0: fn(x: i64) -> i64 = |x| x; ",
+            );
+            for i in 1..n {
+                src.push_str(&format!("let mut g{i}: fn(x: i64) -> i64 = |x| x; "));
+            }
+            src.push_str(
+                "let f = |k: i64| -> i64 { let mut t0: fn(x: i64) -> i64 = cap; ",
+            );
+            for i in 1..n {
+                src.push_str(&format!("let mut t{i}: fn(x: i64) -> i64 = |x| x; "));
+            }
+            if reversed {
+                for i in (0..n).rev() {
+                    src.push_str(&format!("g{i} <- k ~ t{i}; "));
+                }
+                for i in (1..n).rev() {
+                    src.push_str(&format!("t{i} <- k ~ t{}; ", i - 1));
+                }
+            } else {
+                for i in 1..n {
+                    src.push_str(&format!("t{i} <- k ~ t{}; ", i - 1));
+                }
+                for i in 0..n {
+                    src.push_str(&format!("g{i} <- k ~ t{i}; "));
+                }
+            }
+            src.push_str("k }; f(k) }");
+            let ori = crate::expr::Origin::new(
+                None,
+                crate::expr::Source::Unspecified,
+                arcstr::ArcStr::from(src.as_str()),
+            );
+            let exprs = crate::expr::parser::parse(ori)?;
+            let mut state = crate::rt::GXRt::new_state()?;
+            let scope = crate::Scope::root();
+            let before = seq_plan::DEREF_WORK_STEPS.with(|c| c.get());
+            let _node = crate::compile(
+                &mut state.view(),
+                crate::CFlag::FusionDisabled.into(),
+                &scope,
+                exprs[0].clone(),
+            )?;
+            let steps = seq_plan::DEREF_WORK_STEPS.with(|c| c.get()) - before;
+            let find_id = |name: &str| {
+                state
+                    .cx
+                    .env
+                    .by_id
+                    .iter()
+                    .find_map(|(&id, b)| (b.name == name).then_some(id))
+                    .unwrap_or_else(|| panic!("bind `{name}` not found"))
+            };
+            let cap_id = find_id("cap");
+            let last_name = format!("g{}", n - 1);
+            let last_id = find_id(&last_name);
+            let reads_map = state.cx.bind_reads.lock();
+            let reached_cap = reads_map.get(&last_id).is_some_and(|r| {
+                r.ids.contains(&cap_id)
+                    || r.writes.contains(&cap_id)
+                    || r.captures.contains(&cap_id)
+            });
+            Ok((steps, reached_cap))
+        };
+
+        for (label, reversed) in [("forward", false), ("reversed", true)] {
+            let (steps_50, cap_50) = compile_chain(50, reversed)?;
+            let (steps_200, cap_200) = compile_chain(200, reversed)?;
+            assert!(cap_50 && cap_200, "{label} chain did not propagate `cap` to last g");
+            assert!(
+                steps_200 < 3000,
+                "{label} 200-deep connect fn chain took {steps_200} worklist steps (expected linear)"
+            );
+            assert!(
+                steps_200 <= steps_50 * 8 + 100,
+                "{label} connect fn chain scaling superlinear: N=50 -> {steps_50}, N=200 -> {steps_200}"
+            );
+        }
+
+        // Cyclic invisible chain inside a function must terminate and propagate
+        // outer captures to every outer target in the cycle.
+        let cyclic = "{
+            let k = 1;
+            let cap = |x: i64| -> i64 x + 1;
+            let mut g: fn(x: i64) -> i64 = |x| x;
+            let f = |k: i64| -> i64 {
+                let mut a: fn(x: i64) -> i64 = |x| x;
+                let mut b: fn(x: i64) -> i64 = cap;
+                a <- k ~ b;
+                b <- k ~ a;
+                g <- k ~ a;
+                k
+            };
+            f(k)
+        }";
+        let ori = crate::expr::Origin::new(
+            None,
+            crate::expr::Source::Unspecified,
+            arcstr::ArcStr::from(cyclic),
+        );
+        let exprs = crate::expr::parser::parse(ori)?;
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = crate::Scope::root();
+        let _node = crate::compile(
+            &mut state.view(),
+            crate::CFlag::FusionDisabled.into(),
+            &scope,
+            exprs[0].clone(),
+        )?;
+        let cap_id = state
+            .cx
+            .env
+            .by_id
+            .iter()
+            .find_map(|(&id, b)| (b.name == "cap").then_some(id))
+            .expect("cap");
+        let g_id = state
+            .cx
+            .env
+            .by_id
+            .iter()
+            .find_map(|(&id, b)| (b.name == "g").then_some(id))
+            .expect("g");
+        let reads_map = state.cx.bind_reads.lock();
+        let reached_cap = reads_map.get(&g_id).is_some_and(|r| {
+            r.ids.contains(&cap_id)
+                || r.writes.contains(&cap_id)
+                || r.captures.contains(&cap_id)
+        });
+        assert!(
+            reached_cap,
+            "cyclic invisible connect chain did not propagate `cap` to g"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn may_be_function_excludes_nofun_bound() -> anyhow::Result<()> {
+        let src = "{
+            let f_nofun = 'a: NoFun |x: 'a| x;
+            let f_data = 'a: Data |x: 'a| x;
+            let f_fun = 'a: Function |x: 'a| x;
+            let f_any = |x: 'a| x;
+            let f_union = 'a: NoFun |x: ['a, i64]| x;
+            0
+        }";
+        let ori = crate::expr::Origin::new(
+            None,
+            crate::expr::Source::Unspecified,
+            arcstr::ArcStr::from(src),
+        );
+        let exprs = crate::expr::parser::parse(ori)?;
+        let mut state = crate::rt::GXRt::new_state()?;
+        let scope = crate::Scope::root();
+        let _node = crate::compile(
+            &mut state.view(),
+            crate::CFlag::FusionDisabled.into(),
+            &scope,
+            exprs[0].clone(),
+        )?;
+        let env = &state.cx.env;
+        let arg_ty = |name: &str| -> Type {
+            let bind = env
+                .by_id
+                .iter()
+                .find_map(|(_, b)| (b.name == name).then_some(b))
+                .unwrap_or_else(|| panic!("bind `{name}` not found"));
+            let Type::Fn(ft) = &bind.typ else { panic!("{name} is not a function") };
+            ft.args[0].typ.clone()
+        };
+        let nofun_ty = arg_ty("f_nofun");
+        assert!(
+            !may_be_function(&nofun_ty, env),
+            "`'a: NoFun` must not count as a possible function: {nofun_ty}"
+        );
+        assert!(
+            nofun_ty.may_hold_fn(env),
+            "`'a: NoFun` may still hold a function inside a container"
+        );
+        assert!(!may_be_function(&arg_ty("f_data"), env));
+        assert!(!may_be_function(&arg_ty("f_union"), env));
+        assert!(may_be_function(&arg_ty("f_fun"), env));
+        assert!(may_be_function(&arg_ty("f_any"), env));
         Ok(())
     }
 }

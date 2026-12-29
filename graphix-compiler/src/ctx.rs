@@ -298,7 +298,6 @@ pub(crate) struct Resolving {
     head: Option<Arc<ResolvingFrame>>,
     stmt_budget: usize,
     stmt_used: usize,
-    stmt_par_depth: u8,
     stmt_tracks_parent: bool,
     in_deferred: bool,
 }
@@ -309,7 +308,6 @@ impl Default for Resolving {
             head: None,
             stmt_budget: MAX_STMT_INSTANCES,
             stmt_used: 0,
-            stmt_par_depth: 0,
             stmt_tracks_parent: false,
             in_deferred: false,
         }
@@ -407,7 +405,6 @@ impl Resolving {
     fn reset_stmt_budget(&mut self) {
         self.stmt_budget = MAX_STMT_INSTANCES;
         self.stmt_used = 0;
-        self.stmt_par_depth = 0;
         self.stmt_tracks_parent = false;
         self.in_deferred = false;
     }
@@ -416,14 +413,12 @@ impl Resolving {
         &self,
         stmt_budget: usize,
         stmt_used: usize,
-        stmt_par_depth: u8,
         stmt_tracks_parent: bool,
     ) -> Self {
         Self {
             head: self.head.clone(),
             stmt_budget,
             stmt_used,
-            stmt_par_depth,
             stmt_tracks_parent,
             in_deferred: self.in_deferred,
         }
@@ -638,10 +633,11 @@ impl CompileCtx {
         }
     }
 
-    /// Remaining static-instance budget for the active outermost call tree or
-    /// deferred-collection pass.
-    pub(crate) fn stmt_budget(&self) -> usize {
-        self.resolving_lambdas.lock().stmt_budget
+    /// Whether elaboration is inside an active instantiation or
+    /// deferred-collection pass drawing from the shared per-statement budget.
+    pub(crate) fn in_budgeted_bind(&self) -> bool {
+        let r = self.resolving_lambdas.lock();
+        !r.is_empty() || r.in_deferred
     }
 
     /// Whether the active outermost call tree or deferred-collection pass has
@@ -662,32 +658,23 @@ impl CompileCtx {
             if r.in_deferred {
                 None
             } else {
-                let prev =
-                    (r.stmt_budget, r.stmt_used, r.stmt_par_depth, r.stmt_tracks_parent);
+                let prev = (r.stmt_budget, r.stmt_used, r.stmt_tracks_parent);
                 r.stmt_budget = MAX_STMT_INSTANCES;
                 r.stmt_used = 0;
-                r.stmt_par_depth = 0;
                 r.stmt_tracks_parent = false;
                 r.in_deferred = true;
                 Some(prev)
             }
         };
         let res = f(self);
-        if let Some((budget, used, par_depth, tracks_parent)) = saved {
+        if let Some((budget, used, tracks_parent)) = saved {
             let mut r = self.resolving_lambdas.lock();
             r.stmt_budget = budget;
             r.stmt_used = used;
-            r.stmt_par_depth = par_depth;
             r.stmt_tracks_parent = tracks_parent;
             r.in_deferred = false;
         }
         res
-    }
-
-    /// Depth of nested parallel statement waves inside a function
-    /// instantiation.
-    pub(crate) fn stmt_par_depth(&self) -> u8 {
-        self.resolving_lambdas.lock().stmt_par_depth
     }
 
     /// Reset the per-statement static-instance budget for a new compile unit.
@@ -1237,13 +1224,15 @@ impl CompileCtx {
 
     /// A context for a compile task: it shares the registry, starts from
     /// this program's state, recording what it writes, and inherits the
-    /// resolution in progress; its scratch outputs start empty.
+    /// resolution in progress without charging a budget slot of its own
+    /// (while charging any static instances built inside it back on
+    /// [`Self::join`]); its scratch outputs start empty.
     pub(crate) fn fork(&self) -> Self {
         let r = self.resolving_lambdas.lock();
         let resolving = if r.is_empty() && !r.in_deferred {
-            r.fork_with(MAX_STMT_INSTANCES, 0, 0, false)
+            r.fork_with(MAX_STMT_INSTANCES, 0, false)
         } else {
-            r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true)
+            r.fork_with(r.stmt_budget, 0, true)
         };
         drop(r);
         self.fork_inner(resolving)
@@ -1257,33 +1246,10 @@ impl CompileCtx {
     pub(crate) fn fork_static_bind(&self) -> Self {
         let r = self.resolving_lambdas.lock();
         let resolving = if r.is_empty() && !r.in_deferred {
-            r.fork_with(MAX_STMT_INSTANCES.saturating_sub(1), 1, 0, false)
+            r.fork_with(MAX_STMT_INSTANCES.saturating_sub(1), 1, false)
         } else {
-            r.fork_with(r.stmt_budget.saturating_sub(1), 1, r.stmt_par_depth, true)
+            r.fork_with(r.stmt_budget.saturating_sub(1), 1, true)
         };
-        drop(r);
-        self.fork_inner(resolving)
-    }
-
-    /// Fork for a serial static bind of a Rust builtin: preserves the active
-    /// budget without charging for the builtin itself, while still charging
-    /// any lambda instances built inside its omitted defaults.
-    pub(crate) fn fork_preserving_budget(&self) -> Self {
-        let r = self.resolving_lambdas.lock();
-        let resolving = if r.is_empty() && !r.in_deferred {
-            r.fork_with(MAX_STMT_INSTANCES, 0, 0, false)
-        } else {
-            r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true)
-        };
-        drop(r);
-        self.fork_inner(resolving)
-    }
-
-    /// Fork for one statement in a deterministic parallel wave inside a
-    /// function instantiation, bounded to its disjoint slice `budget`.
-    pub(crate) fn fork_wave(&self, budget: usize, par_depth: u8) -> Self {
-        let r = self.resolving_lambdas.lock();
-        let resolving = r.fork_with(budget, 0, par_depth, true);
         drop(r);
         self.fork_inner(resolving)
     }

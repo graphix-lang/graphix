@@ -72,39 +72,36 @@ impl Reads {
     }
 }
 
-use crate::analysis::MAX_CALL_DEPTH;
-
 /// The function a call runs is one of these.
 #[derive(Default)]
 struct Sources {
     /// One the root's own text makes or names.
     own: bool,
     /// The bindings outside the calls traced that the root's text names, paired
-    /// with the call depth at which each binding is invoked to produce a callee.
-    own_ids: SmallVec<[(BindId, u8); 4]>,
+    /// with whether each binding may be invoked to produce a callee.
+    own_ids: SmallVec<[(BindId, bool); 4]>,
     /// One written or named in a function the root was handed.
     handed: bool,
-    /// Maximum call depth at which a handed argument is invoked to produce a
-    /// callee.
-    handed_depth: u8,
+    /// Whether a handed argument may be invoked to produce a callee.
+    handed_called: bool,
     /// One the root was handed itself.
     argument: bool,
 }
 
 impl Sources {
-    fn named_by(&mut self, call: &Call<'_>, id: Option<(BindId, u8)>) {
+    fn named_by(&mut self, call: &Call<'_>, id: Option<(BindId, bool)>) {
         if call.handed {
             self.handed = true;
-            if let Some((_, depth)) = id {
-                self.handed_depth = self.handed_depth.max(depth);
+            if let Some((_, called)) = id {
+                self.handed_called |= called;
             }
         } else {
             self.own = true;
-            if let Some((id, depth)) = id {
+            if let Some((id, called)) = id {
                 if let Some(entry) = self.own_ids.iter_mut().find(|(b, _)| *b == id) {
-                    entry.1 = entry.1.max(depth);
+                    entry.1 |= called;
                 } else {
-                    self.own_ids.push((id, depth));
+                    self.own_ids.push((id, called));
                 }
             }
         }
@@ -165,48 +162,49 @@ impl<'a> Calls<'a> {
         !from
             .own_ids
             .iter()
-            .any(|&(id, depth)| ctx.binding_reaches_lambda(id, lambda, depth, reads))
-            && ctx.args_contain_lambda(root_args, lambda, from.handed_depth, reads)
+            .any(|&(id, called)| ctx.binding_reaches_lambda(id, lambda, called, reads))
+            && ctx.args_contain_lambda(root_args, lambda, from.handed_called, reads)
     }
 
     /// Where the function `node`, in the body of call `at`, came from.
     fn sources(&self, node: &Node, at: usize) -> Sources {
         let mut from = Sources::default();
-        let mut seen: LPooled<IntMap<BindId, u8>> = LPooled::take();
-        let mut names: LPooled<Vec<(BindId, usize, u8)>> = LPooled::take();
-        self.names(node, at, 0, &mut from, &mut names);
-        while let Some((id, at, depth)) = names.pop() {
+        let mut seen: LPooled<IntMap<BindId, bool>> = LPooled::take();
+        let mut names: LPooled<Vec<(BindId, usize, bool)>> = LPooled::take();
+        self.names(node, at, false, &mut from, &mut names);
+        while let Some((id, at, called)) = names.pop() {
             let prev = seen.get(&id).copied();
-            if prev.is_some_and(|p| p >= depth) {
+            if prev.is_some_and(|p| p >= called) {
                 continue;
             }
-            seen.insert(id, prev.map_or(depth, |p| p.max(depth)));
+            seen.insert(id, prev.is_some_and(|p| p) || called);
             let bind = self.ctx.cx.env.by_id.get(&id);
             if bind.is_some_and(|b| !b.typ.may_hold_fn(&self.ctx.cx.env)) {
                 continue;
             }
             let Some(bind) = bind else {
-                self.unnamed(at, depth, &mut from, &mut names);
+                self.unnamed(at, called, &mut from, &mut names);
                 continue;
             };
             let made_in = (0..=at).rev().find(|i| {
                 self.calls[*i].body.is_some_and(|b| scope_is_under(&bind.scope, b))
             });
             match made_in {
-                None => from.named_by(&self.calls[at], Some((id, depth))),
+                None => from.named_by(&self.calls[at], Some((id, called))),
                 Some(at) if matches!(bind.binder, Some(Binder::Formal)) => {
-                    self.formal(bind, at, depth, &mut from, &mut names)
+                    self.formal(bind, at, called, &mut from, &mut names)
                 }
                 Some(at) => {
                     let mut read = false;
-                    let made = self.ctx.each_value_read(id, depth, &mut |dep, dep_d| {
-                        if self.is_visible(dep, &bind.scope) {
-                            read = true;
-                            names.push((dep, at, dep_d));
-                        }
-                    });
+                    let made =
+                        self.ctx.each_value_read(id, called, &mut |dep, dep_called| {
+                            if self.is_visible(dep, &bind.scope) {
+                                read = true;
+                                names.push((dep, at, dep_called));
+                            }
+                        });
                     if made || !read {
-                        from.named_by(&self.calls[at], (!read).then_some((id, depth)))
+                        from.named_by(&self.calls[at], (!read).then_some((id, called)))
                     }
                 }
             }
@@ -226,77 +224,70 @@ impl<'a> Calls<'a> {
     }
 
     /// The bindings `node` reads, in the body of call `at`, and the lambdas
-    /// it makes. `call_depth` counts enclosing calls in callee position whose
-    /// result produces another function (`0` = value only).
+    /// it makes. `called` is true when `node`'s result may be invoked to
+    /// produce another function.
     fn names(
         &self,
         node: &Node,
         at: usize,
-        call_depth: u8,
+        called: bool,
         from: &mut Sources,
-        names: &mut Vec<(BindId, usize, u8)>,
+        names: &mut Vec<(BindId, usize, bool)>,
     ) {
         ensure_sufficient(|| match node.view() {
-            NodeView::Ref(r) => names.push((r.id, at, call_depth)),
+            NodeView::Ref(r) => names.push((r.id, at, called)),
             NodeView::Lambda(l) => {
                 from.named_by(&self.calls[at], None);
-                if call_depth > 0
+                if called
                     && let Some(d) = l.def_value().downcast_ref::<LambdaDef>()
                     && !d.is_builtin()
                     && !d.is_collection()
+                    && d.sig().rtype.may_hold_fn(&self.ctx.cx.env)
                 {
-                    let mut called_caps: LPooled<Vec<(BindId, u8)>> = LPooled::take();
-                    analysis::def_called_captures(d, &self.ctx.cx, &mut called_caps);
-                    analysis::dedup_called(&mut called_caps);
-                    let rem = call_depth.saturating_sub(1);
                     d.captured_ids(&mut |cap| {
                         if self.is_visible(cap, &d.scope.lexical) {
-                            let cd = analysis::called_depth(&called_caps, cap);
-                            let d = rem.saturating_add(cd).min(MAX_CALL_DEPTH);
-                            names.push((cap, at, d));
+                            let cap_called = self.ctx.cx.bind_may_produce_fn(cap);
+                            names.push((cap, at, cap_called));
                         }
                     });
                 }
             }
             NodeView::Constant(c) if is_function(&c.value) => {
-                self.unnamed(at, call_depth, from, names)
+                self.unnamed(at, called, from, names)
             }
             NodeView::CallSite(cs) => {
-                self.names(
-                    &cs.fnode,
-                    at,
-                    call_depth.saturating_add(1).min(MAX_CALL_DEPTH),
-                    from,
-                    names,
-                );
+                let produces_fn = called || cs.typ().may_hold_fn(&self.ctx.cx.env);
+                self.names(&cs.fnode, at, produces_fn, from, names);
                 for arg in cs.args.values() {
                     if let Some(n) = arg.node.as_ref() {
-                        self.names(n, at, call_depth, from, names);
+                        let arg_called = produces_fn
+                            && analysis::may_hold_fn_producer(n.typ(), &self.ctx.cx.env);
+                        self.names(n, at, arg_called, from, names);
                     }
                 }
             }
             NodeView::Select(sel) => {
-                self.names(&sel.arg.node, at, 0, from, names);
+                self.names(&sel.arg.node, at, false, from, names);
                 for (pat, arm) in sel.arms.iter() {
                     if let Some(g) = &pat.guard {
-                        self.names(&g.node, at, 0, from, names);
+                        self.names(&g.node, at, false, from, names);
                     }
-                    self.names(arm, at, call_depth, from, names);
+                    self.names(arm, at, called, from, names);
                 }
             }
             NodeView::Block(b) => {
                 if let Some((last, init)) = b.children.split_last() {
                     for c in init {
-                        self.names(c, at, 0, from, names);
+                        self.names(c, at, false, from, names);
                     }
-                    self.names(last, at, call_depth, from, names);
+                    self.names(last, at, called, from, names);
                 }
             }
             NodeView::Sample(s) => {
-                self.names(&s.trigger, at, 0, from, names);
-                self.names(&s.arg.node, at, call_depth, from, names);
+                self.names(&s.trigger, at, false, from, names);
+                self.names(&s.arg.node, at, called, from, names);
             }
-            _ => node.for_each_child(&mut |c| self.names(c, at, call_depth, from, names)),
+            _ => node.for_each_child(&mut |c| self.names(c, at, called, from, names)),
         })
     }
 
@@ -305,16 +296,16 @@ impl<'a> Calls<'a> {
     fn unnamed(
         &self,
         at: usize,
-        depth: u8,
+        called: bool,
         from: &mut Sources,
-        names: &mut Vec<(BindId, usize, u8)>,
+        names: &mut Vec<(BindId, usize, bool)>,
     ) {
         if self.calls[at].def.is_some_and(LambdaDef::is_collection) {
-            self.arguments(at, None, depth, from, names)
+            self.arguments(at, None, called, from, names)
         } else {
             from.named_by(&self.calls[at], None);
             from.handed = true;
-            from.handed_depth = from.handed_depth.max(depth);
+            from.handed_called |= called;
         }
     }
 
@@ -323,9 +314,9 @@ impl<'a> Calls<'a> {
         &self,
         formal: &Bind,
         at: usize,
-        depth: u8,
+        called: bool,
         from: &mut Sources,
-        names: &mut Vec<(BindId, usize, u8)>,
+        names: &mut Vec<(BindId, usize, bool)>,
     ) {
         let key = self.calls[at].def.and_then(|def| {
             let specs = def.argspec.iter();
@@ -335,7 +326,7 @@ impl<'a> Calls<'a> {
                 binds.then_some(key)
             })
         });
-        self.arguments(at, key, depth, from, names)
+        self.arguments(at, key, called, from, names)
     }
 
     /// What call `at` passes for `key`, or for any of its formals.
@@ -343,23 +334,23 @@ impl<'a> Calls<'a> {
         &self,
         at: usize,
         key: Option<ArgKey>,
-        depth: u8,
+        called: bool,
         from: &mut Sources,
-        names: &mut Vec<(BindId, usize, u8)>,
+        names: &mut Vec<(BindId, usize, bool)>,
     ) {
         for (k, arg) in unsafe { &*(*self.calls[at].frame.0).args }.iter() {
             if key.as_ref().is_none_or(|key| key == k) {
                 match &arg.node {
                     Some(n) if arg.stage.is_default() => {
-                        self.names(n, at, depth, from, names)
+                        self.names(n, at, called, from, names)
                     }
                     None if arg.stage.is_default() => (),
                     _ if at == 0 => {
                         from.argument = true;
-                        from.handed_depth = from.handed_depth.max(depth);
+                        from.handed_called |= called;
                     }
-                    Some(n) => self.names(n, at - 1, depth, from, names),
-                    None => names.push((arg.id, at - 1, depth)),
+                    Some(n) => self.names(n, at - 1, called, from, names),
+                    None => names.push((arg.id, at - 1, called)),
                 }
             }
         }
@@ -410,13 +401,13 @@ impl ExecCtx<'_> {
     }
 
     /// Whether the value of `id` is or holds `target`. Follows closure
-    /// captures only while `follow_depth > 0` (the binding is invoked in call
-    /// position to produce a callee).
+    /// captures only when `follow` is true (the binding may be invoked to
+    /// produce a callee).
     fn binding_reaches_lambda(
         &self,
         id: BindId,
         target: LambdaId,
-        follow_depth: u8,
+        follow: bool,
         reads: &mut Reads,
     ) -> bool {
         if self.lambda_of(id).is_some_and(|d| d.id == target) {
@@ -434,8 +425,7 @@ impl ExecCtx<'_> {
             }
         };
         let mut followed = Reads::default();
-        let found =
-            self.search(&v, target, follow_depth, &mut LPooled::take(), &mut followed);
+        let found = self.search(&v, target, follow, &mut LPooled::take(), &mut followed);
         if !matches!(found, Search::Held) {
             reads.append(followed)
         }
@@ -443,20 +433,19 @@ impl ExecCtx<'_> {
     }
 
     /// Look for `target` in `root` and what its references lead to, which is
-    /// recorded in `followed`. Only follows closure captures while
-    /// `follow_depth > 0` (closures invoked in call position to return a
-    /// callee).
+    /// recorded in `followed`. Follows closure captures only when `follow` is
+    /// true and the closure's return type may hold a function.
     fn search(
         &self,
         root: &Value,
         target: LambdaId,
-        follow_depth: u8,
-        seen: &mut IntMap<usize, u8>,
+        follow: bool,
+        seen: &mut IntMap<usize, bool>,
         followed: &mut Reads,
     ) -> Search {
-        let mut seen_binds: LPooled<IntMap<BindId, u8>> = LPooled::take();
-        let mut vals: LPooled<Vec<(Value, bool, u8)>> = LPooled::take();
-        vals.push((root.clone(), false, follow_depth));
+        let mut seen_binds: LPooled<IntMap<BindId, bool>> = LPooled::take();
+        let mut vals: LPooled<Vec<(Value, bool, bool)>> = LPooled::take();
+        vals.push((root.clone(), false, follow));
         while let Some((v, by_reference, follow)) = vals.pop() {
             let mut edges: LPooled<Vec<Edge<'_>>> = LPooled::take();
             v.edges(|e| edges.push(e));
@@ -465,7 +454,7 @@ impl ExecCtx<'_> {
                 if prev.is_some_and(|p| p >= follow) {
                     continue;
                 }
-                seen.insert(e.id(), prev.map_or(follow, |p| p.max(follow)));
+                seen.insert(e.id(), prev.is_some_and(|p| p) || follow);
                 #[cfg(test)]
                 self.call_index
                     .searched
@@ -481,26 +470,12 @@ impl ExecCtx<'_> {
                             false => Search::Held,
                         };
                     }
-                    if follow > 0
+                    if follow
                         && !d.is_builtin()
                         && !d.is_collection()
                         && d.sig().rtype.may_hold_fn(&self.cx.env)
                     {
-                        let mut called_caps: LPooled<Vec<(BindId, u8)>> = LPooled::take();
-                        analysis::def_called_captures(d, &self.cx, &mut called_caps);
-                        analysis::dedup_called(&mut called_caps);
-                        let rem = follow.saturating_sub(1);
                         d.captured_ids(&mut |id| {
-                            let cd = analysis::called_depth(&called_caps, id);
-                            let child_follow = rem.saturating_add(cd).min(MAX_CALL_DEPTH);
-                            let prev = seen_binds.get(&id).copied();
-                            if prev.is_some_and(|p| p >= child_follow) {
-                                return;
-                            }
-                            seen_binds.insert(
-                                id,
-                                prev.map_or(child_follow, |p| p.max(child_follow)),
-                            );
                             if self
                                 .cx
                                 .env
@@ -510,6 +485,13 @@ impl ExecCtx<'_> {
                             {
                                 return;
                             }
+                            let child_follow = self.cx.bind_may_produce_fn(id);
+                            let prev = seen_binds.get(&id).copied();
+                            if prev.is_some_and(|p| p >= child_follow) {
+                                return;
+                            }
+                            seen_binds
+                                .insert(id, prev.is_some_and(|p| p) || child_follow);
                             let v = self.current_bind_value(id);
                             if prev.is_none() {
                                 followed.values.push((id, self.read_as(id, v.as_ref())));
@@ -540,7 +522,7 @@ impl ExecCtx<'_> {
                     if let Some(id) = to {
                         let prev = seen_binds.get(&id).copied();
                         if !prev.is_some_and(|p| p >= follow) {
-                            seen_binds.insert(id, prev.map_or(follow, |p| p.max(follow)));
+                            seen_binds.insert(id, prev.is_some_and(|p| p) || follow);
                             let v = self.current_bind_value(id);
                             if prev.is_none() {
                                 followed.values.push((id, self.read_as(id, v.as_ref())));
@@ -558,7 +540,7 @@ impl ExecCtx<'_> {
         &self,
         args: &ArgMap,
         target: LambdaId,
-        follow_depth: u8,
+        follow: bool,
         reads: &mut Reads,
     ) -> bool {
         let mut composites: LPooled<Vec<(BindId, Value)>> = LPooled::take();
@@ -592,10 +574,10 @@ impl ExecCtx<'_> {
                 }
             }
         }
-        let mut seen: LPooled<IntMap<usize, u8>> = LPooled::take();
+        let mut seen: LPooled<IntMap<usize, bool>> = LPooled::take();
         composites.iter().any(|(id, v)| {
             let mut followed = Reads::default();
-            match self.search(v, target, follow_depth, &mut seen, &mut followed) {
+            match self.search(v, target, follow, &mut seen, &mut followed) {
                 Search::NotHeld => return false,
                 Search::Held => (),
                 Search::HeldByReference => reads.append(followed),

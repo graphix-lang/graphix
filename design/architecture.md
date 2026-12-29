@@ -202,13 +202,13 @@ so plain helpers entered for the first time never lose fusion. A nest that
 branches through distinct helpers or a chain of distinct functions never
 re-enters any definition, so each outermost call tree (and each deferred
 collection materialization pass during fusion) is also bounded by a
-deterministic static-instance cap (`MAX_STMT_INSTANCES`, 8192): serial static
-binds draw from that budget in order, and nested parallel statement blocks
-(`typecheck1_statements` inside an instantiation) divide their remaining budget
-across deterministic fixed-size waves (`Capped::StmtLimit`, which `#[native]`
-reports as the per-statement static instance cap), so total static instances in
-a call tree never exceed the cap, never depend on task scheduling, and never
-starve sibling outermost calls in the same expression. Every
+deterministic static-instance cap (`MAX_STMT_INSTANCES`, 8192): static binds
+and nested statement blocks (`typecheck1_statements` inside an instantiation
+or deferred-collection pass, run via `typecheck_in_order`) draw sequentially
+from that single budget (`Capped::StmtLimit`, which `#[native]` reports as
+the per-statement static instance cap), so total static instances in a call
+tree never exceed the cap, never depend on task scheduling, and never starve
+sibling outermost calls in the same expression. Every
 frame counts for a call that leads back into a definition
 (`CallSite::leads_back`, below) whose own levels are over the cap, since each
 arm of a recursion can write a function of its own too; a nest in the body of

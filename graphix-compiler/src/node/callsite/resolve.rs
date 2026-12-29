@@ -953,11 +953,8 @@ impl CallSite {
             return Ok(());
         }
         let p = profile::phase(Phase::TaskFork);
-        let mut task = if !def.is_builtin() {
-            ctx.fork_static_bind()
-        } else {
-            ctx.fork_preserving_budget()
-        };
+        let mut task =
+            if !def.is_builtin() { ctx.fork_static_bind() } else { ctx.fork() };
         drop(p);
         let res = self.bind_instance(&mut task, def, identity);
         let _p = profile::phase(Phase::TaskJoin);
@@ -1352,7 +1349,7 @@ impl CallSite {
                 NodeView::Ref(r) => Some(r.id),
                 _ => None,
             };
-            let due = analysis::analyze_bound_callee(g, self_bind, ctx);
+            let due = analysis::analyze_bound_call(g, self_bind, self, ctx);
             if due.checking() {
                 record_deferred_tail_loops(due);
             }
