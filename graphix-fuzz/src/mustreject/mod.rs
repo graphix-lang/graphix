@@ -689,7 +689,6 @@ fn parse_sig_items(src: &str) -> Option<Vec<SigItem>> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
     use crate::tm::{TmVerdict, typemorph_subject};
     use std::time::Duration;
 

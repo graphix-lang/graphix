@@ -46,57 +46,103 @@ fn fed_by(
         })
 }
 
+/// Bitset of active stack indices (`>= 1`) in `Asking::cells`.
+#[derive(Clone, Default)]
+struct DepBits {
+    lo: [u64; 2],
+    hi: Option<Box<Vec<u64>>>,
+}
+
+impl DepBits {
+    fn is_empty(&self) -> bool {
+        self.lo[0] == 0
+            && self.lo[1] == 0
+            && self.hi.as_ref().is_none_or(|v| v.iter().all(|&w| w == 0))
+    }
+
+    fn insert(&mut self, bit: usize) {
+        let word = bit / 64;
+        let mask = 1u64 << (bit % 64);
+        if word < 2 {
+            self.lo[word] |= mask;
+        } else {
+            let hi = self.hi.get_or_insert_with(|| Box::new(Vec::new()));
+            let wi = word - 2;
+            if wi >= hi.len() {
+                hi.resize(wi + 1, 0);
+            }
+            hi[wi] |= mask;
+        }
+    }
+
+    fn contains(&self, bit: usize) -> bool {
+        let word = bit / 64;
+        let mask = 1u64 << (bit % 64);
+        if word < 2 {
+            (self.lo[word] & mask) != 0
+        } else {
+            self.hi
+                .as_ref()
+                .and_then(|v| v.get(word - 2))
+                .is_some_and(|&w| (w & mask) != 0)
+        }
+    }
+
+    fn remove(&mut self, bit: usize) -> bool {
+        let word = bit / 64;
+        let mask = 1u64 << (bit % 64);
+        if word < 2 {
+            let had = (self.lo[word] & mask) != 0;
+            self.lo[word] &= !mask;
+            had
+        } else if let Some(w) = self.hi.as_deref_mut().and_then(|v| v.get_mut(word - 2)) {
+            let had = (*w & mask) != 0;
+            *w &= !mask;
+            had
+        } else {
+            false
+        }
+    }
+
+    fn union_with(&mut self, other: &DepBits) {
+        self.lo[0] |= other.lo[0];
+        self.lo[1] |= other.lo[1];
+        if let Some(oh) = other.hi.as_deref()
+            && !oh.is_empty()
+        {
+            let hi = self.hi.get_or_insert_with(|| Box::new(Vec::new()));
+            if hi.len() < oh.len() {
+                hi.resize(oh.len(), 0);
+            }
+            for (a, &b) in hi.iter_mut().zip(oh.iter()) {
+                *a |= b;
+            }
+        }
+    }
+}
+
 /// Cached result of an `explicit_only` [`Solving::upper_demand`] probe.
 enum CachedAnswer {
     Some(Type),
     ClosedNone,
-    /// `None` cached while a frame on `Asking::cells` was skipped; carries
-    /// the shallowest (`min_fid`) and deepest (`max_fid`) active ancestor
-    /// dependencies so closing an unrelated inner frame does not evict it.
-    CycleNone {
-        min_fid: usize,
-        max_fid: usize,
-    },
-}
-
-#[derive(Clone, Copy)]
-enum FrameState {
-    Active(usize),
-    Depends(usize),
-    Closed,
-}
-
-fn min_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
-    }
-}
-
-fn max_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (x, y) => x.or(y),
-    }
+    /// `None` cached while active frames on `Asking::cells` were skipped;
+    /// holds the exact set of currently-active ancestor stack indices (`>= 1`)
+    /// this result depends on.
+    CycleNone(DepBits),
 }
 
 /// One walk of [`Solving::upper_demand`].
 #[derive(Default)]
 struct Asking {
-    /// Active `(cell_addr, frame_id)` frames, outermost first.
-    cells: SmallVec<[(usize, usize); 4]>,
+    /// Active cell addresses, outermost first.
+    cells: SmallVec<[usize; 4]>,
     /// What each cell answered, by whether an argument beside it was asked too: a
     /// cell is asked once a walk, as the ways to one double at each call.
     answers: LPooled<AHashMap<(usize, bool), CachedAnswer>>,
-    /// Per-frame dependency state for `CycleNone` cache entries.
-    frame_state: LPooled<Vec<FrameState>>,
-    /// Shallowest active stack index (`> 0`) hit in the current frame's subtree.
-    min_dep: Option<usize>,
-    /// Deepest active stack index (`> 0`) hit in the current frame's subtree.
-    max_dep: Option<usize>,
-    /// `(key, max_dep_idx)` entries cached as `CycleNone` inside open SCCs,
-    /// evicted only when an ancestor at `<= max_dep_idx` resolves `Some(_)`.
-    cycle_nones: LPooled<Vec<((usize, bool), usize)>>,
+    /// Active ancestor stack indices (`>= 1`) hit in the current frame's subtree.
+    deps: DepBits,
+    /// Keys currently cached as `CycleNone` in `answers`.
+    cycle_nones: LPooled<Vec<(usize, bool)>>,
     /// Whether any open cell in `Solving::cells` currently has `Singleton`.
     any_open_singleton: Option<bool>,
     /// Per-walk memo of [`Solving::singleton_above`] results.
@@ -104,35 +150,14 @@ struct Asking {
 }
 
 impl Asking {
-    fn holds(&self, v: &TVar) -> bool {
+    fn position(&self, v: &TVar) -> Option<usize> {
         let addr = v.cell_addr();
-        self.cells.iter().any(|&(c, _)| c == addr)
+        self.cells.iter().position(|&c| c == addr)
     }
 
     fn clear_singleton_cache(&mut self) {
         self.any_open_singleton = None;
         self.singleton_above.clear();
-    }
-
-    fn active_dep(&mut self, start: usize) -> Option<usize> {
-        let mut cur = start;
-        let res = loop {
-            match self.frame_state[cur] {
-                FrameState::Active(idx) => break Some(idx),
-                FrameState::Closed => break None,
-                FrameState::Depends(parent) => cur = parent,
-            }
-        };
-        let target = match res {
-            Some(idx) => FrameState::Depends(self.cells[idx].1),
-            None => FrameState::Closed,
-        };
-        let mut cur = start;
-        while let FrameState::Depends(parent) = self.frame_state[cur] {
-            self.frame_state[cur] = target;
-            cur = parent;
-        }
-        res
     }
 }
 
@@ -3486,6 +3511,10 @@ impl Solving {
     // lang::types::rev1230_24_cyclic_read_loop_scales_subcubically,
     // deep_nesting::a_read_through_a_loop_of_calls_checks_at_once, and
     // rev1229_35_cyclic_read_*.
+    // 2026-12-29 gemini: Replaced (min_fid, max_fid) CycleNone tracking with exact
+    // active-stack DepBits so intermediate ancestor dependencies are never lost on
+    // eviction or transitive closure; pinned order independence in
+    // lang::types::rev1230_24_cycle_none_eviction_order_independent.
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -3505,10 +3534,9 @@ impl Solving {
         let addr = v.cell_addr();
         let asked = (addr, ask_beside);
         if explicit_only {
-            if let Some(pos) = asking.cells.iter().position(|&(c, _)| c == addr) {
+            if let Some(pos) = asking.cells.iter().position(|&c| c == addr) {
                 if pos > 0 {
-                    asking.min_dep = min_opt(asking.min_dep, Some(pos));
-                    asking.max_dep = max_opt(asking.max_dep, Some(pos));
+                    asking.deps.insert(pos);
                 }
                 return Ok(None);
             }
@@ -3518,31 +3546,17 @@ impl Solving {
             match asking.answers.get(&asked) {
                 Some(CachedAnswer::Some(t)) => return Ok(Some(t.clone())),
                 Some(CachedAnswer::ClosedNone) => return Ok(None),
-                Some(CachedAnswer::CycleNone { min_fid, max_fid }) => {
-                    let (min_fid, max_fid) = (*min_fid, *max_fid);
-                    let min_idx = asking.active_dep(min_fid);
-                    let max_idx = asking.active_dep(max_fid);
-                    match (min_idx, max_idx) {
-                        (None, None) => {
-                            asking.answers.insert(asked, CachedAnswer::ClosedNone);
-                        }
-                        _ => {
-                            asking.min_dep = min_opt(asking.min_dep, min_idx.or(max_idx));
-                            asking.max_dep = max_opt(asking.max_dep, max_idx.or(min_idx));
-                        }
-                    }
+                Some(CachedAnswer::CycleNone(deps)) => {
+                    asking.deps.union_with(deps);
                     return Ok(None);
                 }
                 None => (),
             }
         }
         let my_idx = asking.cells.len();
-        let my_fid = asking.frame_state.len();
-        asking.frame_state.push(FrameState::Active(my_idx));
-        let prev_min = asking.min_dep.take();
-        let prev_max = asking.max_dep.take();
+        let prev_deps = std::mem::take(&mut asking.deps);
         let nones_mark = asking.cycle_nones.len();
-        asking.cells.push((addr, my_fid));
+        asking.cells.push(addr);
         let res = (|| -> Result<Option<Type>> {
             let says = |env: &Env, u: &Type| {
                 !matches!(
@@ -3667,7 +3681,11 @@ impl Solving {
                 let held = matches!(&u, Type::TVar(_));
                 let u = if held {
                     for w in open_cells(&u) {
-                        if !asking.holds(&w) {
+                        if let Some(pos) = asking.position(&w) {
+                            if explicit_only && pos > 0 {
+                                asking.deps.insert(pos);
+                            }
+                        } else {
                             self.fix(env, &w)?;
                             asking.clear_singleton_cache();
                         }
@@ -3715,11 +3733,15 @@ impl Solving {
                         && !(ask_beside && is_null_only(env, &resolved))
                     {
                         for w in open_cells(&resolved) {
-                            if (decided_in(Some(env), &w) || reads_type(&w))
-                                && !asking.holds(&w)
-                            {
-                                self.fix(env, &w)?;
-                                asking.clear_singleton_cache();
+                            if decided_in(Some(env), &w) || reads_type(&w) {
+                                if let Some(pos) = asking.position(&w) {
+                                    if explicit_only && pos > 0 {
+                                        asking.deps.insert(pos);
+                                    }
+                                } else {
+                                    self.fix(env, &w)?;
+                                    asking.clear_singleton_cache();
+                                }
                             }
                         }
                     }
@@ -3927,56 +3949,63 @@ impl Solving {
             Ok(Some(t))
         })();
         asking.cells.pop();
-        let sub_min = asking.min_dep.take();
-        let sub_max = asking.max_dep.take();
-        let depends_above = sub_min.is_some_and(|d| d < my_idx);
+        let mut sub_deps = std::mem::replace(&mut asking.deps, prev_deps);
+        sub_deps.remove(my_idx);
+        let depends_above = !sub_deps.is_empty();
         match (explicit_only, &res) {
             (true, Ok(Some(t))) => {
-                asking.frame_state[my_fid] = FrameState::Closed;
                 asking.answers.insert(asked, CachedAnswer::Some(t.clone()));
                 let mut i = nones_mark;
                 while i < asking.cycle_nones.len() {
-                    if asking.cycle_nones[i].1 >= my_idx {
-                        let (key, _) = asking.cycle_nones.swap_remove(i);
+                    let key = asking.cycle_nones[i];
+                    let depends_on_me = matches!(
+                        asking.answers.get(&key),
+                        Some(CachedAnswer::CycleNone(d)) if d.contains(my_idx)
+                    );
+                    if depends_on_me {
+                        asking.cycle_nones.swap_remove(i);
                         asking.answers.remove(&key);
                     } else {
                         i += 1;
                     }
                 }
-                asking.min_dep = prev_min;
-                asking.max_dep = prev_max;
             }
             (true, Ok(None)) if depends_above => {
-                let dep_min_idx = sub_min.unwrap();
-                let dep_max_idx = sub_max.filter(|&d| d < my_idx).unwrap_or(dep_min_idx);
-                let dep_min_fid = asking.cells[dep_min_idx].1;
-                let dep_max_fid = asking.cells[dep_max_idx].1;
-                asking.frame_state[my_fid] = FrameState::Depends(dep_min_fid);
-                asking.answers.insert(
-                    asked,
-                    CachedAnswer::CycleNone {
-                        min_fid: dep_min_fid,
-                        max_fid: dep_max_fid,
-                    },
-                );
-                asking.cycle_nones.push((asked, dep_max_idx));
-                asking.min_dep = min_opt(prev_min, Some(dep_min_idx));
-                asking.max_dep = max_opt(prev_max, Some(dep_max_idx));
+                for &key in &asking.cycle_nones[nones_mark..] {
+                    if let Some(CachedAnswer::CycleNone(d)) = asking.answers.get_mut(&key)
+                        && d.remove(my_idx)
+                    {
+                        d.union_with(&sub_deps);
+                    }
+                }
+                asking.deps.union_with(&sub_deps);
+                asking.answers.insert(asked, CachedAnswer::CycleNone(sub_deps));
+                asking.cycle_nones.push(asked);
             }
             (true, Ok(None)) => {
-                asking.frame_state[my_fid] = FrameState::Closed;
+                let mut i = nones_mark;
+                while i < asking.cycle_nones.len() {
+                    let key = asking.cycle_nones[i];
+                    let promoted = match asking.answers.get_mut(&key) {
+                        Some(CachedAnswer::CycleNone(d)) => {
+                            d.remove(my_idx);
+                            d.is_empty()
+                        }
+                        _ => true,
+                    };
+                    if promoted {
+                        asking.cycle_nones.swap_remove(i);
+                        asking.answers.insert(key, CachedAnswer::ClosedNone);
+                    } else {
+                        i += 1;
+                    }
+                }
                 asking.answers.insert(asked, CachedAnswer::ClosedNone);
-                asking.cycle_nones.truncate(nones_mark);
-                asking.min_dep = prev_min;
-                asking.max_dep = prev_max;
             }
             _ => {
-                asking.frame_state[my_fid] = FrameState::Closed;
-                for (key, _) in asking.cycle_nones.drain(nones_mark..) {
+                for key in asking.cycle_nones.drain(nones_mark..) {
                     asking.answers.remove(&key);
                 }
-                asking.min_dep = prev_min;
-                asking.max_dep = prev_max;
             }
         }
         res

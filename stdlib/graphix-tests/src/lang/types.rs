@@ -21960,3 +21960,49 @@ async fn rev1230_24_cyclic_read_loop_scales_subcubically() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+run!(
+    rev1230_24_cycle_none_eviction_order_independent,
+    r#"{
+        let or2 = |x: ['a, null], y: 'a| -> 'a select x { null as _ => y, v => v };
+        let split = |x: ['p, 'q], y: &mut 'p, z: &mut 'q| -> i64 0;
+        let run_a = {
+            let r = json::read("7")$;
+            let r2 = json::read("8")$;
+            let mut a_in = r; let mut a = r2;
+            let mut b_in = r2; let mut b = r2;
+            let mut c_in = r2; let mut c = r2;
+            let mut d_in = r2; let mut d = r2;
+            a <- once(or2(a_in, a));
+            b <- once(or2(b_in, b));
+            c <- once(or2(c_in, c));
+            d <- once(or2(d_in, d));
+            let _ = split(a, &mut b_in, &mut c_in);
+            c_in <- b; d_in <- c;
+            a_in <- d; b_in <- d; c_in <- d;
+            let _: [i64, null] = b;
+            let _: [i64, string, null] = r;
+            (r, r2)
+        };
+        let run_b = {
+            let r = json::read("7")$;
+            let r2 = json::read("8")$;
+            let mut a_in = r; let mut a = r2;
+            let mut b_in = r2; let mut b = r2;
+            let mut c_in = r2; let mut c = r2;
+            let mut d_in = r2; let mut d = r2;
+            a <- once(or2(a_in, a));
+            b <- once(or2(b_in, b));
+            c <- once(or2(c_in, c));
+            d <- once(or2(d_in, d));
+            let _ = split(a, &mut c_in, &mut b_in);
+            c_in <- b; d_in <- c;
+            a_in <- d; b_in <- d; c_in <- d;
+            let _: [i64, null] = b;
+            let _: [i64, string, null] = r;
+            (r, r2)
+        };
+        (run_a, run_b)
+    }"#,
+    prints("[[i64:7, i64:8], [i64:7, i64:8]]")
+);
