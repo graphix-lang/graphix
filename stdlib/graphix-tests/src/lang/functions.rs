@@ -2974,6 +2974,19 @@ async fn nested_callback_with_wrapper_preserves_state(mode: Mode) -> Result<()> 
             let open = select step { 2 | 3 => false, _ => true };
             panel(open, |x| panel(true, |x| count(x), x), step)
         }"#,
+        // Wrapper returned by a 2-level curried picker bound to a `let`.
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let traced = |x: i64| -> i64 body(x) + 1000;
+                let p1 = || traced;
+                let p2 = || p1;
+                let run = select x < 0 { true => p2()(), false => body };
+                select open { true => run(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
     ];
     for (idx, code) in cases.iter().enumerate() {
         let (values, _) = run_delta(code, mode).await?;
@@ -3041,6 +3054,39 @@ async fn nested_callback_through_getter_and_setter_closures_preserves_state(
             let open = select step { 2 | 3 => false, _ => true };
             panel(open, |x| panel(true, |x| count(x), x), step)
         }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get1 = || body;
+                let get2 = || get1;
+                let f = get2()();
+                select open { true => f(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get1 = || body;
+                let get2 = || get1;
+                let h = || get2()();
+                select open { true => h()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get1 = || body;
+                let get2 = || get1;
+                let h = || { let f = get2(); f() };
+                select open { true => h()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
     ];
     for (idx, code) in getter_cases.iter().enumerate() {
         let (values, _) = run_delta(code, mode).await?;
@@ -3073,6 +3119,55 @@ async fn nested_callback_through_getter_and_setter_closures_preserves_state(
 }
 
 modes!(nested_callback_through_getter_and_setter_closures_preserves_state);
+
+async fn rec_or_handed_through_curried_getter_deletes_after_write(
+    mode: Mode,
+) -> Result<()> {
+    let cases = [
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            let mut own_slot: F = |x| x;
+            let g_own1 = || own_slot;
+            let mk_own = || g_own1;
+            let h_own = |open: bool, body: F, x: i64| -> i64 {
+                let f = select x < 0 { true => mk_own()(), false => body };
+                select open { true => f(x), false => -1 }
+            };
+            let inner_own = |x: i64| -> i64 h_own(true, |y| count(y), x);
+            own_slot <- select step { 3 => inner_own, _ => never() };
+            h_own(open, inner_own, step)
+        }"#,
+        r#"{
+            type F = fn(x: i64) -> i64;
+            let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let open = select step { 9 | 10 => false, _ => true };
+            let mut own_slot: F = |x| x;
+            let g_own1 = || own_slot;
+            let mk_own = || g_own1;
+            let wrap = || mk_own()();
+            let h_own = |open: bool, body: F, x: i64| -> i64 {
+                let f = select x < 0 { true => wrap(), false => body };
+                select open { true => f(x), false => -1 }
+            };
+            let inner_own = |x: i64| -> i64 h_own(true, |y| count(y), x);
+            own_slot <- select step { 3 => inner_own, _ => never() };
+            h_own(open, inner_own, step)
+        }"#,
+    ];
+    for (idx, code) in cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, 1, 2, 3, 4, 5],
+            "curried getter own case {idx} failed in {mode:?}"
+        );
+    }
+    Ok(())
+}
+
+modes!(rec_or_handed_through_curried_getter_deletes_after_write);
 
 // Nested HOF calls where the callback arrives inside a struct, behind a `&`
 // reference, or invoked through a nested closure pause and resume rather than

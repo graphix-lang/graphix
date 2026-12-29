@@ -183,48 +183,69 @@ fn collect_rhs_captures(rhs: &Node, out: &mut Vec<BindId>) -> bool {
     untraced
 }
 
-fn collect_callee_refs(node: &Node, ctx: &CompileCtx, out: &mut Vec<BindId>) {
+fn collect_callee_refs(
+    node: &Node,
+    ctx: &CompileCtx,
+    depth: u8,
+    out: &mut Vec<(BindId, u8)>,
+) {
     crate::stack::ensure_sufficient(|| match node.view() {
         NodeView::Ref(r) => {
             if ctx.env.by_id.get(&r.id).is_none_or(|b| b.typ.may_hold_fn(&ctx.env)) {
-                out.push(r.id);
+                out.push((r.id, depth));
             }
         }
         NodeView::Lambda(_) => (),
         NodeView::Select(sel) => {
             for (_, arm) in sel.arms.iter() {
-                collect_callee_refs(arm, ctx, out);
+                collect_callee_refs(arm, ctx, depth, out);
             }
         }
         NodeView::Block(b) if !b.module => {
             if let Some(last) = b.children.last() {
-                collect_callee_refs(last, ctx, out);
+                collect_callee_refs(last, ctx, depth, out);
             }
         }
-        NodeView::Sample(s) => collect_callee_refs(&s.arg.node, ctx, out),
-        NodeView::CallSite(cs) => collect_callee_refs(&cs.fnode, ctx, out),
-        _ => node.for_each_child(&mut |c| collect_callee_refs(c, ctx, out)),
+        NodeView::Sample(s) => collect_callee_refs(&s.arg.node, ctx, depth, out),
+        NodeView::CallSite(cs) => collect_callee_refs(
+            &cs.fnode,
+            ctx,
+            depth.saturating_add(1).min(super::MAX_CALL_DEPTH),
+            out,
+        ),
+        _ => node.for_each_child(&mut |c| collect_callee_refs(c, ctx, depth, out)),
     })
 }
 
 /// Collect bindings invoked in call position under `node` (outside nested
-/// lambda bodies) whose call result may hold a function.
-fn collect_called_fns(node: &Node, ctx: &CompileCtx, out: &mut Vec<BindId>) {
+/// lambda bodies) whose call result may hold a function, paired with the call
+/// depth at which each binding is invoked.
+fn collect_called_fns(node: &Node, ctx: &CompileCtx, out: &mut Vec<(BindId, u8)>) {
     fusion::for_each_node(node, &mut |n| {
         if let NodeView::CallSite(cs) = n.view()
             && cs.typ().may_hold_fn(&ctx.env)
         {
-            collect_callee_refs(&cs.fnode, ctx, out);
+            collect_callee_refs(&cs.fnode, ctx, 1, out);
         }
     });
+}
+
+fn push_cap_depth(out: &mut SmallVec<[(BindId, u8); 2]>, id: BindId, depth: u8) {
+    let depth = depth.min(super::MAX_CALL_DEPTH);
+    if let Some(entry) = out.iter_mut().find(|(b, _)| *b == id) {
+        entry.1 = entry.1.max(depth);
+    } else {
+        out.push((id, depth));
+    }
 }
 
 fn expr_collect_callee_captures(
     e: &Expr,
     cap_by_name: &AHashMap<&str, SmallVec<[BindId; 2]>>,
     locals: &[ArcStr],
-    local_caps: &AHashMap<ArcStr, SmallVec<[BindId; 2]>>,
-    out: &mut Vec<BindId>,
+    local_caps: &AHashMap<ArcStr, SmallVec<[(BindId, u8); 2]>>,
+    depth: u8,
+    out: &mut Vec<(BindId, u8)>,
 ) {
     crate::stack::ensure_sufficient(|| match &e.kind {
         ExprKind::Ref { name } => {
@@ -232,23 +253,44 @@ fn expr_collect_callee_captures(
                 if let Some(base) = Path::basename(&name.0)
                     && let Some(ids) = local_caps.get(base)
                 {
-                    out.extend(ids.iter().copied());
+                    for &(id, d) in ids.iter() {
+                        out.push((
+                            id,
+                            depth.saturating_add(d).min(super::MAX_CALL_DEPTH),
+                        ));
+                    }
                 }
             } else if let Some(base) = Path::basename(&name.0)
                 && let Some(ids) = cap_by_name.get(base)
             {
-                out.extend(ids.iter().copied());
+                for &id in ids.iter() {
+                    out.push((id, depth));
+                }
             }
         }
         ExprKind::Lambda(_) => (),
         ExprKind::Select(s) => {
             for (_, arm) in s.arms.iter() {
-                expr_collect_callee_captures(arm, cap_by_name, locals, local_caps, out);
+                expr_collect_callee_captures(
+                    arm,
+                    cap_by_name,
+                    locals,
+                    local_caps,
+                    depth,
+                    out,
+                );
             }
         }
         ExprKind::Block { exprs } => {
             if let Some(last) = exprs.last() {
-                expr_collect_callee_captures(last, cap_by_name, locals, local_caps, out);
+                expr_collect_callee_captures(
+                    last,
+                    cap_by_name,
+                    locals,
+                    local_caps,
+                    depth,
+                    out,
+                );
             }
         }
         ExprKind::BinOp {
@@ -256,7 +298,14 @@ fn expr_collect_callee_captures(
             rhs,
             ..
         } => {
-            expr_collect_callee_captures(rhs, cap_by_name, locals, local_caps, out);
+            expr_collect_callee_captures(
+                rhs,
+                cap_by_name,
+                locals,
+                local_caps,
+                depth,
+                out,
+            );
         }
         ExprKind::Apply(a) => {
             expr_collect_callee_captures(
@@ -264,11 +313,12 @@ fn expr_collect_callee_captures(
                 cap_by_name,
                 locals,
                 local_caps,
+                depth.saturating_add(1).min(super::MAX_CALL_DEPTH),
                 out,
             );
         }
         _ => e.for_each_child(&mut |c| {
-            expr_collect_callee_captures(c, cap_by_name, locals, local_caps, out);
+            expr_collect_callee_captures(c, cap_by_name, locals, local_caps, depth, out);
         }),
     })
 }
@@ -277,27 +327,82 @@ fn expr_collect_value_captures(
     e: &Expr,
     cap_by_name: &AHashMap<&str, SmallVec<[BindId; 2]>>,
     locals: &[ArcStr],
-    local_caps: &AHashMap<ArcStr, SmallVec<[BindId; 2]>>,
-    out: &mut SmallVec<[BindId; 2]>,
+    local_caps: &AHashMap<ArcStr, SmallVec<[(BindId, u8); 2]>>,
+    depth: u8,
+    out: &mut SmallVec<[(BindId, u8); 2]>,
 ) {
     crate::stack::ensure_sufficient(|| match &e.kind {
         ExprKind::Ref { name } => {
-            let ids = if is_local_name(name, locals) {
-                Path::basename(&name.0).and_then(|base| local_caps.get(base))
-            } else {
-                Path::basename(&name.0).and_then(|base| cap_by_name.get(base))
-            };
-            if let Some(ids) = ids {
-                for &id in ids.iter() {
-                    if !out.contains(&id) {
-                        out.push(id);
+            if is_local_name(name, locals) {
+                if let Some(base) = Path::basename(&name.0)
+                    && let Some(ids) = local_caps.get(base)
+                {
+                    for &(id, d) in ids.iter() {
+                        push_cap_depth(out, id, depth.saturating_add(d));
                     }
+                }
+            } else if let Some(base) = Path::basename(&name.0)
+                && let Some(ids) = cap_by_name.get(base)
+            {
+                for &id in ids.iter() {
+                    push_cap_depth(out, id, depth);
                 }
             }
         }
+        ExprKind::Apply(a) => {
+            expr_collect_value_captures(
+                &a.function,
+                cap_by_name,
+                locals,
+                local_caps,
+                depth.saturating_add(1).min(super::MAX_CALL_DEPTH),
+                out,
+            );
+            for (_, arg) in a.args.iter() {
+                expr_collect_value_captures(
+                    arg,
+                    cap_by_name,
+                    locals,
+                    local_caps,
+                    depth,
+                    out,
+                );
+            }
+        }
+        ExprKind::Select(s) => {
+            for (_, arm) in s.arms.iter() {
+                expr_collect_value_captures(
+                    arm,
+                    cap_by_name,
+                    locals,
+                    local_caps,
+                    depth,
+                    out,
+                );
+            }
+        }
+        ExprKind::Block { exprs } => {
+            if let Some(last) = exprs.last() {
+                expr_collect_value_captures(
+                    last,
+                    cap_by_name,
+                    locals,
+                    local_caps,
+                    depth,
+                    out,
+                );
+            }
+        }
+        ExprKind::BinOp {
+            op: BinOp::Sample | BinOp::StrictSample | BinOp::BankedSample,
+            rhs,
+            ..
+        } => {
+            expr_collect_value_captures(rhs, cap_by_name, locals, local_caps, depth, out);
+        }
         ExprKind::Lambda(_) => (),
         _ => e.for_each_child(&mut |c| {
-            expr_collect_value_captures(c, cap_by_name, locals, local_caps, out);
+            expr_collect_value_captures(c, cap_by_name, locals, local_caps, depth, out);
         }),
     })
 }
@@ -306,8 +411,8 @@ fn walk_def_called_captures(
     e: &Expr,
     cap_by_name: &AHashMap<&str, SmallVec<[BindId; 2]>>,
     locals: &mut LPooled<Vec<ArcStr>>,
-    local_caps: &mut LPooled<AHashMap<ArcStr, SmallVec<[BindId; 2]>>>,
-    out: &mut Vec<BindId>,
+    local_caps: &mut LPooled<AHashMap<ArcStr, SmallVec<[(BindId, u8); 2]>>>,
+    out: &mut Vec<(BindId, u8)>,
 ) {
     crate::stack::ensure_sufficient(|| match &e.kind {
         ExprKind::Lambda(_) => (),
@@ -317,6 +422,7 @@ fn walk_def_called_captures(
                 cap_by_name,
                 locals,
                 local_caps,
+                1,
                 out,
             );
             walk_def_called_captures(&a.function, cap_by_name, locals, local_caps, out);
@@ -325,12 +431,13 @@ fn walk_def_called_captures(
             }
         }
         ExprKind::Bind(b) => {
-            let mut val_caps: SmallVec<[BindId; 2]> = SmallVec::new();
+            let mut val_caps: SmallVec<[(BindId, u8); 2]> = SmallVec::new();
             expr_collect_value_captures(
                 &b.value,
                 cap_by_name,
                 locals,
                 local_caps,
+                0,
                 &mut val_caps,
             );
             if b.kind.is_rec() {
@@ -372,11 +479,11 @@ fn walk_def_called_captures(
 }
 
 /// Collect captured bindings of `def` that `def`'s body invokes in call
-/// position when `def` can return a function.
+/// position when `def` can return a function, paired with their call depth.
 pub(crate) fn def_called_captures(
     def: &LambdaDef,
     ctx: &CompileCtx,
-    out: &mut Vec<BindId>,
+    out: &mut Vec<(BindId, u8)>,
 ) {
     if def.is_builtin() || def.is_collection() || !def.sig().rtype.may_hold_fn(&ctx.env) {
         return;
@@ -402,7 +509,7 @@ pub(crate) fn def_called_captures(
     for a in le.args.iter() {
         a.pattern.with_names(&mut |n| locals.push(n.clone()));
     }
-    let mut local_caps: LPooled<AHashMap<ArcStr, SmallVec<[BindId; 2]>>> =
+    let mut local_caps: LPooled<AHashMap<ArcStr, SmallVec<[(BindId, u8); 2]>>> =
         LPooled::take();
     walk_def_called_captures(body, &cap_by_name, &mut locals, &mut local_caps, out);
 }
@@ -410,7 +517,7 @@ pub(crate) fn def_called_captures(
 fn collect_rhs_lambda_called_captures(
     rhs: &Node,
     ctx: &CompileCtx,
-    out: &mut Vec<BindId>,
+    out: &mut Vec<(BindId, u8)>,
 ) {
     fusion::for_each_node(rhs, &mut |n| {
         if let NodeView::Lambda(l) = n.view()
@@ -486,7 +593,7 @@ pub(super) fn record_bind_reads<'a>(
         s: Summary,
         cs: SmallVec<[LambdaInstanceId; 4]>,
         captures: LPooled<Vec<BindId>>,
-        called: LPooled<Vec<BindId>>,
+        called: LPooled<Vec<(BindId, u8)>>,
         untraced: bool,
         impure: bool,
         is_step: bool,
@@ -498,7 +605,7 @@ pub(super) fn record_bind_reads<'a>(
         let mut s = Summary::default();
         let mut cs = SmallVec::new();
         let mut captures: LPooled<Vec<BindId>> = LPooled::take();
-        let mut called: LPooled<Vec<BindId>> = LPooled::take();
+        let mut called: LPooled<Vec<(BindId, u8)>> = LPooled::take();
         let mut untraced = false;
         let holds_fn = ids
             .iter()
@@ -720,20 +827,19 @@ pub(super) fn record_bind_reads<'a>(
     for b in graph.lambda_binds.iter() {
         let mut caps: LPooled<Vec<BindId>> = LPooled::take();
         let untraced = collect_rhs_captures(&b.node, &mut caps);
-        let mut called: LPooled<Vec<BindId>> = LPooled::take();
+        let mut called: LPooled<Vec<(BindId, u8)>> = LPooled::take();
         collect_rhs_lambda_called_captures(&b.node, ctx, &mut called);
         if caps.is_empty() && called.is_empty() && !untraced {
             continue;
         }
         caps.sort_unstable();
         caps.dedup();
-        called.sort_unstable();
-        called.dedup();
+        super::dedup_called(&mut called);
         b.pattern.ids(&mut |id| {
             let cap_ids: Box<[BindId]> =
                 caps.iter().copied().filter(|d| *d != id).collect();
-            let called_ids: Box<[BindId]> =
-                called.iter().copied().filter(|d| *d != id).collect();
+            let called_ids: Box<[(BindId, u8)]> =
+                called.iter().copied().filter(|(d, _)| *d != id).collect();
             if untraced || !cap_ids.is_empty() || !called_ids.is_empty() {
                 merge_bind_reads(
                     &mut map,
@@ -808,8 +914,7 @@ pub(super) fn record_bind_reads<'a>(
         }
         captures.sort_unstable();
         captures.dedup();
-        called.sort_unstable();
-        called.dedup();
+        super::dedup_called(&mut called);
         for id in ids {
             if is_step
                 && !ctx.env.by_id.get(&id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env))
@@ -825,8 +930,8 @@ pub(super) fn record_bind_reads<'a>(
             }
             let cap_ids: Box<[BindId]> =
                 captures.iter().copied().filter(|d| *d != id).collect();
-            let called_ids: Box<[BindId]> =
-                called.iter().copied().filter(|d| *d != id).collect();
+            let called_ids: Box<[(BindId, u8)]> =
+                called.iter().copied().filter(|(d, _)| *d != id).collect();
             if !impure
                 && !s.reads.all
                 && !s.reads.refs
@@ -966,11 +1071,27 @@ fn may_hold_ref(t: &Type, env: &Env) -> bool {
     walk(t, env, &mut seen, &mut seen_abs, &mut cells)
 }
 
-/// Expand `seed` reads into `out` (and called reads into `out_called`),
-/// resolving any binding outside `target_scope` through `map` so writes or
-/// raises from inside helper functions reach the caller-visible bindings they
-/// came from. Calls `watch` on every invisible binding whose `map` entry is
-/// inspected so the worklist re-runs if that entry grows.
+fn bind_returns_fn(ctx: &CompileCtx, id: BindId) -> bool {
+    let Some(b) = ctx.env.by_id.get(&id) else { return false };
+    let t = match &b.typ.resolve_tvars() {
+        Type::Settled(s) => s.typ.clone(),
+        other => other.clone(),
+    };
+    match &t {
+        Type::Fn(ft) => ft.rtype.may_hold_fn(&ctx.env),
+        Type::Set(ts) => ts.iter().any(|m| {
+            let m = m.resolve_tvars();
+            matches!(&m, Type::Fn(ft) if ft.rtype.may_hold_fn(&ctx.env))
+        }),
+        _ => false,
+    }
+}
+
+/// Expand `seed` reads into `out` (and called reads with call depth into
+/// `out_called`), resolving any binding outside `target_scope` through `map`
+/// so writes or raises from inside helper functions reach the caller-visible
+/// bindings they came from. Calls `watch` on every invisible binding whose
+/// `map` entry is inspected so the worklist re-runs if that entry grows.
 #[allow(clippy::too_many_arguments)]
 fn expand_reads_for_scope(
     ctx: &CompileCtx,
@@ -978,45 +1099,52 @@ fn expand_reads_for_scope(
     target: BindId,
     target_scope: Option<&ModPath>,
     seed: &[BindId],
-    seed_called: &[BindId],
+    seed_called: &[(BindId, u8)],
     out: &mut Vec<BindId>,
-    out_called: &mut Vec<BindId>,
+    out_called: &mut Vec<(BindId, u8)>,
     mut watch: impl FnMut(BindId),
 ) {
-    let mut seen: LPooled<IntMap<BindId, bool>> = LPooled::take();
-    let mut stack: LPooled<Vec<(BindId, bool)>> = LPooled::take();
+    let mut seen: LPooled<IntMap<BindId, u8>> = LPooled::take();
+    let mut stack: LPooled<Vec<(BindId, u8)>> = LPooled::take();
     for &id in seed {
-        stack.push((id, seed_called.binary_search(&id).is_ok()));
+        stack.push((id, super::called_depth(seed_called, id)));
     }
-    while let Some((id, called)) = stack.pop() {
+    while let Some((id, depth)) = stack.pop() {
         if id == target {
             continue;
         }
         let prev = seen.get(&id).copied();
-        if prev.is_some_and(|p| p || !called) {
+        if prev.is_some_and(|p| p >= depth) {
             continue;
         }
-        seen.insert(id, prev.unwrap_or(false) || called);
+        seen.insert(id, prev.map_or(depth, |p| p.max(depth)));
         let visible = target_scope.is_none_or(|sc| bind_visible_in(ctx, id, sc));
         if visible {
             out.push(id);
-            if called {
-                out_called.push(id);
+            if depth > 0 {
+                out_called.push((id, depth));
             }
         } else {
             watch(id);
             if let Some(deps) = map.get(&id) {
-                for &d in deps.ids.iter().chain(deps.captures.iter()) {
-                    let dc = called || deps.called_ids.binary_search(&d).is_ok();
-                    stack.push((d, dc));
+                for &d in deps.ids.iter() {
+                    let cd = super::called_depth(&deps.called_ids, d);
+                    stack.push((d, depth.saturating_add(cd).min(super::MAX_CALL_DEPTH)));
+                }
+                if depth > 0 || ctx.var_written(id) || bind_returns_fn(ctx, id) {
+                    let rem = depth.saturating_sub(1);
+                    for &d in deps.captures.iter() {
+                        let cd = super::called_depth(&deps.called_ids, d);
+                        stack
+                            .push((d, rem.saturating_add(cd).min(super::MAX_CALL_DEPTH)));
+                    }
                 }
             }
         }
     }
     out.sort_unstable();
     out.dedup();
-    out_called.sort_unstable();
-    out_called.dedup();
+    super::dedup_called(out_called);
 }
 
 // XCR claude for claude: [perf/low] The build is cubic in a chain of function variables
@@ -1128,13 +1256,13 @@ fn record_deref_and_catch_reads<'a>(
         Connect {
             target: BindId,
             raw_caps: LPooled<Vec<BindId>>,
-            raw_called: LPooled<Vec<BindId>>,
+            raw_called: LPooled<Vec<(BindId, u8)>>,
             untraced: bool,
         },
         Deref {
             src_id: BindId,
             raw_caps: LPooled<Vec<BindId>>,
-            raw_called: LPooled<Vec<BindId>>,
+            raw_called: LPooled<Vec<(BindId, u8)>>,
             untraced: bool,
         },
         Qop {
@@ -1143,7 +1271,7 @@ fn record_deref_and_catch_reads<'a>(
             try_cap: Option<BindId>,
             raw_refs: LPooled<Vec<BindId>>,
             raw_caps: LPooled<Vec<BindId>>,
-            raw_called: LPooled<Vec<BindId>>,
+            raw_called: LPooled<Vec<(BindId, u8)>>,
             untraced: bool,
         },
     }
@@ -1157,15 +1285,14 @@ fn record_deref_and_catch_reads<'a>(
         c.node.refs(&mut refs);
         refs.with_external_refs(|d| raw_caps.push(d));
         let untraced = collect_rhs_captures(&c.node, &mut raw_caps);
-        let mut raw_called: LPooled<Vec<BindId>> = LPooled::take();
+        let mut raw_called: LPooled<Vec<(BindId, u8)>> = LPooled::take();
         collect_called_fns(&c.node, ctx, &mut raw_called);
         collect_rhs_lambda_called_captures(&c.node, ctx, &mut raw_called);
         raw_caps.retain(|d| *d != c.id);
         raw_caps.sort_unstable();
         raw_caps.dedup();
-        raw_called.retain(|d| *d != c.id);
-        raw_called.sort_unstable();
-        raw_called.dedup();
+        raw_called.retain(|(d, _)| *d != c.id);
+        super::dedup_called(&mut raw_called);
         if untraced || !raw_caps.is_empty() || !raw_called.is_empty() {
             items.push(WorkItem::Connect {
                 target: c.id,
@@ -1181,13 +1308,12 @@ fn record_deref_and_catch_reads<'a>(
         cd.rhs.refs(&mut refs);
         refs.with_external_refs(|d| raw_caps.push(d));
         let untraced = collect_rhs_captures(&cd.rhs, &mut raw_caps);
-        let mut raw_called: LPooled<Vec<BindId>> = LPooled::take();
+        let mut raw_called: LPooled<Vec<(BindId, u8)>> = LPooled::take();
         collect_called_fns(&cd.rhs, ctx, &mut raw_called);
         collect_rhs_lambda_called_captures(&cd.rhs, ctx, &mut raw_called);
         raw_caps.sort_unstable();
         raw_caps.dedup();
-        raw_called.sort_unstable();
-        raw_called.dedup();
+        super::dedup_called(&mut raw_called);
         items.push(WorkItem::Deref { src_id: cd.src_id, raw_caps, raw_called, untraced });
     }
     for &(catch_id, raised_node) in qops.iter() {
@@ -1206,15 +1332,14 @@ fn record_deref_and_catch_reads<'a>(
         refs.with_external_refs(|d| raw_refs.push(d));
         let mut raw_caps: LPooled<Vec<BindId>> = LPooled::take();
         let untraced = collect_rhs_captures(raised_node, &mut raw_caps);
-        let mut raw_called: LPooled<Vec<BindId>> = LPooled::take();
+        let mut raw_called: LPooled<Vec<(BindId, u8)>> = LPooled::take();
         collect_called_fns(raised_node, ctx, &mut raw_called);
         collect_rhs_lambda_called_captures(raised_node, ctx, &mut raw_called);
         raw_refs.sort_unstable();
         raw_refs.dedup();
         raw_caps.sort_unstable();
         raw_caps.dedup();
-        raw_called.sort_unstable();
-        raw_called.dedup();
+        super::dedup_called(&mut raw_called);
         items.push(WorkItem::Qop {
             catch_id,
             catch_holds,
@@ -1254,7 +1379,7 @@ fn record_deref_and_catch_reads<'a>(
         }
     };
     let mut t_caps: LPooled<Vec<BindId>> = LPooled::take();
-    let mut t_called: LPooled<Vec<BindId>> = LPooled::take();
+    let mut t_called: LPooled<Vec<(BindId, u8)>> = LPooled::take();
     let mut dep_ids: LPooled<Vec<BindId>> = LPooled::take();
     let mut cap_ids: LPooled<Vec<BindId>> = LPooled::take();
     let mut seen_src: LPooled<IntSet<BindId>> = LPooled::take();
@@ -1428,8 +1553,7 @@ fn record_deref_and_catch_reads<'a>(
                         &mut t_called,
                         |b| watch(&mut dependents, b, idx),
                     );
-                    t_called.sort_unstable();
-                    t_called.dedup();
+                    super::dedup_called(&mut t_called);
                     if *untraced
                         || !dep_ids.is_empty()
                         || !cap_ids.is_empty()
@@ -1482,8 +1606,7 @@ fn record_deref_and_catch_reads<'a>(
                         &mut t_called,
                         |b| watch(&mut dependents, b, idx),
                     );
-                    t_called.sort_unstable();
-                    t_called.dedup();
+                    super::dedup_called(&mut t_called);
                     if *untraced
                         || !dep_ids.is_empty()
                         || !cap_ids.is_empty()

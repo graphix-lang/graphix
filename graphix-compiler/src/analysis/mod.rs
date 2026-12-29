@@ -108,6 +108,31 @@ fn varies_hit(deps: &BindReads, root_epoch: u64, fork_stamp: u64) -> Option<bool
     }
 }
 
+/// Cap on tracked curried call depth in `BindReads` / `Calls::names` /
+/// `ExecCtx::search` so cyclic bindings terminate in bounded work.
+pub(crate) const MAX_CALL_DEPTH: u8 = 4;
+
+pub(crate) fn dedup_called(v: &mut Vec<(BindId, u8)>) {
+    v.retain(|(_, d)| *d > 0);
+    v.sort_unstable_by_key(|&(id, _)| id);
+    let mut write = 0;
+    for read in 0..v.len() {
+        let (id, d) = v[read];
+        let d = d.min(MAX_CALL_DEPTH);
+        if write > 0 && v[write - 1].0 == id {
+            v[write - 1].1 = v[write - 1].1.max(d);
+        } else {
+            v[write] = (id, d);
+            write += 1;
+        }
+    }
+    v.truncate(write);
+}
+
+pub(crate) fn called_depth(slice: &[(BindId, u8)], id: BindId) -> u8 {
+    slice.binary_search_by_key(&id, |&(b, _)| b).map_or(0, |i| slice[i].1)
+}
+
 /// Direct reads, lambda captures, and initializer purity of a binding
 /// (including its static callees), kept on [`CompileCtx`] for transitive read
 /// closure in `seq`/`seqq` planning and `#[pure]` verification.
@@ -120,7 +145,7 @@ pub(crate) struct BindReads {
     untraced: bool,
     ids: Box<[BindId]>,
     captures: Box<[BindId]>,
-    called_ids: Box<[BindId]>,
+    called_ids: Box<[(BindId, u8)]>,
     varies_epoch: u64,
     varies: bool,
 }
@@ -155,6 +180,17 @@ fn merge_id_slices(a: &[BindId], b: &[BindId]) -> Box<[BindId]> {
     merged.drain(..).collect()
 }
 
+fn merge_called_slices(a: &[(BindId, u8)], b: &[(BindId, u8)]) -> Box<[(BindId, u8)]> {
+    if a.is_empty() && b.is_empty() {
+        return Box::new([]);
+    }
+    let mut merged: LPooled<Vec<(BindId, u8)>> = LPooled::take();
+    merged.extend_from_slice(a);
+    merged.extend_from_slice(b);
+    dedup_called(&mut merged);
+    merged.drain(..).collect()
+}
+
 impl BindReads {
     pub(crate) fn union(&self, other: &Self) -> Self {
         Self {
@@ -165,7 +201,7 @@ impl BindReads {
             untraced: self.untraced || other.untraced,
             ids: merge_id_slices(&self.ids, &other.ids),
             captures: merge_id_slices(&self.captures, &other.captures),
-            called_ids: merge_id_slices(&self.called_ids, &other.called_ids),
+            called_ids: merge_called_slices(&self.called_ids, &other.called_ids),
             varies_epoch: 0,
             varies: false,
         }
@@ -182,7 +218,11 @@ impl Pack for BindReads {
             0
         } else {
             varint_len(self.called_ids.len() as u64)
-                + self.called_ids.iter().map(|id| id.encoded_len()).sum::<usize>()
+                + self
+                    .called_ids
+                    .iter()
+                    .map(|(id, _)| id.encoded_len() + 1)
+                    .sum::<usize>()
         };
         1 + varint_len(self.ids.len() as u64)
             + self.ids.iter().map(|id| id.encoded_len()).sum::<usize>()
@@ -209,8 +249,9 @@ impl Pack for BindReads {
         }
         if !self.called_ids.is_empty() {
             encode_varint(self.called_ids.len() as u64, buf);
-            for id in self.called_ids.iter() {
+            for (id, d) in self.called_ids.iter() {
                 id.encode(buf)?;
+                buf.put_u8(*d);
             }
         }
         Ok(())
@@ -235,7 +276,12 @@ impl Pack for BindReads {
             let nk = decode_varint(buf)? as usize;
             let mut v = Vec::with_capacity(crate::image::prealloc(nk));
             for _ in 0..nk {
-                v.push(BindId::decode(buf)?);
+                let id = BindId::decode(buf)?;
+                let d = u8::decode(buf)?;
+                if d == 0 || d > MAX_CALL_DEPTH {
+                    return Err(PackError::InvalidFormat);
+                }
+                v.push((id, d));
             }
             v.into_boxed_slice()
         } else {
@@ -376,6 +422,10 @@ impl CompileCtx {
     // Pin:
     // lang::functions::nested_callback_through_getter_and_setter_closures_preserves_state
     // (all 4 modes).
+    // 2026-12-29 gemini: Updated BindReads::called_ids and def_called_captures to store
+    // (BindId, u8) call depth so let f = get2()(), let h = || get2()(); h()(x), and let h
+    // = || { let f = get2(); f() }; h()(x) preserve full call depth (pinned in
+    // nested_callback_through_getter_and_setter_closures_preserves_state).
     /// Each binding the value of `id` may be read from, paired with the call
     /// depth at which it is invoked to produce a callee (`0` = value only), and
     /// whether `id` may also be a function made where `id` is bound or written.
@@ -385,26 +435,17 @@ impl CompileCtx {
         call_depth: u8,
         f: &mut dyn FnMut(BindId, u8),
     ) -> bool {
-        const MAX_CALL_DEPTH: u8 = 4;
         let map = self.bind_reads.lock();
         let Some(reads) = map.get(&id) else { return false };
-        let is_called = |d: BindId| reads.called_ids.binary_search(&d).is_ok();
         for &dep in reads.ids.iter() {
-            let d = if is_called(dep) {
-                call_depth.saturating_add(1).min(MAX_CALL_DEPTH)
-            } else {
-                call_depth
-            };
-            f(dep, d);
+            let cd = called_depth(&reads.called_ids, dep);
+            f(dep, call_depth.saturating_add(cd).min(MAX_CALL_DEPTH));
         }
         if call_depth > 0 || self.var_written(id) {
+            let rem = call_depth.saturating_sub(1);
             for &dep in reads.captures.iter() {
-                let d = if is_called(dep) {
-                    call_depth.max(1)
-                } else {
-                    call_depth.saturating_sub(1)
-                };
-                f(dep, d);
+                let cd = called_depth(&reads.called_ids, dep);
+                f(dep, rem.saturating_add(cd).min(MAX_CALL_DEPTH));
             }
         }
         reads.untraced || !reads.captures.is_empty()

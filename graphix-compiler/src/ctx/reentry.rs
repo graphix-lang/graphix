@@ -72,9 +72,7 @@ impl Reads {
     }
 }
 
-/// Cap on tracked curried call depth in `Calls::names` / `ExecCtx::search`
-/// so cyclic bindings terminate in bounded work.
-const MAX_CALL_DEPTH: u8 = 4;
+use crate::analysis::MAX_CALL_DEPTH;
 
 /// The function a call runs is one of these.
 #[derive(Default)]
@@ -247,17 +245,14 @@ impl<'a> Calls<'a> {
                     && !d.is_builtin()
                     && !d.is_collection()
                 {
-                    let mut called_caps: LPooled<Vec<BindId>> = LPooled::take();
+                    let mut called_caps: LPooled<Vec<(BindId, u8)>> = LPooled::take();
                     analysis::def_called_captures(d, &self.ctx.cx, &mut called_caps);
-                    called_caps.sort_unstable();
-                    called_caps.dedup();
+                    analysis::dedup_called(&mut called_caps);
+                    let rem = call_depth.saturating_sub(1);
                     d.captured_ids(&mut |cap| {
                         if self.is_visible(cap, &d.scope.lexical) {
-                            let d = if called_caps.binary_search(&cap).is_ok() {
-                                call_depth
-                            } else {
-                                call_depth.saturating_sub(1)
-                            };
+                            let cd = analysis::called_depth(&called_caps, cap);
+                            let d = rem.saturating_add(cd).min(MAX_CALL_DEPTH);
                             names.push((cap, at, d));
                         }
                     });
@@ -434,6 +429,11 @@ impl ExecCtx<'_> {
     // trigger recursion. Pin:
     // lang::functions::nested_callback_with_wrapper_preserves_state (all 4 modes;
     // rec_or_handed_through_closure_captured_mut_deletes_after_write stays green).
+    // 2026-12-29 gemini: Updated BindReads::called_ids and def_called_captures to store
+    // (BindId, u8) call depth (capped at MAX_CALL_DEPTH=4) so curried getters bound to
+    // lets (mk_own()(), wrap = || mk_own()(), p2()()) preserve full call depth. Added
+    // pin lang::functions::rec_or_handed_through_curried_getter_deletes_after_write and
+    // curried picker case in nested_callback_with_wrapper_preserves_state.
     /// Whether the value of `id` is or holds `target`. Follows closure
     /// captures only while `follow_depth > 0` (the binding is invoked in call
     /// position to produce a callee).
@@ -523,16 +523,13 @@ impl ExecCtx<'_> {
                         && !d.is_collection()
                         && d.sig().rtype.may_hold_fn(&self.cx.env)
                     {
-                        let mut called_caps: LPooled<Vec<BindId>> = LPooled::take();
+                        let mut called_caps: LPooled<Vec<(BindId, u8)>> = LPooled::take();
                         analysis::def_called_captures(d, &self.cx, &mut called_caps);
-                        called_caps.sort_unstable();
-                        called_caps.dedup();
+                        analysis::dedup_called(&mut called_caps);
+                        let rem = follow.saturating_sub(1);
                         d.captured_ids(&mut |id| {
-                            let child_follow = if called_caps.binary_search(&id).is_ok() {
-                                follow
-                            } else {
-                                follow.saturating_sub(1)
-                            };
+                            let cd = analysis::called_depth(&called_caps, id);
+                            let child_follow = rem.saturating_add(cd).min(MAX_CALL_DEPTH);
                             let prev = seen_binds.get(&id).copied();
                             if prev.is_some_and(|p| p >= child_follow) {
                                 return;
