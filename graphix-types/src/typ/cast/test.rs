@@ -1580,3 +1580,258 @@ fn failing_whole_member_and_interleaved_ref_aliases_do_not_demote_filling_struct
         Ok(Value::Map(Map::default()))
     );
 }
+
+#[test]
+fn fields_changed_ranks_outermost_record_dropped_fields_before_nested() {
+    use crate::rep;
+
+    let (env, _) = typed(&[], "null");
+    let cast_marked = |t_str: &str, v: Value, unnamed: Unnamed| {
+        let t = parsed(&env, t_str);
+        let out = t.cast_with(&env, None, v, CastInput::Marked, true, unnamed).unwrap();
+        format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &out })
+    };
+
+    let v_two = rep::structure([
+        (literal!("id"), Value::I64(1)),
+        (
+            literal!("cfg"),
+            rep::structure([
+                (literal!("k"), Value::I64(2)),
+                (literal!("x"), Value::I64(3)),
+                (literal!("y"), Value::I64(4)),
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        cast_marked("[{id: i64}, {id: i64, cfg: {k: i64}}]", v_two, Unnamed::Dropped),
+        "{cfg: {k: 2}, id: 1}"
+    );
+
+    let v_one = rep::structure([
+        (literal!("id"), Value::I64(1)),
+        (
+            literal!("cfg"),
+            rep::structure([
+                (literal!("k"), Value::I64(2)),
+                (literal!("x"), Value::I64(3)),
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        cast_marked("[{id: i64}, {id: i64, cfg: {k: i64}}]", v_one, Unnamed::Dropped),
+        "{cfg: {k: 2}, id: 1}"
+    );
+
+    let item = |k: i64| {
+        rep::structure([(literal!("k"), Value::I64(k)), (literal!("x"), Value::I64(0))])
+    };
+    let v_arr = rep::structure([
+        (literal!("id"), Value::I64(1)),
+        (literal!("items"), Value::Array([item(1), item(2), item(3)].into())),
+        (literal!("rev"), Value::I64(9)),
+    ]);
+    assert_eq!(
+        cast_marked(
+            "[{id: i64, items: Array<{k: i64}>, rev: i64}, {id: i64}]",
+            v_arr,
+            Unnamed::Dropped
+        ),
+        "{id: 1, items: [{k: 1}, {k: 2}, {k: 3}], rev: 9}"
+    );
+}
+
+#[test]
+fn data_form_beats_loose_tuple_struct_and_abstract_defers_filling_struct() {
+    use crate::{
+        BindId, SourcePosition,
+        abstract_value::{CastHook, ValueHookDispatch, with_value_hooks},
+        env::ImplDef,
+        expr::Origin,
+        typ::CoreTrait,
+    };
+
+    let (mut env, _) = typed(
+        &[
+            ("P", "Abstract<i64>"),
+            ("Arr", "Abstract<Array<(string, i64)>>"),
+            ("ArrU8", "Abstract<Array<(string, u8)>>"),
+        ],
+        "null",
+    );
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    for name in ["P", "Arr", "ArrU8"] {
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract {
+                id: AbstractId::of(&root, name),
+                params: TypSlice::from_iter([]),
+            },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods: imhm::Map::new(),
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    }
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+
+    let value = |v| crate::expr::parser::parse_literal_value(v).unwrap();
+    let fmt = |t_str: &str, v: Value| {
+        let t = parsed(&env, t_str);
+        let out = t.try_cast_value(&env, v).unwrap();
+        format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &out })
+    };
+
+    with_value_hooks(&hooks, || {
+        assert_eq!(
+            fmt("[Array<string>, (`A, `B)]", value(r#"["A", "B"]"#)),
+            r#"["A", "B"]"#
+        );
+        assert_eq!(fmt("[Array<i64>, (P, i64)]", value("[1, 2]")), "[1, 2]");
+        assert_eq!(
+            fmt("[Array<(string, string)>, {k: `A}]", value(r#"[["k", "A"]]"#)),
+            r#"[("k", "A")]"#
+        );
+        assert_eq!(
+            fmt("[{a: [i64, null], b: i64}, Arr]", value(r#"[["b", 1]]"#)),
+            r#"Arr([("b", 1)])"#
+        );
+        assert_eq!(
+            fmt(
+                "[{a: [i64, null], b: i64}, Array<(string, i64)>, ArrU8]",
+                value(r#"[["b", 1000]]"#)
+            ),
+            "{a: null, b: 1000}"
+        );
+        assert_eq!(
+            fmt(
+                "[{a: [i64, null], b: f64}, Array<(string, f64)>, {b: i64}]",
+                value(r#"[["b", 1.5]]"#)
+            ),
+            "{a: null, b: 1.5}"
+        );
+    });
+}
+
+#[test]
+fn shared_generic_recursive_source_cast_is_linear_in_depth() {
+    use crate::rep;
+
+    let (env, target) = typed(
+        &[
+            ("T<'a>", "[`Leaf('a), `Node(T<'a>, T<'a>)]"),
+            ("U", "[`Leaf(string), `Node(U, U)]"),
+            ("OptT<'a>", "[`Leaf('a), `Node([OptT<'a>, null], [OptT<'a>, null])]"),
+            ("OptU", "[`Leaf(string), `Node([OptU, null], [OptU, null])]"),
+        ],
+        "U",
+    );
+    let src = parsed(&env, "T<i64>");
+    let build = |depth: usize| {
+        let mut v = rep::make_variant(literal!("Leaf"), [Value::I64(1)]);
+        for _ in 0..depth {
+            v = rep::make_variant(literal!("Node"), [v.clone(), v]);
+        }
+        v
+    };
+
+    for depth in [14usize, 20] {
+        let v = build(depth);
+        super::CAST_MEMBERS.with(|n| n.set(0));
+        let res = target.cast_with(
+            &env,
+            Some(&src),
+            v,
+            CastInput::Data,
+            true,
+            Unnamed::Refused,
+        );
+        let steps = super::CAST_MEMBERS.with(|n| n.get());
+        assert!(res.is_ok(), "depth {depth}: {res:?}");
+        assert!(steps <= 4 * depth, "depth {depth} took {steps} cast_member calls");
+    }
+
+    let opt_src = parsed(&env, "OptT<i64>");
+    let opt_dst = parsed(&env, "OptU");
+    let v = build(14);
+    super::CAST_MEMBERS.with(|n| n.set(0));
+    let res = opt_dst.cast_with(
+        &env,
+        Some(&opt_src),
+        v,
+        CastInput::Data,
+        true,
+        Unnamed::Refused,
+    );
+    let steps = super::CAST_MEMBERS.with(|n| n.get());
+    assert!(res.is_ok(), "opt depth 14: {res:?}");
+    assert!(steps <= 8 * 14, "opt depth 14 took {steps} cast_member calls");
+}
+
+#[test]
+fn strict_marked_union_refusal_names_unnamed_field() {
+    use crate::rep;
+
+    let (env, _) = typed(&[("A", "{id: i64}"), ("B", "{name: string}")], "null");
+    let v =
+        rep::structure([(literal!("id"), Value::I64(1)), (literal!("x"), Value::I64(2))]);
+    for t_str in ["[{id: i64}, null]", "[A, B]"] {
+        let t = parsed(&env, t_str);
+        let err = t
+            .cast_with(&env, None, v.clone(), CastInput::Marked, true, Unnamed::Refused)
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("the type names no field x"), "{t_str} refused with: {msg}");
+    }
+
+    let v3 = rep::structure([
+        (literal!("a"), Value::I64(2)),
+        (literal!("id"), Value::I64(1)),
+        (literal!("x"), Value::I64(3)),
+    ]);
+    let t = parsed(&env, "[{id: i64}, {id: i64, a: i64}]");
+    let err = t
+        .cast_with(&env, None, v3, CastInput::Marked, true, Unnamed::Refused)
+        .unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("the type names no field x"),
+        "expected best member refusal naming x, got: {msg}"
+    );
+}
+
+#[test]
+fn converting_union_keeps_arrays_and_lists_before_tuples_and_structs() {
+    let check = |t_str: &str, v_str: &str, want: &str| {
+        let (env, t) = typed(&[], t_str);
+        let v = crate::expr::parser::parse_literal_value(v_str).unwrap();
+        let out = t.try_cast_value(&env, v).unwrap();
+        let got = format!("{}", crate::typ::TVal { env: &env, typ: &t, v: &out });
+        assert_eq!(got, want, "{t_str} on {v_str}");
+    };
+    check("[Array<string>, (string, string)]", r#"["A", 7]"#, r#"["A", "7"]"#);
+    check(
+        "[List<Array<i64>>, Array<(string, i64)>, {a: i64}]",
+        r#"[["a", "2"]]"#,
+        r#"[("a", 2)]"#,
+    );
+    check("[Array<i64>, (i64, i64)]", "[1, true]", "[1, 1]");
+}

@@ -515,3 +515,94 @@ run!(cast_union_filling_struct_survives_failing_whole_and_interleaved_ref_aliase
     matches!(v, Ok(Value::String(s))
         if &**s == "{a: null, b: 1000, c: 2} | {a: null, b: 7} | {}")
 }; FuseExpect::Jit);
+
+run!(pack_read_outermost_record_beats_nested_dropped_fields, r#"{
+    type V1 = {id: i64};
+    type V2 = {id: i64, cfg: {k: i64}};
+    type W = [{id: i64, items: Array<{k: i64}>, rev: i64}, {id: i64}];
+    let r1: [V1, V2] = pack::read(pack::write_bytes({id: 1, cfg: {k: 2, x: 3, y: 4}})$)$;
+    let r2: [V1, V2] = pack::read(pack::write_bytes({id: 1, cfg: {k: 2, x: 3}})$)$;
+    let r3: W = pack::read(pack::write_bytes({id: 1, rev: 9, items: [{k: 1, x: 0}, {k: 2, x: 0}, {k: 3, x: 0}]})$)$;
+    "[r1] | [r2] | [r3]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == "{cfg: {k: 2}, id: 1} | {cfg: {k: 2}, id: 1} | {id: 1, items: [{k: 1}, {k: 2}, {k: 3}], rev: 9}")
+}; FuseExpect::Jit);
+
+run!(cast_data_form_beats_loose_and_abstract_defers_filling_struct, r#"{
+    type P = Abstract<i64>;
+    impl Cast for P {};
+    type Arr = Abstract<Array<(string, i64)>>;
+    impl Cast for Arr {};
+    let a: Any = ["A", "B"];
+    let b: Any = [1, 2];
+    let c: Any = [["k", "A"]];
+    let d: Any = [["b", 1]];
+    let r1 = cast<[Array<string>, (`A, `B)]>(a)$;
+    let r2 = cast<[Array<i64>, (P, i64)]>(b)$;
+    let r3 = cast<[Array<(string, string)>, {k: `A}]>(c)$;
+    let r4 = cast<[{a: [i64, null], b: i64}, Arr]>(d)$;
+    "[r1] | [r2] | [r3] | [r4]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"["A", "B"] | [1, 2] | [("k", "A")] | Arr([("b", 1)])"#)
+}; FuseExpect::Jit);
+
+run!(pack_admits_bare_abstract_endpoint_round_trip, r#"{
+    type Port = Abstract<i64>;
+    impl Cast for Port {};
+    type Endpoint = Abstract<[Port, string]>;
+    impl Cast for Endpoint {
+        let from_value = |v| select cast<[Port, string]>(v) {
+            error as e => e,
+            "" => error(`InvalidCast("an endpoint needs a name")),
+            x => Endpoint(x)
+        }
+    };
+    let eps: Array<Endpoint> = [Endpoint(Port(80)), Endpoint("80"), Endpoint("http")];
+    let back: Array<Endpoint> = pack::read(pack::write_bytes(eps)$)$;
+    (back == eps, "[back]")
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 2
+            && xs[0] == Value::Bool(true)
+            && xs[1] == Value::from(r#"[Endpoint(Port(80)), Endpoint("80"), Endpoint("http")]"#))
+}; FuseExpect::Jit);
+
+run!(pack_refuses_bare_abstract_tuple_with_string_inside_custom_from_value, r#"{
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Box = Abstract<[(Meters, i64), (f64, string)]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[(Meters, i64), (f64, string)]>(v) { error as e => e, x => Box(x) }
+    };
+    pack::write_bytes(Box((Meters(5.0), 1)))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(pack_read_strict_union_refusal_names_unnamed_field, r#"{
+    type Err = [`PackError(string), `InvalidCast(string), sys::io::IOError, `Eof];
+    type A = {id: i64};
+    type B = {name: string};
+    let b = pack::write_bytes({id: 1, x: 2})$;
+    let r1: Result<[{id: i64}, null], Err> = pack::read(#strict: true, b);
+    let r2: Result<[A, B], Err> = pack::read(#strict: true, b);
+    ("[r1]", "[r2]")
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Array(xs))
+        if xs.len() == 2
+            && matches!(&xs[0], Value::String(s) if s.contains("the type names no field x"))
+            && matches!(&xs[1], Value::String(s) if s.contains("the type names no field x")))
+}; FuseExpect::Jit);
+
+run!(cast_converting_union_preserves_array_and_list_order, r#"{
+    let a: Any = ["A", 7];
+    let b: Any = [["a", "2"]];
+    let c: Any = [1, true];
+    let r1 = cast<[Array<string>, (string, string)]>(a)$;
+    let r2 = cast<[List<Array<i64>>, Array<(string, i64)>, {a: i64}]>(b)$;
+    let r3 = cast<[Array<i64>, (i64, i64)]>(c)$;
+    "[r1] | [r2] | [r3]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"["A", "7"] | [("a", 2)] | [1, 1]"#)
+}; FuseExpect::Jit);

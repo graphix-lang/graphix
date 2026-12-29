@@ -1353,3 +1353,361 @@ fn pack_refusal_tracks_bare_abstract_mode_for_custom_from_value() {
         assert!(every.is_none(), "WIRE_EVERY_PATH should also admit {ok}");
     }
 }
+
+#[test]
+fn bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding() {
+    use crate::{
+        BindId, SourcePosition,
+        env::ImplDef,
+        expr::{ModPath, Origin},
+        typ::CoreTrait,
+    };
+    use triomphe::Arc;
+
+    let (mut env, _) = typed(
+        &[
+            ("Port", "Abstract<i64>"),
+            ("Meters", "Abstract<f64>"),
+            ("Astr", "Abstract<string>"),
+            ("Aarr", "Abstract<Array<i64>>"),
+            ("ATuple", "Abstract<(i64, i64)>"),
+            ("AVar", "Abstract<`Foo>"),
+            ("Alist", "Abstract<List<i64>>"),
+            ("Wrap<'a>", "Abstract<'a>"),
+            ("StrOrInt", "Abstract<[string, i64]>"),
+            ("InnerFromVal", "Abstract<i64>"),
+            ("Endpoint", "Abstract<[Port, string]>"),
+            ("OkPortBool", "Abstract<[Port, bool]>"),
+            ("OkPortBytes", "Abstract<[Port, bytes]>"),
+            ("OkPortTuple", "Abstract<[Port, (i64, i64)]>"),
+            ("OkPortStruct", "Abstract<[Port, {a: i64}]>"),
+            ("OkPortArr", "Abstract<[Port, Array<i64>]>"),
+            ("OkStrPayloadTag", "Abstract<[Astr, `Tag(string)]>"),
+            ("OkArrTupleDisjoint", "Abstract<[Array<Meters>, (string, string)]>"),
+            ("OkArrArrDisjoint", "Abstract<[Array<Meters>, Array<string>]>"),
+            ("OkMapDisjoint", "Abstract<[Map<string, Meters>, Map<string, string>]>"),
+            ("OkErrDisjoint", "Abstract<[Error<Meters>, Error<string>]>"),
+            ("OkTupleDiffTags", "Abstract<[(Meters, `A), (f64, `B)]>"),
+            ("OkTupleNull", "Abstract<[(Meters, i64), (f64, null)]>"),
+            ("OkStructDiffFields", "Abstract<[{a: Meters}, {b: f64}]>"),
+            ("OkListArrNull", "Abstract<[List<Meters>, Array<null>]>"),
+            ("OkWrapDisjoint", "Abstract<[Wrap<Port>, Wrap<string>]>"),
+            ("OkUnionAbsDisjoint", "Abstract<[StrOrInt, bool]>"),
+            ("OkMergedTupleSameAbs", "Abstract<[(Meters, i64), (Meters, string)]>"),
+            ("TMi", "(Meters, i64)"),
+            ("TMs", "(Meters, string)"),
+            ("BadTupleFlip", "Abstract<[(Meters, i64), (string, f64)]>"),
+            ("BadTupleSameAbsStr", "Abstract<[TMi, TMs]>"),
+            (
+                "BadTupleSameAbsTwoPos",
+                "Abstract<[(Meters, i64, bool), (Meters, string, i64)]>",
+            ),
+            ("BadSameTagStr", "Abstract<[`M(Meters), `M(string)]>"),
+            ("BadStructStr", "Abstract<[{a: Meters}, {a: string}]>"),
+            ("BadStructOpt", "Abstract<[{a: Meters}, {a: f64, b: [i64, null]}]>"),
+            ("BadListStr", "Abstract<[List<Meters>, List<string>]>"),
+            ("BadListArrStr", "Abstract<[List<Meters>, Array<string>]>"),
+            ("BadAarrArrStr", "Abstract<[Aarr, Array<string>]>"),
+            ("BadAarrListStr", "Abstract<[Aarr, List<string>]>"),
+            ("BadATupleStr", "Abstract<[ATuple, (string, string)]>"),
+            ("BadAVarStr", "Abstract<[AVar, string]>"),
+            ("BadAlistArrStr", "Abstract<[Alist, Array<string>]>"),
+            ("BadInnerFromValStr", "Abstract<[InnerFromVal, string]>"),
+            ("ArrM", "Array<Meters>"),
+            ("BadArrStruct", "Abstract<[Array<Array<[string, Meters]>>, {a: f64}]>"),
+            ("BadRecNull", "Abstract<[BadRecNull, null]>"),
+            ("BadArrPrim", "Abstract<[ArrM, array]>"),
+            ("BadAbsAny", "Abstract<[(Meters, i64), (Any, string)]>"),
+            ("BadUnionAbsTag", "Abstract<[StrOrInt, `Tag]>"),
+        ],
+        "i64",
+    );
+    let root = ModPath::root();
+    impl_cast(
+        &mut env,
+        &["Port", "Meters", "Astr", "Aarr", "ATuple", "AVar", "Alist", "StrOrInt"],
+    );
+
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    let tv = crate::typ::TVar::empty_named(literal!("a"));
+    let raw = Type::Abstract {
+        id: AbstractId::of(&root, "Wrap"),
+        params: crate::TypSlice::from_iter([Type::TVar(tv)]),
+    };
+    let sealed = crate::typ::SchemeGraph::seal_declared(&raw);
+    let sr = match &sealed {
+        Type::Abstract { params, .. } => match &params[0] {
+            Type::Scheme(sr) => sr.clone(),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    env.register_impl(Arc::new(ImplDef {
+        trait_id: CoreTrait::Cast.id(),
+        trait_anchor: BindId::new(),
+        target: sealed,
+        params: Arc::from_iter([sr]),
+        scope: root.clone(),
+        methods: imhm::Map::new(),
+        declared: false,
+        load: None,
+        pos,
+        ori: ori.clone(),
+    }))
+    .unwrap();
+
+    let mut reg_from = |name: &str| {
+        let mut methods = imhm::Map::new();
+        methods = methods.insert(CompactString::const_new("from_value"), BindId::new()).0;
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract {
+                id: AbstractId::of(&root, name),
+                params: crate::TypSlice::from_iter([]),
+            },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods,
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    };
+    for name in [
+        "InnerFromVal",
+        "Endpoint",
+        "OkPortBool",
+        "OkPortBytes",
+        "OkPortTuple",
+        "OkPortStruct",
+        "OkPortArr",
+        "OkStrPayloadTag",
+        "OkArrTupleDisjoint",
+        "OkArrArrDisjoint",
+        "OkMapDisjoint",
+        "OkErrDisjoint",
+        "OkTupleDiffTags",
+        "OkTupleNull",
+        "OkStructDiffFields",
+        "OkListArrNull",
+        "OkWrapDisjoint",
+        "OkUnionAbsDisjoint",
+        "OkMergedTupleSameAbs",
+        "BadTupleFlip",
+        "BadTupleSameAbsStr",
+        "BadTupleSameAbsTwoPos",
+        "BadSameTagStr",
+        "BadStructStr",
+        "BadStructOpt",
+        "BadListStr",
+        "BadListArrStr",
+        "BadAarrArrStr",
+        "BadAarrListStr",
+        "BadATupleStr",
+        "BadAVarStr",
+        "BadAlistArrStr",
+        "BadInnerFromValStr",
+        "BadArrStruct",
+        "BadRecNull",
+        "BadArrPrim",
+        "BadAbsAny",
+        "BadUnionAbsTag",
+    ] {
+        reg_from(name);
+    }
+
+    let check = |s: &str| {
+        let t = parse_type(s).unwrap().scope_refs(&root);
+        t.seed_refs(&env);
+        t.pack_refusal(&env)
+    };
+
+    for ok in [
+        "Endpoint",
+        "OkPortBool",
+        "OkPortBytes",
+        "OkPortTuple",
+        "OkPortStruct",
+        "OkPortArr",
+        "OkStrPayloadTag",
+        "OkArrTupleDisjoint",
+        "OkArrArrDisjoint",
+        "OkMapDisjoint",
+        "OkErrDisjoint",
+        "OkTupleDiffTags",
+        "OkTupleNull",
+        "OkStructDiffFields",
+        "OkListArrNull",
+        "OkWrapDisjoint",
+        "OkUnionAbsDisjoint",
+        "OkMergedTupleSameAbs",
+    ] {
+        assert!(check(ok).is_none(), "PackData should admit {ok}");
+        WIRE_EVERY_PATH.with(|p| p.set(true));
+        let every = check(ok);
+        WIRE_EVERY_PATH.with(|p| p.set(false));
+        assert!(every.is_none(), "WIRE_EVERY_PATH should also admit {ok}");
+    }
+    for bad in [
+        "BadTupleFlip",
+        "BadTupleSameAbsStr",
+        "BadTupleSameAbsTwoPos",
+        "BadSameTagStr",
+        "BadStructStr",
+        "BadStructOpt",
+        "BadListStr",
+        "BadListArrStr",
+        "BadAarrArrStr",
+        "BadAarrListStr",
+        "BadATupleStr",
+        "BadAVarStr",
+        "BadAlistArrStr",
+        "BadInnerFromValStr",
+        "BadArrStruct",
+        "BadRecNull",
+        "BadArrPrim",
+        "BadAbsAny",
+        "BadUnionAbsTag",
+    ] {
+        assert!(check(bad).is_some(), "PackData should refuse {bad}");
+        WIRE_EVERY_PATH.with(|p| p.set(true));
+        let every = check(bad);
+        WIRE_EVERY_PATH.with(|p| p.set(false));
+        assert!(every.is_some(), "WIRE_EVERY_PATH should also refuse {bad}");
+    }
+}
+
+#[test]
+fn bare_abstract_stored_values_read_back_when_pack_admits() {
+    use crate::{
+        BindId, SourcePosition,
+        abstract_value::{CastHook, ValueHookDispatch, to_marked_data, with_value_hooks},
+        env::ImplDef,
+        expr::{ModPath, Origin},
+        rep::{self, decode_marked_data, encode_marked_data},
+        typ::CoreTrait,
+    };
+    use triomphe::Arc;
+
+    let (mut env, _) = typed(
+        &[
+            ("Port", "Abstract<i64>"),
+            ("Meters", "Abstract<f64>"),
+            ("Feet", "Abstract<f64>"),
+            ("Astr", "Abstract<string>"),
+            ("Aarr", "Abstract<Array<i64>>"),
+            ("ATuple", "Abstract<(i64, i64)>"),
+            ("Outer", "Abstract<i64>"),
+        ],
+        "i64",
+    );
+    impl_cast(&mut env, &["Port", "Meters", "Feet", "Astr", "Aarr", "ATuple"]);
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    let outer_id = AbstractId::of(&root, "Outer");
+    let mut from_methods = imhm::Map::new();
+    from_methods =
+        from_methods.insert(CompactString::const_new("from_value"), BindId::new()).0;
+    env.register_impl(Arc::new(ImplDef {
+        trait_id: CoreTrait::Cast.id(),
+        trait_anchor: BindId::new(),
+        target: Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) },
+        params: Arc::from_iter([]),
+        scope: root.clone(),
+        methods: from_methods,
+        declared: false,
+        load: None,
+        pos,
+        ori,
+    }))
+    .unwrap();
+
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, g| g.name != "Outer",
+    };
+
+    const ABS_LEAVES: &[&str] = &["Port", "Meters", "Feet", "Astr", "Aarr", "ATuple"];
+    const ALL_LEAVES: &[&str] = &[
+        "i64", "u64", "f64", "f32", "decimal", "string", "bool", "null", "duration",
+        "bytes", "`A", "`B", "Port", "Meters", "Feet", "Astr", "Aarr", "ATuple",
+    ];
+    let fill = |g: &mut Gen, shape: &str, must_abs: bool| {
+        let mut out = CompactString::default();
+        let n = shape.matches('?').count();
+        let force_at = if must_abs && n > 0 { Some(g.pick(n)) } else { None };
+        let mut idx = 0;
+        for c in shape.chars() {
+            if c == '?' {
+                if force_at == Some(idx) {
+                    out.push_str(g.one(ABS_LEAVES));
+                } else {
+                    out.push_str(g.one(ALL_LEAVES));
+                }
+                idx += 1;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+
+    let mut g = Gen(0x517cc1b727220a95);
+    let (mut admitted, mut refused) = (0usize, 0usize);
+    with_value_hooks(&hooks, || {
+        for _ in 0..2000 {
+            let s1 = g.shape(2);
+            let s2 = if g.pick(2) == 0 { s1.clone() } else { g.shape(2) };
+            let m1 = fill(&mut g, &s1, true);
+            let m2 = fill(&mut g, &s2, false);
+            let union_str = format_compact!("[{m1}, {m2}]");
+            let u = parse_type(&union_str).unwrap().scope_refs(&root).normalize();
+            u.seed_refs(&env);
+            let mut env = env.clone();
+            let mut rep = (**env.abstract_reps.get(&outer_id).unwrap()).clone();
+            rep.rep = u.clone();
+            env.abstract_reps.insert(outer_id, Arc::new(rep));
+            let outer_ty =
+                Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) };
+            match outer_ty.pack_refusal(&env) {
+                Some(_) => refused += 1,
+                None => {
+                    admitted += 1;
+                    for _ in 0..6 {
+                        let inner_val = g.value(&env, &u);
+                        let wrapped = crate::abstract_value::wrap(
+                            outer_id,
+                            literal!("Outer"),
+                            crate::TypSlice::from_iter([]),
+                            inner_val.clone(),
+                        );
+                        let marked = to_marked_data(&wrapped).unwrap();
+                        let mut buf = Vec::new();
+                        encode_marked_data(&marked, &mut buf).unwrap();
+                        let decoded = decode_marked_data(&mut &*buf).unwrap();
+                        let (_, bare) = rep::abstract_data(&decoded).unwrap();
+                        let back = u.cast_value(&env, bare.clone());
+                        assert!(
+                            identical(&inner_val, &back),
+                            "bare-abstract {u}: wrote {inner_val:?}, bare {bare:?}, read {back:?}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+    assert!(admitted > 400 && refused > 200, "{admitted} admitted, {refused} refused");
+}
