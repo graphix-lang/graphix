@@ -1,21 +1,16 @@
 use crate::{
     CFlag, CompileCtx, Node, PendingImport, Scope,
-    env::{Env, Glob, ListModule, OpenList, Unsettled, UseSite, WaitingGlob, WaitingUse},
-    expr::{
-        At, Decorations, Expr, ExprKind, ModPath, Name, Origin, Sig, SigKind, UseItem,
-        seq::SEQ_READS,
-    },
+    env::{Env, Glob, ListModule, OpenList},
+    expr::{At, Expr, ModPath, Name, Origin, Sig, UseItem},
     node::Nop,
     typ::Type,
 };
-use ahash::AHashMap;
 use anyhow::Result;
-use compact_str::format_compact;
 use enumflags2::BitFlags;
-use netidx_value::Value;
-use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
+
+pub(crate) use crate::env::WaitingList;
 
 /// The glob the `use` item `item` installs at `scope`; `None` when it
 /// is no glob.
@@ -37,7 +32,7 @@ pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
 }
 
 /// Whether statement `e` of a list declares a module there: what
-/// [`Unsettled`] records of it is no longer to come once it begins.
+/// [`crate::env::Unsettled`] records of it is no longer to come once it begins.
 pub(crate) fn declares_module(e: &Expr) -> bool {
     Env::declares_module(e)
 }
@@ -49,45 +44,9 @@ pub(crate) fn list_modules<'a>(
     Env::list_modules(exprs)
 }
 
-/// A `use` of a statement list, or of an interface, not installed yet.
-pub(crate) struct Waiting<'a> {
-    pub(crate) stmt: usize,
-    pub(super) pos: crate::SourcePosition,
-    pub(super) ori: &'a Arc<Origin>,
-    reexport: bool,
-    items: &'a [UseItem],
-    dec: Option<&'a Decorations>,
-    /// Its path is read through what a declaration still to come may bring.
-    changes_later: bool,
-    /// Why, where that was found by reading the path.
-    pub(super) refused: Option<anyhow::Error>,
-}
-
-pub(crate) type WaitingList<'a> = SmallVec<[Waiting<'a>; 8]>;
-
-impl<'a> Waiting<'a> {
-    fn new(
-        stmt: usize,
-        pos: crate::SourcePosition,
-        ori: &'a Arc<Origin>,
-        reexport: bool,
-        items: &'a [UseItem],
-        dec: Option<&'a Decorations>,
-    ) -> Self {
-        let (changes_later, refused) = (false, None);
-        Self { stmt, pos, ori, reexport, items, dec, changes_later, refused }
-    }
-}
-
 /// The `use`s of the interface `sig`.
 pub(crate) fn sig_uses(sig: &Sig) -> WaitingList<'_> {
-    let uses = sig.items.iter().enumerate().filter_map(|(i, si)| match &si.kind {
-        SigKind::Use { reexport, names } => {
-            Some(Waiting::new(i, si.pos, &si.ori, *reexport, names, None))
-        }
-        _ => None,
-    });
-    uses.collect()
+    Env::sig_uses(sig)
 }
 
 /// Install each `use` of `waiting` that can be: a path's first name is what
@@ -105,19 +64,6 @@ pub(super) fn drain_uses(
     waiting: &mut WaitingList,
     later_trait: &dyn Fn(&str) -> bool,
 ) -> Result<()> {
-    let n = waiting.len();
-    if n == 0 {
-        return Ok(());
-    }
-    let stmts: SmallVec<[(UseSite, bool, &[UseItem], Option<&Decorations>); 8]> = waiting
-        .iter()
-        .map(|w| (UseSite { pos: w.pos, ori: w.ori.clone() }, w.reexport, w.items, w.dec))
-        .collect();
-    let mut remaining: SmallVec<[usize; 8]> = (0..n).collect();
-    let mut changes_later: SmallVec<[bool; 8]> =
-        waiting.iter().map(|w| w.changes_later).collect();
-    let mut refused: SmallVec<[Option<anyhow::Error>; 8]> =
-        waiting.iter_mut().map(|w| w.refused.take()).collect();
     let mut on_pending = |key, entry, pos, ori: &Arc<Origin>| {
         pending.push(PendingImport {
             scope: scope.clone(),
@@ -127,155 +73,27 @@ pub(super) fn drain_uses(
             ori: ori.clone(),
         });
     };
-    let res = env.drain_use_list(
-        scope,
-        replace,
-        &stmts,
-        &mut remaining,
-        &mut changes_later,
-        &mut refused,
-        later_trait,
-        &mut on_pending,
-    );
-    let mut old = std::mem::take(waiting);
-    let mut slots: SmallVec<[Option<Waiting>; 8]> = old.drain(..).map(Some).collect();
-    for id in remaining {
-        let mut w = slots[id].take().expect("waiting slot");
-        w.changes_later = changes_later[id];
-        w.refused = refused[id].take();
-        waiting.push(w);
-    }
-    res
+    env.drain_uses(scope, replace, waiting, later_trait, &mut on_pending)
 }
 
 /// `use` statements in a statement list that could not be installed when
 /// the list opened because their path crosses a `mod` or `trait` the list
 /// itself declares; retried after each such declaration compiles.
-pub(crate) struct WaitingUses<'a> {
-    waiting: WaitingList<'a>,
-    modules: SmallVec<[&'a str; 8]>,
-    traits: SmallVec<[(usize, &'a str); 4]>,
-    settled_from: usize,
-}
+pub(crate) struct WaitingUses<'a>(crate::env::WaitingUses<'a>);
 
 impl<'a> WaitingUses<'a> {
     pub(crate) fn is_waiting(&self, stmt: usize) -> bool {
-        self.waiting.iter().any(|w| w.stmt == stmt)
+        self.0.is_waiting(stmt)
     }
 
     /// Whether the list declares a module or a trait.
     pub(crate) fn brings(&self) -> bool {
-        !self.modules.is_empty() || !self.traits.is_empty()
+        self.0.brings()
     }
 
     /// Each module and trait the list declares, `true` for a module.
     pub(crate) fn declared(&self) -> impl Iterator<Item = (&'a str, bool)> {
-        let modules = self.modules.iter().map(|m| (*m, true));
-        modules.chain(self.traits.iter().map(|(_, t)| (*t, false)))
-    }
-
-    fn unsettled_entries(
-        &self,
-        env: &Env,
-        scope: &ModPath,
-    ) -> (SmallVec<[WaitingUse; 8]>, SmallVec<[WaitingGlob; 4]>) {
-        let mut uses = SmallVec::new();
-        let mut globs = SmallVec::new();
-        if self.waiting.is_empty() || !self.brings() {
-            return (uses, globs);
-        }
-        // Map reachable names to `Some(stmt_idx)` when they name an uncompiled
-        // trait of this list, or `None` when they name a module or non-trait.
-        let mut reachable: LPooled<AHashMap<&str, Option<usize>>> = LPooled::take();
-        for &m in self.modules.iter() {
-            reachable.insert(m, None);
-        }
-        for &(si, t) in self.traits.iter() {
-            if si >= self.settled_from {
-                reachable.insert(t, Some(si));
-            }
-        }
-        let mut marked: SmallVec<[bool; 8]> =
-            smallvec::smallvec![false; self.waiting.len()];
-        loop {
-            let mut progress = false;
-            for (idx, &Waiting { items, changes_later, .. }) in
-                self.waiting.iter().enumerate()
-            {
-                if marked[idx] {
-                    continue;
-                }
-                let depends = changes_later
-                    || items.iter().any(|item| {
-                        env.use_level_segment(scope, item)
-                            .is_some_and(|(lead, _)| reachable.contains_key(lead))
-                    });
-                if depends {
-                    marked[idx] = true;
-                    progress = true;
-                    for item in items.iter() {
-                        let Some(bound) = item.bound_name() else { continue };
-                        let trait_stmt = env
-                            .use_level_segment(scope, item)
-                            .filter(|(_, rem)| *rem == 0)
-                            .and_then(|(lead, _)| reachable.get(lead).copied().flatten());
-                        reachable.entry(bound).or_insert(trait_stmt);
-                    }
-                }
-            }
-            if !progress {
-                break;
-            }
-        }
-        for (idx, &Waiting { items, .. }) in self.waiting.iter().enumerate() {
-            if !marked[idx] {
-                continue;
-            }
-            for item in items.iter() {
-                let (values_only, lead_trait_stmt) = match env
-                    .use_level_segment(scope, item)
-                {
-                    Some((lead, 0)) => (false, reachable.get(lead).copied().flatten()),
-                    Some((lead, 1)) => match reachable.get(lead).copied().flatten() {
-                        Some(si) => (true, Some(si)),
-                        None => (false, None),
-                    },
-                    _ => (false, None),
-                };
-                let path = format_compact!("{}", item.path);
-                if item.is_glob() {
-                    globs.push(WaitingGlob { path, values_only, lead_trait_stmt });
-                } else if let Some(bound) = item.bound_name() {
-                    uses.push(WaitingUse {
-                        bound: bound.into(),
-                        path,
-                        values_only,
-                        lead_trait_stmt,
-                    });
-                }
-            }
-        }
-        (uses, globs)
-    }
-
-    fn record_waiting(&self, env: &mut Env, scope: &ModPath) {
-        let (uses, globs) = self.unsettled_entries(env, scope);
-        if !uses.is_empty() || !globs.is_empty() {
-            env.update_waiting_uses(scope, uses, globs)
-        }
-    }
-
-    fn drain(
-        &mut self,
-        env: &mut Env,
-        pending: &mut Vec<PendingImport>,
-        replace: bool,
-        scope: &ModPath,
-    ) -> Result<()> {
-        let Self { waiting, traits, settled_from, .. } = self;
-        let later_trait =
-            |lead: &str| traits.iter().any(|(si, t)| si >= settled_from && *t == lead);
-        drain_uses(env, pending, replace, scope, waiting, &later_trait)
+        self.0.declared()
     }
 
     pub(crate) fn retry_in(
@@ -286,17 +104,16 @@ impl<'a> WaitingUses<'a> {
         scope: &ModPath,
         settled_from: usize,
     ) -> Result<bool> {
-        self.settled_from = settled_from;
-        if self.waiting.is_empty() {
-            return Ok(false);
-        }
-        // a waiting path is held back here, not by the entries of the list,
-        // its own among them
-        env.update_waiting_uses(scope, SmallVec::new(), SmallVec::new());
-        let before = self.waiting.len();
-        self.drain(env, pending, replace, scope)?;
-        self.record_waiting(env, scope);
-        Ok(self.waiting.len() < before)
+        let mut on_pending = |key, entry, pos, ori: &Arc<Origin>| {
+            pending.push(PendingImport {
+                scope: scope.clone(),
+                key,
+                entry,
+                pos,
+                ori: ori.clone(),
+            });
+        };
+        self.0.retry_in(env, replace, scope, settled_from, &mut on_pending)
     }
 
     pub(crate) fn retry(
@@ -344,7 +161,7 @@ impl<'a> WaitingUses<'a> {
 /// trait compiles; a `use` installed here is a no-op at its statement. An
 /// import whose target does not exist yet is pending, as one a statement
 /// installs is. A name the list declares twice is refused here
-/// ([`Redeclared`]).
+/// ([`crate::env::Redeclared`]).
 ///
 /// Opens the list ([`Env::open_list`]): the entry it replaces is returned
 /// for [`Env::close_list`].
@@ -356,35 +173,18 @@ pub(crate) fn install_uses_in<'a>(
     module: bool,
     exprs: &[&'a Expr],
 ) -> Result<(WaitingUses<'a>, Option<OpenList>)> {
-    let n = exprs.len();
-    let uses = exprs.iter().enumerate().filter_map(|(i, e)| match &e.kind {
-        ExprKind::Use { reexport, names } if module || i + 1 < n => {
-            Some(Waiting::new(i, e.pos, &e.ori, *reexport, names, e.dec.as_deref()))
-        }
-        _ => None,
-    });
-    let waiting = uses.collect();
-    let mut modules = SmallVec::new();
-    let mut traits = SmallVec::new();
-    for (i, e) in exprs.iter().enumerate() {
-        declared_modules(e, &mut |name| modules.push(name.name.as_str()));
-        if let ExprKind::Trait(t) = &e.kind {
-            traits.push((i, t.name.as_str()));
-        }
-    }
-    let mut wu = WaitingUses { waiting, modules, traits, settled_from: 0 };
-    let later = Unsettled {
-        modules: list_modules(exprs.iter().copied()),
-        traits: wu.traits.iter().map(|&(i, t)| (i, t.into())).collect(),
-        ..Unsettled::default()
+    let mut on_pending = |key, entry, pos, ori: &Arc<Origin>| {
+        pending.push(PendingImport {
+            scope: scope.clone(),
+            key,
+            entry,
+            pos,
+            ori: ori.clone(),
+        });
     };
-    let reopened = env.open_list(scope, later);
-    if let Err(e) = wu.drain(env, pending, replace, scope) {
-        env.close_list(scope, reopened);
-        return Err(e);
-    }
-    wu.record_waiting(env, scope);
-    Ok((wu, reopened))
+    let (wu, reopened) =
+        env.install_uses(scope, replace, module, exprs, &mut on_pending)?;
+    Ok((WaitingUses(wu), reopened))
 }
 
 pub(crate) fn install_uses<'a>(
@@ -431,17 +231,6 @@ pub(crate) fn settle_list_imports(ctx: &mut CompileCtx, mark: usize) {
 /// passes it to `Env::imported_view` as a package grant.
 pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a str> {
     env.bare_package_use(item)
-}
-
-/// The imports of a `use` a lowering reads by the paths they name, which no
-/// lookup goes through.
-fn mark_read(env: &Env, scope: &ModPath, dec: Option<&Decorations>) {
-    let attrs = dec.iter().flat_map(|d| d.attrs.iter());
-    for arg in attrs.filter(|a| a.name == SEQ_READS).flat_map(|a| a.args.iter()) {
-        if let ExprKind::Constant(Value::String(n)) = &arg.kind {
-            env.mark_import_used(scope, n)
-        }
-    }
 }
 
 /// Compile the items of a `use` statement, or of a signature's `use`,
@@ -495,7 +284,7 @@ pub(crate) fn compile_use(
         items,
     )
     .at(&spec)?;
-    mark_read(&ctx.env, &scope.lexical, spec.dec.as_deref());
+    ctx.env.mark_use_read(&scope.lexical, spec.dec.as_deref());
     crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
     Ok(Nop::new(Type::Bottom))
 }

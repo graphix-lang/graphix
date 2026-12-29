@@ -5793,10 +5793,11 @@ run!(
     FuseExpect::Jit
 );
 
-// rev1228g-26: inner glob `use c::*` shadows outer explicit `use a::b` for both
-// `use b::x; x` and qualified `b::x` inside `on` and `seq` lambdas.
+// rev1228g-26: inner glob `use c::*` shadows outer explicit `use a::b` (written
+// inside the lambda as well as at module root) for both `use b::x; x` and
+// qualified `b::x` inside `on`, `seq`, and `seqq` lambdas.
 run!(
-    // CR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, so it does not
+    // XCR claude for claude: [test-gap/medium] This passes on ee2c0d2c3, so it does not
     // pin (rev1228g-26): the bug needs the alias, `use a::b`, inside the lambda. The
     // probe gives 11 there and 21 here. The same part of
     // `rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod` puts the
@@ -5806,29 +5807,42 @@ run!(
     // apart, counted by work and not by the clock. probe:
     // design/review-2026-12-26/repro/rev1229-42-inner-glob-shadows-alias/main.gx
     // (rev1229-42)
+    // 2026-12-29 gemini: Moved use a::b inside the lambda in
+    // lang::modules::rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda
+    // and
+    // expr::seq::test::rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod;
+    // replaced the 2s wall-clock check in
+    // node::module::test::drain_uses_multi_glob_order_independent_and_scales_linearly
+    // with 800 block globs plus deterministic work-count tests
+    // env::lexical::use_order::tests::drain_uses_block_globs_scale_linearly and
+    // deep_nesting::many_globs_in_a_block_check_in_linear_time.
     rev1228g_26_inner_glob_shadows_outer_alias_in_on_and_seq_lambda,
-    is(Value::String("21-22-23-11".into())),
+    is(Value::String("21-22-23-24-11".into())),
     "/test.gx" => r#"
         mod a;
         mod c;
-        use a::b;
+        let mut x = 1;
         let f_on_use = |p| on p {
-            let g = |z| { use c::*; use b::x; x + z };
+            let g = |z| { use a::b; { use c::*; use b::x; x + z } };
             g(p)
         };
         let f_on_qual = |p| on p {
-            let g = |z| { use c::*; b::x + z };
+            let g = |z| { use a::b; { use c::*; b::x + z } };
             g(p)
         };
         let f_seq = |p| seq p {
-            let g = |z| { use c::*; use b::x; x + z };
+            let g = |z| { use a::b; { use c::*; use b::x; x + z } };
+            g(p)
+        };
+        let f_seqq = |p| seqq p {
+            let g = |z| { use a::b; { use c::*; use b::x; x + z } };
             g(p)
         };
         let f_outer = |p| on p {
-            let g = |z| b::x + z;
+            let g = |z| { use a::b; b::x + z };
             g(p)
         };
-        let result = "[f_on_use(1)]-[f_on_qual(2)]-[f_seq(3)]-[f_outer(1)]"
+        let result = "[f_on_use(1)]-[f_on_qual(2)]-[f_seq(3)]-[f_seqq(4)]-[f_outer(1)]"
     "#,
     "/test/a.gx" => r#"
         mod b;
@@ -5975,3 +5989,105 @@ run!(
     "#;
     FuseExpect::Jit
 );
+
+// rev1229-37: a function calling a trait method (as an eta value or via a nested
+// lambda) is not refused because an impl of that trait captures an open `let mut`.
+run!(
+    rev1229_37_trait_impl_capturing_open_mut_not_refused_in_caller,
+    is(Value::String("1 0|1 5|2 5".into())),
+    "/test.gx" => r#"
+        trait Sh { val sh: fn(self) -> string };
+        type A = Abstract<i64>;
+        let mut st = 0;
+        impl Sh for A { let sh = |self| "[self.0] [st]" };
+        let mut t = 0;
+        t <- select t { 0 => 1, _ => never() };
+        st <- select t { 1 => 5, _ => never() };
+        let f = |xs: Array<A>| array::map(xs, Sh::sh);
+        let g_wrap = |p: A| { let g = |q: A| Sh::sh(q); g(p) };
+        let r1 = f([A(1)])[0]$;
+        let r2 = g_wrap(A(2));
+        let mut seen0 = "";
+        seen0 <- select (t, r1) { (0, s) => s, _ => never() };
+        let result = select (t, seen0, r1, r2) {
+            (1, "1 0", "1 5", "2 5") => "[seen0]|[r1]|[r2]",
+            _ => never()
+        }
+    "#;
+    FuseExpect::Jit
+);
+
+// rev1229-38: a `seq` step's `let x` does not hijack an outer item that a later
+// step's lambda imports by `use` (exact import, glob, renamed `use self::y as z`,
+// or differing types), in `seq` and `seqq` alike.
+run!(
+    rev1229_38_seq_step_let_does_not_shadow_later_lambda_import,
+    is(Value::String("4-4-4-(77, 1000)-1-4-1".into())),
+    "/test.gx" => r#"
+        mod a;
+        use a::x;
+        let y = 1000;
+        let mut m = 1000;
+        let ev = 1;
+        let plain = { let x = 77; let f = |q| { use self::a::x; x }; f(0) };
+        let s1 = seq ev { let x = 77; let f = |q| { use self::a::x; x }; let v = f(0); v };
+        let s2 = seq ev { let x = 77; let f = |q| { use self::a::*; x }; let v = f(0); v };
+        let s3 = seq ev { let y = 77; let f = |q| { use self::y as z; (y, z) }; let v = f(0); v };
+        let s4 = seq ev { let y = "seventy"; let f = |q| { use self::y as z; z - 999 }; let v = f(0); v };
+        let q1 = seqq ev { let x = 77; let f = |q| { use self::a::x; x }; let v = f(0); v };
+        let q2 = seqq ev {
+            m <- 1000;
+            let m = "seventy";
+            let f = |q| { use self::m as z; z - 999 };
+            let v = f(0);
+            v
+        };
+        let result = "[plain]-[s1]-[s2]-[s3]-[s4]-[q1]-[q2]"
+    "#,
+    "/test/a.gx" => r#"
+        let x = 4
+    "#;
+    FuseExpect::Jit
+);
+
+// rev1229-39: under `CFlag::ReplaceImports` (REPL), a second `use` of a name
+// inside an `on`, `seq`, or `seqq` lambda overrides the first just as outside.
+async fn rev1229_39_replace_imports_in_on_seq_seqq_lambda(mode: Mode) -> Result<()> {
+    use ahash::AHashMap;
+    use arcstr::literal;
+    use graphix_compiler::{
+        CFlag,
+        expr::{VfsEntry, VfsResolver},
+    };
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    use netidx_core::path::Path;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+    let vfs = VfsResolver::new(AHashMap::from_iter([
+        (Path::from("/a.gx"), VfsEntry::from(literal!("let x = 1; let v = 11"))),
+        (Path::from("/b.gx"), VfsEntry::from(literal!("let x = 50; let v = 60"))),
+    ]));
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![vfs], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags() | CFlag::ReplaceImports),
+    )
+    .await?;
+    let _a = ctx.rt.compile(literal!("mod a")).await?;
+    let _b = ctx.rt.compile(literal!("mod b")).await?;
+    for src in [
+        literal!("{ let f = |q| { use a::x; use b::x; x }; f(0) }"),
+        literal!("on 1 { let f = |q| { use a::x; use b::x; x }; f(0) }"),
+        literal!("seq 1 { let f = |q| { use a::x; use b::x; x }; f(0) }"),
+        literal!("seqq 1 { let f = |q| { use a::x; use b::x; x }; f(0) }"),
+    ] {
+        let r = ctx.rt.compile(src.clone()).await?;
+        let v = next_update(&ctx.rt, &mut rx, r.exprs[0].id).await?;
+        assert_eq!(v, Value::I64(50), "expected 50 for {src}, got {v}");
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(rev1229_39_replace_imports_in_on_seq_seqq_lambda);

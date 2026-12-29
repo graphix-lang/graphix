@@ -6,9 +6,8 @@ use super::{
     is_function, lambda_sampling, let_bind, let_mut_bind, let_pat, machine_state, never,
     note_lowered, pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
-        EntryBase, Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names,
-        imported_reads, issue_expr, redirect, rewrite, rewrite_target, rewrite_with,
-        scope,
+        EntryBase, Issue, Names, Redirect, Resolve, Rewrite, fn_names, imported_reads,
+        issue_expr, redirect, rewrite, rewrite_target, rewrite_with, scope, shadow,
     },
     sample, select, simple_name, strip_live, written_cell,
 };
@@ -585,7 +584,7 @@ impl<'a> Machine<'a> {
         Resolve::new(self.env, self.scope_path)
     }
 
-    // CR claude for claude: [bug/medium] In a `seq`, a step's `let x` is read in place
+    // XCR claude for claude: [bug/medium] In a `seq`, a step's `let x` is read in place
     // of the outer `x` a later lambda imports. `seq ev { let x = 77; let f = |q| { use
     // package::a::x; x }; let v = f(0); v }` with `use a::x` outside gives 77;
     // ee2c0d2c3, `seqq` and a plain block give 4. A glob import, and `{ use self::y as
@@ -597,6 +596,11 @@ impl<'a> Machine<'a> {
     // have `EnvRewriter::new` leave it out of the outer lookup. probe:
     // design/review-2026-12-26/repro/rev1229-38-seq-step-let-shadows-import/main.gx,
     // rev1229-38-seq-step-let-shadows-import/refused.gx (rev1229-38)
+    // 2026-12-29 gemini: Added EntryBase::Local for seq step locals in
+    // Machine::snapshot and treated Entry(_, EntryBase::Local) as local in
+    // EnvRewriter::new so outer imports of the same name are not hijacked. Pinned by
+    // lang::modules::rev1229_38_seq_step_let_does_not_shadow_later_lambda_import and
+    // expr::seq::test::rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod.
     /// The step's entry snapshot of `e`'s external variables and completed
     /// local lets, `live` aside (`design/seq_blocks.md` §5). Each read goes
     /// to a cell filled at the
@@ -613,7 +617,7 @@ impl<'a> Machine<'a> {
                 return;
             }
             let source = match redirect(name, visible) {
-                Some(Redirect::Local(_)) => Some((name.clone(), EntryBase::Source)),
+                Some(Redirect::Local(_)) => Some((name.clone(), EntryBase::Local)),
                 Some(Redirect::Cell(c)) => {
                     Some((ModPath::from([c.as_str()]), EntryBase::Cell(c.clone())))
                 }
@@ -781,7 +785,6 @@ impl<'a> Machine<'a> {
         visible: &Names,
     ) -> Result<Tails> {
         let mut vis = scope(visible);
-        let mut local = LocalScope::new(self.res());
         let mut tails = Tails::new();
         let none = Sink::new();
         for (i, stmt) in stmts.iter().enumerate() {
@@ -790,7 +793,7 @@ impl<'a> Machine<'a> {
             let next = ensure_sufficient(|| self.lower_stmt(stmt, sink, &vis))?;
             self.patch(&tails, first);
             tails = next;
-            local.shadow(stmt, &mut vis);
+            shadow(stmt, &mut vis);
             if let ExprKind::Bind(b) = &stmt.kind {
                 b.pattern.with_names(&mut |n| {
                     vis.entry(n.clone()).or_insert_with(|| Redirect::Local(n.clone()));
@@ -864,7 +867,7 @@ impl<'a> Machine<'a> {
                 let snap = self.snapshot(&value, sink, visible);
                 let snapped = &snap.map;
                 let mut vis = scope(snapped);
-                LocalScope::new(self.res()).shadow(stmt, &mut vis);
+                shadow(stmt, &mut vis);
                 let result = self.result;
                 let k = match self.bound_lambda(b, &value, snapped) {
                     Some((name, bind)) => {
@@ -1089,7 +1092,6 @@ impl<'a> Machine<'a> {
         let pos = spec.pos;
         let res = self.res();
         let mut vis = scope(visible);
-        let mut local = LocalScope::new(res);
         let mut body: LPooled<Vec<Expr>> = LPooled::take();
         let mut vals: LPooled<Vec<Expr>> = LPooled::take();
         for (i, s) in exprs.iter().enumerate() {
@@ -1111,7 +1113,7 @@ impl<'a> Machine<'a> {
                     let Some(name) = b.pattern.single_bind() else {
                         return Err(anyhow!("can't use rec on a complex pattern").at(s));
                     };
-                    local.shadow(s, &mut vis);
+                    shadow(s, &mut vis);
                     let value = rewrite(&b.value, &vis, res);
                     let mut bind = ExprKind::Bind(Arc::new(BindExpr {
                         kind: BindKind::Rec,
@@ -1146,7 +1148,7 @@ impl<'a> Machine<'a> {
                             ));
                         }
                     }
-                    local.shadow(s, &mut vis);
+                    shadow(s, &mut vis);
                 }
                 ExprKind::Connect { name, at, value, kind } => {
                     let value = self.stmt_value(&decorated(value, &s.dec), &vis)?;
@@ -1168,7 +1170,7 @@ impl<'a> Machine<'a> {
                 }
                 _ if is_declaration(s) => {
                     body.push(rewrite(s, &vis, res));
-                    local.shadow(s, &mut vis);
+                    shadow(s, &mut vis);
                     continue;
                 }
                 _ => body.push(let_bind(s.pos, &v, None, self.stmt_value(s, &vis)?)),

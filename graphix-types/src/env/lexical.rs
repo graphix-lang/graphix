@@ -91,6 +91,13 @@ pub struct ScopeNames {
 pub struct InputHold(pub(super) std::sync::Arc<InputTables>);
 
 impl InputHold {
+    pub(crate) fn with_replace_imports(replace_imports: bool) -> Self {
+        Self(std::sync::Arc::new(InputTables {
+            replace_imports,
+            ..InputTables::default()
+        }))
+    }
+
     pub(crate) fn set_root(&self, root: ScopeNames) {
         *self.0.root.write() = root;
         self.0.has_root.store(true, Ordering::Release);
@@ -113,6 +120,7 @@ impl InputHold {
             displaced: RwLock::new(displaced),
             has_root: AtomicBool::new(true),
             root: RwLock::new(root),
+            replace_imports: self.0.replace_imports,
         }))
     }
 }
@@ -130,6 +138,8 @@ pub struct InputTables {
     /// root table when `/` had no entries yet).
     has_root: AtomicBool,
     root: RwLock<ScopeNames>,
+    /// Whether this input compiles with `CFlag::ReplaceImports` (e.g. REPL).
+    replace_imports: bool,
 }
 
 impl ScopeNames {
@@ -1167,13 +1177,27 @@ impl Env {
     /// Begin a top-level input: the views made from here on hold it,
     /// until [`Self::leave_input`] takes what it returns.
     pub fn enter_input(&mut self) -> Option<InputHold> {
+        self.enter_input_with(false)
+    }
+
+    /// Begin a top-level input, recording whether imports may replace
+    /// earlier ones of the same name (`CFlag::ReplaceImports`).
+    pub fn enter_input_with(&mut self, replace_imports: bool) -> Option<InputHold> {
         if let Some(prev) = &self.lexical.input
             && !prev.0.has_root.load(Ordering::Acquire)
         {
             let root = self.names.get("/").cloned().unwrap_or_default();
             prev.set_root(root);
         }
-        mem::replace(&mut self.lexical.input, Some(InputHold::default()))
+        mem::replace(
+            &mut self.lexical.input,
+            Some(InputHold::with_replace_imports(replace_imports)),
+        )
+    }
+
+    /// Whether the active lexical input compiles with `CFlag::ReplaceImports`.
+    pub fn replace_imports(&self) -> bool {
+        self.lexical.input.as_ref().is_some_and(|i| i.0.replace_imports)
     }
 
     /// End the input begun where [`Self::enter_input`] returned `outer`.
@@ -1470,18 +1494,20 @@ impl Env {
         use_order::list_modules(exprs)
     }
 
-    /// The segment of `item`'s path read at the level of its own list at
-    /// `scope`, and how many segments follow it.
-    pub fn use_level_segment<'a>(
-        &self,
-        scope: &ModPath,
-        item: &'a crate::expr::UseItem,
-    ) -> Option<(&'a str, usize)> {
-        use_order::level_segment(self, scope, item)
+    /// The `use`s of the interface `sig`.
+    pub fn sig_uses(sig: &crate::expr::Sig) -> WaitingList<'_> {
+        use_order::sig_uses(sig)
+    }
+
+    /// Mark the imports of a `use` that a lowering reads by the paths they
+    /// name (`SEQ_READS`), which no lookup goes through.
+    pub fn mark_use_read(&self, scope: &ModPath, dec: Option<&crate::expr::Decorations>) {
+        use_order::mark_read(self, scope, dec)
     }
 
     /// Install the items of a `use` statement, or of a signature's `use`,
     /// into the namespace table at `scope`.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_use_items(
         &mut self,
         pos: SourcePosition,
@@ -1497,36 +1523,31 @@ impl Env {
         )
     }
 
-    /// Drain a list of waiting `use` statements at `scope` in
-    /// order-independent dependency order.
-    #[allow(clippy::too_many_arguments)]
-    pub fn drain_use_list<'a>(
+    /// Install each `use` of `waiting` that can be, in order-independent
+    /// dependency order.
+    pub fn drain_uses(
         &mut self,
         scope: &ModPath,
         replace: bool,
-        stmts: &'a [(
-            UseSite,
-            bool,
-            &'a [crate::expr::UseItem],
-            Option<&'a crate::expr::Decorations>,
-        )],
-        remaining: &mut SmallVec<[usize; 8]>,
-        changes_later: &mut [bool],
-        refused: &mut [Option<anyhow::Error>],
+        waiting: &mut WaitingList<'_>,
         later_trait: &dyn Fn(&str) -> bool,
         on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
     ) -> Result<()> {
-        use_order::drain_use_list(
-            self,
-            scope,
-            replace,
-            stmts,
-            remaining,
-            changes_later,
-            refused,
-            later_trait,
-            on_pending,
-        )
+        use_order::drain_uses(self, replace, scope, waiting, later_trait, on_pending)
+    }
+
+    /// Install every `use` the statement list `exprs` writes at `scope`
+    /// before any of its statements compiles, returning any that wait on
+    /// modules or traits declared later in the list.
+    pub fn install_uses<'a>(
+        &mut self,
+        scope: &ModPath,
+        replace: bool,
+        module: bool,
+        exprs: &[&'a crate::expr::Expr],
+        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
+    ) -> Result<(WaitingUses<'a>, Option<OpenList>)> {
+        use_order::install_uses(self, replace, scope, module, exprs, on_pending)
     }
 
     /// Walk statement list `exprs` at `scope` in a scratch `Env`, registering
@@ -1573,6 +1594,8 @@ impl Env {
         use_order::export_sig_modules(self, inner, mod_scope, sig)
     }
 }
+
+pub use use_order::{Waiting, WaitingList, WaitingUses};
 
 mod use_order {
     use super::{
@@ -1816,7 +1839,7 @@ mod use_order {
         Ok(UseInstall::Import { key: key.into(), entry })
     }
 
-    fn mark_read(env: &Env, scope: &ModPath, dec: Option<&Decorations>) {
+    pub(super) fn mark_read(env: &Env, scope: &ModPath, dec: Option<&Decorations>) {
         let attrs = dec.iter().flat_map(|d| d.attrs.iter());
         for arg in attrs.filter(|a| a.name == SEQ_READS).flat_map(|a| a.args.iter()) {
             if let ExprKind::Constant(Value::String(n)) = &arg.kind {
@@ -1863,18 +1886,32 @@ mod use_order {
         Ok(())
     }
 
-    struct Waiting<'a> {
-        id: usize,
-        pos: SourcePosition,
-        ori: &'a Arc<Origin>,
+    /// A `use` of a statement list, or of an interface, not installed yet.
+    pub struct Waiting<'a> {
+        pub stmt: usize,
+        pub pos: SourcePosition,
+        pub ori: &'a Arc<Origin>,
         reexport: bool,
         items: &'a [UseItem],
         dec: Option<&'a Decorations>,
         changes_later: bool,
-        refused: Option<anyhow::Error>,
+        pub refused: Option<anyhow::Error>,
     }
 
-    type WaitingList<'a> = SmallVec<[Waiting<'a>; 8]>;
+    pub type WaitingList<'a> = SmallVec<[Waiting<'a>; 8]>;
+
+    pub(super) fn sig_uses(sig: &Sig) -> WaitingList<'_> {
+        sig.items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, si)| match &si.kind {
+                SigKind::Use { reexport, names } => {
+                    Some(Waiting::new(i, si.pos, &si.ori, *reexport, names, None))
+                }
+                _ => None,
+            })
+            .collect()
+    }
 
     impl fmt::Display for Waiting<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1890,7 +1927,7 @@ mod use_order {
 
     impl<'a> Waiting<'a> {
         fn new(
-            id: usize,
+            stmt: usize,
             pos: SourcePosition,
             ori: &'a Arc<Origin>,
             reexport: bool,
@@ -1898,7 +1935,7 @@ mod use_order {
             dec: Option<&'a Decorations>,
         ) -> Self {
             Self {
-                id,
+                stmt,
                 pos,
                 ori,
                 reexport,
@@ -2067,62 +2104,78 @@ mod use_order {
         .placed(x.ori, x.pos)
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static DRAIN_USE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[inline]
+    fn drain_step(n: usize) {
+        #[cfg(test)]
+        DRAIN_USE_STEPS.with(|c| c.set(c.get() + n));
+        #[cfg(not(test))]
+        let _ = n;
+    }
+
     fn find_cycle(
         n: usize,
         held: &[Held],
         reaches_later: &[bool],
     ) -> Option<(usize, usize)> {
-        let mut state: SmallVec<[u8; 8]> = smallvec::smallvec![0; n];
-        let mut stack: SmallVec<[usize; 8]> = SmallVec::new();
-        // CR claude for claude: [bug/low] This recursion has no
+        let mut state: LPooled<Vec<u8>> = LPooled::take();
+        state.resize(n, 0);
+        let mut frames: LPooled<Vec<(usize, usize)>> = LPooled::take();
+        // XCR claude for claude: [bug/low] This recursion has no
         // `stack::ensure_sufficient`, and its depth is the source's to choose: a ring
         // of 400,000 `use`s aborts the compiler with a stack overflow, where 60,000
         // gives the message. Wrap it, or walk with a stack of its own, and add the case
         // to `deep_nesting.rs`. probe:
         // design/review-2026-12-26/repro/rev1229-40-use-cycle-overflows-stack.py
         // (rev1229-40)
-        fn dfs(
-            u: usize,
-            held: &[Held],
-            reaches_later: &[bool],
-            state: &mut [u8],
-            stack: &mut SmallVec<[usize; 8]>,
-        ) -> Option<(usize, usize)> {
-            state[u] = 1;
-            stack.push(u);
-            if let Held::By(deps) = &held[u] {
-                for &v in deps.iter() {
-                    if reaches_later[v] {
-                        continue;
-                    }
-                    if state[v] == 1 {
-                        let pos = stack.iter().position(|&k| k == v).unwrap();
-                        let next = if pos + 1 < stack.len() { stack[pos + 1] } else { v };
-                        return Some((v, next));
-                    }
-                    if state[v] == 0
-                        && let Some(edge) = dfs(v, held, reaches_later, state, stack)
-                    {
-                        return Some(edge);
-                    }
-                }
+        // 2026-12-29 gemini: Replaced recursive dfs in use_order::find_cycle with an
+        // iterative LPooled stack walk so a 400k-use ring returns the cycle refusal
+        // instead of overflowing the stack. Pinned by
+        // deep_nesting::a_ring_of_uses_does_not_overflow_the_stack and the usecycle
+        // case in deep_nesting_does_not_overflow.
+        for start in 0..n {
+            if state[start] != 0 || reaches_later[start] {
+                continue;
             }
-            stack.pop();
-            state[u] = 2;
-            None
-        }
-        for i in 0..n {
-            if state[i] == 0
-                && !reaches_later[i]
-                && let Some(edge) = dfs(i, held, reaches_later, &mut state, &mut stack)
-            {
-                return Some(edge);
+            state[start] = 1;
+            frames.push((start, 0));
+            while let Some((u, idx)) = frames.last_mut() {
+                let u = *u;
+                let next_v = match &held[u] {
+                    Held::By(deps) if *idx < deps.len() => {
+                        let v = deps[*idx];
+                        *idx += 1;
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                let Some(v) = next_v else {
+                    frames.pop();
+                    state[u] = 2;
+                    continue;
+                };
+                if reaches_later[v] {
+                    continue;
+                }
+                if state[v] == 1 {
+                    let pos = frames.iter().position(|&(k, _)| k == v).unwrap();
+                    let next = if pos + 1 < frames.len() { frames[pos + 1].0 } else { v };
+                    return Some((v, next));
+                }
+                if state[v] == 0 {
+                    state[v] = 1;
+                    frames.push((v, 0));
+                }
             }
         }
         None
     }
 
-    fn drain_uses(
+    pub(super) fn drain_uses(
         env: &mut Env,
         replace: bool,
         scope: &ModPath,
@@ -2139,6 +2192,7 @@ mod use_order {
             if n == 0 {
                 return Ok(());
             }
+            drain_step(n);
             let order = Order { env, scope, later_trait };
             let leads: SmallVec<[SmallVec<[&str; 2]>; 8]> = waiting
                 .iter()
@@ -2156,6 +2210,7 @@ mod use_order {
                 LPooled::take();
             for (j, w) in waiting.iter().enumerate() {
                 for item in w.items.iter() {
+                    drain_step(1);
                     let Some(bound) = item.bound_name() else { continue };
                     if !all_leads.contains(bound) {
                         continue;
@@ -2168,6 +2223,7 @@ mod use_order {
             let has_named_by: SmallVec<[bool; 8]> = (0..n)
                 .map(|j| {
                     leads[j].iter().any(|lead| {
+                        drain_step(1);
                         named_binders
                             .get(lead)
                             .is_some_and(|bs| bs.iter().any(|&k| k != j))
@@ -2184,6 +2240,7 @@ mod use_order {
                 }
                 let mut j_later = false;
                 for glob in w.globs() {
+                    drain_step(1);
                     if order.below_trait(glob).is_some() {
                         continue;
                     }
@@ -2213,18 +2270,21 @@ mod use_order {
                     let mut glob_levels: LPooled<AHashMap<&str, SmallVec<[usize; 2]>>> =
                         LPooled::take();
                     for &(j, ref g) in settled_globs.iter() {
+                        drain_step(1);
                         match g {
                             Glob::Module(m) => {
                                 push_unique(glob_levels.entry(m.as_ref()).or_default(), j)
                             }
                             Glob::Chain(from) => {
                                 for lvl in chain_levels(from) {
+                                    drain_step(1);
                                     push_unique(glob_levels.entry(lvl).or_default(), j);
                                 }
                             }
                         }
                     }
                     for p in env.lexical.modules.iter() {
+                        drain_step(1);
                         let Some(name) = Path::basename(&p.0) else { continue };
                         let Some(&lead) = all_leads.get(name) else { continue };
                         let parent = Path::dirname(&p.0).unwrap_or("/");
@@ -2234,6 +2294,7 @@ mod use_order {
                         if let Some(senders) = glob_levels.get(parent) {
                             let entry = glob_binders.entry(lead).or_default();
                             for &j in senders.iter() {
+                                drain_step(1);
                                 push_unique(entry, j);
                             }
                         }
@@ -2241,6 +2302,7 @@ mod use_order {
                 } else {
                     for &(j, ref g) in settled_globs.iter() {
                         for &lead in all_leads.iter() {
+                            drain_step(1);
                             if env.glob_brings_module(g, lead) {
                                 push_unique(glob_binders.entry(lead).or_default(), j);
                             }
@@ -2250,6 +2312,7 @@ mod use_order {
             }
             for &(j, ref g) in unsettled_globs.iter() {
                 for &lead in all_leads.iter() {
+                    drain_step(1);
                     if env.glob_brings_module(g, lead) {
                         push_unique(glob_binders.entry(lead).or_default(), j);
                     }
@@ -2267,9 +2330,11 @@ mod use_order {
                 let mut deps: SmallVec<[usize; 2]> = SmallVec::new();
                 let mut later = false;
                 for &lead in leads[i].iter() {
+                    drain_step(1);
                     let mut had_named = false;
                     if let Some(bs) = named_binders.get(lead) {
                         for &j in bs.iter() {
+                            drain_step(1);
                             if j != i {
                                 had_named = true;
                                 push_unique(&mut deps, j);
@@ -2282,6 +2347,7 @@ mod use_order {
                         }
                         if let Some(gs) = glob_binders.get(lead) {
                             for &j in gs.iter() {
+                                drain_step(1);
                                 if j != i {
                                     push_unique(&mut deps, j);
                                 }
@@ -2362,6 +2428,7 @@ mod use_order {
             let mut gone = 0;
             for pick in 0..3 {
                 for i in (0..n).filter(|&i| ready[i][pick]) {
+                    drain_step(1);
                     let w = &mut waiting[i - gone];
                     let now = Order { env, scope, later_trait };
                     let brings = |lead| {
@@ -2434,52 +2501,30 @@ mod use_order {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn drain_use_list<'a>(
-        env: &mut Env,
-        scope: &ModPath,
-        replace: bool,
-        stmts: &'a [(UseSite, bool, &'a [UseItem], Option<&'a Decorations>)],
-        remaining: &mut SmallVec<[usize; 8]>,
-        changes_later: &mut [bool],
-        refused: &mut [Option<anyhow::Error>],
-        later_trait: &dyn Fn(&str) -> bool,
-        on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
-    ) -> Result<()> {
-        let mut waiting: WaitingList<'a> = remaining
-            .iter()
-            .map(|&id| {
-                let (ref site, reexport, items, dec) = stmts[id];
-                let mut w = Waiting::new(id, site.pos, &site.ori, reexport, items, dec);
-                w.changes_later = changes_later[id];
-                w.refused = refused[id].take();
-                w
-            })
-            .collect();
-        let res = drain_uses(env, replace, scope, &mut waiting, later_trait, on_pending);
-        remaining.clear();
-        for w in waiting {
-            changes_later[w.id] = w.changes_later;
-            refused[w.id] = w.refused;
-            remaining.push(w.id);
-        }
-        res
-    }
-
-    struct ScratchWaitingUses<'a> {
+    /// `use` statements in a statement list that could not be installed when
+    /// the list opened because their path crosses a `mod` or `trait` the list
+    /// itself declares; retried after each such declaration compiles.
+    pub struct WaitingUses<'a> {
         waiting: WaitingList<'a>,
         modules: SmallVec<[&'a str; 8]>,
         traits: SmallVec<[(usize, &'a str); 4]>,
         settled_from: usize,
     }
 
-    impl<'a> ScratchWaitingUses<'a> {
-        fn is_waiting(&self, stmt: usize) -> bool {
-            self.waiting.iter().any(|w| w.id == stmt)
+    impl<'a> WaitingUses<'a> {
+        pub fn is_waiting(&self, stmt: usize) -> bool {
+            self.waiting.iter().any(|w| w.stmt == stmt)
         }
 
-        fn brings(&self) -> bool {
+        /// Whether the list declares a module or a trait.
+        pub fn brings(&self) -> bool {
             !self.modules.is_empty() || !self.traits.is_empty()
+        }
+
+        /// Each module and trait the list declares, `true` for a module.
+        pub fn declared(&self) -> impl Iterator<Item = (&'a str, bool)> {
+            let modules = self.modules.iter().map(|m| (*m, true));
+            modules.chain(self.traits.iter().map(|(_, t)| (*t, false)))
         }
 
         fn record_waiting(&self, env: &mut Env, scope: &ModPath) {
@@ -2583,7 +2628,7 @@ mod use_order {
             drain_uses(env, replace, scope, waiting, &later_trait, on_pending)
         }
 
-        fn retry_in(
+        pub fn retry_in(
             &mut self,
             env: &mut Env,
             replace: bool,
@@ -2600,6 +2645,8 @@ mod use_order {
             if self.waiting.is_empty() {
                 return Ok(false);
             }
+            // a waiting path is held back here, not by the entries of the list,
+            // its own among them
             env.update_waiting_uses(scope, SmallVec::new(), SmallVec::new());
             let before = self.waiting.len();
             self.drain(env, replace, scope, on_pending)?;
@@ -2608,14 +2655,14 @@ mod use_order {
         }
     }
 
-    fn install_scratch_uses<'a>(
+    pub(super) fn install_uses<'a>(
         env: &mut Env,
         replace: bool,
         scope: &ModPath,
         module: bool,
         exprs: &[&'a Expr],
         on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
-    ) -> Result<(ScratchWaitingUses<'a>, Option<OpenList>)> {
+    ) -> Result<(WaitingUses<'a>, Option<OpenList>)> {
         let n = exprs.len();
         let waiting = exprs
             .iter()
@@ -2635,7 +2682,7 @@ mod use_order {
                 traits.push((i, t.name.as_str()));
             }
         }
-        let mut wu = ScratchWaitingUses { waiting, modules, traits, settled_from: 0 };
+        let mut wu = WaitingUses { waiting, modules, traits, settled_from: 0 };
         let later = Unsettled {
             modules: list_modules(exprs.iter().copied()),
             traits: wu.traits.iter().map(|&(i, t)| (i, t.into())).collect(),
@@ -2662,6 +2709,17 @@ mod use_order {
         on_pending: &mut impl FnMut(CompactString, ImportEntry, SourcePosition, &Arc<Origin>),
         mut visit: impl FnMut(&mut Env, usize, &'a Expr) -> Result<(), E>,
     ) -> Result<(), E> {
+        let has_list_decls = exprs.iter().any(|e| {
+            matches!(e.kind, ExprKind::Use { .. } | ExprKind::Trait(_))
+                || declares_module(e)
+        });
+        if !has_list_decls {
+            on_open(env);
+            for (i, e) in exprs.iter().enumerate() {
+                visit(env, i, e)?;
+            }
+            return Ok(());
+        }
         let refs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
         for e in refs.iter() {
             declared_modules(e, &mut |name| {
@@ -2669,7 +2727,7 @@ mod use_order {
             });
         }
         let (mut waiting_uses, reopened) =
-            install_scratch_uses(env, replace, scope, module, &refs, on_pending)
+            install_uses(env, replace, scope, module, &refs, on_pending)
                 .map_or((None, None), |(wu, reopened)| (Some(wu), reopened));
         let brings = waiting_uses.as_ref().is_some_and(|wu| wu.brings());
         on_open(env);
@@ -2753,17 +2811,7 @@ mod use_order {
                 _ => None,
             })
             .collect();
-        let mut waiting: WaitingList<'_> = sig
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, si)| match &si.kind {
-                SigKind::Use { reexport, names } => {
-                    Some(Waiting::new(i, si.pos, &si.ori, *reexport, names, None))
-                }
-                _ => None,
-            })
-            .collect();
+        let mut waiting = sig_uses(sig);
         let mut noop =
             |_: CompactString, _: ImportEntry, _: SourcePosition, _: &Arc<Origin>| {};
         let mut drain_sig = |env: &mut Env,
@@ -2796,7 +2844,7 @@ mod use_order {
                 }
             }
         }
-        for si in waiting.iter().map(|w| &sig.items[w.id]) {
+        for si in waiting.iter().map(|w| &sig.items[w.stmt]) {
             if let SigKind::Use { reexport, names } = &si.kind {
                 let _ = compile_use_items_at(
                     env, si.pos, &si.ori, mod_scope, false, *reexport, names, &mut noop,
@@ -2839,6 +2887,71 @@ mod use_order {
                     env.lexical.binds.insert_cow(p.clone(), binds.clone());
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::expr::{Source, parser};
+
+        #[test]
+        fn drain_uses_block_globs_scale_linearly() {
+            let measure = |n: usize| -> usize {
+                let mut env = Env::default();
+                let outer = env.enter_input();
+                let mut exprs: Vec<Expr> = Vec::with_capacity(n + 1);
+                let ori = Arc::new(Origin::default());
+                for i in 0..n {
+                    let mname = format_compact!("m{i}");
+                    let mpath = ModPath::from([mname.as_str()]);
+                    env.lexical.modules.insert_cow(mpath.clone());
+                    env.bind_variable(
+                        &mpath,
+                        &format_compact!("v{i}"),
+                        Type::Primitive(netidx_value::Typ::I64.into()),
+                        SourcePosition::NOWHERE,
+                        ori.clone(),
+                    );
+                    let src = Origin::new(
+                        None,
+                        Source::Unspecified,
+                        ArcStr::from(format_compact!("use {mname}::*").as_str()),
+                    );
+                    exprs.push(parser::parse(src).expect("parses")[0].clone());
+                }
+                exprs.push(
+                    parser::parse(Origin::new(
+                        None,
+                        Source::Unspecified,
+                        ArcStr::from("v0"),
+                    ))
+                    .expect("parses")[0]
+                        .clone(),
+                );
+                let refs: Vec<&Expr> = exprs.iter().collect();
+                let block_scope = ModPath::from(["#do0"]);
+                let mut noop = |_: CompactString,
+                                _: ImportEntry,
+                                _: SourcePosition,
+                                _: &Arc<Origin>| {};
+                DRAIN_USE_STEPS.with(|c| c.set(0));
+                let (wu, reopened) = env
+                    .install_uses(&block_scope, false, false, &refs, &mut noop)
+                    .expect("install_uses succeeds");
+                let steps = DRAIN_USE_STEPS.with(|c| c.get());
+                env.close_list(&block_scope, reopened);
+                assert!(!wu.is_waiting(0));
+                env.leave_input(outer);
+                steps
+            };
+            let s200 = measure(200);
+            let s800 = measure(800);
+            assert!(s200 > 200, "nothing counted ({s200})");
+            assert!(
+                s800 < s200 * 6,
+                "block globs did not scale linearly: 200 took {s200} steps, 800 took {s800}"
+            );
         }
     }
 }

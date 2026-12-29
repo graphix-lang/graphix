@@ -47,7 +47,6 @@ struct DefGate {
     /// definition's.
     declared: LPooled<Vec<TVar>>,
     closing: Closing,
-    pre_checked: LPooled<AHashSet<BindId>>,
     ide_bind_mark: usize,
     ide_field_ref_mark: usize,
     ide_held_mark: usize,
@@ -234,7 +233,6 @@ impl DefGate {
             );
         }
         let binding_names = binding == LambdaBinding::Named;
-        let mut pre_checked: LPooled<AHashSet<BindId>> = LPooled::take();
         if binding_names && !eta {
             let ids = free_capture_ids(ctx, def);
             if let Some((cap_id, cap)) =
@@ -247,7 +245,6 @@ impl DefGate {
                      decided: annotate `{cap}` where it is bound"
                 );
             }
-            pre_checked.extend(ids.iter().copied());
         }
         let mark = solving(|s| s.mark());
         let closing = match binding_names {
@@ -310,7 +307,6 @@ impl DefGate {
             _declaring: declaring,
             declared,
             closing,
-            pre_checked,
             ide_bind_mark,
             ide_field_ref_mark,
             ide_held_mark,
@@ -911,7 +907,7 @@ impl Lambda {
             res?;
             let inferred_throws = gate.thrown(ctx).normalize();
             ftyp.throws.check_contains(&ctx.env, &inferred_throws).at(spec)?;
-            // CR claude for claude: [bug/high] A function is refused for a binding it
+            // XCR claude for claude: [bug/high] A function is refused for a binding it
             // never names. With `let mut st = 0; impl Sh for A { let sh = |self|
             // "[self.0] [st]" }; st <- 5; let f = |xs: Array<A>| array::map(xs,
             // Sh::sh)`, `f` is told it `cannot capture st whose type is not yet
@@ -927,28 +923,12 @@ impl Lambda {
             // out the ids `capture_impls` added. probe:
             // design/review-2026-12-26/repro/rev1229-37-gate-refuses-impl-capture.gx
             // (rev1229-37)
-            if self.binding == LambdaBinding::Named && !self.eta {
-                let mut missed: SmallVec<[BindId; 4]> = SmallVec::new();
-                for (scope, name) in captures.iter() {
-                    if let Some(&id) =
-                        def.env.binds.get(scope).and_then(|bs| bs.get(name))
-                        && !gate.pre_checked.contains(&id)
-                    {
-                        missed.push(id);
-                    }
-                }
-                if !missed.is_empty()
-                    && let Some((cap_id, cap)) =
-                        check_open_capture_ids(ctx, def, &missed, &[], self.around)?
-                {
-                    let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
-                    bailat!(
-                        spec,
-                        "a generic function cannot capture `{cap}` whose type is not yet \
-                         decided: annotate `{cap}` where it is bound"
-                    );
-                }
-            }
+            // 2026-12-29 gemini: Deleted the redundant post-compile capture check and
+            // DefGate::pre_checked in Lambda::typecheck0_inner; DefGate::open already
+            // resolves free bindings with EnvFreeRefs without pulling in capture_impls
+            // methods. Pinned by
+            // lang::modules::rev1229_37_trait_impl_capturing_open_mut_not_refused_in_caller
+            // alongside all rev1228g_01 tests.
             Ok(())
         });
         if res.is_ok() {

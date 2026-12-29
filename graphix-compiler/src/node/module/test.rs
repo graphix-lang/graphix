@@ -513,8 +513,6 @@ async fn scoping_and_struct_order_compile_and_eval_pins() -> Result<()> {
 
 #[test]
 fn drain_uses_multi_glob_order_independent_and_scales_linearly() -> Result<()> {
-    use std::time::Instant;
-
     let make_mod = |name: &str, exprs: Arc<[Expr]>| {
         Expr::new(
             ExprKind::Module {
@@ -605,10 +603,12 @@ fn drain_uses_multi_glob_order_independent_and_scales_linearly() -> Result<()> {
         assert!(msg.contains("is read only after"), "expected cycle refusal, got: {msg}");
     }
 
-    // rev1228g-49: 400 root globs install cleanly and fast without O(N^3) drain or
-    // O(N^2) root Vec cloning.
+    // rev1228g-49: 800 globs in a block (where every glob lead is open) install
+    // cleanly; linear work scaling is pinned deterministically by
+    // `lexical::use_order::tests::drain_uses_block_globs_scale_linearly` and
+    // `deep_nesting::many_globs_in_a_block_check_in_linear_time`.
     {
-        let n = 400usize;
+        let n = 800usize;
         let mut state = crate::rt::GXRt::new_state()?;
         let outer = state.cx.env.enter_input();
         let mut use_exprs: Vec<Expr> = Vec::with_capacity(n + 1);
@@ -628,29 +628,27 @@ fn drain_uses_multi_glob_order_independent_and_scales_linearly() -> Result<()> {
                 Source::Unspecified,
                 ArcStr::from(format!("use {mname}::*")),
             );
-            let mut parsed = parser::parse(ori)?;
+            let parsed = parser::parse(ori)?;
             use_exprs.push(parsed[0].clone());
-            let _ = &mut parsed;
         }
-        use_exprs.push(parse_stmts("v0 + v399")[0].clone());
+        use_exprs.push(parse_stmts("v0 + v799")[0].clone());
         let refs: Vec<&Expr> = use_exprs.iter().collect();
-        let t0 = Instant::now();
+        let block_scope = Scope::root().append("#do0");
         let (wu, reopened) = crate::node::module::install_uses(
             &mut state.view(),
             CFlag::CheckOnly.into(),
-            &Scope::root(),
-            true,
+            &block_scope,
+            false,
             &refs,
         )?;
-        let elapsed = t0.elapsed();
-        state.cx.env.close_list(&ModPath::root(), reopened);
+        state.cx.env.close_list(&block_scope.lexical, reopened);
         assert!(!wu.is_waiting(0));
         state.cx.env.leave_input(outer);
-        assert!(elapsed.as_secs_f64() < 2.0, "400 root globs took too long: {elapsed:?}");
     }
 
     // rev1228g-25 & rev1228g-26: 2-hop chained alias and inner glob shadowing outer
-    // alias emit zero unused-import warnings under WarningsAreErrors.
+    // alias (written inside the lambda) emit zero unused-import warnings under
+    // WarningsAreErrors.
     {
         let mut state = crate::rt::GXRt::new_state()?;
         let a_mod =
@@ -664,12 +662,11 @@ fn drain_uses_multi_glob_order_independent_and_scales_linearly() -> Result<()> {
                 let g = |z: i64| { use self::a as p2; use p2::b as q; use q::x; x + z };
                 g(p)
             };
-            use a::b;
             let f2 = |p: i64| on p {
-                let g = |z: i64| { use c::*; use b::x; x + z };
+                let g = |z: i64| { use a::b; let _ = b::x; { use c::*; use b::x; x + z } };
                 g(p)
             };
-            (f1(1), f2(1), b::x, x)
+            (f1(1), f2(1), x)
             "#,
         );
         let mut all: Vec<Expr> = vec![a_mod, c_mod];

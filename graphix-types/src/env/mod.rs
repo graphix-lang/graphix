@@ -12,7 +12,7 @@ pub(crate) use abstracts::{EphemeralAbstract, current_abstracts_slot};
 pub use lexical::{
     ActiveLoads, BlockNames, ChangesLater, Glob, ImportEntry, InputHold, InputTables,
     Lexical, ListModule, LoadToken, OpenList, Redeclared, ScopeNames, Unsettled, UseSite,
-    WaitingGlob, WaitingUse,
+    Waiting, WaitingGlob, WaitingList, WaitingUse, WaitingUses,
 };
 pub use resolve::{NameNs, TypeName, UseAnchor};
 pub use traits::{

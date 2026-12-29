@@ -617,6 +617,20 @@ fn program(shape: &str, d: usize) -> String {
             s.push_str(&format!("x0 <- x{d};\nlet r: i64 = x{d};\nr == r"));
             s
         }
+        // A ring of `use`s waiting on each other: cycle detection must not
+        // recurse per edge.
+        "usecycle" => {
+            let mut s = String::from("{ ");
+            for i in 0..d {
+                s.push_str(&format!("use array as m{i};\n"));
+            }
+            s.push_str("{ ");
+            for i in 0..d {
+                s.push_str(&format!("use m{} as m{i};\n", (i + 1) % d));
+            }
+            s.push_str("m0::len([1]) } }");
+            s
+        }
         _ => panic!("unknown shape {shape}"),
     }
 }
@@ -822,6 +836,19 @@ fn run_child(shape: &str, depth: usize, mode: &str) {
             .expect("join")
     });
     let _ = fs::remove_dir_all(&dir);
+    if shape == "usecycle" {
+        match r {
+            Err(e) if format!("{e:#}").contains("is read only after") => return,
+            Err(e) => {
+                eprintln!("{shape}@{depth} {mode}: unexpected error: {e:#}");
+                std::process::exit(FAILED)
+            }
+            Ok(()) => {
+                eprintln!("{shape}@{depth} {mode}: expected cycle refusal, got Ok");
+                std::process::exit(FAILED)
+            }
+        }
+    }
     if let Err(e) = r {
         let e = format!("{e:#}");
         if depth == REJECTED {
@@ -2246,6 +2273,7 @@ fn deep_nesting_does_not_overflow() {
         .chain([("modchain", MODCHAIN_DEPTH, "check")])
         .chain([("chainbounds", CHAIN_DEPTH, "check")])
         .chain([("rigidchain", CHAIN_DEPTH, "check")])
+        .chain([("usecycle", 30_000, "check")])
         .collect();
     let mut results: HashMap<(&str, usize, &str), (Option<i32>, String)> = HashMap::new();
     for batch in cases.chunks(CONCURRENCY) {
@@ -2436,5 +2464,78 @@ fn many_generic_field_read_definitions_check_linearly() {
     assert!(
         d400 * 10 <= d200 * 26,
         "non-linear check cost: base={base}, n200={n200} (+{d200}), n400={n400} (+{d400})"
+    );
+}
+
+/// A ring of 30,000 `use`s that wait on each other returns the cycle refusal on
+/// a 512 KB stack instead of aborting with a stack overflow.
+#[test]
+fn a_ring_of_uses_does_not_overflow_the_stack() {
+    let exe = env::current_exe().expect("current exe");
+    let cache = tempfile::tempdir().expect("cache dir");
+    let out = Command::new(&exe)
+        .args([
+            "deep_nesting_does_not_overflow",
+            "--exact",
+            "--nocapture",
+            "--include-ignored",
+        ])
+        .env(SHAPE_VAR, "usecycle")
+        .env(DEPTH_VAR, "30000")
+        .env(MODE_VAR, "check")
+        .env("XDG_CACHE_HOME", cache.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn child");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "usecycle@30000 failed (status {:?}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 800 globs in a block (where every glob lead is open) check in time linear in
+/// the number of globs, counted by instructions retired rather than wall clock.
+#[test]
+#[cfg(target_os = "linux")]
+fn many_globs_in_a_block_check_in_linear_time() {
+    let build_prog = |n: usize| {
+        let mut s: LPooled<String> = LPooled::take();
+        for i in 0..n {
+            writeln!(s, "use array as m{i};").unwrap();
+        }
+        s.push_str("{\n");
+        for i in 0..n {
+            writeln!(s, "  use m{i}::*;").unwrap();
+        }
+        s.push_str("  0\n}\n");
+        s
+    };
+    let base = checks_within_counted("0\n", 4 * BILLION);
+    let small = checks_within_counted(&build_prog(400), 5 * BILLION);
+    let large = checks_within_counted(&build_prog(800), 6 * BILLION);
+    let wider = checks_within_counted(&build_prog(1600), 8 * BILLION);
+    let d_small = small.saturating_sub(base).max(1);
+    let d_large = large.saturating_sub(base);
+    let d_wider = wider.saturating_sub(base);
+    let ratio = d_wider as f64 / d_small as f64;
+    eprintln!(
+        "block globs: base {:.2}G, 400 {:.2}G (+{:.2}G), 800 {:.2}G (+{:.2}G), 1600 {:.2}G (+{:.2}G), ratio 400->1600 {ratio:.2}x",
+        gi(base),
+        gi(small),
+        gi(d_small),
+        gi(large),
+        gi(d_large),
+        gi(wider),
+        gi(d_wider),
+    );
+    assert!(
+        d_large < BILLION && ratio < 8.0,
+        "block globs did not scale linearly: 800 took +{:.2}G, 400->1600 ratio {ratio:.2}x",
+        gi(d_large),
     );
 }

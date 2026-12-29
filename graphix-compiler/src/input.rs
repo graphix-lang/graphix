@@ -1026,7 +1026,7 @@ fn compile_top(
         ctx.env.sweep_names();
     }
     let saved = Saved::take(ctx);
-    let outer = ctx.env.enter_input();
+    let outer = ctx.env.enter_input_with(flags.contains(CFlag::ReplaceImports));
     let st = Instant::now();
     let build_profile = profile::phase(Phase::BuildGraph);
     let compiled = build(ctx, &spec, top_id);

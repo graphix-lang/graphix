@@ -526,7 +526,21 @@ fn rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod() {
     assert!(l4.contains("a::b::v"), "expected a::b::v sample in {l4}");
     assert!(!l4.contains("~! v;"), "must not sample outer v in {l4}");
 
-    // rev1228g-26: inner `use c::*` shadows outer `use a::b` for multi-segment `b::v`
+    // rev1228g-26: inner `use c::*` shadows outer `use a::b` written inside the
+    // lambda (and at root) for both `use b::v; v` and qualified `b::v`.
+    for src in [
+        "on k { let g = || { use a::b; { use c::*; use b::v; v } }; g() }",
+        "on k { let g = || { use a::b; { use c::*; b::v } }; g() }",
+    ] {
+        let e5 = parse_one(src).unwrap();
+        let l5 = desugar(&e5, &env, &root).unwrap().to_string();
+        assert!(l5.contains("c::b::v"), "expected c::b::v sample in {l5}");
+        assert!(
+            !l5.contains("a::b::v"),
+            "must not resolve through outer use a::b in {l5}"
+        );
+    }
+
     let mut env_outer_alias = env.clone();
     env_outer_alias
         .import(
@@ -544,10 +558,58 @@ fn rewrite_matches_compiler_for_self_alias_glob_chain_and_dynamic_mod() {
             false,
         )
         .unwrap();
-    let e5 = parse_one("on k { let g = || { use c::*; use b::v; v }; g() }").unwrap();
-    let l5 = desugar(&e5, &env_outer_alias, &root).unwrap().to_string();
-    assert!(l5.contains("c::b::v"), "expected c::b::v sample in {l5}");
-    assert!(!l5.contains("a::b::v"), "must not resolve through outer use a::b in {l5}");
+    let e5_root =
+        parse_one("on k { let g = || { use c::*; use b::v; v }; g() }").unwrap();
+    let l5_root = desugar(&e5_root, &env_outer_alias, &root).unwrap().to_string();
+    assert!(l5_root.contains("c::b::v"), "expected c::b::v sample in {l5_root}");
+    assert!(
+        !l5_root.contains("a::b::v"),
+        "must not resolve through outer root use a::b in {l5_root}"
+    );
+
+    // rev1229-38: a `seq` step's local `let x` does not hijack an outer import
+    // of `x` named by a later step's lambda.
+    let mut env_seq = env.clone();
+    env_seq.bind_variable(&a, "x", Type::Bottom, Default::default(), ori.clone());
+    env_seq
+        .import(
+            &root,
+            "x",
+            crate::env::ImportEntry {
+                scope: a.clone(),
+                name: "x".into(),
+                keyword_anchored: false,
+                pos: Default::default(),
+                ori: ori.clone(),
+                name_at: Default::default(),
+                used: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+    let e6 = parse_one(
+        "seq k { let x = 77; let f = |q| { use package::a::x; x }; let v = f(0); v }",
+    )
+    .unwrap();
+    let l6 = desugar(&e6, &env_seq, &root).unwrap().to_string();
+    assert!(l6.contains("a::x"), "expected outer a::x snapshot in {l6}");
+
+    // rev1229-39: under `replace_imports`, a second `use` in an `on` or `seqq`
+    // lambda overrides the first.
+    let mut env_rep = env.clone();
+    env_rep.bind_variable(&a, "x", Type::Bottom, Default::default(), ori.clone());
+    env_rep.bind_variable(&b, "x", Type::Bottom, Default::default(), ori.clone());
+    let outer_in = env_rep.enter_input_with(true);
+    for src in [
+        "on 1 { let f = |q| { use a::x; use b::x; x }; f(0) }",
+        "seqq 1 { let f = |q| { use a::x; use b::x; x }; f(0) }",
+    ] {
+        let e7 = parse_one(src).unwrap();
+        let l7 = desugar(&e7, &env_rep, &root).unwrap().to_string();
+        assert!(l7.contains("~b~x"), "expected b::x capture cell in {l7}");
+        assert!(!l7.contains("~a~x"), "must not capture replaced a::x in {l7}");
+    }
+    env_rep.leave_input(outer_in);
 
     let _ = res;
 }
