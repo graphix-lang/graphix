@@ -149,6 +149,13 @@ slow(ev); let b = await(ev)` takes an `ev` that fired while `slow` worked,
 and `live(count(ev))` there counts it. A fire the step awake at the time
 read, under `live` or in a function it called, is not a missed one: after `until live(wait(0))`, with `ev` read
 inside `wait`, `live(count(ev))` is owed none of the fires `wait` saw.
+An untaken arm of a `select` written in a step (or an unreached step or
+untaken arm of a nested `seq`) does not spend an event: the event stays
+owed to another arm or a later `await`/`live`, and once taken there the
+sleeping arm or nested `seq` does not receive it again on the next run.
+A called function reads all of its captures as a whole while the step
+runs, including any named only in an untaken arm of a `select` inside the
+function.
 Between the arms and guards of one select in a step: within a run each is
 owed the fires made while it was not taken, also one another arm read, so
 a level that changed meanwhile reaches the arm taken again. The next run

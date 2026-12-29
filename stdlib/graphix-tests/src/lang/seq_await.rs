@@ -1184,3 +1184,233 @@ run!(
          [[\"1\", i64:7], [\"2\", i64:22], [\"3\", i64:37]]]"
     )
 );
+
+// rev1229-20: A nested `seq` starting a run drops pending fires already read
+// by an enclosing tracker (including through a helper and under `seqq`).
+run!(
+    rev1229_20_nested_seq_drops_outer_read_events,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 90 => n + 1, _ => never() };
+    let go = select step { 5 => 1, 30 => 2, _ => never() };
+    let mut x = never<i64>(); x <- select step { 15 => 7, _ => never() };
+    let mut ev = never<i64>(); ev <- select step { 10 => 100, 45 => 200, _ => never() };
+    let helper = |g: i64| seq { let q = select g { 1 => live(once(x)), _ => live(once(ev)) }; q };
+    let nested = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = seq { let q = select go { 1 => live(once(x)), _ => live(once(ev)) }; q };
+        (a, b)
+    };
+    let called = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = helper(go);
+        (a, b)
+    };
+    let mut delay = 0;
+    let called_delayed = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        delay <- delay + 1;
+        let _ = delay;
+        let b = helper(go);
+        (a, b)
+    };
+    let queued = seqq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = seq { let q = select go { 1 => live(once(x)), _ => live(once(ev)) }; q };
+        (a, b)
+    };
+    let inline = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = select go { 1 => live(once(x)), _ => live(once(ev)) };
+        (a, b)
+    };
+
+    let go_p = select step { 5 => 1, 50 => 2, _ => never() };
+    let mut ev_p = never<i64>();
+    ev_p <- select step { 10 => 100, 20 => 200, 70 => 300, 85 => 400, _ => never() };
+    let mut d_p = never<i64>();
+    d_p <- select step { 30 => 1, 60 => 2, 75 => 3, _ => never() };
+    let helper_p = |_: i64| seq { let p = live(once(ev_p)); let q = await(d_p); (p, q) };
+    let plain_nested = seq go_p {
+        let a = seq { let p = live(once(ev_p)); let q = await(d_p); (p, q) };
+        let b = await(ev_p);
+        (a, b)
+    };
+    let plain_called = seq go_p {
+        let a = helper_p(0);
+        let b = await(ev_p);
+        (a, b)
+    };
+    let plain_inline = seq go_p {
+        let p = live(once(ev_p)); let q = await(d_p);
+        let b = await(ev_p);
+        ((p, q), b)
+    };
+
+    let mut ln = []; ln <- nested ~ array::push(ln, nested);
+    let mut lc = []; lc <- called ~ array::push(lc, called);
+    let mut lcd = []; lcd <- called_delayed ~ array::push(lcd, called_delayed);
+    let mut lq = []; lq <- queued ~ array::push(lq, queued);
+    let mut li = []; li <- inline ~ array::push(li, inline);
+    let mut lpn = []; lpn <- plain_nested ~ array::push(lpn, plain_nested);
+    let mut lpc = []; lpc <- plain_called ~ array::push(lpc, plain_called);
+    let mut lpi = []; lpi <- plain_inline ~ array::push(lpi, plain_inline);
+    select step { 89 => (ln, lc, lcd, lq, li, lpn, lpc, lpi), _ => never() }
+}"#,
+    prints(
+        "[[[i64:0, i64:7], [i64:100, i64:200]], \
+         [[i64:0, i64:7], [i64:100, i64:200]], \
+         [[i64:0, i64:7], [i64:100, i64:200]], \
+         [[i64:0, i64:7], [i64:100, i64:200]], \
+         [[i64:0, i64:7], [i64:100, i64:200]], \
+         [[[i64:100, i64:1], i64:200], [[i64:300, i64:2], i64:400]], \
+         [[[i64:100, i64:1], i64:200], [[i64:300, i64:2], i64:400]], \
+         [[[i64:100, i64:1], i64:200], [[i64:300, i64:2], i64:400]]]"
+    )
+);
+
+// rev1229-21: `SeqMachine` tracks its own `asleep` flag so on entry (`at == None`)
+// it does not report all steps' untaken arms, and abort-by-raise releases active reads.
+run!(
+    rev1229_21_nested_seq_asleep_and_abort_by_raise,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 60 => n + 1, _ => never() };
+
+    let go1 = select step { 10 => 1, 30 => 2, _ => never() };
+    let mut ev1 = never<i64>(); ev1 <- select step { 5 => 100, _ => never() };
+    let k1 = 1;
+    let nested_untaken = seq go1 {
+        let a = select go1 { 2 => live(once(ev1)), _ => 0 };
+        let b = seq { let q = select live(k1) { 0 => live(ev1) + 0, _ => 7 }; q };
+        (a, b)
+    };
+    let mut l1 = []; l1 <- nested_untaken ~ array::push(l1, nested_untaken);
+
+    let go2 = select step { 10 => 1, _ => never() };
+    let mut ev2 = never<i64>(); ev2 <- select step { 20 => 100, _ => never() };
+    let mut d2 = never<i64>(); d2 <- select step { 30 => 1, _ => never() };
+    let nested_first = seq go2 {
+        let w = await(d2);
+        let a = seq { let q = select go2 { 1 => 7, _ => live(once(ev2)) }; q };
+        let b = await(ev2);
+        (a, b)
+    };
+    let mut l2 = []; l2 <- nested_first ~ array::push(l2, nested_first);
+
+    // A 1-step nested seq still reports its active step once entered, so an
+    // event it reads is spent for a following await.
+    let go3 = select step { 5 => 1, _ => never() };
+    let mut ev3 = never<i64>(); ev3 <- select step { 12 => 100, 25 => 200, _ => never() };
+    let one_step_reads = seq go3 {
+        let a = seq { let q = live(once(ev3)); q };
+        let b = await(ev3);
+        (a, b)
+    };
+
+    // Abort-by-raise half of rev1228g-24: a nested seq ended by `?` (with no
+    // inner `try`) tells the enclosing seq it no longer reads `ev4`.
+    let go4 = select step { 2 => 1, _ => never() };
+    let mut fail4: Result<i64, `Boom> = never();
+    fail4 <- select step { 7 => error(`Boom), _ => never() };
+    let mut ev4 = never<i64>();
+    ev4 <- select step { 12 => 42, 30 => 99, _ => never() };
+    let mut done4 = never<i64>();
+    done4 <- select step { 18 => 7, _ => never() };
+    let mut caught4 = 0;
+    let run_raise = |_: i64| {
+        catch(e) caught4 <- e ~ caught4 + 1;
+        any(seq { let _ = live(ev4) + live(fail4)?; 0 }, done4)
+    };
+    let nested_raise = seq go4 {
+        let a = run_raise(go4);
+        let b = await(ev4);
+        (a, b)
+    };
+
+    select step { 59 => (l1, l2, one_step_reads, nested_raise, caught4), _ => never() }
+}"#,
+    prints(
+        "[[[i64:0, i64:7], [i64:100, i64:7]], [[i64:7, i64:100]], [i64:100, i64:200], [i64:7, i64:42], i64:1]"
+    )
+);
+
+// rev1229-22: One event completes only one await even when the second await
+// lives in a nested seq or a helper function.
+run!(
+    rev1229_22_nested_and_called_await_take_two_events,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 80 => n + 1, _ => never() };
+    let go = select step { 5 => 1, 45 => 2, _ => never() };
+    let mut ev = never<i64>();
+    ev <- select step { 10 => 100, 30 => 200, 55 => 300, 56 => 400, _ => never() };
+    let next = |_: i64| seq { let c = await(ev); c };
+    let nested = seq go { let a = await(ev); let b = seq { let c = await(ev); c }; (a, b) };
+    let called = seq go { let a = await(ev); let b = next(0); (a, b) };
+    let inline = seq go { let a = await(ev); let b = await(ev); (a, b) };
+    let mut ln = []; ln <- nested ~ array::push(ln, nested);
+    let mut lc = []; lc <- called ~ array::push(lc, called);
+    let mut li = []; li <- inline ~ array::push(li, inline);
+    select step { 79 => (ln, lc, li), _ => never() }
+}"#,
+    prints(
+        "[[[i64:100, i64:200], [i64:300, i64:400]], \
+         [[i64:100, i64:200], [i64:300, i64:400]], \
+         [[i64:100, i64:200], [i64:300, i64:400]]]"
+    )
+);
+
+// rev1229-24: Naming `ev` in an untaken arm beside a read through `*rf` gives
+// the same result as `*rf` alone and as reading `ev` directly, and an untaken
+// arm does not wipe a pending fire needed by `*rf` in a later step.
+run!(
+    rev1229_24_reference_beside_untaken_arm,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 60 => n + 1, _ => never() };
+    let go = select step { 10 => 1, 30 => 2, _ => never() };
+    let mut ev = never<i64>();
+    ev <- select step { 5 => 100, 40 => 200, 50 => 300, _ => never() };
+    let rf = &ev;
+    let plain = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = live(once(*rf));
+        (a, b)
+    };
+    let named = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = select go { 9 => live(once(ev)), _ => live(once(*rf)) };
+        (a, b)
+    };
+    let direct = seq go {
+        let a = select go { 2 => live(once(ev)), _ => 0 };
+        let b = live(once(ev));
+        (a, b)
+    };
+
+    // Second run with `go == 1` after `rf`'s birth fire was spent: `ev2 = 200`
+    // arriving before Run 2 must still be owed to `*rf2` in step 1.
+    let go_r = select step { 10 => 1, 30 => 1, _ => never() };
+    let mut ev2 = never<i64>();
+    ev2 <- select step { 5 => 100, 20 => 200, _ => never() };
+    let rf2 = &ev2;
+    let ref_second_run = seq go_r {
+        let a = select go_r { 2 => live(once(ev2)), _ => 0 };
+        let b = live(once(*rf2));
+        (a, b)
+    };
+
+    let mut lp = []; lp <- plain ~ array::push(lp, plain);
+    let mut ln = []; ln <- named ~ array::push(ln, named);
+    let mut ld = []; ld <- direct ~ array::push(ld, direct);
+    let mut lr = []; lr <- ref_second_run ~ array::push(lr, ref_second_run);
+    select step { 59 => (lp, ln, ld, lr), _ => never() }
+}"#,
+    prints(
+        "[[[i64:0, i64:100], [i64:200, i64:200]], \
+         [[i64:0, i64:100], [i64:200, i64:200]], \
+         [[i64:0, i64:100], [i64:200, i64:200]], \
+         [[i64:0, i64:100], [i64:0, i64:200]]]"
+    )
+);

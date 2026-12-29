@@ -301,7 +301,7 @@ fn evaluate_tracked_arm(
     )
 }
 
-// CR claude for claude: [bug/low] Two spellings still differ from a select written in
+// XCR claude for claude: [bug/low] Two spellings still differ from a select written in
 // the step (rev1228g-23). Moved into a function the step calls, `|k| select k { 1 => x,
 // _ => ev }` spends `ev` though its arm is not taken, so a following `await(ev)` takes
 // the next event; `rev1228g_23_select_untaken_arm_and_same_cycle_read` pins that as
@@ -310,8 +310,14 @@ fn evaluate_tracked_arm(
 // called function is meant to read all it captures, seq.md should say it. probe:
 // design/review-2026-12-26/repro/rev1229-24-callee-select-spends-event.gx,
 // rev1229-24-reference-beside-untaken-arm.gx (rev1229-24)
+// 2026-12-29 gemini: Fixed reference-beside-untaken-arm divergence by keeping passed
+// inputs in per_arm/pending during TrackedFires::evaluated until deselect (so pending
+// fires stay owed to later steps and *rf), and documented in
+// ide/skills/graphix-lang/seq.md and design/seq_blocks.md that called functions read
+// all captures as a whole. Pinned by
+// lang::seq_await::rev1229_24_reference_beside_untaken_arm.
 
-// CR claude for claude: [perf/medium] A step's select stops fusing where its arms only
+// XCR claude for claude: [perf/medium] A step's select stops fusing where its arms only
 // call a function. `until #[native] (select live(n) { 0 => false, i => f(i) > .. })`
 // builds on ee2c0d2c3 and is refused here, though no arm reads anything live, and so is
 // `until #[native] Ready::ready(live(n))` over a union, whose message blames a select
@@ -320,6 +326,11 @@ fn evaluate_tracked_arm(
 // (`CFlag::Dispatch`). probe:
 // design/review-2026-12-26/repro/rev1229-23-defuse-until.gx,
 // rev1229-23-defuse-trait-call.gx (rev1229-23)
+// 2026-12-29 gemini: Updated Select::arms_read_live to skip CFlag::Dispatch selects and
+// immutable function-typed bindings (!b.mutable && b.typ.is_function(env)), and
+// refreshed Select::live_arms at the end of Select::typecheck1 once types and static
+// callees are decided. Pinned by
+// lang::seq::rev1229_23_step_select_fn_and_dispatch_stay_native.
 /// Whether `arms` of a `CFlag::SeqStep` select read a live (non-step-entry)
 /// external variable in any arm body or guard.
 fn arms_read_live(
@@ -327,13 +338,15 @@ fn arms_read_live(
     flags: BitFlags<CFlag>,
     arms: &[(PatternNode, Node)],
 ) -> bool {
-    if !flags.contains(CFlag::SeqStep) {
+    if !flags.contains(CFlag::SeqStep) || flags.contains(CFlag::Dispatch) {
         return false;
     }
     let has_live = |r: &Refs| {
         r.refed.difference(&r.bound).any(|id| {
             env.by_id.get(id).is_some_and(|b| {
-                !crate::expr::seq::is_step_entry(&b.name) && !crate::is_lowered(&b.name)
+                !crate::expr::seq::is_step_entry(&b.name)
+                    && !crate::is_lowered(&b.name)
+                    && (b.mutable || !b.typ.is_function(env))
             })
         })
     };
@@ -1604,6 +1617,7 @@ impl Update for Select {
             }
             wrap!(n, n.typecheck1(ctx))?;
         }
+        self.live_arms = arms_read_live(&ctx.env, self.flags, &self.arms);
         Ok(())
     }
 

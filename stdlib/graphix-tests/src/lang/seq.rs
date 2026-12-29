@@ -2549,3 +2549,51 @@ async fn rev1228g_57_empty_collection_wake_moved_tag() -> Result<()> {
     }
     Ok(())
 }
+
+// rev1229-23: `Select::arms_read_live` skips immutable function bindings and
+// compiler-generated dispatch selects (`CFlag::Dispatch`), keeping `#[native]`
+// fused, while still tracking untaken arms that call a closure capturing a
+// live variable.
+run!(
+    rev1229_23_step_select_fn_and_dispatch_stay_native,
+    r#"{
+    trait Ready { val ready: fn(self) -> bool; };
+    impl Ready for i64 { let ready = |self| self > 3 };
+    impl Ready for f64 { let ready = |self| self > 3.0 };
+    type Pred = fn(i64) -> i64;
+    let f = |x: i64| x * 3 + 1;
+    let fp: Pred = |x: i64| x * 3 + 1;
+    let id = |x| x;
+    let limit = 30;
+    let mut step = 0;
+    step <- select step { s if s < 40 => s + 1, _ => never() };
+    let mut n: [i64, f64] = 0;
+    n <- select step { 10 => 2.0, 20 => 7, _ => never() };
+    let go = select step { 3 => 1, _ => never() };
+    let r_fn = seq go { until #[native] (select live(step) { 0 => false, i => f(i) > limit }); step };
+    let r_alias = seq go { until #[native] (select live(step) { 0 => false, i => fp(i) > limit }); step };
+    let r_gen = seq go { until #[native] (select live(step) { 0 => false, i => id(i) > 10 }); step };
+    let r_guard = seq go { until #[native] (select live(step) { i if f(i) > limit => true, _ => false }); step };
+    let r_trait = seq go { until #[native] Ready::ready(live(n)); step };
+
+    let mut ev = never<i64>();
+    ev <- select step { 15 => 100, _ => never() };
+    let mut x = never<i64>();
+    x <- select step { 25 => 10, _ => never() };
+    let read_ev = |v: i64| v + ev;
+    let r_capture = seq go {
+        let a = select go { 1 => live(x), _ => live(read_ev(go)) };
+        let b = await(ev);
+        (a, b)
+    };
+    let r_capture_const = seq go {
+        let a = select go { 1 => 0, _ => live(read_ev(go)) };
+        let b = await(ev);
+        (a, b)
+    };
+
+    select step { 39 => (r_fn, r_alias, r_gen, r_guard, r_trait, r_capture, r_capture_const), _ => never() }
+}"#,
+    prints("[i64:10, i64:10, i64:11, i64:10, i64:21, [i64:10, i64:100], [i64:0, i64:100]]");
+    FuseExpect::Jit
+);

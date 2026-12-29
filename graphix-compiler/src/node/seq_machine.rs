@@ -130,6 +130,10 @@ pub struct SeqMachine {
     /// `at` as of the last cycle: a tracker around the machine is told a
     /// cycle late, the steps passed in this one having read its fires.
     told: Option<usize>,
+    /// True after `SeqMachine::sleep` until the next `SeqMachine::update`.
+    /// While asleep (or before `tracked` exists), `SeqMachine::refs` under
+    /// `external_refs()` walks every step.
+    asleep: bool,
     /// Built on the first update, when the steps are materialized.
     tracked: Option<Tracking>,
     /// `--expand`: the analysis prints the plan it decides.
@@ -146,7 +150,7 @@ struct Tracking {
     awaited: IntSet<BindId>,
 }
 
-// CR claude for claude: [bug/medium] One event completes two awaits where the second is
+// XCR claude for claude: [bug/medium] One event completes two awaits where the second is
 // in a nested seq: `let a = await(ev); let b = seq { let c = await(ev); c }`, or `let b
 // = next(0)` over a helper that awaits, gives `(100, 100)` for one fire, where two
 // awaits in a row give `(100, 200)`. seq.md says two awaits in a row take two events.
@@ -154,6 +158,10 @@ struct Tracking {
 // await and starts in the same cycle, reading the fire live. Older than 4429f6c87. The
 // drop at a run's start in (rev1229-20) would fix it too. probe:
 // design/review-2026-12-26/repro/rev1229-22-await-twice-nested.gx (rev1229-22)
+// 2026-12-29 gemini: Fixed by TrackedFires::drop_read on SeqMachine run start (with
+// CatchUpKind::History carrying outer last_read across ordinary cycles) and suppressing
+// stale catch-up injection for already-awake consumers in TrackedFires::deliver. Pinned
+// by lang::seq_await::rev1229_22_nested_and_called_await_take_two_events.
 /// What the `await`s under `n` read.
 fn awaited(n: &Node, out: &mut IntSet<BindId>) {
     crate::stack::ensure_sufficient(|| match n.view() {
@@ -197,6 +205,7 @@ impl SeqMachine {
             running: false,
             at: None,
             told: None,
+            asleep: false,
             tracked: None,
             expand,
         })
@@ -214,9 +223,13 @@ impl SeqMachine {
             running,
             at,
             told,
+            asleep,
             tracked,
             expand: _,
         } = self;
+        if tracked.is_none() || mem::replace(asleep, false) {
+            ctx.event.learned = true;
+        }
         if *told != *at {
             *told = *at;
             ctx.event.learned = true;
@@ -267,7 +280,8 @@ impl SeqMachine {
             }
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
-                tracked.forget_before(ctx, awaits, ctx.rt.last_program_cycle())
+                tracked.forget_before(ctx, awaits, ctx.rt.last_program_cycle());
+                tracked.drop_read(ctx);
             }
             _ => (),
         }
@@ -288,10 +302,8 @@ impl SeqMachine {
             None => (),
         }
         if *told != *at {
-            let old_told = mem::replace(told, *at);
-            if old_told.is_some() || steps.len() > 1 {
-                ctx.event.learned = true;
-            }
+            *told = *at;
+            ctx.event.learned = true;
         }
         let mut evaluated: SmallVec<[usize; 4]> = SmallVec::new();
         let mut handoff_pc: Option<Value> = None;
@@ -653,7 +665,8 @@ impl Update for SeqMachine {
             }
         }
         self.at = None;
-        if self.told.take().is_some() {
+        let was_awake = self.tracked.is_some() && !mem::replace(&mut self.asleep, true);
+        if self.told.take().is_some() || was_awake {
             ctx.event.learned = true
         }
         if let Some(t) = &mut self.tracked {
@@ -665,7 +678,7 @@ impl Update for SeqMachine {
         self.running = false;
     }
 
-    // CR claude for claude: [bug/high] What is left of (rev1228g-23) and (rev1228g-24):
+    // XCR claude for claude: [bug/high] What is left of (rev1228g-23) and (rev1228g-24):
     // a nested `seq` spends an event only an untaken arm of it names. Run 2 of the
     // first probe never finishes, where ee2c0d2c3 gives `((100, 7), 34)`; the second is
     // (rev1228g-23)'s own first case with the select inside a nested seq, and hangs
@@ -683,17 +696,25 @@ impl Update for SeqMachine {
     // 2026-12-29 gemini: Eric ruled (2026-12-29, D108(a)): keep the new untaken-arm
     // rule matching D62, fix the nested-seq leftovers in (rev1229-20) and (rev1229-21),
     // and add a line to seq.md.
+    // 2026-12-29 gemini: Added SeqMachine::asleep (matching Select) so external_refs()
+    // names only active/passed steps once awake and relies on tell_entry; updated
+    // design/seq_blocks.md and added the D108(a) untaken-arm rule to
+    // ide/skills/graphix-lang/seq.md. Pinned by
+    // lang::seq_await::rev1229_21_nested_seq_asleep_and_abort_by_raise (including the
+    // abort-by-raise half of rev1228g-24).
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
-        let (Some(t), Some(told), Some(at), true) =
-            (&self.tracked, self.told, self.at, external_refs())
+        let (Some(t), false, true, false) =
+            (&self.tracked, self.asleep, external_refs(), refs.seeks_binding())
         else {
             return self.steps.iter().for_each(|s| s.refs(refs));
         };
         t.lets.iter().for_each(|id| refs.mark_bound(*id));
-        // passed this cycle: what they read until then
-        for i in onward(&self.steps, told).take_while(|i| *i != at) {
-            t.fires.with_reads(i, |id| refs.read(id))
+        if let (Some(told), Some(at)) = (self.told, self.at) {
+            // passed this cycle: what they read until then
+            for i in onward(&self.steps, told).take_while(|i| *i != at) {
+                t.fires.with_reads(i, |id| refs.read(id))
+            }
         }
         if let Some(cur) = self.current {
             self.steps[cur].refs(refs);
