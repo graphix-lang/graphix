@@ -895,3 +895,292 @@ modes!(
     an_event_a_step_reads_live_is_not_the_awaits,
     an_event_after_a_step_read_its_name_reaches_live,
 );
+
+// rev1228g-23: `Select::refs` under `external_refs()` reports only the active
+// arm and consulted guards, and `CatchUp::read_after` / `last_read` tracks real
+// consumption including same-cycle reads without hanging Run 2 or re-delivering
+// Run 1's event.
+run!(
+    rev1228g_23_select_untaken_arm_and_same_cycle_read,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let go1 = select step { 2 => 0, _ => never() };
+    let mut x1 = never<i64>(); x1 <- select step { 10 => 10, _ => never() };
+    let mut ev1 = never<i64>(); ev1 <- select step { 6 => 42, _ => never() };
+    let mut ok1 = true;
+    let pure_arm = seq go1 {
+        let a = select go1 { 0 => live(x1), _ => live(ev1) };
+        let b = await(ev1);
+        (a, b)
+    };
+    let once_arm = seq go1 {
+        let a = select go1 { 0 => live(once(x1)), _ => live(once(ev1)) };
+        let b = await(ev1);
+        (a, b)
+    };
+    let guarded_arm = seq go1 {
+        let a = select go1 { 0 if live(ok1) => live(x1), _ => live(ev1) };
+        let b = await(ev1);
+        (a, b)
+    };
+
+    let go2 = select step { 2 => 1, 16 => 2, _ => never() };
+    let mut x2 = never<i64>(); x2 <- select step { 8 => 10, _ => never() };
+    let mut y2 = never<i64>(); y2 <- select step { 12 => 20, _ => never() };
+    let mut ev2 = never<i64>(); ev2 <- select step { 5 => 100, 10 => 200, _ => never() };
+    let untaken_step1 = seq go2 {
+        let a = select go2 { 1 => live(once(x2)), _ => live(once(ev2)) };
+        let b = select go2 { 1 => live(once(y2)), 2 => 0, _ => live(once(ev2)) };
+        (a, b)
+    };
+    let mut log2 = [];
+    log2 <- untaken_step1 ~ array::push(log2, (untaken_step1, step));
+
+    let go3 = select step { 2 => 1, 14 => 2, _ => never() };
+    let mut x3 = never<i64>(); x3 <- select step { 8 => 10, _ => never() };
+    let mut ev3 = never<i64>(); ev3 <- select step { 8 => 100, 22 => 200, _ => never() };
+    let same_cycle = seq go3 {
+        let a = select go3 { 1 => live(once(x3)), _ => live(once(ev3)) };
+        let b = select go3 { 1 => live(once(ev3)), _ => 0 };
+        (a, b)
+    };
+    let mut log3 = [];
+    log3 <- same_cycle ~ array::push(log3, (same_cycle, step));
+
+    let mut k_sw = 0;
+    k_sw <- select step { 8 => 1, _ => never() };
+    let mut x_sw = never<i64>();
+    x_sw <- select step { 15 => 10, _ => never() };
+    let mut ev_sw = never<i64>();
+    ev_sw <- select step { 5 => 100, 20 => 200, _ => never() };
+    let switch_arm = seq go1 {
+        let a = select live(k_sw) { 0 => live(x_sw), _ => live(ev_sw) };
+        let b = await(ev_sw);
+        (a, b)
+    };
+    let mut k_one = never<i64>();
+    k_one <- select step { 8 => 1, _ => never() };
+    let one_arm_wake = seq go1 {
+        let a = select live(k_one) { _ => live(ev_sw) };
+        let b = await(ev_sw);
+        (a, b)
+    };
+
+    let f_pure = |k: i64| select k { 0 => x1, _ => ev1 };
+    let lambda_select = seq go1 {
+        let a = f_pure(go1);
+        let b = await(ev1);
+        (a, b)
+    };
+    let mut log_lam = [];
+    log_lam <- lambda_select ~ array::push(log_lam, lambda_select);
+
+    let k_bot: [i64, null] = null;
+    let mut done_bot = never<i64>();
+    done_bot <- select step { 12 => 7, _ => never() };
+    let one_arm_bottom = seq go1 {
+        let a = any(
+            live(select k_bot$ { n => n + ev1 * 2 + 3 + 4 + 5 }),
+            live(done_bot)
+        );
+        let b = await(ev1);
+        (a, b)
+    };
+
+    select step {
+        39 => (
+            pure_arm,
+            once_arm,
+            guarded_arm,
+            log2,
+            log3,
+            switch_arm,
+            one_arm_wake,
+            log_lam,
+            one_arm_bottom
+        ),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[[i64:10, i64:42], [i64:10, i64:42], [i64:10, i64:42], \
+         [[[i64:10, i64:20], i64:14], [[i64:200, i64:0], i64:18]], \
+         [[[i64:10, i64:100], i64:10], [[i64:200, i64:0], i64:24]], \
+         [i64:100, i64:200], [i64:100, i64:200], [], [i64:7, i64:42]]"
+    )
+);
+
+// rev1228g-24: `SeqMachine::refs` under `external_refs()` reports only the
+// active step (not unreached future steps via `onward`), and `update_serial`
+// updates `told` + `learned` on abort (`target == Some(None)`).
+run!(
+    rev1228g_24_nested_seq_unreached_step_and_abort,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let go = select step { 2 => 1, _ => never() };
+    let mut fail: Result<i64, `Boom> = never();
+    fail <- select step { 10 => error(`Boom), _ => never() };
+    let mut ok_earlier: Result<i64, `Boom> = never();
+    ok_earlier <- select step { 10 => 10, _ => never() };
+    let mut ok_same: Result<i64, `Boom> = never();
+    ok_same <- select step { 6 => 10, _ => never() };
+    let mut ev = never<i64>();
+    ev <- select step { 6 => 42, 20 => 99, _ => never() };
+
+    let inline_err = seq go {
+        let a = try { let x = live(fail)?; let y = live(ev) + 0; x + y } with(e) { 0 };
+        let b = await(ev);
+        (a, b)
+    };
+    let nested_err = seq go {
+        let a = seq {
+            try { let x = live(fail)?; let y = live(ev) + 0; x + y } with(e) { 0 }
+        };
+        let b = await(ev);
+        (a, b)
+    };
+    let nested_ok_earlier = seq go {
+        let a = seq {
+            try { let x = live(ok_earlier)?; let y = live(ev) + 0; x + y } with(e) { 0 }
+        };
+        let b = await(ev);
+        (a, b)
+    };
+    let nested_ok_same = seq go {
+        let a = seq {
+            try { let x = live(ok_same)?; let y = live(ev) + 0; x + y } with(e) { 0 }
+        };
+        let b = await(ev);
+        (a, b)
+    };
+
+    let go_abort = select step { 2 => 1, _ => never() };
+    let cancel = select step { 7 => 1, _ => never() };
+    let mut ev_abort = never<i64>();
+    ev_abort <- select step { 8 => 42, _ => never() };
+    let mut done_abort = never<i64>();
+    done_abort <- select step { 10 => 7, _ => never() };
+    let nested_abort = seq go_abort {
+        let a = any(
+            seq go_abort; abort(cancel) { let x = live(ev_abort) + 0; x },
+            live(done_abort)
+        );
+        let b = await(ev_abort);
+        (a, b)
+    };
+
+    let mut a_refire = never<i64>();
+    a_refire <- select step { 6 => 10, 10 => 77, _ => never() };
+    let mut b_refire = never<i64>();
+    b_refire <- select step { 14 => 5, _ => never() };
+    let nested_same_cycle_refire = seq go {
+        let a = seq { let x = live(a_refire) + 0; let y = live(b_refire) + 0; x + y };
+        let b = await(a_refire);
+        (a, b)
+    };
+
+    let go_sel = select step { 2 => 0, _ => never() };
+    let mut x_sel = never<i64>();
+    x_sel <- select step { 8 => 1, _ => never() };
+    let mut y_sel = never<i64>();
+    y_sel <- select step { 14 => 10, _ => never() };
+    let mut ev_sel = never<i64>();
+    ev_sel <- select step { 5 => 42, 20 => 99, _ => never() };
+    let nested_step1_untaken = seq go_sel {
+        let a = seq {
+            let _ = live(x_sel) + 0;
+            select go_sel { 0 => live(y_sel), _ => live(ev_sel) }
+        };
+        let b = await(ev_sel);
+        (a, b)
+    };
+    let nested_step1_taken = seq go {
+        let a = seq {
+            let _ = live(x_sel) + 0;
+            select go { 0 => live(y_sel), _ => live(ev_sel) }
+        };
+        let b = await(ev_sel);
+        (a, b)
+    };
+
+    select step {
+        39 => (
+            inline_err,
+            nested_err,
+            nested_ok_earlier,
+            nested_ok_same,
+            nested_abort,
+            nested_same_cycle_refire,
+            nested_step1_untaken,
+            nested_step1_taken
+        ),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[[i64:0, i64:42], [i64:0, i64:42], [i64:52, i64:99], [i64:52, i64:99], \
+         [i64:7, i64:42], [i64:15, i64:77], [i64:10, i64:42], [i64:42, i64:99]]"
+    )
+);
+
+// rev1228g-46: label argument tags (`#strict`, `#poll_interval`,
+// `#poll_batch_size`) propagate into synchronous outputs so pre-run standing
+// labels are `Tag::CAUGHT_UP` rather than `Tag::BORN`, while literal/default
+// labels remain `Tag::BORN`.
+run!(
+    rev1228g_46_reader_label_tags_propagate,
+    runs!(
+        r#"let mut standing_bool = false;
+           let mut standing_pi: [duration, null] = duration:1.s;
+           let mut standing_bs: [i64, null] = 100;
+           let json_strict_standing = |n: i64| {
+               let t: {a: i64} = json::read(#strict: standing_bool, "{\"a\": 1, \"extra\": 2}")$;
+               seq n { let r = await(t); r.a }
+           };
+           let json_const = |n: i64| {
+               let t: {a: i64} = json::read(#strict: false, "{\"a\": 1, \"extra\": 2}")$;
+               seq n { let r = await(t); r.a }
+           };
+           let watch_pi_standing = |n: i64| {
+               let t = sys::fs::watch::create(#poll_interval: standing_pi, 1);
+               seq n { await(t); n }
+           };
+           let watch_bs_standing = |n: i64| {
+               let t = sys::fs::watch::create(#poll_batch_size: standing_bs, 1);
+               seq n { await(t); n }
+           };
+           let watch_const = |n: i64| {
+               let t = sys::fs::watch::create(#poll_interval: duration:1.s, #poll_batch_size: 100, 1);
+               seq n { await(t); n }
+           };
+           let sub_strict_standing = |n: i64| {
+               let t: Result<i64, [`InvalidCast(string), `SubscribeError(string)]> =
+                   sys::net::subscribe(#strict: standing_bool, "not_absolute");
+               seq n { await(t); n }
+           };
+           let sub_const = |n: i64| {
+               let t: Result<i64, [`InvalidCast(string), `SubscribeError(string)]> =
+                   sys::net::subscribe(#strict: false, "not_absolute");
+               seq n { await(t); n }
+           };"#,
+        [
+            "json_strict_standing(go)",
+            "json_const(go)",
+            "watch_pi_standing(go)",
+            "watch_bs_standing(go)",
+            "watch_const(go)",
+            "sub_strict_standing(go)",
+            "sub_const(go)",
+        ]
+    ),
+    prints(
+        "[[], \
+         [[\"1\", i64:7], [\"1\", i64:22], [\"1\", i64:37]], \
+         [], [], \
+         [[\"1\", i64:7], [\"2\", i64:22], [\"3\", i64:37]], \
+         [], \
+         [[\"1\", i64:7], [\"2\", i64:22], [\"3\", i64:37]]]"
+    )
+);

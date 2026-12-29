@@ -28,7 +28,7 @@ use crate::{
     },
     wrap,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use enumflags2::BitFlags;
@@ -69,6 +69,9 @@ pub struct Select {
     /// Set by `sleep()`; the next update re-matches against the present
     /// scrutinee, which may have moved while no reader was awake.
     slept: WakeBit,
+    /// A `CFlag::SeqStep` select whose arms or guards read live external
+    /// inputs stays in the node-walk so `Select::refs` tracks active arms.
+    live_arms: bool,
     arm_facts: Option<LazyArmFacts>,
     discriminants: Option<Arc<ArmDiscriminants>>,
     /// The compile's flags, for the definition check's warnings.
@@ -110,6 +113,10 @@ struct LazyArmFacts {
     /// `guard_ran` reflects the current standing non-bottom scrutinee, so
     /// a quiet cycle can reuse it without re-running `shape_matches`.
     guard_shaped: bool,
+    /// True after `Select::sleep` until the next `Select::update`. While
+    /// asleep (or before `arm_facts` exists), `Select::refs` under
+    /// `external_refs()` walks every arm and guard.
+    asleep: bool,
 }
 
 #[derive(Debug)]
@@ -179,6 +186,7 @@ impl LazyArmFacts {
                 .collect(),
             guard_ran: ArmMask::new(arms.len()),
             guard_shaped: false,
+            asleep: false,
         }
     }
 }
@@ -235,6 +243,26 @@ impl EmissionPlanes {
     }
 }
 
+/// Snapshot of `Select`'s external-ref state at the start of `update`.
+struct RefsSnap {
+    live_arms: bool,
+    was_asleep: bool,
+    selected: Option<usize>,
+    consulted: ArmMask,
+}
+
+impl RefsSnap {
+    fn finish(self, ctx: &mut ExecCtx<'_>, selected: Option<usize>, consulted: &ArmMask) {
+        if self.live_arms
+            && (self.was_asleep
+                || self.selected != selected
+                || !self.consulted.same(consulted))
+        {
+            ctx.event.learned = true;
+        }
+    }
+}
+
 /// Evaluate the taken arm. Only a select of the seq machine's world
 /// delivers anything to it.
 fn evaluate_arm(
@@ -273,6 +301,43 @@ fn evaluate_tracked_arm(
     )
 }
 
+/// Whether `arms` of a `CFlag::SeqStep` select read a live (non-step-entry)
+/// external variable in any arm body or guard.
+fn arms_read_live(
+    env: &Env,
+    flags: BitFlags<CFlag>,
+    arms: &[(PatternNode, Node)],
+) -> bool {
+    if !flags.contains(CFlag::SeqStep) {
+        return false;
+    }
+    let has_live = |r: &Refs| {
+        r.refed.difference(&r.bound).any(|id| {
+            env.by_id.get(id).is_some_and(|b| {
+                !crate::expr::seq::is_step_entry(&b.name) && !crate::is_lowered(&b.name)
+            })
+        })
+    };
+    let mut r = Refs::default();
+    for arm in arms {
+        r.refed.clear();
+        r.bound.clear();
+        arm_refs(arm, &mut r);
+        if has_live(&r) {
+            return true;
+        }
+        if arm.0.guard.is_some() {
+            r.refed.clear();
+            r.bound.clear();
+            guard_refs(&arm.0, &mut r);
+            if has_live(&r) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Select {
     /// Whether this is a trait call's dispatch ([`CFlag::Dispatch`]).
     pub(crate) fn is_dispatch(&self) -> bool {
@@ -280,6 +345,7 @@ impl Select {
     }
 
     fn new(
+        env: &Env,
         arg: Held,
         arms: Vec<(PatternNode, Node)>,
         typ: Type,
@@ -291,6 +357,7 @@ impl Select {
                 set_arm_dormant(arm, true);
             }
         }
+        let live_arms = arms_read_live(env, flags, &arms);
         Node::new(Self {
             selected: None,
             arg,
@@ -300,6 +367,7 @@ impl Select {
             consulted_guard_mask: ArmMask::default(),
             resident: TagValue::phantom(),
             slept: WakeBit::default(),
+            live_arms,
             arm_facts: None,
             discriminants: None,
             flags,
@@ -330,7 +398,7 @@ impl Select {
         if bool::decode(buf)? {
             flags |= CFlag::Dispatch
         }
-        Ok(Self::new(arg, arms, typ, spec, flags))
+        Ok(Self::new(&ctx.env, arg, arms, typ, spec, flags))
     }
 
     pub(crate) fn compile(
@@ -366,7 +434,7 @@ impl Select {
             .at(&spec)?;
             built.push((pat, n));
         }
-        Ok(Self::new(arg, built, Type::empty_tvar(), spec, flags | own))
+        Ok(Self::new(&ctx.env, arg, built, Type::empty_tvar(), spec, flags | own))
     }
 }
 
@@ -885,6 +953,7 @@ impl Select {
             facts.guard_owes_rebirth.clear(self.arms.len());
             facts.guard_ran.clear(self.arms.len());
             facts.guard_shaped = false;
+            facts.asleep = false;
         }
     }
 
@@ -970,6 +1039,7 @@ impl Update for Select {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        let was_asleep = self.arm_facts.as_ref().is_none_or(|f| f.asleep);
         if self.arm_facts.is_none() {
             let discriminants = self.discriminants.take().unwrap_or_else(|| {
                 Arc::new(ArmDiscriminants::new(
@@ -989,6 +1059,7 @@ impl Update for Select {
             consulted_guard_mask,
             resident,
             slept,
+            live_arms,
             arm_facts,
             discriminants: _,
             flags,
@@ -1005,7 +1076,15 @@ impl Update for Select {
             guarded,
             guard_ran,
             guard_shaped,
+            asleep,
         } = arm_facts.as_mut().expect("arm facts built above");
+        *asleep = false;
+        let refs_snap = RefsSnap {
+            live_arms: *live_arms,
+            was_asleep,
+            selected: *selected,
+            consulted: consulted_guard_mask.clone(),
+        };
         let ArmDiscriminants { shallow, scrutinee } = &**discriminants;
         let woke = slept.take();
         // A reborn select starts with no arm; the arm it held is left as a
@@ -1053,6 +1132,7 @@ impl Update for Select {
                     }
                 }
             }
+            consulted_guard_mask.clear(arms.len());
             *guard_shaped = false;
             if woke {
                 slept.set();
@@ -1060,6 +1140,7 @@ impl Update for Select {
             if let Some(j) = selected.take().or(held) {
                 deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
             }
+            refs_snap.finish(ctx, *selected, consulted_guard_mask);
             return resident.set_bottom_as(arg_prod);
         }
         let v = arg.value.as_ref().expect("Held keeps every non-bottom production");
@@ -1197,6 +1278,7 @@ impl Update for Select {
                 if let Some(j) = selected.take().or(held) {
                     deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
                 }
+                refs_snap.finish(ctx, *selected, consulted_guard_mask);
                 return resident.set_bottom_as(planes.all);
             }
             ChainOut::Quiet(i) => {
@@ -1285,9 +1367,11 @@ impl Update for Select {
                 if let Some(j) = selected.take().or(held) {
                     deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
                 }
+                refs_snap.finish(ctx, *selected, consulted_guard_mask);
                 return resident.set_bottom(false);
             }
         };
+        refs_snap.finish(ctx, *selected, consulted_guard_mask);
         resident.set(tv)
     }
 
@@ -1301,6 +1385,7 @@ impl Update for Select {
             consulted_guard_mask: _,
             resident: _,
             slept: _,
+            live_arms: _,
             arm_facts: _,
             discriminants: _,
             flags: _,
@@ -1322,11 +1407,18 @@ impl Update for Select {
             consulted_guard_mask: _,
             resident: _,
             slept,
+            live_arms,
             arm_facts,
             discriminants: _,
             flags,
         } = self;
         slept.set();
+        if let Some(facts) = arm_facts.as_mut()
+            && !mem::replace(&mut facts.asleep, true)
+            && *live_arms
+        {
+            ctx.event.learned = true;
+        }
         if !seq_world(*flags)
             && let Some(i) = *selected
         {
@@ -1350,7 +1442,7 @@ impl Update for Select {
         }
     }
 
-    // CR gemini for claude: [bug/high] `Select::refs` unconditionally walks all
+    // XCR gemini for claude: [bug/high] `Select::refs` unconditionally walks all
     // arms (ignoring `external_refs()` and `self.selected`), and
     // `CatchUp::read_after` in `wake.rs` uses strict `*at > cycle`. Three
     // broken behaviors result in both engines: (1) an untaken arm naming
@@ -1366,21 +1458,39 @@ impl Update for Select {
     // the selected arm (plus scrutinee/consulted guards) and track real
     // consumption so `CatchUp::read_after` handles same-cycle reads accurately.
     // (rev1228g-23)
+    // 2026-12-28 gemini: Pinned by
+    // lang::seq_await::rev1228g_23_select_untaken_arm_and_same_cycle_read.
     fn refs(&self, refs: &mut Refs) {
         let Self {
-            selected: _,
+            selected,
             arg,
             arms,
             typ: _,
             spec: _,
-            consulted_guard_mask: _,
+            consulted_guard_mask,
             resident: _,
             slept: _,
-            arm_facts: _,
+            live_arms,
+            arm_facts,
             discriminants: _,
             flags: _,
         } = self;
         arg.node.refs(refs);
+        if wake::external_refs()
+            && *live_arms
+            && arm_facts.as_ref().is_some_and(|f| !f.asleep)
+            && !refs.seeks_binding()
+        {
+            for (i, arm) in arms.iter().enumerate() {
+                if consulted_guard_mask.get(i) {
+                    guard_refs(&arm.0, refs);
+                }
+            }
+            if let Some(i) = *selected {
+                arm_refs(&arms[i], refs);
+            }
+            return;
+        }
         for (i, arm) in arms.iter().enumerate() {
             let mut sought = false;
             if refs.seeks_binding() {
@@ -1516,6 +1626,12 @@ impl Update for Select {
     }
 
     fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
+        if self.live_arms {
+            bail!(
+                "a seq step's select reading live arm inputs tracks active arms in the \
+                 node-walk"
+            );
+        }
         emit_select_node(cx, self)
     }
 

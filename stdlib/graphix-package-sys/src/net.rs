@@ -3,7 +3,7 @@ use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, LambdaId, Node, Scope, TagValue,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, LambdaId, Node, Scope, Tag, TagValue,
     effects::Effect,
     env::Env,
     err, errf,
@@ -235,10 +235,12 @@ impl Apply for Write {
 }
 
 /// The `#strict` label at `node`, read every cycle as every argument is.
-fn strict_arg(ctx: &mut ExecCtx<'_>, node: &mut Node, strict: &mut bool) {
-    if let (Some(Value::Bool(b)), _) = seam_arg(ctx, node) {
+fn strict_arg(ctx: &mut ExecCtx<'_>, node: &mut Node, strict: &mut bool) -> Tag {
+    let (val, tag) = seam_arg(ctx, node);
+    if let Some(Value::Bool(b)) = val {
         *strict = b
     }
+    tag
 }
 
 #[derive(Debug)]
@@ -311,9 +313,9 @@ impl Apply for Subscribe {
         static ERR_TAG: ArcStr = literal!("SubscribeError");
         use crate::sig::sys_net_subscribe::index as a;
         let woke = self.slept.take();
-        strict_arg(ctx, &mut from[a::strict], &mut self.strict);
+        let strict_tag = strict_arg(ctx, &mut from[a::strict], &mut self.strict);
         let (path, path_tag) = seam_arg(ctx, &mut from[a::path]);
-        let refused = |e| TagValue::tagged(e, path_tag.or_fired());
+        let refused = |e| TagValue::tagged(e, path_tag.join(strict_tag).or_fired());
         match (path, path_tag.is_fired() || woke) {
             (_, false) | (None, true) => (),
             (Some(Value::String(path)), true) => {
@@ -675,7 +677,7 @@ impl Apply for RpcCall {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_net_call::index as a;
         let (id, id_tag) = seam_arg(ctx, &mut from[a::id]);
-        strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
+        let _ = strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
         let (path, path_tag) = seam_arg(ctx, &mut from[a::path]);
         let (args, args_tag) = seam_arg(ctx, &mut from[a::args]);
         if id_tag.join(path_tag).join(args_tag).is_fired()
@@ -785,7 +787,7 @@ impl Apply for RpcCallQ {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_net_callq::index as a;
-        strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
+        let _ = strict_arg(ctx, &mut from[a::strict], &mut self.site.strict);
         let (path, path_tag) = seam_arg(ctx, &mut from[a::path]);
         let (args, args_tag) = seam_arg(ctx, &mut from[a::args]);
         if path_tag.join(args_tag).is_fired()
@@ -1134,7 +1136,7 @@ impl Apply for Publish {
         use crate::sig::sys_net_publish::index as a;
         let woke = self.slept.take();
         let (fv, f_tag) = seam_arg(ctx, &mut from[a::on_write]);
-        strict_arg(ctx, &mut from[a::strict], &mut self.strict);
+        let strict_tag = strict_arg(ctx, &mut from[a::strict], &mut self.strict);
         let (pathv, path_tag) = seam_arg(ctx, &mut from[a::path]);
         let (val, val_tag) = seam_arg(ctx, &mut from[a::v]);
         let (path_fired, val_fired) = (path_tag.is_fired(), val_tag.is_fired());
@@ -1216,9 +1218,10 @@ impl Apply for Publish {
         }
         self.on_write.update(ctx);
         match failed {
-            Some(e) => {
-                self.out.set(TagValue::tagged(e, path_tag.join(val_tag).or_fired()))
-            }
+            Some(e) => self.out.set(TagValue::tagged(
+                e,
+                path_tag.join(val_tag).join(strict_tag).or_fired(),
+            )),
             None => self.out.ride(),
         }
     }
@@ -1504,7 +1507,7 @@ impl Apply for PublishRpc {
         let (maxv, max_tag) = seam_arg(ctx, &mut from[a::max_inflight]);
         let (fv, f_tag) = seam_arg(ctx, &mut from[a::f]);
         let named = path_tag.join(doc_tag).join(spec_tag);
-        strict_arg(ctx, &mut from[a::strict], &mut self.strict);
+        let strict_tag = strict_arg(ctx, &mut from[a::strict], &mut self.strict);
         self.handler.set_fn(ctx, fv, f_tag.is_fired());
         let mut failed = None;
         if max_tag.is_fired()
@@ -1561,7 +1564,10 @@ impl Apply for PublishRpc {
         }
         self.handler.update(ctx);
         match failed {
-            Some(e) => self.out.set(TagValue::tagged(e, named.join(max_tag).or_fired())),
+            Some(e) => self.out.set(TagValue::tagged(
+                e,
+                named.join(max_tag).join(strict_tag).or_fired(),
+            )),
             None => self.out.ride(),
         }
     }

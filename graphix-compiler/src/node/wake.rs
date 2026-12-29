@@ -127,11 +127,11 @@ impl CatchUp {
     }
 
     /// Whether an evaluation under a tracker around this one read a fire
-    /// of `id` after `cycle`.
+    /// of `id` in or after `cycle`.
     fn read_after(&self, id: &BindId, cycle: u64) -> bool {
         successors(Some(self), |s| s.outer.as_deref()).any(|s| match &s.kind {
             CatchUpKind::Tracker { last_read, .. } => {
-                last_read.get(id).is_some_and(|at| *at > cycle)
+                last_read.get(id).is_some_and(|at| *at >= cycle)
             }
             CatchUpKind::Fresh | CatchUpKind::Body => false,
         })
@@ -422,10 +422,16 @@ fn genuine_fire(ctx: &ExecCtx<'_>, id: &BindId) -> Option<Value> {
 }
 
 /// One bit per arm; inline up to 64 arms.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ArmMask(SmallVec<[u64; 1]>);
 
 impl ArmMask {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        let n = self.0.len().max(other.0.len());
+        (0..n).all(|i| {
+            self.0.get(i).copied().unwrap_or(0) == other.0.get(i).copied().unwrap_or(0)
+        })
+    }
     pub(super) fn new(arms: usize) -> Self {
         let mut mask = Self::default();
         mask.clear(arms);
@@ -741,12 +747,13 @@ impl TrackedFires {
     }
 
     /// Consumer `i` read, in `cycle`, the fire of `id` it was owed.
-    fn spend(&mut self, cycle: u64, i: usize, id: &BindId) {
+    /// Returns whether a non-entry fire was spent.
+    fn spend(&mut self, cycle: u64, i: usize, id: &BindId) -> bool {
         let mut owed = false;
         if let Some(ss) = &mut self.step_select {
             if ss.entry_ids.contains(id) {
                 ss.entry_spent[i].insert(*id);
-                return;
+                return false;
             }
             if ss.live_pending[i].contains(id) {
                 Arc::make_mut(&mut ss.live_pending[i]).remove(id);
@@ -762,6 +769,7 @@ impl TrackedFires {
         if owed {
             Arc::make_mut(&mut self.last_read).insert(*id, cycle);
         }
+        owed
     }
 
     /// No consumer has read the fire of `id` made in `cycle`.
@@ -778,13 +786,26 @@ impl TrackedFires {
         read.filter(|id| !self.passed[i].contains(id)).for_each(|id| f(*id))
     }
 
-    /// Step `i` is entered: tell the tracker around this one what it reads
-    /// as it stands, and of what it awaits the fire it is owed.
-    pub(crate) fn tell_entry(&self, event: &mut Event, i: usize) {
+    /// Snapshot of currently pending inputs (shared `Arc`, zero allocation).
+    pub(crate) fn pending_clone(&self) -> Arc<IntSet<BindId>> {
+        self.pending.clone()
+    }
+
+    /// Step `i` was entered: tell the tracker around this one what it actively
+    /// reads, and of what it awaits the fires that were owed on entry.
+    pub(crate) fn tell_entry(
+        &self,
+        event: &mut Event,
+        i: usize,
+        was_pending: &IntSet<BindId>,
+    ) {
         let Some(reads) = &mut event.entry_reads else { return };
         let awaits = self.await_consumers.get(i);
-        let names = self.per_arm[i].iter().chain(self.learned[i].iter());
-        reads.extend(names.filter(|id| !awaits || self.pending.contains(id)).copied())
+        self.with_reads(i, |id| {
+            if !awaits || !self.awaited.contains(&id) || was_pending.contains(&id) {
+                reads.push(id);
+            }
+        });
     }
 
     /// Whether consumer `i`, which ran this cycle, reads `id`.
@@ -940,7 +961,7 @@ impl TrackedFires {
     /// more is not its own from this cycle on.
     fn evaluated(
         &mut self,
-        ctx: &ExecCtx<'_>,
+        ctx: &mut ExecCtx<'_>,
         i: usize,
         changed: bool,
         fill: impl Fn(&mut Refs),
@@ -964,7 +985,11 @@ impl TrackedFires {
                     {
                         ss.entry_ids.insert(id);
                     }
-                    self.spend(ctx.rt.cycle(), i, &id);
+                    if self.spend(ctx.rt.cycle(), i, &id)
+                        && let Some(around) = &mut ctx.event.entry_reads
+                    {
+                        around.push(id);
+                    }
                 }
             }
         }
@@ -1011,8 +1036,10 @@ impl TrackedFires {
             if !self.per_arm[i].contains(&id)
                 && self.learned[i].insert(id)
                 && fires(ctx, &id)
+                && self.spend(ctx.rt.cycle(), i, &id)
+                && let Some(around) = &mut ctx.event.entry_reads
             {
-                self.spend(ctx.rt.cycle(), i, &id);
+                around.push(id);
             }
         }
     }
@@ -1218,6 +1245,20 @@ impl TrackedFires {
         }
     }
 
+    fn run_inner<T>(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        i: usize,
+        update: impl FnOnce(&mut ExecCtx<'_>) -> T,
+    ) -> (T, bool, SmallVec<[BindId; 8]>) {
+        let (injected, candidates) = self.deliver(ctx, i);
+        let scope = self.open(ctx, i);
+        let r = update(ctx);
+        let changed = self.ran(ctx, i, scope);
+        Self::restore(ctx.event, injected);
+        (r, changed, candidates)
+    }
+
     /// Deliver arm `i`'s pending fires, run `update` under its catch-up
     /// scope, close the scope and restore the deliveries; returns the
     /// result and whether the evaluation changed what the arm reads.
@@ -1227,17 +1268,23 @@ impl TrackedFires {
         i: usize,
         update: impl FnOnce(&mut ExecCtx<'_>) -> T,
     ) -> (T, bool) {
-        let injected = self.deliver(ctx, i);
-        let scope = self.open(ctx, i);
-        let r = update(ctx);
-        let changed = self.ran(ctx, i, scope);
-        Self::restore(ctx.event, injected);
+        let (r, changed, candidates) = self.run_inner(ctx, i, update);
+        let cycle = ctx.rt.cycle();
+        for id in candidates {
+            let canon = ctx.rt.var(id);
+            if self.spend(cycle, i, &canon)
+                && let Some(around) = &mut ctx.event.entry_reads
+            {
+                around.push(canon);
+            }
+        }
         (r, changed)
     }
 
     /// Evaluate consumer `i` (`target`) with its catch-up deliveries and scope,
-    /// restore the event, and refresh what the arm reads when its first
-    /// run or a bind changed it.
+    /// restore the event, refresh what the arm reads when its first run or a
+    /// bind changed it, and spend only the pending fires the consumer still
+    /// reads.
     pub(crate) fn evaluate<S: ?Sized, T>(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -1246,8 +1293,18 @@ impl TrackedFires {
         update: impl FnOnce(&mut ExecCtx<'_>, &mut S) -> T,
         refs: impl Fn(&S, &mut Refs),
     ) -> T {
-        let (r, changed) = self.run(ctx, i, |ctx| update(ctx, target));
+        let (r, changed, candidates) = self.run_inner(ctx, i, |ctx| update(ctx, target));
         self.evaluated(ctx, i, changed, |r| refs(target, r));
+        let cycle = ctx.rt.cycle();
+        for id in candidates {
+            let canon = ctx.rt.var(id);
+            if self.reads(i, &canon)
+                && self.spend(cycle, i, &canon)
+                && let Some(around) = &mut ctx.event.entry_reads
+            {
+                around.push(canon);
+            }
+        }
         r
     }
 
@@ -1305,6 +1362,8 @@ impl TrackedFires {
     fn ran(&mut self, ctx: &mut ExecCtx<'_>, i: usize, opened: Opened) -> bool {
         let changed = ctx.event.learned;
         ctx.event.learned |= opened.learned;
+        let cycle = ctx.rt.cycle();
+        let mut taken_spent: SmallVec<[BindId; 4]> = SmallVec::new();
         if let Some(outer) = opened.scope
             && let Some(scope) = mem::replace(&mut ctx.catch_up, outer)
         {
@@ -1314,12 +1373,28 @@ impl TrackedFires {
             };
             drop(scope);
             for id in taken.iter() {
-                self.spend(ctx.rt.cycle(), i, id);
+                if self.spend(cycle, i, id) {
+                    taken_spent.push(*id);
+                }
             }
         }
         let read = mem::replace(&mut ctx.event.entry_reads, opened.entry_reads);
+        for id in taken_spent {
+            if let Some(around) = &mut ctx.event.entry_reads {
+                around.push(id);
+            }
+        }
         for id in read.into_iter().flatten() {
-            self.spend(ctx.rt.cycle(), i, &ctx.rt.var(id));
+            let canon = ctx.rt.var(id);
+            let is_entry =
+                self.step_select.as_ref().is_some_and(|ss| ss.entry_ids.contains(&canon));
+            if !self.spend(cycle, i, &canon)
+                && !is_entry
+                && self.passed[i].contains(&canon)
+                && ctx.rt.store_get(&canon).is_some_and(|(tv, _)| !tv.is_bottom())
+            {
+                Arc::make_mut(&mut self.last_read).insert(canon, cycle);
+            }
             if let Some(around) = &mut ctx.event.entry_reads {
                 around.push(id)
             }
@@ -1327,7 +1402,7 @@ impl TrackedFires {
         if let ArmClock::Asleep(_) = self.clock[i] {
             self.passed[i].clear()
         }
-        self.clock[i].ran(ctx.rt.cycle());
+        self.clock[i].ran(cycle);
         changed
     }
 
@@ -1375,17 +1450,20 @@ impl TrackedFires {
         }
     }
 
-    /// Consume the bits consumer `i` reads, injecting one catch-up FIRED
-    /// delivery at the current standing value for each input not
-    /// delivered live this cycle (or the last genuinely-fired value for
-    /// an awaited stream that went bottom before entry). Returns the
-    /// injected entries for [`Self::restore`]; a bottomed or vanished
-    /// non-awaited input spends its bit and injects nothing. An input
-    /// the arm learned as it ran spends its bit where it fires this
-    /// cycle, and is delivered nothing.
-    fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
+    /// Inject one catch-up FIRED delivery at the current standing value for
+    /// each pending input consumer `i` may read that is not delivered live
+    /// this cycle (or the last genuinely-fired value for an awaited stream
+    /// that went bottom before entry). Returns the injected entries for
+    /// [`Self::restore`] and the pending inputs to spend once consumer `i`'s
+    /// active reads are known; step-entry inputs are spent immediately.
+    fn deliver(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        i: usize,
+    ) -> (Injected, SmallVec<[BindId; 8]>) {
         self.sync_aliases(ctx.rt.var_aliases());
         let mut injected = Injected::new();
+        let mut candidates: SmallVec<[BindId; 8]> = SmallVec::new();
         if let Some(ss) = &mut self.step_select {
             if !ss.entry_fired.is_empty()
                 && let Some(set) = self.per_arm.get(i)
@@ -1408,13 +1486,9 @@ impl TrackedFires {
             None => true,
         };
         if quiet && self.pending.is_empty() {
-            return injected;
+            return (injected, candidates);
         }
-        let relearned: SmallVec<[BindId; 8]> =
-            self.learned[i].iter().filter(|id| fires(ctx, id)).copied().collect();
-        for id in relearned {
-            self.spend(ctx.rt.cycle(), i, &id);
-        }
+        candidates.extend(self.learned[i].iter().filter(|id| fires(ctx, id)).copied());
         let set = &self.per_arm[i];
         let unread: SmallVec<[BindId; 8]> = common(&self.pending, set).collect();
         let read = match &self.step_select {
@@ -1422,21 +1496,19 @@ impl TrackedFires {
             None => unread.clone(),
         };
         if self.step_select.is_some() {
-            for id in unread {
-                self.spend(ctx.rt.cycle(), i, &id);
-            }
+            candidates.extend(unread);
         }
         let is_await = self.await_consumers.get(i);
         for id in read {
-            let saved = self.awaited_values.remove(&id);
-            self.spend(ctx.rt.cycle(), i, &id);
+            let saved = self.awaited_values.get(&id).cloned();
+            candidates.push(id);
             if is_await && self.awaited.contains(&id) {
                 inject_awaited(ctx, id, saved, &mut injected);
             } else {
                 inject(ctx, id, &mut injected);
             }
         }
-        injected
+        (injected, candidates)
     }
 
     pub(crate) fn restore(event: &mut Event, injected: Injected) {

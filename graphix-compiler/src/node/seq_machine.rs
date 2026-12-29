@@ -276,15 +276,14 @@ impl SeqMachine {
                 }
                 entered = true;
                 *at = Some(k);
-                let told = mem::replace(told, *at);
-                // asleep it names every step, a `try`'s `with` steps too
-                if told != *at
-                    && (told.is_some() || onward(steps, k).count() < steps.len())
-                {
-                    ctx.event.learned = true;
-                }
             }
             None => (),
+        }
+        if *told != *at {
+            let old_told = mem::replace(told, *at);
+            if old_told.is_some() || steps.len() > 1 {
+                ctx.event.learned = true;
+            }
         }
         let mut evaluated: SmallVec<[usize; 4]> = SmallVec::new();
         let mut handoff_pc: Option<Value> = None;
@@ -317,6 +316,7 @@ impl SeqMachine {
             handoff_pc = Some(at);
             *current = Some(n);
             entered = true;
+            ctx.event.learned = true;
         }
         if let Some(at) = handoff_pc {
             let took = ctx.boundary.clone();
@@ -525,11 +525,11 @@ fn evaluate(
 ) -> bool {
     let view = if entered { View::Step } else { View::Cycle };
     ctx.under(view, |ctx| {
-        if entered {
+        let was_pending = entered.then(|| {
             tracked.enter(ctx, k);
-            tracked.tell_entry(ctx.event, k)
-        }
-        tracked.evaluate(
+            tracked.pending_clone()
+        });
+        let done = tracked.evaluate(
             ctx,
             k,
             step,
@@ -552,7 +552,11 @@ fn evaluate(
                 done
             },
             Step::refs,
-        )
+        );
+        if let Some(was_pending) = was_pending {
+            tracked.tell_entry(ctx.event, k, &was_pending);
+        }
+        done
     })
 }
 
@@ -653,7 +657,7 @@ impl Update for SeqMachine {
         self.running = false;
     }
 
-    // CR gemini for claude: [bug/high] Under `external_refs()`, `SeqMachine::refs`
+    // XCR gemini for claude: [bug/high] Under `external_refs()`, `SeqMachine::refs`
     // reports `onward(&self.steps, at)` — every future step, not just the
     // active step `at` — and `update_serial` omits updating `*told` and setting
     // `ctx.event.learned = true` on abort (`target == Some(None)`). When a
@@ -665,6 +669,8 @@ impl Update for SeqMachine {
     // the active step `at` (relying on `tell_entry` when later steps enter) and
     // update `*told` + `ctx.event.learned` on `target == Some(None)`.
     // (rev1228g-24)
+    // 2026-12-28 gemini: Pinned by
+    // lang::seq_await::rev1228g_24_nested_seq_unreached_step_and_abort.
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
         let (Some(t), Some(told), Some(at), true) =
@@ -677,7 +683,9 @@ impl Update for SeqMachine {
         for i in onward(&self.steps, told).take_while(|i| *i != at) {
             t.fires.with_reads(i, |id| refs.read(id))
         }
-        onward(&self.steps, at).for_each(|i| self.steps[i].refs(refs))
+        if let Some(cur) = self.current {
+            self.steps[cur].refs(refs);
+        }
     }
 
     fn typ(&self) -> &Type {

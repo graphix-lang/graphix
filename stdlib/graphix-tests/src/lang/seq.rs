@@ -1,11 +1,14 @@
 // seq (design/seq_blocks.md): pc-machine atoms, then the surface
 // construct. Straight-line only.
 
-use super::dense_deltas::run_delta;
+use super::{
+    dense_deltas::{run_delta, run_delta_with},
+    test_builtins::Notes,
+};
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, Mode, as_i64s, eval_modes, is, prints, refused},
+    testing::{Collect, FuseExpect, Mode, as_i64s, eval_modes, is, prints, refused},
 };
 use netidx::publisher::Value;
 
@@ -2440,8 +2443,8 @@ run!(
     FuseExpect::Jit
 );
 
-// A fire a select's untaken arm was owed is gone once the input fired again
-// where another arm or step took that.
+// A fire an untaken arm did not read stays owed to another arm or step; once
+// taken there, the sleeping select drops it on rebirth and waits for the next.
 run!(
     an_event_taken_as_a_select_slept_is_not_its_next_runs,
     r#"{
@@ -2450,16 +2453,20 @@ run!(
     let go = select step { 3 => 1, 23 => 2, 43 => 3, _ => never() };
     let mut ev = never();
     ev <- select step { 5 => 100, 30 => 200, 50 => 300, _ => never() };
+    let mut ev2 = never();
+    ev2 <- select step { 5 => 100, 50 => 300, _ => never() };
     let mut other = never(); other <- select step { 10 => 1, _ => never() };
     let arm = seq go { let r = select go { 2 => live(once(ev)), _ => select go { 1 => live(once(other)), _ => live(once(ev)) } }; r };
+    let arm_taken = seq go { let r = select go { 2 => live(once(ev2)), _ => select go { 1 => live(once(other)), _ => live(once(ev2)) } }; r };
     let later = seq go { let r = select go { 1 => live(once(other)), _ => live(once(ev)) }; let q = select go { 1 => live(once(ev)), _ => 0 }; (r, q) };
     let owed = seq go { let r = select go { 1 => live(once(other)), _ => live(once(ev)) }; r };
     let mut a0 = []; a0 <- arm ~ array::push(a0, (arm, step));
+    let mut a0b = []; a0b <- arm_taken ~ array::push(a0b, (arm_taken, step));
     let mut a1 = []; a1 <- later ~ array::push(a1, (later, step));
     let mut a2 = []; a2 <- owed ~ array::push(a2, (owed, step));
-    select step { 69 => "[a0] [a1] [a2]", _ => never() }
+    select step { 69 => "[a0] [a0b] [a1] [a2]", _ => never() }
 }"#,
-    prints(r#""[(1, 12), (200, 32), (300, 52)] [((1, 200), 32), ((300, 0), 52)] [(1, 12), (100, 25), (200, 45)]""#);
+    prints(r#""[(1, 12), (100, 25), (200, 45)] [(1, 12), (100, 25), (300, 52)] [((1, 100), 12), ((200, 0), 32), ((300, 0), 52)] [(1, 12), (100, 25), (200, 45)]""#);
     FuseExpect::Jit
 );
 
@@ -2488,3 +2495,57 @@ run!(
     prints(r#""[(100, 16), (200, 32), (300, 52), (400, 72)] [(0, 10), (0, 21), (200, 25), (300, 52), (400, 72)]""#);
     FuseExpect::Jit
 );
+
+// rev1228g-57: JIT `source_firing` on an empty collection (`len == 0`) woken
+// with `resized == false` and `src == Tag::MOVED` matches node-walk `mapq`/`foldq`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rev1228g_57_empty_collection_wake_moved_tag() -> Result<()> {
+    let code = r#"{
+        let note = |s: string| -> string 'test_note;
+        let clk = array::iter(array::init(10, |i| i));
+        let mut n = 0;
+        n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
+        let mut sel = 0;
+        sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
+        let mk = |xs: Array<i64>| |y: i64| {
+            let m = #[native] array::map(xs, |e| e + y);
+            let f = #[native] array::fold(xs, 0, |a, e| a + e + y);
+            let _ = note("map:[m]");
+            let _ = note("fold:[f]");
+            (array::len(m), f)
+        };
+        let empty: Array<i64> = select n { _ => [] };
+        let g = select sel { 0 => mk(empty), _ => mk([1]) };
+        let h = once(g);
+        let k = 0;
+        let v = select k { 0 => h(1), _ => (-1, -1) };
+        clk ~ (clk, v)
+    }"#;
+    let mut expected = None;
+    for mode in Mode::ALL {
+        let notes = Notes::default();
+        let d = run_delta_with(code, mode, |ctx| notes.install(ctx), Collect::Settled)
+            .await?;
+        let got = notes.take();
+        if matches!(mode, Mode::Jit | Mode::JitPar) {
+            assert!(d.regions > 0, "{mode:?} fused nothing");
+        }
+        match &expected {
+            None => {
+                assert_eq!(
+                    got.iter().filter(|s| s.as_str() == "map:[]").count(),
+                    5,
+                    "{mode:?}: {got:?}"
+                );
+                assert_eq!(
+                    got.iter().filter(|s| s.as_str() == "fold:0").count(),
+                    5,
+                    "{mode:?}: {got:?}"
+                );
+                expected = Some(got);
+            }
+            Some(exp) => assert_eq!(&got, exp, "{mode:?}"),
+        }
+    }
+    Ok(())
+}

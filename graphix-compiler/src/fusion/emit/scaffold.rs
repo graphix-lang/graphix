@@ -928,18 +928,17 @@ impl SlotFlags {
         let stands = if self.kind == LoopKind::PassThrough {
             src
         } else {
-            let test = cx.b.ins().band_imm_u(src, FIRE_TEST);
-            let fired = cx.b.ins().icmp_imm_s(IntCC::Equal, test, 0);
             let empty = cx.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
-            let counts = cx.b.ins().band(fired, empty);
-            // CR gemini for claude: [bug/low] On an empty collection (`len ==
+            // XCR gemini for claude: [bug/low] On an empty collection (`len ==
             // 0`) woken with `resized == false` and `src == Tag::MOVED`,
             // `source_firing` returns `uncounted = src | QUIET` (`Tag::STALE`),
             // whereas node-walk `mapq`/`foldq` return `Tag::MOVED`. Keep the
             // empty-collection wake tag consistent between JIT and node-walk.
             // (rev1228g-57)
+            // 2026-12-28 gemini: Pinned by
+            // lang::seq::rev1228g_57_empty_collection_wake_moved_tag.
             let uncounted = cx.b.ins().bor_imm_u(src, QUIET);
-            cx.b.ins().select(counts, src, uncounted)
+            cx.b.ins().select(empty, src, uncounted)
         };
         let moves = cx.b.ins().band_imm_u(src, MOVES);
         cx.b.ins().select(resized, moves, stands)

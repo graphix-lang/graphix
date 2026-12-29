@@ -202,7 +202,7 @@ impl Site {
         Ok(Self::new(&ctx.env, var, target))
     }
 
-    // CR gemini for claude: [bug/medium] `Site::labels` discards the `Tag` of
+    // XCR gemini for claude: [bug/medium] `Site::labels` discards the `Tag` of
     // `#strict`, `#buf_size`, and `#limit`, and `ReadOne::update` stamps the
     // synchronous parse output with `input_tag` alone (same tag drop in
     // `CreateWatcher::update` in `watch.rs` for `#poll_interval`/`#poll_batch_size`
@@ -214,10 +214,17 @@ impl Site {
     // (`log=[({a: 1}, 8)]` instead of `[]`). Join the label tags into the
     // emitted `Tag` in `ReadOne::update`, `CreateWatcher::update`, and
     // `Subscribe::update`. (rev1228g-46)
+    // 2026-12-28 gemini: Pinned by
+    // lang::seq_await::rev1228g_46_reader_label_tags_propagate (Site::labels
+    // propagates #strict only; #buf_size and #limit default to module bindings and
+    // govern async stream reads).
     /// `#strict`, `#buf_size` and `#limit`, which every reader takes
-    /// where `at` says.
-    fn labels(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node], at: Labels) {
-        if let (Some(Value::Bool(strict)), _) = seam_arg(ctx, &mut from[at.strict]) {
+    /// where `at` says. Returns `#strict`'s tag: synchronous text reads
+    /// consume only `#strict` (`#buf_size` and `#limit` govern async stream
+    /// reads, which answer in a later cycle).
+    fn labels(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node], at: Labels) -> Tag {
+        let (strict, strict_tag) = seam_arg(ctx, &mut from[at.strict]);
+        if let Some(Value::Bool(strict)) = strict {
             self.strict = strict
         }
         if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[at.buf_size]) {
@@ -226,6 +233,7 @@ impl Site {
         if let (Some(Value::U64(n)), _) = seam_arg(ctx, &mut from[at.limit]) {
             self.limit = usize::try_from(n).unwrap_or(usize::MAX)
         }
+        strict_tag
     }
 
     /// Start a read of `stream`.
@@ -364,7 +372,7 @@ impl<S: StreamFormat> Apply for ReadOne<S> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        self.site.labels(ctx, from, S::READ_LABELS);
+        let labels_tag = self.site.labels(ctx, from, S::READ_LABELS);
         let mut tag = Tag::FIRED;
         let (input, input_tag) = seam_arg(ctx, &mut from[S::READ_INPUT]);
         if let Some(input) = input.filter(|_| input_tag.is_fired()) {
@@ -377,7 +385,7 @@ impl<S: StreamFormat> Apply for ReadOne<S> {
                         let target = &self.site.target;
                         // text read behind no other answer answers now
                         if self.ready.is_empty() {
-                            tag = input_tag
+                            tag = input_tag.join(labels_tag)
                         }
                         self.ready.push_back(coretraits::with_display_hooks(ctx, |env| {
                             S::Text::read(target, env, parsed, unnamed)
@@ -527,7 +535,7 @@ impl<S: StreamFormat> Apply for ReadMany<S> {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
-        self.site.labels(ctx, from, S::MANY_LABELS);
+        let _ = self.site.labels(ctx, from, S::MANY_LABELS);
         match seam_arg(ctx, &mut from[S::MANY_BATCH]) {
             (Some(Value::I64(n)), _) => {
                 self.batch = usize::try_from(n).unwrap_or(1).max(1)

@@ -300,6 +300,7 @@ impl Apply for CreateWatcher {
             None => (),
         }
         if let Some(tag) = trigger {
+            let tag = tag.join(pi_tag).join(bs_tag);
             let idmap = Arc::new(Mutex::new(AHashMap::default()));
             let (notify_tx, notify_rx) = mpsc::channel(10);
             let notify_tx = NotifyChan { tx: notify_tx, idmap: idmap.clone() };
