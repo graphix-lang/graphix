@@ -193,11 +193,21 @@ per-chain call-site fanout budget `MAX_REENTRY_BUDGET` (8) computed from the
 second-outermost active frame of that source down the chain — so neither
 finished siblings nor parallel task scheduling can move the cap. Past it
 `ResolvingMatch::DepthCap` leaves the call a lazy dynamic edge, which
-`#[native]` reports as the cap. The cap is for recursions that grow, by a
-type or by a closure a level, and for the trees of closures they leave. A
-nest the program wrote out ends where its text does, and each of its levels
-enters a function not yet on the stack (the callback written there), so only
-the frames after the last such entry (`ResolvingFrame::first`) count. Every
+`#[native]` reports as the static re-entry cap. The cap is for recursions that
+grow, by a type or by a closure a level, and for the trees of closures they
+leave. A written nest of branching higher-order functions (each level passing a
+fresh callback) is bounded separately by `MAX_NEST_BUDGET` (256), counting only
+frames that re-enter a function already on the stack (`!ResolvingFrame::first`),
+so plain helpers entered for the first time never lose fusion. A nest that
+branches through distinct helpers or a chain of distinct functions never
+re-enters any definition, so each root statement / compile unit is also bounded
+by a deterministic per-statement static-instance cap (`MAX_STMT_INSTANCES`,
+8192): serial static binds draw from that budget in order, and nested parallel
+statement blocks (`typecheck1_statements` inside an instantiation) divide their
+remaining budget across deterministic fixed-size waves (`Capped::StmtLimit`,
+which `#[native]` reports as the per-statement static instance cap), so total
+static instances in a statement never exceed the cap and never depend on task
+scheduling. Every
 frame counts for a call that leads back into a definition
 (`CallSite::leads_back`, below) whose own levels are over the cap, since each
 arm of a recursion can write a function of its own too; a nest in the body of
@@ -210,15 +220,19 @@ It is worked out only inside a second instantiation of some source
 So a recursion with a helper per arm is built a few levels deep however many
 arms it has. A trait method that calls itself on parts of its receiver has a
 fan-out of 1 where the parts are together a smaller type than the whole
-(`walks_a_type`):
-it makes no more instances than the type has parts. One that takes a part
+(`walks_a_type`, up to `FUSION_SIZE_CAP`):
+it makes no more instances than the type has parts, tracing projections through
+`$`, `?`, `~` and a block's last value and falling back to distinct smaller-typed
+expressions when a part is wrapped in a call. One that takes a part
 twice, as in two arms of a select, makes a tree and is counted as one. A
-capped collection call that does not lead back is resolved again where
+capped collection call that does not lead back and did not hit the per-statement
+cap (`Capped::Nest`) is resolved again where
 fusion wants its loop
-(`resolve_deferred_collection`), with an empty stack and so a new count;
+(`resolve_deferred_collection`), with an empty stack and so a new re-entry count
+(still subject to `MAX_STMT_INSTANCES`);
 one that leads back into a definition being resolved
-(`Capped::Recursion`) waits for its run-time bind, since a new count
-there would build level after level without end. It leads back
+(`Capped::Recursion`) or hit the per-statement cap (`Capped::StmtLimit`) waits
+for its run-time bind, since re-expanding it would build without bound. It leads back
 (`CallSite::leads_back`) by a name written in that definition's own body,
 through a function parameter bound to it once it was being resolved (a
 function handed to itself, or a helper handed the recursion), whatever name

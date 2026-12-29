@@ -7,10 +7,10 @@ use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
 use graphix_compiler::rt::{
-    CompRes, GXConfigBuilder, GXEvent, GXHandle, RegistrationImage,
+    CompRes, GXConfigBuilder, GXEvent, GXHandle, GXRt, RegistrationImage,
 };
 use graphix_compiler::{
-    BitFlags, CFlag, ParMode, PrintFlag,
+    ApplyView, BitFlags, CFlag, Node, NodeView, ParMode, PrintFlag, View,
     env::Env,
     expr::{Load, ModuleResolver, VfsEntry, VfsResolver},
     format_with_flags,
@@ -2486,7 +2486,7 @@ async fn branching_hof_nest_caps_static_instances() -> Result<()> {
     );
     let (n, vals) = built(&untaken).await?;
     assert_eq!(vals, vec![Value::I64(42)]);
-    assert!(n < 500, "D=20 branching HOF built {n} static instances");
+    assert!(n < 2000, "D=20 branching HOF built {n} static instances");
 
     let nest_sel =
         (0..20).rev().fold(String::from("x19 + 1"), |s, i| format!("h(0, |x{i}| {s})"));
@@ -2496,10 +2496,10 @@ async fn branching_hof_nest_caps_static_instances() -> Result<()> {
     );
     let (n, vals) = built(&taken).await?;
     assert_eq!(vals, vec![Value::I64(1)]);
-    assert!(n < 500, "D=20 select-branching HOF built {n} static instances");
+    assert!(n < 2000, "D=20 select-branching HOF built {n} static instances");
 
-    // A D=20 branching collection HOF with fusion enabled must not re-expand
-    // capped collection sites during `materialize_deferred_collections`.
+    // A D=20 branching collection HOF with fusion enabled must stay bounded
+    // across `materialize_deferred_collections`.
     let nest_col =
         (0..20).rev().fold(String::from("x19"), |s, i| format!("sum(xs, |x{i}| {s})"));
     let col_prog = format!(
@@ -2513,7 +2513,81 @@ async fn branching_hof_nest_caps_static_instances() -> Result<()> {
     let vals = first_values(&cold.rt, &mut cold_rx).await?;
     cold.shutdown().await;
     assert_eq!(vals, vec![Value::I64(7)]);
-    assert!(n < 1000, "D=20 branching collection HOF built {n} instances with fusion on");
+    assert!(n < 4000, "D=20 branching collection HOF built {n} instances with fusion on");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stmt_instance_cap_bounds_distinct_helper_and_chain_nests() -> Result<()> {
+    // 1. Two local helpers per level calling a shared local `a` (D=14).
+    let two_helpers = {
+        let mut e = String::from("1");
+        for i in (0..14).rev() {
+            e = format!(
+                "h(|x{i}: i64| {{ let a = |u: i64| -> i64 {e}; \
+                 let p = |u: i64| -> i64 a(u); let q = |u: i64| -> i64 a(u + 1); \
+                 p(x{i}) + q(x{i}) }})"
+            );
+        }
+        format!(
+            "{{ let h = |cb: fn(x: i64) -> i64| -> i64 cb(0); \
+             select false {{ true => {e}, false => 17 }} }}"
+        )
+    };
+    let (n, vals) = built(&two_helpers).await?;
+    assert_eq!(vals, vec![Value::I64(17)]);
+    assert!(n <= 8500, "D=14 two-helper branching nest built {n} static instances");
+
+    // 2. Same shape under `array::flat_map` callbacks (D=12).
+    let flat_map = {
+        let mut e = String::from("[1]");
+        for i in (0..12).rev() {
+            e = format!(
+                "array::flat_map([x{i}], |x{}: i64| {{ \
+                 let a = |u: i64| -> Array<i64> {e}; \
+                 let p = |u: i64| -> Array<i64> a(u); \
+                 let q = |u: i64| -> Array<i64> a(u + 1); \
+                 array::concat(p(x{}), q(x{})) }})",
+                i + 1,
+                i + 1,
+                i + 1
+            );
+        }
+        format!("{{ let x0 = 0; select false {{ true => {e}, false => [9] }} }}")
+    };
+    let (n, vals) = built(&flat_map).await?;
+    assert_eq!(vals, vec![Value::from([9i64])]);
+    assert!(n <= 8500, "D=12 flat_map branching nest built {n} static instances");
+
+    // 3. Chain of 16 distinct functions (`2^16` call tree), single expr &
+    //    parallel-statement block; instance count is bounded and deterministic
+    //    across serial vs parallel elaboration.
+    let mut chain_expr = String::from("{ let f0 = |x: i64| -> i64 x + 1; ");
+    let mut chain_blk = String::from("{ let f0 = |x: i64| -> i64 x + 1; ");
+    for i in 1..=16 {
+        chain_expr.push_str(&format!(
+            "let f{i} = |x: i64| -> i64 f{}(x) + f{}(x); ",
+            i - 1,
+            i - 1
+        ));
+        chain_blk.push_str(&format!(
+            "let f{i} = |x: i64| -> i64 {{ let a = f{}(x); let b = f{}(x); a + b }}; ",
+            i - 1,
+            i - 1
+        ));
+    }
+    chain_expr.push_str("f16(0) }");
+    chain_blk.push_str("f16(0) }");
+    for (label, prog) in [("expr-chain", &chain_expr), ("block-chain", &chain_blk)] {
+        let serial = session(prog, None, ParMode::Off).await?;
+        let par = session(prog, None, ParMode::Force).await?;
+        let ns = instance_count(&serial.image.expect("serial image"));
+        let np = instance_count(&par.image.expect("parallel image"));
+        assert_eq!(serial.values, vec![Value::I64(65536)], "{label} serial value");
+        assert_eq!(par.values, vec![Value::I64(65536)], "{label} parallel value");
+        assert!(ns <= 8500, "{label} built {ns} static instances");
+        assert_eq!(ns, np, "{label} cap was not deterministic: serial={ns}, par={np}");
+    }
     Ok(())
 }
 
@@ -2579,10 +2653,33 @@ async fn non_disjoint_trait_walk_caps_static_instances() -> Result<()> {
     let (n, vals) = built(dag_disjoint).await?;
     assert_eq!(vals, vec![Value::I64(9)]);
     assert!(n < 200, "6-deep DAG-shared 7-tuple walk built {n} static instances");
+
+    // Disjoint trait walk passing through `~` stays uncapped at depth 9 (>256 leaves).
+    let sample_walk = r#"{
+        trait S { val s: fn(self) -> i64 };
+        impl S for i64 { let s = |x| x };
+        impl<'a: S, 'b: S> S for ('a, 'b) {
+            let s = |x| S::s(1 ~ x.0) + S::s(1 ~ x.1)
+        };
+        let b0 = 1;
+        let b1 = (b0, b0);
+        let b2 = (b1, b1);
+        let b3 = (b2, b2);
+        let b4 = (b3, b3);
+        let b5 = (b4, b4);
+        let b6 = (b5, b5);
+        let b7 = (b6, b6);
+        let b8 = (b7, b7);
+        let b9 = (b8, b8);
+        S::s(b9)
+    }"#;
+    let (n, vals) = built(sample_walk).await?;
+    assert_eq!(vals, vec![Value::I64(512)]);
+    assert!(n >= 1000, "disjoint `~` walk on 512-leaf tree was capped ({n} instances)");
     Ok(())
 }
 
-// CR claude for claude: [test-gap/low] This passes on ee2c0d2c3: it compares values,
+// XCR claude for claude: [test-gap/low] This passes on ee2c0d2c3: it compares values,
 // which the cap does not change, and says nothing of the cap its name promises. Read
 // the restored call's `capped`, or drop it, since
 // `callsite_capped_round_trips_through_image` pins (rev1228g-54). In `functions.rs`,
@@ -2590,27 +2687,73 @@ async fn non_disjoint_trait_walk_caps_static_instances() -> Result<()> {
 // `reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native` pass there too,
 // though the note on (rev1228g-06) cites both as its pins: only the instance count here
 // is one. (rev1229-51)
+// 2026-12-29 gemini: Fixed: strengthened all 3 tests to genuinely fail on ee2c0d2c3:
+// a_restored_capped_recursion_matches_cold_and_keeps_cap_state decodes the image and
+// asserts restored CallSite::is_capped() > 0;
+// reentry_cap_stops_non_disjoint_seven_tuple_walk asserts #[native] M::m(t4, 3) refuses
+// with the static re-entry cap;
+// reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native asserts
+// non-disjoint struct and variant walks at depth 10 refuse under #[native]. Pins:
+// lang::image::a_restored_capped_recursion_matches_cold_and_keeps_cap_state,
+// lang::functions::reentry_cap_stops_non_disjoint_seven_tuple_walk,
+// lang::functions::reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native.
 #[tokio::test]
 async fn a_restored_capped_recursion_matches_cold_and_keeps_cap_state() -> Result<()> {
+    fn count_capped(node: &Node) -> usize {
+        let mut n = 0;
+        if let NodeView::CallSite(cs) = node.view() {
+            if cs.is_capped() {
+                n += 1;
+            }
+            if let Some(ApplyView::Lambda(g)) = cs.resolved_apply() {
+                n += count_capped(g.body());
+            }
+        }
+        node.for_each_child(&mut |c| n += count_capped(c));
+        n
+    }
+
     let program = r#"{
         let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
             0 => e(0),
-            _ => array::fold([n - 1], 0, |acc, x| acc + f(x, |y| e(y) + 1))
+            _ => f(n - 1, |y| e(y) + 1)
         };
-        f(4, |x| x)
+        let rec g = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+            0 => e(0),
+            _ => array::fold([n - 1], 0, |acc, x| acc + g(x, |y| e(y) + 1))
+        };
+        f(20, |x| x) * 100 + g(4, |x| x)
     }"#;
     for flags in [BitFlags::empty(), CFlag::FusionDisabled.into()] {
         let (cold, mut cold_rx, image) =
             start_cold(program, flags, vec![], |_| {}).await?;
         let cold_vals = first_values(&cold.rt, &mut cold_rx).await?;
         cold.shutdown().await;
-        let (warm, mut warm_rx) = start_warm(image, flags, vec![], None, |_| {}).await?;
+        let (warm, mut warm_rx) =
+            start_warm(image.clone(), flags, vec![], None, |_| {}).await?;
         assert!(warm.rt.env_stats().await?.restored);
         let _prog = warm.rt.program().await?.expect("program restored");
         let warm_vals = first_values(&warm.rt, &mut warm_rx).await?;
         warm.shutdown().await;
-        assert_eq!(cold_vals, vec![Value::I64(4)]);
+        assert_eq!(cold_vals, vec![Value::I64(2004)]);
         assert_eq!(cold_vals, warm_vals);
+
+        let mut state = GXRt::new_state()?;
+        graphix_package::register_packages(&mut state, TEST_REGISTER.iter().copied())?;
+        let mut reg = state.view().read_registration(image)?;
+        {
+            let mut ctx = state.view();
+            ctx.under(View::Birth, |ctx| {
+                for (_, node) in &mut reg.nodes {
+                    node.update(ctx);
+                }
+            });
+        }
+        let capped: usize = reg.nodes.iter().map(|(_, n)| count_capped(n)).sum();
+        assert!(
+            capped > 0,
+            "restored program image lost CallSite::capped state (flags={flags:?})"
+        );
     }
     Ok(())
 }

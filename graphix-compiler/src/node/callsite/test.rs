@@ -395,7 +395,9 @@ fn is_seq_pc_and_lambda_literal_recognize_entry_sampled_lambda() -> Result<()> {
 fn callsite_capped_round_trips_through_image() -> Result<()> {
     use crate::node::Nop;
 
-    for want in [None, Some(Capped::Recursion), Some(Capped::Nest)] {
+    for want in
+        [None, Some(Capped::Recursion), Some(Capped::Nest), Some(Capped::StmtLimit)]
+    {
         let state = crate::rt::GXRt::new_state()?;
         let scope = Scope::root();
         let top_id = ExprId::new();
@@ -429,6 +431,6 @@ fn callsite_capped_round_trips_through_image() -> Result<()> {
             "CallSite::capped did not round-trip through image"
         );
     }
-    assert!(matches!(Capped::of_image(3), Err(PackError::UnknownTag)));
+    assert!(matches!(Capped::of_image(4), Err(PackError::UnknownTag)));
     Ok(())
 }

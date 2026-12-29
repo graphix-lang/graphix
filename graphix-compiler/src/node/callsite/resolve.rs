@@ -9,7 +9,10 @@ use crate::{
     effects::RecursionKind,
     env::{TraitMethodRef, scope_is_under},
     expr::{At, Expr, ExprId, ModPath},
-    fusion::{self, lowering::unfolded_size},
+    fusion::{
+        self,
+        lowering::{FUSION_SIZE_CAP, unfolded_size},
+    },
     node::{
         NOP, Nop,
         bind::Ref,
@@ -212,10 +215,6 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     walk.visit(def).0
 }
 
-/// Maximum unfolded size of a parameter type for [`walks_a_type`] to exempt
-/// a disjoint structural walk from the branching budget.
-const MAX_TYPE_WALK_SIZE: u32 = 256;
-
 #[derive(Clone, PartialEq, Eq)]
 enum PartStep {
     Tuple(usize),
@@ -280,7 +279,7 @@ fn record_pattern_paths(
     }
 }
 
-// CR claude for claude: [perf/medium] A trait walk that reads a part through `$` or a
+// XCR claude for claude: [perf/medium] A trait walk that reads a part through `$` or a
 // call is now capped: `Sum::sum(x.a$) + Sum::sum(x.b$)` over an optional tree five
 // levels deep is refused under `#[native]`, and prints 32 on ee2c0d2c3.
 // `Sum::sum(id(x.0))`, a list of ten records of 30 inferred fields, and a tree of 512
@@ -289,11 +288,18 @@ fn record_pattern_paths(
 // and a block's last value, and where a part is not known fall back to the old sum of
 // sizes when each call takes a different expression. probe:
 // design/review-2026-12-26/repro/rev1229-46-optional-tree-lose-native.gx (rev1229-46)
+// 2026-12-29 gemini: Fixed: raise walks_a_type size cap to FUSION_SIZE_CAP (4096), pass
+// node_part_path through Qop ($/?), Sample (~/~!), and non-module Block last child, and
+// fall back to distinct smaller-typed expressions (same_arg_node) for wrapped parts
+// while keeping pairwise-disjoint path checking for known paths. Pins:
+// lang::functions::trait_walk_through_qop_sample_block_and_call_stays_native,
+// lang::functions::trait_walk_through_call_still_caps_non_disjoint_native,
+// lang::image::non_disjoint_trait_walk_caps_static_instances.
 fn node_part_path(
     node: &Node,
     paths: &IntMap<BindId, SmallVec<[PartStep; 4]>>,
 ) -> Option<SmallVec<[PartStep; 4]>> {
-    match super::peel_parens(node).view() {
+    ensure_sufficient(|| match super::peel_parens(node).view() {
         NodeView::Ref(r) => paths.get(&r.id).cloned(),
         NodeView::TupleRef(t) => {
             let mut p = node_part_path(&t.source, paths)?;
@@ -305,11 +311,40 @@ fn node_part_path(
             p.push(PartStep::Field(s.field_name.clone()));
             Some(p)
         }
+        NodeView::Qop(q) => node_part_path(&q.n, paths),
+        NodeView::Sample(s) => node_part_path(&s.arg.node, paths),
+        NodeView::Block(b) if !b.module => {
+            b.children.last().and_then(|last| node_part_path(last, paths))
+        }
         _ => None,
-    }
+    })
 }
 
-// CR claude for claude: [perf/medium] What (rev1228g-05) left: a nest whose levels
+/// Whether two argument nodes are structurally the same expression, comparing
+/// variable reads by `BindId` so distinct pattern binders with the same source
+/// name stay distinct.
+fn same_arg_node(a: &Node, b: &Node) -> bool {
+    ensure_sufficient(|| {
+        let a = super::peel_parens(a);
+        let b = super::peel_parens(b);
+        match (a.view(), b.view()) {
+            (NodeView::Ref(ra), NodeView::Ref(rb)) => ra.id == rb.id,
+            _ => {
+                if a.spec() != b.spec() {
+                    return false;
+                }
+                let mut ca: SmallVec<[&Node; 4]> = SmallVec::new();
+                let mut cb: SmallVec<[&Node; 4]> = SmallVec::new();
+                a.for_each_child(&mut |c| ca.push(c));
+                b.for_each_child(&mut |c| cb.push(c));
+                ca.len() == cb.len()
+                    && ca.iter().zip(cb.iter()).all(|(x, y)| same_arg_node(x, y))
+            }
+        }
+    })
+}
+
+// XCR claude for claude: [perf/medium] What (rev1228g-05) left: a nest whose levels
 // branch through two local helpers still builds 2^depth instances. With `h(|x| { let a
 // = |u| INNER; let p = |u| a(u); let q = |u| a(u + 1); p(x) + q(x) })` nested,
 // `--expand` takes 0.6 s at 10 levels, 3.0 s at 12 and 46 s of CPU with 2.3 GB at 14,
@@ -323,6 +358,15 @@ fn node_part_path(
 // 2026-12-29 gemini: Eric ruled (2026-12-29, D109): pair D109(a) with a deterministic
 // per-statement static-instance cap (independent of task order) so distinct-helper
 // branching nests are capped without affecting ordinary written code.
+// 2026-12-29 gemini: Fixed per D109: add deterministic per-statement static-instance
+// cap MAX_STMT_INSTANCES=8192 (Capped::StmtLimit, image tag 3) tracked inside Resolving
+// with deterministic budget-splitting waves in block::typecheck1_statements and
+// memoized find_capped_call early rejection in fusion/mod.rs; documented in
+// design/architecture.md and CallSite::capped_blocker. Pins:
+// lang::image::stmt_instance_cap_bounds_distinct_helper_and_chain_nests (incl.
+// ParMode::Off == ParMode::Force determinism),
+// lang::functions::native_reports_per_statement_static_instance_cap,
+// node::callsite::test::callsite_capped_round_trips_through_image.
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's or written nest's tree branch: `(fanout, nest_fanout)`.
 fn body_call_fanout<'a>(
@@ -379,37 +423,20 @@ fn body_call_fanout<'a>(
         _ if walks_a_type(ctx, apply, source, ftype, &rec_calls) => 1,
         n => n,
     };
-    let nest_fanout = if nest_calls.len() <= 1 {
+    let nest_fanout = if nest_calls.len() <= 1 || first {
         1
-    } else if !first {
-        if walks_a_type(ctx, apply, source, ftype, &nest_calls) {
-            1
-        } else {
-            nest_calls.len()
-        }
     } else if walks_a_type(ctx, apply, source, ftype, &nest_calls) {
         1
     } else {
-        // A frame entered for the first time duplicates inner work only where
-        // multiple call sites target the same callee with the same fn args.
-        let mut keys: SmallVec<[(Option<ExprId>, FnArgIdentity); 8]> = SmallVec::new();
-        let mut max_dup = 1usize;
-        for cs in &nest_calls {
-            let callee = analysis::callee_def(cs, ctx).map(|d| d.source);
-            let id = cs.fn_arg_identity(ctx);
-            let k = (callee, id);
-            let dup = 1 + keys.iter().filter(|prev| *prev == &k).count();
-            max_dup = max_dup.max(dup);
-            keys.push(k);
-        }
-        max_dup
+        nest_calls.len()
     };
     (fanout, nest_fanout)
 }
 
 /// Whether `calls` all call the trait method that `source` implements and pass
-/// pairwise-disjoint strict projections of one parameter whose unfolded size
-/// stays within [`MAX_TYPE_WALK_SIZE`].
+/// pairwise-disjoint strict projections (or distinct smaller-typed expressions
+/// whose combined size is smaller than the parameter) of one parameter whose
+/// unfolded size stays within [`FUSION_SIZE_CAP`].
 fn walks_a_type(
     ctx: &CompileCtx,
     apply: &dyn Apply,
@@ -431,8 +458,8 @@ fn walks_a_type(
         return false;
     }
     let prod = ctx.resolving_fanout_prod() as u64;
-    let cap = u64::from(MAX_TYPE_WALK_SIZE);
-    let size = |t: &Type| unfolded_size(&t.resolve_tvars(), MAX_TYPE_WALK_SIZE);
+    let cap = u64::from(FUSION_SIZE_CAP);
+    let size = |t: &Type| unfolded_size(&t.resolve_tvars(), FUSION_SIZE_CAP);
     ftype.args.iter().zip(ArgKey::of_formals(&ftype.args)).enumerate().any(
         |(i, (param, key))| {
             let Some(formal_pat) = g.args().get(i) else { return false };
@@ -457,44 +484,52 @@ fn walks_a_type(
                 LPooled::take();
             let root = SmallVec::new();
             record_pattern_paths(formal_pat, &root, &mut paths);
-            if paths.is_empty() {
-                return false;
-            }
-            fusion::for_each_node(g.body(), &mut |n| match n.view() {
-                NodeView::Bind(b) => {
-                    let mut written = false;
-                    b.pattern.ids(&mut |id| written |= ctx.var_written(id));
-                    if !written && let Some(p) = node_part_path(&b.node, &paths) {
-                        record_pattern_paths(&b.pattern, &p, &mut paths);
-                    }
-                }
-                NodeView::Select(sel) => {
-                    if let Some(p) = node_part_path(&sel.arg.node, &paths) {
-                        for (pat, _) in sel.arms.iter() {
-                            record_pattern_paths(
-                                &pat.structure_predicate,
-                                &p,
-                                &mut paths,
-                            );
+            if !paths.is_empty() {
+                fusion::for_each_node(g.body(), &mut |n| match n.view() {
+                    NodeView::Bind(b) => {
+                        let mut written = false;
+                        b.pattern.ids(&mut |id| written |= ctx.var_written(id));
+                        if !written && let Some(p) = node_part_path(&b.node, &paths) {
+                            record_pattern_paths(&b.pattern, &p, &mut paths);
                         }
                     }
-                }
-                _ => (),
-            });
+                    NodeView::Select(sel) => {
+                        if let Some(p) = node_part_path(&sel.arg.node, &paths) {
+                            for (pat, _) in sel.arms.iter() {
+                                record_pattern_paths(
+                                    &pat.structure_predicate,
+                                    &p,
+                                    &mut paths,
+                                );
+                            }
+                        }
+                    }
+                    _ => (),
+                });
+            }
             let mut call_paths: SmallVec<[SmallVec<[PartStep; 4]>; 8]> = SmallVec::new();
+            let mut fallback_args: SmallVec<[&Node; 8]> = SmallVec::new();
             for cs in calls {
                 let Some(arg_node) = cs.arg(&key) else { return false };
-                let Some(p) = node_part_path(arg_node, &paths) else { return false };
-                if p.is_empty() {
-                    return false;
+                match node_part_path(arg_node, &paths) {
+                    Some(p) if !p.is_empty() => {
+                        if call_paths
+                            .iter()
+                            .any(|prev| prev.starts_with(&p) || p.starts_with(prev))
+                        {
+                            return false;
+                        }
+                        call_paths.push(p);
+                    }
+                    Some(_) => return false,
+                    None => {
+                        if fallback_args.iter().any(|prev| same_arg_node(prev, arg_node))
+                        {
+                            return false;
+                        }
+                        fallback_args.push(arg_node);
+                    }
                 }
-                if call_paths
-                    .iter()
-                    .any(|prev| prev.starts_with(&p) || p.starts_with(prev))
-                {
-                    return false;
-                }
-                call_paths.push(p);
             }
             true
         },
@@ -658,6 +693,24 @@ fn in_outer_cycle(ctx: &CompileCtx, def: &LambdaDef) -> bool {
 }
 
 impl CallSite {
+    /// Fusion blocker when this site was left dynamic by a static-instantiation
+    /// cap.
+    pub(crate) fn capped_blocker(&self) -> Option<fusion::FusionBlocker> {
+        let capped = self.capped?;
+        let reason = match capped {
+            Capped::StmtLimit => "per-statement static instance cap",
+            Capped::Recursion | Capped::Nest => "static re-entry cap",
+        };
+        Some(fusion::FusionBlocker {
+            spec: (*self.spec).clone(),
+            reason: format_compact!(
+                "emit_clif: call `{}` hit the {reason} and was \
+                 left dynamic, so it dispatches at run time",
+                self.spec.kind
+            ),
+        })
+    }
+
     /// Build the site's argument references for `f`, compiling the
     /// defaults it omits.
     pub(super) fn prepare_bind(
@@ -934,8 +987,16 @@ impl CallSite {
             }
             crate::ResolvingMatch::None => (),
         }
+        if !def.is_builtin() && ctx.stmt_budget() == 0 {
+            self.capped = Some(Capped::StmtLimit);
+            return Ok(());
+        }
         let p = profile::phase(Phase::TaskFork);
-        let mut task = ctx.fork();
+        let mut task = if !def.is_builtin() {
+            ctx.fork_static_bind()
+        } else {
+            ctx.fork_preserving_budget()
+        };
         drop(p);
         let res = self.bind_instance(&mut task, def, identity);
         let _p = profile::phase(Phase::TaskJoin);
@@ -1303,7 +1364,7 @@ impl CallSite {
         &mut self,
         ctx: &mut CompileCtx,
     ) -> Result<()> {
-        if self.capped.is_some() {
+        if matches!(self.capped, Some(Capped::Recursion | Capped::StmtLimit)) {
             return Ok(());
         }
         let Some(fv) = self.deferred_collection(ctx) else {
@@ -1322,6 +1383,9 @@ impl CallSite {
         let res = self.resolve_static(ctx, def);
         ctx.pending_names.truncate(names);
         res?;
+        if self.callee.apply().is_some() {
+            self.capped = None;
+        }
         if let Some(ApplyView::Lambda(g)) = self.resolved_apply() {
             let self_bind = match self.fnode.view() {
                 NodeView::Ref(r) => Some(r.id),

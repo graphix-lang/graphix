@@ -123,8 +123,8 @@ impl FusionFailure {
 
 #[derive(Debug)]
 pub(crate) struct FusionBlocker {
-    spec: Expr,
-    reason: CompactString,
+    pub(crate) spec: Expr,
+    pub(crate) reason: CompactString,
 }
 
 impl std::fmt::Display for FusionBlocker {
@@ -831,6 +831,9 @@ struct Fingerprints {
     /// Bumped at every splice: a walk begun before one is not kept.
     generation: u64,
     by_instance: ahash::AHashMap<crate::LambdaInstanceId, lowering::BodyPrint>,
+    /// Whether an instance's body reaches a static-instantiation-capped call
+    /// site, memoized for the duration of one fusion pass.
+    capped: ahash::AHashMap<crate::LambdaInstanceId, Option<Arc<FusionBlocker>>>,
 }
 
 impl FusionCtx {
@@ -1076,6 +1079,14 @@ impl FusionCtx {
         f.by_instance.clear();
     }
 
+    /// Clear all per-pass caches (body fingerprints and capped-callee memo).
+    pub(crate) fn clear_pass_caches(&self) {
+        let mut f = self.fingerprints.lock();
+        f.generation += 1;
+        f.by_instance.clear();
+        f.capped.clear();
+    }
+
     /// Record any cached `QopCover::Handled` handlers no longer present in
     /// `env.by_id` so the next `link()` / `relocate_kernels()` evicts them.
     pub(crate) fn prune_dead_handlers(&mut self, env: &Env) {
@@ -1120,7 +1131,7 @@ impl FusionCtx {
     /// also forget what the definitions deleted since can no longer call
     /// and sweep code no kernel reaches.
     pub(crate) fn link(&mut self) {
-        self.clear_fingerprints();
+        self.clear_pass_caches();
         self.sweep_retired_failures();
         self.with_jit(emit::Jit::link);
         match self.emission.get_mut() {
@@ -1194,7 +1205,10 @@ impl FusionCtx {
             }
             _ => (0, 0),
         };
-        let retained = retained + self.fingerprints.lock().by_instance.len();
+        let retained = {
+            let f = self.fingerprints.lock();
+            retained + f.by_instance.len() + f.capped.len()
+        };
         FusionStats { retained, jit_committed, ..self.stats.clone() }
     }
 
@@ -2513,7 +2527,7 @@ pub(crate) fn in_runtime_emission<T>(
     ) {
         ctx.fusion.link();
     } else {
-        ctx.fusion.clear_fingerprints();
+        ctx.fusion.clear_pass_caches();
         ctx.fusion.sweep_retired_failures();
     }
     if local {
@@ -2729,6 +2743,100 @@ pub(crate) fn kernel_node(
     )
 }
 
+fn find_capped_call(
+    node: &Node,
+    own: Option<&GXLambda>,
+    ctx: &CompileCtx,
+) -> Option<Arc<FusionBlocker>> {
+    let mut visiting: LPooled<Vec<LambdaInstanceId>> = LPooled::take();
+    find_capped_in_body(node, own.and_then(|g| g.self_bind()), ctx, &mut visiting).0
+}
+
+fn find_capped_in_body(
+    node: &Node,
+    own_bind: Option<BindId>,
+    ctx: &CompileCtx,
+    visiting: &mut Vec<LambdaInstanceId>,
+) -> (Option<Arc<FusionBlocker>>, usize) {
+    crate::stack::ensure_sufficient(|| {
+        let mut found: Option<Arc<FusionBlocker>> = None;
+        let mut callees: LPooled<Vec<&GXLambda>> = LPooled::take();
+        let mut loops: LPooled<nohash::IntMap<LambdaInstanceId, &GXLambda>> =
+            LPooled::take();
+        for_each_emitted_node_in(node, &mut |n, owners| {
+            if found.is_some() {
+                return;
+            }
+            let NodeView::CallSite(cs) = n.view() else { return };
+            if let Some(ApplyView::Lambda(g)) = cs.resolved_apply()
+                && g.inline_callback().is_some()
+            {
+                loops.insert(g.instance_id(), g);
+            }
+            let shared = || {
+                let g = *loops.get(&cs.static_target()?.instance)?;
+                cs.shared_loop_callback(g)
+            };
+            let looped = cs.recursion_callback().or_else(shared);
+            let (cs, through) = match looped {
+                Some((call, name)) => (call, Some(name)),
+                None => match cs.fnode().view() {
+                    NodeView::Ref(r) => (cs, Some(r.id)),
+                    _ => (cs, None),
+                },
+            };
+            let calls = |bind: BindId| through == Some(bind);
+            let holder = owners.iter().rev().any(|g| g.self_bind().is_some_and(calls));
+            match cs.resolved_apply() {
+                Some(ApplyView::Lambda(g)) => {
+                    if !matches!(g.body().view(), NodeView::MapQ(_) | NodeView::FoldQ(_))
+                    {
+                        callees.push(g);
+                    }
+                }
+                None if holder || own_bind.is_some_and(calls) => (),
+                _ => {
+                    if cs.is_capped()
+                        && crate::node::callsite::static_builtin(ctx, cs).is_none()
+                    {
+                        found = cs.capped_blocker().map(Arc::new);
+                    }
+                }
+            }
+        });
+        if found.is_some() {
+            return (found, usize::MAX);
+        }
+        let mut min_back = usize::MAX;
+        for g in callees.drain(..) {
+            let id = g.instance_id();
+            if let Some(cached) = ctx.fusion.fingerprints.lock().capped.get(&id).cloned()
+            {
+                if cached.is_some() {
+                    return (cached, usize::MAX);
+                }
+                continue;
+            }
+            if let Some(pos) = visiting.iter().position(|v| *v == id) {
+                min_back = min_back.min(pos);
+                continue;
+            }
+            let my_depth = visiting.len();
+            visiting.push(id);
+            let (res, child_back) = find_capped_in_body(g.body(), None, ctx, visiting);
+            visiting.pop();
+            min_back = min_back.min(child_back);
+            if res.is_some() || child_back >= my_depth {
+                ctx.fusion.fingerprints.lock().capped.insert(id, res.clone());
+            }
+            if res.is_some() {
+                return (res, usize::MAX);
+            }
+        }
+        (None, min_back)
+    })
+}
+
 fn build_region(
     node: &Node,
     own: Option<&GXLambda>,
@@ -2746,6 +2854,15 @@ fn build_region(
         return Ok((refuse(ctx, &blocker.spec, &blocker.reason)?, None));
     }
     drop(phase);
+    if let Some(blocker) = find_capped_call(node, own, ctx) {
+        let spec = {
+            let mut inside = false;
+            for_each_node(node, &mut |n| inside |= n.spec().id == blocker.spec.id);
+            if inside { &blocker.spec } else { node.spec() }
+        };
+        ctx.fusion.stats.rejected_before_emit += 1;
+        return Ok((refuse(ctx, spec, &blocker.reason)?, None));
+    }
     let phase = profile::phase(Phase::Inputs);
     let RegionInputs { inputs, mut ref_slots, all_mapped } =
         collect_region_inputs(node, ctx);

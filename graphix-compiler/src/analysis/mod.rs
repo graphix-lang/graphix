@@ -54,6 +54,7 @@ use netidx_core::{
 };
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
+pub(crate) use seq_plan::def_called_captures;
 use seq_plan::{mark_impure_binds, plan_machines, record_bind_reads};
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,6 +120,7 @@ pub(crate) struct BindReads {
     untraced: bool,
     ids: Box<[BindId]>,
     captures: Box<[BindId]>,
+    called_ids: Box<[BindId]>,
     varies_epoch: u64,
     varies: bool,
 }
@@ -132,6 +134,7 @@ impl PartialEq for BindReads {
             && self.untraced == other.untraced
             && self.ids == other.ids
             && self.captures == other.captures
+            && self.called_ids == other.called_ids
     }
 }
 
@@ -162,6 +165,7 @@ impl BindReads {
             untraced: self.untraced || other.untraced,
             ids: merge_id_slices(&self.ids, &other.ids),
             captures: merge_id_slices(&self.captures, &other.captures),
+            called_ids: merge_id_slices(&self.called_ids, &other.called_ids),
             varies_epoch: 0,
             varies: false,
         }
@@ -174,10 +178,17 @@ impl BindReads {
 
 impl Pack for BindReads {
     fn encoded_len(&self) -> usize {
+        let called_len = if self.called_ids.is_empty() {
+            0
+        } else {
+            varint_len(self.called_ids.len() as u64)
+                + self.called_ids.iter().map(|id| id.encoded_len()).sum::<usize>()
+        };
         1 + varint_len(self.ids.len() as u64)
             + self.ids.iter().map(|id| id.encoded_len()).sum::<usize>()
             + varint_len(self.captures.len() as u64)
             + self.captures.iter().map(|id| id.encoded_len()).sum::<usize>()
+            + called_len
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
@@ -185,7 +196,8 @@ impl Pack for BindReads {
             | (self.refs as u8) << 1
             | (self.impure as u8) << 2
             | (self.dyn_export as u8) << 3
-            | (self.untraced as u8) << 4;
+            | (self.untraced as u8) << 4
+            | ((!self.called_ids.is_empty()) as u8) << 5;
         buf.put_u8(bits);
         encode_varint(self.ids.len() as u64, buf);
         for id in self.ids.iter() {
@@ -195,12 +207,18 @@ impl Pack for BindReads {
         for id in self.captures.iter() {
             id.encode(buf)?;
         }
+        if !self.called_ids.is_empty() {
+            encode_varint(self.called_ids.len() as u64, buf);
+            for id in self.called_ids.iter() {
+                id.encode(buf)?;
+            }
+        }
         Ok(())
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let bits = u8::decode(buf)?;
-        if bits > 31 {
+        if bits > 63 {
             return Err(PackError::InvalidFormat);
         }
         let n = decode_varint(buf)? as usize;
@@ -213,6 +231,16 @@ impl Pack for BindReads {
         for _ in 0..nc {
             captures.push(BindId::decode(buf)?);
         }
+        let called_ids = if bits & 32 != 0 {
+            let nk = decode_varint(buf)? as usize;
+            let mut v = Vec::with_capacity(crate::image::prealloc(nk));
+            for _ in 0..nk {
+                v.push(BindId::decode(buf)?);
+            }
+            v.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
         Ok(Self {
             all: bits & 1 != 0,
             refs: bits & 2 != 0,
@@ -221,6 +249,7 @@ impl Pack for BindReads {
             untraced: bits & 16 != 0,
             ids: ids.into_boxed_slice(),
             captures: captures.into_boxed_slice(),
+            called_ids,
             varies_epoch: 0,
             varies: false,
         })
@@ -329,7 +358,7 @@ pub fn build_only_refusal(msg: &str) -> bool {
 }
 
 impl CompileCtx {
-    // CR claude for claude: [bug/medium] A callback that comes back out of the
+    // XCR claude for claude: [bug/medium] A callback that comes back out of the
     // function's own closure is taken for a recursion, and loses its state when it is
     // hidden. With `let get = || body; select open { true => get()(x), false => -1 }`,
     // a `panel` nested in itself prints `1 2 -1 -1 1 2`; it should be `1 2 -1 -1 3 4`.
@@ -340,15 +369,43 @@ impl CompileCtx {
     // `Calls::sources` never reaches `body`. Older than 4429f6c87. probe:
     // design/review-2026-12-26/repro/rev1229-48-closure-hands-back.gx,
     // rev1229-48-setter-closure.gx (rev1229-48)
-    /// Each binding the value of `id` may be read from, and whether it may
-    /// also be a function made where `id` is bound or written.
-    pub(crate) fn each_value_read(&self, id: BindId, f: &mut dyn FnMut(BindId)) -> bool {
+    // 2026-12-29 gemini: Fixed: record called_ids in BindReads (Pack bit 5), propagate
+    // call_depth through CompileCtx::each_value_read (yielding captures when
+    // call_depth > 0 or var_written) and Calls::names, and expand graph.connects
+    // through expand_reads_for_scope in the record_deref_and_catch_reads worklist.
+    // Pin:
+    // lang::functions::nested_callback_through_getter_and_setter_closures_preserves_state
+    // (all 4 modes).
+    /// Each binding the value of `id` may be read from, paired with the call
+    /// depth at which it is invoked to produce a callee (`0` = value only), and
+    /// whether `id` may also be a function made where `id` is bound or written.
+    pub(crate) fn each_value_read(
+        &self,
+        id: BindId,
+        call_depth: u8,
+        f: &mut dyn FnMut(BindId, u8),
+    ) -> bool {
+        const MAX_CALL_DEPTH: u8 = 4;
         let map = self.bind_reads.lock();
         let Some(reads) = map.get(&id) else { return false };
-        reads.ids.iter().for_each(|id| f(*id));
-        // a write's reads are recorded with what the lambdas in it capture
-        if self.var_written(id) {
-            reads.captures.iter().for_each(|id| f(*id))
+        let is_called = |d: BindId| reads.called_ids.binary_search(&d).is_ok();
+        for &dep in reads.ids.iter() {
+            let d = if is_called(dep) {
+                call_depth.saturating_add(1).min(MAX_CALL_DEPTH)
+            } else {
+                call_depth
+            };
+            f(dep, d);
+        }
+        if call_depth > 0 || self.var_written(id) {
+            for &dep in reads.captures.iter() {
+                let d = if is_called(dep) {
+                    call_depth.max(1)
+                } else {
+                    call_depth.saturating_sub(1)
+                };
+                f(dep, d);
+            }
         }
         reads.untraced || !reads.captures.is_empty()
     }
@@ -1093,5 +1150,50 @@ mod test {
 
         ctx.join(branch);
         assert!(var_varies(j1, &ctx.bind_reads.lock(), ctx));
+    }
+
+    #[test]
+    fn deref_fn_chain_records_reads_linearly() -> anyhow::Result<()> {
+        let compile_chain = |n: usize| -> anyhow::Result<usize> {
+            let mut src =
+                String::from("{ let k = 1; let mut v0: fn(x: i64) -> i64 = |x| x; ");
+            for i in 1..n {
+                src.push_str(&format!(
+                    "let mut v{i}: fn(x: i64) -> i64 = |x| v{}(x) + 1; \
+                     let r{i} = &mut v{i}; *r{i} <- k ~ v{}; ",
+                    i - 1,
+                    i - 1
+                ));
+            }
+            src.push_str(&format!("v{}(1) }}", n - 1));
+            let ori = crate::expr::Origin::new(
+                None,
+                crate::expr::Source::Unspecified,
+                arcstr::ArcStr::from(src.as_str()),
+            );
+            let exprs = crate::expr::parser::parse(ori)?;
+            let mut state = crate::rt::GXRt::new_state()?;
+            let scope = crate::Scope::root();
+            let before = seq_plan::DEREF_WORK_STEPS.with(|c| c.get());
+            let _node = crate::compile(
+                &mut state.view(),
+                crate::CFlag::FusionDisabled.into(),
+                &scope,
+                exprs[0].clone(),
+            )?;
+            Ok(seq_plan::DEREF_WORK_STEPS.with(|c| c.get()) - before)
+        };
+
+        let steps_50 = compile_chain(50)?;
+        let steps_200 = compile_chain(200)?;
+        assert!(
+            steps_200 < 3000,
+            "200-deep deref fn chain took {steps_200} worklist steps (expected linear)"
+        );
+        assert!(
+            steps_200 <= steps_50 * 8 + 100,
+            "deref fn chain scaling superlinear: N=50 -> {steps_50}, N=200 -> {steps_200}"
+        );
+        Ok(())
     }
 }

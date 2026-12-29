@@ -337,12 +337,15 @@ impl Callee {
     }
 }
 
-/// What the re-entry cap (`CompileCtx::resolving`) left dynamic.
+/// What a static-instantiation cap left dynamic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Capped {
     /// A collection call leading back into a recursion it was reached from.
     Recursion,
     Nest,
+    /// A call left dynamic because its statement reached the per-statement
+    /// static-instance cap.
+    StmtLimit,
 }
 
 impl Capped {
@@ -351,6 +354,7 @@ impl Capped {
             None => 0,
             Some(Self::Recursion) => 1,
             Some(Self::Nest) => 2,
+            Some(Self::StmtLimit) => 3,
         }
     }
 
@@ -359,6 +363,7 @@ impl Capped {
             0 => Ok(None),
             1 => Ok(Some(Self::Recursion)),
             2 => Ok(Some(Self::Nest)),
+            3 => Ok(Some(Self::StmtLimit)),
             _ => Err(PackError::UnknownTag),
         }
     }
@@ -479,6 +484,10 @@ pub(crate) fn static_builtin<'a>(
 }
 
 impl CallSite {
+    /// Whether this call site was left dynamic by a static-instantiation cap.
+    pub fn is_capped(&self) -> bool {
+        self.capped.is_some()
+    }
     /// An unbound site over compiled parts; `ftype` is `None` until
     /// `typecheck0` instantiates it.
     pub(crate) fn unbound(
@@ -1041,14 +1050,10 @@ impl CallSite {
         let info = match cx.builtin_site(self.spec.id) {
             Some(info) => info.clone(),
             None if self.callee.apply().is_none() && self.capped.is_some() => {
-                return Err(fusion::blocker(
-                    &self.spec,
-                    format_compact!(
-                        "emit_clif: call `{}` hit the static re-entry cap and was \
-                         left dynamic, so it dispatches at run time",
-                        self.spec.kind
-                    ),
-                ));
+                if let Some(b) = self.capped_blocker() {
+                    return Err(b.into());
+                }
+                unreachable!("capped_blocker is Some when self.capped is Some")
             }
             None if self.callee.apply().is_none() => {
                 return Err(fusion::blocker(

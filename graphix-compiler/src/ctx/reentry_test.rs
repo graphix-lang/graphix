@@ -34,9 +34,10 @@ async fn searched(callee: &str, id: &str, rows: usize, events: i64) -> Result<us
         table("|x| x + 1"),
         table("inner"),
     );
-    let before = SEARCHED.load(Ordering::Relaxed);
+    let state = GXRt::new_state()?;
+    let searched = state.reentry_searched();
     let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
-    let gx = GXConfig::builder(GXRt::new_state()?, tx).build()?.start().await?;
+    let gx = GXConfig::builder(state, tx).build()?.start().await?;
     let out = gx.compile(ArcStr::from(code.as_str())).await?.exprs.last().unwrap().id;
     loop {
         let Some(batch) = rx.recv().await else { bail!("the runtime stopped") };
@@ -45,7 +46,7 @@ async fn searched(callee: &str, id: &str, rows: usize, events: i64) -> Result<us
                 && *id == out
                 && *v == events + 1
             {
-                return Ok(SEARCHED.load(Ordering::Relaxed) - before);
+                return Ok(searched.load(Ordering::Relaxed));
             }
         }
     }
@@ -120,5 +121,51 @@ fn open_uses_union_merges_facts() -> Result<()> {
         state.cx.open_uses.lock().get(&lid2).and_then(|u| u.facts),
         Some(LambdaFacts::STATEFUL)
     );
+    Ok(())
+}
+
+/// A call whose own branch returns a direct callee (`own`, not `own()`) does
+/// not walk or depend on the functions `own` captures.
+#[tokio::test]
+async fn direct_callee_does_not_search_captured_chain() -> Result<()> {
+    let run_chain = |n: usize| async move {
+        let mut s =
+            String::from("{ type F = fn(x: i64) -> i64; let c0 = |x: i64| -> i64 x; ");
+        for i in 1..n {
+            s.push_str(&format!("let c{i} = |x: i64| -> i64 c{}(x) + 1; ", i - 1));
+        }
+        s.push_str(&format!(
+            "let own: F = |x| select x > 1000000 {{ true => c{}(x), false => x }}; \
+             let h = |open: bool, body: F, x: i64| -> i64 {{ \
+                 let f = select x < 0 {{ true => own, false => body }}; \
+                 select open {{ true => f(x), false => -1 }} \
+             }}; \
+             let mut n = 0; \
+             n <- select n {{ k if k < 20 => k + 1, _ => never() }}; \
+             h(true, |x| h(true, |x| x + 1, x), n) }}",
+            n - 1
+        ));
+        let state = GXRt::new_state()?;
+        let searched = state.reentry_searched();
+        let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
+        let gx = GXConfig::builder(state, tx).build()?.start().await?;
+        let out = gx.compile(ArcStr::from(s.as_str())).await?.exprs.last().unwrap().id;
+        loop {
+            let Some(batch) = rx.recv().await else { bail!("the runtime stopped") };
+            for e in batch.iter() {
+                if let GXEvent::Updated(id, Value::I64(v)) = e
+                    && *id == out
+                    && *v == 21
+                {
+                    return Ok::<_, anyhow::Error>(searched.load(Ordering::Relaxed));
+                }
+            }
+        }
+    };
+
+    let small = run_chain(10).await?;
+    let large = run_chain(200).await?;
+    assert!(small < 10, "expected direct callee not to walk captures, searched {small}");
+    assert_eq!(small, large, "search grew with captured chain: {small} vs {large}");
     Ok(())
 }

@@ -1934,9 +1934,10 @@ run!(
     FuseExpect::Jit
 );
 
-run!(
-    reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native,
-    r#"{
+#[tokio::test]
+async fn reentry_cap_does_not_stop_disjoint_struct_and_variant_walk_native() -> Result<()>
+{
+    let disjoint = r#"{
         trait Sz { val sz: fn(self) -> i64 };
         impl Sz for i64 { let sz = |x| x };
         impl<'a: Sz, 'b: Sz> Sz for { a: 'a, b: 'b } {
@@ -1951,14 +1952,76 @@ run!(
             { a: p(8, 9), b: { a: p(10, 11), b: 12 } }
         );
         #[native] Sz::sz(s)
-    }"#,
-    is(Value::I64(78));
-    FuseExpect::Jit
-);
+    }"#;
+    let (v, ctx) = eval(disjoint, crate::TEST_REGISTER).await?;
+    ctx.shutdown().await;
+    assert_eq!(v, Value::I64(78));
 
-run!(
-    reentry_cap_stops_non_disjoint_seven_tuple_walk,
-    r#"{
+    let non_disjoint_struct = r#"{
+        trait Sz { val sz: fn(self) -> i64 };
+        impl Sz for i64 { let sz = |x| x };
+        impl<'a: Sz, 'b: Sz> Sz for { a: 'a, b: 'b } {
+            let sz = |x| Sz::sz(x.a) + Sz::sz(x.a)
+        };
+        let s0 = 1;
+        let s1 = { a: s0, b: s0 };
+        let s2 = { a: s1, b: s1 };
+        let s3 = { a: s2, b: s2 };
+        let s4 = { a: s3, b: s3 };
+        let s5 = { a: s4, b: s4 };
+        let s6 = { a: s5, b: s5 };
+        let s7 = { a: s6, b: s6 };
+        let s8 = { a: s7, b: s7 };
+        let s9 = { a: s8, b: s8 };
+        let s10 = { a: s9, b: s9 };
+        #[native] Sz::sz(s10)
+    }"#;
+    match eval(non_disjoint_struct, crate::TEST_REGISTER).await {
+        Ok((v, ctx)) => {
+            ctx.shutdown().await;
+            panic!("non-disjoint struct walk must hit static re-entry cap, got {v}");
+        }
+        Err(err) => assert!(
+            format!("{err:#}").contains("hit the static re-entry cap"),
+            "unexpected error: {err:#}"
+        ),
+    }
+
+    let non_disjoint_variant = r#"{
+        trait Sz { val sz: fn(self) -> i64 };
+        impl Sz for i64 { let sz = |x| x };
+        impl<'a: Sz, 'b: Sz> Sz for `Pair('a, 'b) {
+            let sz = |x| select x { `Pair(a, _) => Sz::sz(a) + Sz::sz(a) }
+        };
+        let s0 = 1;
+        let s1 = `Pair(s0, s0);
+        let s2 = `Pair(s1, s1);
+        let s3 = `Pair(s2, s2);
+        let s4 = `Pair(s3, s3);
+        let s5 = `Pair(s4, s4);
+        let s6 = `Pair(s5, s5);
+        let s7 = `Pair(s6, s6);
+        let s8 = `Pair(s7, s7);
+        let s9 = `Pair(s8, s8);
+        let s10 = `Pair(s9, s9);
+        #[native] Sz::sz(s10)
+    }"#;
+    match eval(non_disjoint_variant, crate::TEST_REGISTER).await {
+        Ok((v, ctx)) => {
+            ctx.shutdown().await;
+            panic!("non-disjoint variant walk must hit static re-entry cap, got {v}");
+        }
+        Err(err) => assert!(
+            format!("{err:#}").contains("hit the static re-entry cap"),
+            "unexpected error: {err:#}"
+        ),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reentry_cap_stops_non_disjoint_seven_tuple_walk() -> Result<()> {
+    let header = r#"
         trait M { val m: fn(self, n: i64) -> i64 };
         impl M for i64 { let m = |x, n| x + n };
         impl<'a: M, 'b: M, 'c: M, 'd: M, 'e: M, 'f: M, 'g: M> M for ('a, 'b, 'c, 'd, 'e, 'f, 'g) {
@@ -1979,16 +2042,32 @@ run!(
         let t4 = (t3, t3, t3, t3, t3, t3, t3);
         let t5 = (t4, t4, t4, t4, t4, t4, t4);
         let t6 = (t5, t5, t5, t5, t5, t5, t5);
-        M::m(t6, 3)
-    }"#,
-    is(Value::I64(4));
-    FuseExpect::Jit
-);
+    "#;
+    let (v, ctx) =
+        eval(&format!("{{ {header} M::m(t6, 3) }}"), crate::TEST_REGISTER).await?;
+    ctx.shutdown().await;
+    assert_eq!(v, Value::I64(4));
+
+    // `t4` has type size 2801 <= 4096, so only the disjoint-part check caps it.
+    match eval(&format!("{{ {header} #[native] M::m(t4, 3) }}"), crate::TEST_REGISTER)
+        .await
+    {
+        Ok((v, ctx)) => {
+            ctx.shutdown().await;
+            panic!("non-disjoint 7-tuple walk must hit static re-entry cap, got {v}");
+        }
+        Err(err) => assert!(
+            format!("{err:#}").contains("hit the static re-entry cap"),
+            "unexpected error: {err:#}"
+        ),
+    }
+    Ok(())
+}
 
 run!(
     reentry_cap_stops_branching_hof_nest,
     {
-        let nest = (0..8).rev().fold(String::from("1"), |s, i| format!("h(|x{i}| {s})"));
+        let nest = (0..10).rev().fold(String::from("1"), |s, i| format!("h(|x{i}| {s})"));
         format!(
             r#"{{
                 let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) + cb(1);
@@ -1996,14 +2075,14 @@ run!(
             }}"#
         )
     },
-    is(Value::I64(256));
+    is(Value::I64(1024));
     FuseExpect::None
 );
 
 run!(
     native_reports_static_reentry_cap_on_branching_hof_nest,
     {
-        let nest = (0..8).rev().fold(String::from("x7"), |s, i| format!("h(|x{i}| {s})"));
+        let nest = (0..10).rev().fold(String::from("x9"), |s, i| format!("h(|x{i}| {s})"));
         format!(
             r#"{{
                 let h = |cb: fn(x: i64) -> i64| -> i64 cb(0) + cb(1);
@@ -2011,6 +2090,181 @@ run!(
             }}"#
         )
     },
+    refused("hit the static re-entry cap");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    reentry_nest_budget_allows_plain_helpers_under_folds_native,
+    r#"{
+        type V = (f64, f64, f64);
+        let sum = |a: Array<f64>| -> f64 array::fold(a, 0.0, |s, x| s + x);
+        let norm = |v: V| -> f64 sum([v.0 * v.0, v.1 * v.1, v.2 * v.2]);
+        let edge = |p: V, q: V| -> f64 norm((p.0 - q.0, p.1 - q.1, p.2 - q.2));
+        let tri = |a: V, b: V, c: V| -> f64 edge(a, b) + edge(b, c) + edge(c, a);
+        let quad = |a: V, b: V, c: V, d: V| -> f64 tri(a, b, c) + tri(c, d, a);
+        let cube = |o: V, s: f64| -> f64 {
+            let p = |i: f64, j: f64, k: f64| -> V (o.0 + i * s, o.1 + j * s, o.2 + k * s);
+            quad(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0))
+                + quad(p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))
+                + quad(p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(0.0, 0.0, 1.0))
+                + quad(p(0.0, 1.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0))
+                + quad(p(0.0, 0.0, 0.0), p(0.0, 1.0, 0.0), p(0.0, 1.0, 1.0), p(0.0, 0.0, 1.0))
+                + quad(p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(1.0, 1.0, 1.0), p(1.0, 0.0, 1.0))
+        };
+        let row = [0.0, 1.0, 2.0];
+        #[native] array::fold(row, 0.0, |acc, x| acc + array::fold(row, 0.0, |acc, y| acc + cube((x, y, 0.0), 1.0)))
+    }"#,
+    is(Value::F64(432.0));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_nest_budget_allows_parallel_helpers,
+    r#"{
+        let sum = |a: Array<i64>| -> i64 array::fold(a, 0, |s, x| s + x);
+        let sq = |x: i64| -> i64 sum(array::map([x, x + 1], |y| y * y));
+        let edge = |x: i64| -> i64 sq(x) + sq(x + 1) + sq(x + 2);
+        let face = |x: i64| -> i64 edge(x) + edge(x + 1) + edge(x + 2) + edge(x + 3);
+        let cube = |x: i64| -> i64 face(x) + face(x + 1) + face(x + 2);
+        let xs = array::init(4, |i| i);
+        #[parallel] array::map(xs, |x| sum(array::map(xs, |y| cube(x + y))))
+    }"#,
+    is(Value::from([9888i64, 13344, 17376, 21984]));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_nest_budget_allows_five_nested_quads_native,
+    r#"{
+        let quad = |f: fn(x: i64) -> i64| -> i64 f(0) + f(1) + f(2) + f(3);
+        #[native] quad(|a| quad(|b| quad(|c| quad(|d| quad(|e| a + b + c + d + e)))))
+    }"#,
+    is(Value::I64(7680));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_nest_resolves_deferred_collection_native,
+    r#"{
+        let quad = |f: fn(x: i64) -> i64| -> i64 f(0) + f(1) + f(2) + f(3);
+        #[native] array::fold([1], 0, |acc, _| acc + quad(|a| quad(|b| quad(|c| quad(|d| quad(|e|
+            array::fold([1], 0, |s1, _| s1 + array::fold([1], 0, |s2, _| s2 + array::fold([a, b, c, d, e], 0, |s3, x| s3 + x)))
+        ))))))
+    }"#,
+    is(Value::I64(7680));
+    FuseExpect::Jit
+);
+
+run!(
+    native_reports_per_statement_static_instance_cap,
+    {
+        let mut s = String::from("{ let f0 = |x: i64| -> i64 x + 1; ");
+        for i in 1..=16 {
+            s.push_str(&format!(
+                "let f{i} = |x: i64| -> i64 f{}(x) + f{}(x); ",
+                i - 1,
+                i - 1
+            ));
+        }
+        s.push_str("#[native] f16(0) }");
+        s
+    },
+    refused("hit the per-statement static instance cap");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    trait_walk_through_qop_sample_block_and_call_stays_native,
+    r#"{
+        trait Sum { val sum: fn(self) -> i64 };
+        impl Sum for i64 { let sum = |r| r };
+        impl<'a: Sum, 'b: Sum> Sum for {a: ['a, null], b: ['b, null]} {
+            let sum = |x| Sum::sum(x.a$) + Sum::sum(x.b$)
+        };
+        let n = 'a: NoError |a: 'a, b: 'a| -> {a: ['a, null], b: ['a, null]} {a, b};
+        let t1 = n(1, 1);
+        let t2 = n(t1, t1);
+        let t3 = n(t2, t2);
+        let t4 = n(t3, t3);
+        let r_opt = #[native] Sum::sum(n(t4, t4));
+
+        trait S2 { val s2: fn(self) -> i64 };
+        impl S2 for i64 { let s2 = |x| x };
+        let id = |v| v;
+        impl<'a: S2, 'b: S2> S2 for ('a, 'b) {
+            let s2 = |x| S2::s2({ let u = 1; id(x.0) }) + S2::s2(id(x.1))
+        };
+        let p0 = 1;
+        let p1 = (p0, p0);
+        let p2 = (p1, p1);
+        let p3 = (p2, p2);
+        let p4 = (p3, p3);
+        let r_id = #[native] S2::s2(p4);
+
+        trait S3 { val s3: fn(self) -> i64 };
+        impl S3 for i64 { let s3 = |x| x };
+        impl<'a: S3, 'b: S3> S3 for ('a, 'b) {
+            let s3 = |x| S3::s3(x.0) + S3::s3(x.1)
+        };
+        let b0 = 1;
+        let b1 = (b0, b0);
+        let b2 = (b1, b1);
+        let b3 = (b2, b2);
+        let b4 = (b3, b3);
+        let b5 = (b4, b4);
+        let b6 = (b5, b5);
+        let b7 = (b6, b6);
+        let b8 = (b7, b7);
+        let b9 = (b8, b8);
+        let r_512 = #[native] S3::s3(b9);
+
+        trait S4 { val s4: fn(self) -> i64 throws Any };
+        impl S4 for i64 { let s4 = |x| x };
+        impl<'a: S4 + NoError, 'b: S4 + NoError> S4 for {a: ['a, Error<`E>], b: ['b, Error<`E>]} {
+            let s4 = |x| S4::s4(x.a?) + S4::s4(x.b?)
+        };
+        let mk = 'a: NoError |a: 'a, b: 'a| -> {a: ['a, Error<`E>], b: ['a, Error<`E>]} {a, b};
+        let q1 = mk(1, 1);
+        let q2 = mk(q1, q1);
+        let q3 = mk(q2, q2);
+        let q4 = mk(q3, q3);
+        let r_qop = {
+            let mut err = 0;
+            catch(e) err <- e ~ 1;
+            #[native] S4::s4(mk(q4, q4))
+        };
+
+        (r_opt, r_id, r_512, r_qop)
+    }"#,
+    is(Value::from([32i64, 16, 512, 32]));
+    FuseExpect::Jit
+);
+
+run!(
+    trait_walk_through_call_still_caps_non_disjoint_native,
+    r#"{
+        trait M { val m: fn(self, n: i64) -> i64 };
+        impl M for i64 { let m = |x, n| x + n };
+        let id = |v| v;
+        impl<'a: M, 'b: M> M for ('a, 'b) {
+            let m = |x, n| select n { 0 => M::m(id(x.0), 0), _ => M::m(id(x.0), 1) }
+        };
+        let t0 = 1;
+        let t1 = (t0, t0);
+        let t2 = (t1, t1);
+        let t3 = (t2, t2);
+        let t4 = (t3, t3);
+        let t5 = (t4, t4);
+        let t6 = (t5, t5);
+        let t7 = (t6, t6);
+        let t8 = (t7, t7);
+        let t9 = (t8, t8);
+        let t10 = (t9, t9);
+        #[native] M::m(t10, 0)
+    }"#,
     refused("hit the static re-entry cap");
     FuseExpect::None;
     jit_only
@@ -2659,6 +2913,166 @@ async fn rec_or_handed_through_closure_captured_mut_deletes_after_write(
 }
 
 modes!(rec_or_handed_through_closure_captured_mut_deletes_after_write);
+
+async fn nested_callback_with_wrapper_preserves_state(mode: Mode) -> Result<()> {
+    let cases = [
+        // Direct wrapper beside callback.
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let traced = |x: i64| -> i64 body(x) + 1000;
+                let run = select x < 0 { true => traced, false => body };
+                select open { true => run(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        // Wrapper in an array.
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let traced = |x: i64| -> i64 body(x) + 1000;
+                let fs = [traced, body];
+                let idx = select x < 0 { true => 0, false => 1 };
+                select open { true => (fs[idx]$)(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        // Wrapper in a struct.
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let traced = |x: i64| -> i64 body(x) + 1000;
+                let s = { t: traced, b: body };
+                let run = select x < 0 { true => s.t, false => s.b };
+                select open { true => run(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        // Wrapper in a `let mut`.
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let traced = |x: i64| -> i64 body(x) + 1000;
+                let mut f = body;
+                f <- select x < 0 { true => traced, false => never() };
+                select open { true => f(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        // Wrapper returned by a picker closure.
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let traced = |x: i64| -> i64 body(x) + 1000;
+                let pick = |b: bool| select b { true => traced, false => body };
+                select open { true => pick(x < 0)(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+    ];
+    for (idx, code) in cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, -1, -1, 3, 4],
+            "wrapper case {idx} failed in {mode:?}"
+        );
+    }
+    Ok(())
+}
+
+modes!(nested_callback_with_wrapper_preserves_state);
+
+async fn nested_callback_through_getter_and_setter_closures_preserves_state(
+    mode: Mode,
+) -> Result<()> {
+    let getter_cases = [
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get = || body;
+                select open { true => get()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get = || body;
+                let f = get();
+                select open { true => f(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get = || body;
+                let f = get;
+                select open { true => f()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get1 = || body;
+                let get2 = || get1;
+                select open { true => get2()()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+        r#"{
+            let panel = |open: bool, body: fn(x: i64) -> i64, x: i64| -> i64 {
+                let get1 = || body;
+                let get2 = || get1();
+                select open { true => get2()(x), false => -1 }
+            };
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let open = select step { 2 | 3 => false, _ => true };
+            panel(open, |x| panel(true, |x| count(x), x), step)
+        }"#,
+    ];
+    for (idx, code) in getter_cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, -1, -1, 3, 4],
+            "getter case {idx} failed in {mode:?}"
+        );
+    }
+
+    let setter = r#"{
+        type F = fn(x: i64) -> i64;
+        let panel = |open: bool, body: F, x: i64| -> i64 {
+            let mut g: [F, null] = null;
+            let put = |f: F| g <- f;
+            put(once(x) ~ body);
+            select open { true => g$(x), false => -1 }
+        };
+        let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let open = select step { 9 | 10 => false, _ => true };
+        panel(open, |x| panel(true, |x| count(x), x), step)
+    }"#;
+    let (values, _) = run_delta(setter, mode).await?;
+    assert_eq!(
+        as_i64s(&values),
+        [1, 2, 3, 4, 5, 6, 7, -1, -1, 8, 9, 10, 11, 12],
+        "setter closure failed in {mode:?}"
+    );
+    Ok(())
+}
+
+modes!(nested_callback_through_getter_and_setter_closures_preserves_state);
 
 // Nested HOF calls where the callback arrives inside a struct, behind a `&`
 // reference, or invoked through a nested closure pause and resume rather than

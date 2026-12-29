@@ -40,7 +40,7 @@ use netidx_core::{
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
-    iter,
+    iter, mem,
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -980,13 +980,39 @@ fn typecheck1_statement(n: &mut Node, ctx: &mut CompileCtx) -> Result<()> {
     n.typecheck1(ctx)
 }
 
+/// Whether `node` can trigger static instantiation during `typecheck1`
+/// (outside nested lambda bodies).
+fn may_bind_static(node: &Node) -> bool {
+    crate::stack::ensure_sufficient(|| match node.view() {
+        NodeView::CallSite(_)
+        | NodeView::Module(_)
+        | NodeView::MapQ(_)
+        | NodeView::FoldQ(_)
+        | NodeView::SeqMachine(_)
+        | NodeView::Impl(_) => true,
+        NodeView::Lambda(_) => false,
+        _ => {
+            let mut found = false;
+            node.for_each_child(&mut |c| {
+                if !found && may_bind_static(c) {
+                    found = true;
+                }
+            });
+            found
+        }
+    })
+}
+
 /// Elaborate a body's statements (`typecheck1`) in [`evaluation_order`],
 /// each in a compile task forked from
 /// the body's state before any runs: no statement's elaboration reads
 /// another's. The tasks join in order; the first error in order is the
 /// body's. A bind at run time elaborates them in order on its own
 /// thread: an activation's body is small, and waking the pool for it
-/// costs more than its work.
+/// costs more than its work. Inside a function instantiation, call-bearing
+/// statements run in deterministic waves with disjoint slices of the
+/// remaining per-statement instance budget so total static instances never
+/// exceed the cap regardless of task scheduling.
 pub(crate) fn typecheck1_statements(
     ctx: &mut CompileCtx,
     nodes: &mut [Node],
@@ -997,15 +1023,78 @@ pub(crate) fn typecheck1_statements(
     if order.len() < 2 || RUNTIME_BIND.get() {
         return typecheck_in_order(ctx, nodes, catches, module, typecheck1_statement);
     }
+    if ctx.resolving_lambdas.lock().is_empty() {
+        let mut slots: LPooled<Vec<Option<&mut Node>>> =
+            nodes.iter_mut().map(Some).collect();
+        let work: LPooled<Vec<(&mut Node, CompileCtx)>> = order
+            .iter()
+            .map(|i| {
+                let n = slots[*i].take().expect("an order visits each once");
+                (n, ctx.fork())
+            })
+            .collect();
+        return check_in_tasks(ctx, work, module, typecheck1_statement);
+    }
+    let call_stmts = order.iter().filter(|&&i| may_bind_static(&nodes[i])).count();
+    if call_stmts <= 1 {
+        return typecheck_in_order(ctx, nodes, catches, module, typecheck1_statement);
+    }
     let mut slots: LPooled<Vec<Option<&mut Node>>> = nodes.iter_mut().map(Some).collect();
-    let work: LPooled<Vec<(&mut Node, CompileCtx)>> = order
-        .iter()
-        .map(|i| {
-            let n = slots[*i].take().expect("an order visits each once");
-            (n, ctx.fork())
-        })
-        .collect();
-    check_in_tasks(ctx, work, module, typecheck1_statement)
+    let mut wave: LPooled<Vec<(&mut Node, bool)>> = LPooled::take();
+    let mut wave_calls = 0usize;
+    let flush = |ctx: &mut CompileCtx,
+                 wave: &mut Vec<(&mut Node, bool)>,
+                 wave_calls: &mut usize|
+     -> Result<()> {
+        if wave.is_empty() {
+            return Ok(());
+        }
+        let calls = mem::take(wave_calls);
+        if calls <= 1 {
+            for (n, _) in wave.drain(..) {
+                let r = typecheck1_statement(n, ctx);
+                statement_result(r, n, module)?;
+            }
+            return Ok(());
+        }
+        let share = ctx.stmt_budget() / calls;
+        let depth = ctx.stmt_par_depth().saturating_add(1);
+        let work: LPooled<Vec<(&mut Node, CompileCtx)>> = wave
+            .drain(..)
+            .map(|(n, has_call)| {
+                let budget = if has_call { share } else { 0 };
+                (n, ctx.fork_wave(budget, depth))
+            })
+            .collect();
+        check_in_tasks(ctx, work, module, typecheck1_statement)
+    };
+    for &i in order.iter() {
+        let n = slots[i].take().expect("an order visits each once");
+        let has_call = may_bind_static(n);
+        let budget = ctx.stmt_budget();
+        let par_depth = ctx.stmt_par_depth();
+        let wave_cap = if budget < 1024 || par_depth >= 3 {
+            1
+        } else if par_depth < 2 || budget < 2048 {
+            2
+        } else {
+            4
+        };
+        if wave_cap <= 1 {
+            flush(ctx, &mut wave, &mut wave_calls)?;
+            let r = typecheck1_statement(n, ctx);
+            statement_result(r, n, module)?;
+        } else {
+            wave.push((n, has_call));
+            if has_call {
+                wave_calls += 1;
+                if wave_calls >= wave_cap {
+                    flush(ctx, &mut wave, &mut wave_calls)?;
+                }
+            }
+        }
+    }
+    flush(ctx, &mut wave, &mut wave_calls)
 }
 
 impl Block {

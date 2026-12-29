@@ -289,11 +289,30 @@ pub(crate) struct ResolvingLambda {
     pub identity: FnArgIdentity,
 }
 
-/// The active instantiations of every def, innermost first: a site
-/// inside `h(k)` may reach a still-resolving `h(g)`. Persistent, so a
-/// compile task's fork shares its parent's in O(1).
-#[derive(Clone, Default)]
-pub(crate) struct Resolving(Option<Arc<ResolvingFrame>>);
+/// The active instantiations of every def, innermost first, together with the
+/// deterministic per-statement static-instance budget for the current compile
+/// unit. The frame chain is persistent, so a compile task's fork shares its
+/// parent's frames in O(1).
+#[derive(Clone)]
+pub(crate) struct Resolving {
+    head: Option<Arc<ResolvingFrame>>,
+    stmt_budget: usize,
+    stmt_used: usize,
+    stmt_par_depth: u8,
+    stmt_tracks_parent: bool,
+}
+
+impl Default for Resolving {
+    fn default() -> Self {
+        Self {
+            head: None,
+            stmt_budget: MAX_STMT_INSTANCES,
+            stmt_used: 0,
+            stmt_par_depth: 0,
+            stmt_tracks_parent: false,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ResolvingFrame {
@@ -304,12 +323,12 @@ struct ResolvingFrame {
     nest_fanout: usize,
     /// No frame under this one is an instantiation of `source`.
     first: bool,
-    next: Resolving,
+    next: Option<Arc<ResolvingFrame>>,
 }
 
 impl Resolving {
     fn iter(&self) -> impl Iterator<Item = &ResolvingFrame> {
-        std::iter::successors(self.0.as_deref(), |f| f.next.0.as_deref())
+        std::iter::successors(self.head.as_deref(), |f| f.next.as_deref())
     }
 
     /// The frames down to the last one entered for the first time.
@@ -319,8 +338,8 @@ impl Resolving {
 
     fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) -> bool {
         let first = !self.iter().any(|f| f.source == source);
-        let next = mem::take(self);
-        self.0 = Some(Arc::new(ResolvingFrame {
+        let next = self.head.take();
+        self.head = Some(Arc::new(ResolvingFrame {
             def,
             source,
             r,
@@ -338,18 +357,21 @@ impl Resolving {
         &mut self,
         def: LambdaId,
         instance: LambdaInstanceId,
-        with: impl FnOnce(&ResolvingFrame) -> Resolving,
+        with: impl FnOnce(&ResolvingFrame) -> Option<Arc<ResolvingFrame>>,
     ) {
         let mut above: SmallVec<[ResolvingFrame; 4]> = SmallVec::new();
-        for f in self.clone().iter() {
+        let mut cur = self.head.clone();
+        while let Some(arc) = cur {
+            let f = &*arc;
             if f.def == def && f.r.instance == instance {
                 let under = with(f);
-                *self = above.drain(..).rfold(under, |next, f| {
-                    Resolving(Some(Arc::new(ResolvingFrame { next, ..f })))
-                });
+                self.head = above
+                    .drain(..)
+                    .rfold(under, |next, f| Some(Arc::new(ResolvingFrame { next, ..f })));
                 return;
             }
             above.push(f.clone());
+            cur = f.next.clone();
         }
     }
 
@@ -368,7 +390,7 @@ impl Resolving {
             f.r.ftype = ftype;
             f.fanout = fanout.max(1);
             f.nest_fanout = nest_fanout.max(1);
-            Resolving(Some(Arc::new(f)))
+            Some(Arc::new(f))
         })
     }
 
@@ -377,7 +399,30 @@ impl Resolving {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.head.is_none()
+    }
+
+    fn reset_stmt_budget(&mut self) {
+        self.stmt_budget = MAX_STMT_INSTANCES;
+        self.stmt_used = 0;
+        self.stmt_par_depth = 0;
+        self.stmt_tracks_parent = false;
+    }
+
+    fn fork_with(
+        &self,
+        stmt_budget: usize,
+        stmt_used: usize,
+        stmt_par_depth: u8,
+        stmt_tracks_parent: bool,
+    ) -> Self {
+        Self {
+            head: self.head.clone(),
+            stmt_budget,
+            stmt_used,
+            stmt_par_depth,
+            stmt_tracks_parent,
+        }
     }
 }
 
@@ -411,7 +456,7 @@ const MAX_REENTRY_DEPTH: usize = 16;
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
 
-// CR claude for claude: [bug/high] Ordinary written code loses its native loops. Six
+// XCR claude for claude: [bug/high] Ordinary written code loses its native loops. Six
 // small helpers (`cube`, `quad`, `tri`, `edge`, `norm`, `sum`) under an `array::fold`
 // in an `array::fold`, with no recursion and no function handed on, print 432.0 on
 // ee2c0d2c3; here `#[native]` refuses them because `array::fold(a, 0.0, ..) hit the
@@ -438,9 +483,23 @@ const MAX_REENTRY_BUDGET: usize = 8;
 // restore resolve_deferred_collection for Capped::Nest, add a deterministic
 // per-statement static-instance cap covering (rev1229-47), and document both in
 // design/architecture.md and the refusal message.
-/// Maximum product of branching fanouts across the whole active stack for a
-/// written higher-order nest, even across fresh callback `ExprId`s.
-const MAX_NEST_BUDGET: usize = 32;
+// 2026-12-29 gemini: Fixed per D109(a): count only re-entered frames (!first) in
+// body_call_fanout with MAX_NEST_BUDGET=256, restore resolve_deferred_collection for
+// Capped::Nest, and document both caps in design/architecture.md. Pins:
+// lang::functions::reentry_nest_budget_allows_plain_helpers_under_folds_native,
+// lang::functions::reentry_nest_budget_allows_parallel_helpers,
+// lang::functions::reentry_nest_budget_allows_five_nested_quads_native,
+// lang::functions::reentry_nest_resolves_deferred_collection_native,
+// lang::functions::reentry_cap_stops_branching_hof_nest,
+// lang::functions::native_reports_static_reentry_cap_on_branching_hof_nest,
+// lang::image::branching_hof_nest_caps_static_instances.
+/// Maximum product of branching fanouts across re-entered frames on the active
+/// stack for a written higher-order nest, even across fresh callback `ExprId`s.
+const MAX_NEST_BUDGET: usize = 256;
+
+/// Maximum static lambda instances built within a single root statement
+/// (compile unit) before falling back to lazy dynamic dispatch.
+pub(crate) const MAX_STMT_INSTANCES: usize = 8192;
 
 /// Whether the instantiations of `source` in `frames`, innermost first, reach
 /// [`MAX_REENTRY_DEPTH`] or [`MAX_REENTRY_BUDGET`].
@@ -568,7 +627,12 @@ impl CompileCtx {
         source: ExprId,
         r: ResolvingLambda,
     ) -> bool {
-        self.resolving_lambdas.lock().push(def, source, r)
+        let mut stack = self.resolving_lambdas.lock();
+        let was_empty = stack.is_empty();
+        if was_empty && crate::node::in_runtime_bind() {
+            stack.reset_stmt_budget();
+        }
+        stack.push(def, source, r)
     }
 
     /// Update the cached `ftype` and call-site fanouts of an active resolving
@@ -600,7 +664,28 @@ impl CompileCtx {
 
     /// Retire the innermost entry `push_resolving` made for `instance`.
     pub(crate) fn pop_resolving(&self, def: LambdaId, instance: LambdaInstanceId) {
-        self.resolving_lambdas.lock().remove(def, instance)
+        let mut stack = self.resolving_lambdas.lock();
+        stack.remove(def, instance);
+        if stack.is_empty() && crate::node::in_runtime_bind() {
+            stack.reset_stmt_budget();
+        }
+    }
+
+    /// Remaining static-instance budget for the current root statement /
+    /// compile unit.
+    pub(crate) fn stmt_budget(&self) -> usize {
+        self.resolving_lambdas.lock().stmt_budget
+    }
+
+    /// Depth of nested parallel statement waves inside a function
+    /// instantiation.
+    pub(crate) fn stmt_par_depth(&self) -> u8 {
+        self.resolving_lambdas.lock().stmt_par_depth
+    }
+
+    /// Reset the per-statement static-instance budget for a new compile unit.
+    pub(crate) fn reset_stmt_budget(&self) {
+        self.resolving_lambdas.lock().reset_stmt_budget();
     }
 
     /// Whether an instantiation written at `source` is currently resolving.
@@ -988,6 +1073,8 @@ static CALL_INDEX_POOL: LazyLock<Pool<IntMap<LambdaId, FramePtr>>> =
 pub(crate) struct CallIndex {
     parent: Option<*const CallIndex>,
     top: Option<GPooled<IntMap<LambdaId, FramePtr>>>,
+    #[cfg(test)]
+    pub(crate) searched: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 unsafe impl Send for CallIndex {}
@@ -995,7 +1082,12 @@ unsafe impl Sync for CallIndex {}
 
 impl CallIndex {
     pub(crate) fn root() -> Self {
-        Self { parent: None, top: None }
+        Self {
+            parent: None,
+            top: None,
+            #[cfg(test)]
+            searched: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
 
     /// A branch-local index chaining read-only to `parent`.
@@ -1004,7 +1096,12 @@ impl CallIndex {
     /// `parent` must outlive this `CallIndex` and must not be mutated while
     /// this branch is running.
     pub(crate) unsafe fn fork(parent: &CallIndex) -> Self {
-        Self { parent: Some(parent as *const CallIndex), top: None }
+        Self {
+            parent: Some(parent as *const CallIndex),
+            top: None,
+            #[cfg(test)]
+            searched: parent.searched.clone(),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -1135,6 +1232,47 @@ impl CompileCtx {
     /// this program's state, recording what it writes, and inherits the
     /// resolution in progress; its scratch outputs start empty.
     pub(crate) fn fork(&self) -> Self {
+        let r = self.resolving_lambdas.lock();
+        let resolving = if r.is_empty() {
+            r.fork_with(MAX_STMT_INSTANCES, 0, 0, false)
+        } else {
+            r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true)
+        };
+        drop(r);
+        self.fork_inner(resolving)
+    }
+
+    /// Fork for a serial static bind of a Graphix lambda or collection
+    /// intrinsic: consumes one slot from `stmt_budget` and charges total usage
+    /// back to the parent on [`Self::join`].
+    pub(crate) fn fork_static_bind(&self) -> Self {
+        let r = self.resolving_lambdas.lock();
+        let resolving =
+            r.fork_with(r.stmt_budget.saturating_sub(1), 1, r.stmt_par_depth, true);
+        drop(r);
+        self.fork_inner(resolving)
+    }
+
+    /// Fork for a serial static bind of a Rust builtin: preserves the parent's
+    /// remaining budget without charging for the builtin itself, while still
+    /// charging any lambda instances built inside its omitted defaults.
+    pub(crate) fn fork_preserving_budget(&self) -> Self {
+        let r = self.resolving_lambdas.lock();
+        let resolving = r.fork_with(r.stmt_budget, 0, r.stmt_par_depth, true);
+        drop(r);
+        self.fork_inner(resolving)
+    }
+
+    /// Fork for one statement in a deterministic parallel wave inside a
+    /// function instantiation, bounded to its disjoint slice `budget`.
+    pub(crate) fn fork_wave(&self, budget: usize, par_depth: u8) -> Self {
+        let r = self.resolving_lambdas.lock();
+        let resolving = r.fork_with(budget, 0, par_depth, true);
+        drop(r);
+        self.fork_inner(resolving)
+    }
+
+    fn fork_inner(&self, resolving: Resolving) -> Self {
         Self {
             registry: self.registry.clone(),
             control: self.control.clone(),
@@ -1155,7 +1293,7 @@ impl CompileCtx {
             instance_fn_params: self.instance_fn_params.clone(),
             fn_param_args: self.fn_param_args.clone(),
             def_gate_depth: self.def_gate_depth,
-            resolving_lambdas: Mutex::new(self.resolving_lambdas.lock().clone()),
+            resolving_lambdas: Mutex::new(resolving),
             defaults_in_check: self.defaults_in_check.clone(),
             fn_forward_resolutions: self.fn_forward_resolutions.fork(),
             body: self.body.clone(),
@@ -1220,7 +1358,7 @@ impl CompileCtx {
             instance_fn_params: _,
             fn_param_args: _,
             def_gate_depth: _,
-            resolving_lambdas: _,
+            resolving_lambdas,
             defaults_in_check: _,
             fn_forward_resolutions,
             body: _,
@@ -1266,6 +1404,12 @@ impl CompileCtx {
         self.joined_log.extend(joined_log);
         profile.join();
         self.fusion.join(fusion);
+        let fork_r = resolving_lambdas.into_inner();
+        if fork_r.stmt_tracks_parent {
+            let mut mine = self.resolving_lambdas.lock();
+            mine.stmt_used = mine.stmt_used.saturating_add(fork_r.stmt_used);
+            mine.stmt_budget = mine.stmt_budget.saturating_sub(fork_r.stmt_used);
+        }
     }
 
     /// Take back only the deferred runtime bookkeeping (`pending_refs`,
@@ -1525,6 +1669,10 @@ impl CompileCtx {
 }
 
 impl ExecState {
+    #[cfg(test)]
+    pub(crate) fn reentry_searched(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.call_index.searched.clone()
+    }
     /// Build a new execution state over the runtime `rt`.
     pub fn new(rt: rt::GXRt) -> Result<Self> {
         graphix_types::abstract_value::register();
@@ -2452,6 +2600,7 @@ impl<'a> ExecCtx<'a> {
         self.attr_absorbed.lock().clear();
         self.pending_imports.clear();
         self.pending_names.clear();
+        self.reset_stmt_budget();
         self.fusion.top_id = Some(top_id);
     }
 
@@ -2464,7 +2613,7 @@ impl<'a> ExecCtx<'a> {
             && self.instance_fn_params.is_empty()
             && self.fn_param_args.is_empty()
             && self.block_typedefs.is_empty()
-            && self.resolving_lambdas.lock().0.is_none()
+            && self.resolving_lambdas.lock().is_empty()
             && self.defaults_in_check.is_empty()
             && self.body.is_none()
     }
@@ -2482,6 +2631,7 @@ impl<'a> ExecCtx<'a> {
         self.declared_vals.clear();
         self.boundary = None;
         *self.resolving_lambdas.lock() = Resolving::default();
+        self.reset_stmt_budget();
         self.defaults_in_check.clear();
         self.body = None;
         if !self.control.in_saved() {
