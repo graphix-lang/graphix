@@ -20819,8 +20819,8 @@ run!(
     let mid = |t| {
         let mut m = 0;
         let _ = select (t, &mut m) {
-            (`A, q) => { *q <- q ~ 1; 0 },
-            (`B, q) => { *q <- q ~ "s"; 1 }
+            w@ (`A, _) => { let q = w.1; *q <- q ~ 1; 0 },
+            w@ (`B, _) => { let q = w.1; *q <- q ~ "s"; 1 }
         };
         m
     };
@@ -20841,8 +20841,8 @@ run!(
     let mid = |t| {
         let mut m = 0;
         let _ = select (t, &mut m) {
-            (`A, q) => { *q <- q ~ 1; 0 },
-            (`B, q) => { *q <- q ~ "s"; 1 }
+            w@ (`A, _) => { let q = w.1; *q <- q ~ 1; 0 },
+            w@ (`B, _) => { let q = w.1; *q <- q ~ "s"; 1 }
         };
         m
     };
@@ -20939,23 +20939,23 @@ run!(
 );
 
 run!(
-    rev1228g_29_shaped_generic_identity_refused,
+    rev1228g_29_shaped_generic_identity,
     r#"{
     let f = |x, k| (select k { true => once(x), false => null })$;
     f(error(`E), true)
 }"#,
-    refused("not known here");
+    prints(r#"error:"E""#);
     FuseExpect::None
 );
 
 run!(
-    rev1228g_29_shaped_generic_identity_beside_error_refused,
+    rev1228g_29_shaped_generic_identity_beside_error,
     r#"{
     let f = |x, k| (select k { true => once(x), false => error(`B) })$;
     f(error(`A), true)
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    settles();
+    FuseExpect::Jit
 );
 
 run!(
@@ -20970,26 +20970,26 @@ run!(
 );
 
 run!(
-    rev1228g_29_shaped_tuple_proj_beside_null_refused,
+    rev1228g_29_shaped_tuple_proj_beside_null,
     r#"{
     let fst = |p: ('a, 'b)| -> 'a p.0;
     let f = |p, k| (select k { true => fst(p), false => null })$;
     f((error(`A), 1), true)
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    prints(r#"error:"A""#);
+    FuseExpect::Jit
 );
 
 run!(
-    rev1228g_29_shaped_null_excluded_composite_sibling_param_refused,
+    rev1228g_29_shaped_null_excluded_composite_sibling_param,
     r#"{
     let sneak = |v: ['a, null], b: ('a, i64)| -> 'a b.0;
     let f = |x, b, k| (select k { true => sneak(x, b), false => null })$;
     let r = f(null, (null, 1), true);
     select r { null as _ => "got null" }
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    settles();
+    FuseExpect::Jit
 );
 
 run!(
@@ -21008,7 +21008,7 @@ run!(
 );
 
 run!(
-    rev1228g_29_shaped_null_excluded_nested_in_same_union_refused,
+    rev1228g_29_shaped_null_excluded_nested_in_same_union,
     r#"{
     let sneak = 'a: Primitive |v: ['a, ('a, i64), null]| -> 'a select v {
         (x, _) => x,
@@ -21019,12 +21019,12 @@ run!(
     let r = f((null, 1), true);
     select r { null as _ => "got null" }
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    settles();
+    FuseExpect::Jit
 );
 
 run!(
-    rev1228g_29_shaped_null_excluded_held_constraint_refused,
+    rev1228g_29_shaped_null_excluded_held_constraint,
     r#"{
     let sneak = |v: ['a, null], p: [('a, i64), ('a, string)]| -> 'a select p {
         (x, _) => x
@@ -21033,8 +21033,8 @@ run!(
     let r = f(null, null, 1, true);
     select r { null as _ => "got null" }
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    settles();
+    FuseExpect::Jit
 );
 
 run!(
@@ -21049,7 +21049,7 @@ run!(
     let r = f(null, true);
     select r { null as _ => "got null" }
 }"#,
-    refused("not known here");
+    refused("missing match cases: nothing matches [i64, null]");
     FuseExpect::None
 );
 
@@ -21203,19 +21203,19 @@ run!(
     let f = |a, b, c| (select c { true => opt::or(a, b), false => error(`E) })?;
     f(null, 1, true)
 }"#,
-    refused("not known here");
+    refused("NoError");
     FuseExpect::None
 );
 
 run!(
-    rev1229_25_identity_callee_beside_null_stays_refused,
+    rev1229_25_identity_callee_beside_null,
     r#"{
     let id = |x| x;
     let f = |x, k| (select k { true => id(x), false => null })$;
     f(error(`E), true)
 }"#,
-    refused("not known here");
-    FuseExpect::None
+    prints(r#"error:"E""#);
+    FuseExpect::Jit
 );
 
 #[tokio::test(flavor = "current_thread")]
@@ -21543,3 +21543,420 @@ run!(
     prints("[i64:7, i64:7]");
     FuseExpect::Jit
 );
+
+run!(
+    rev1230_01_recursive_union_bound_default_of_read_refused,
+    r#"{
+    let f = |s, c| {
+        let v = str::parse(s)$;
+        let recent = [v];
+        (select c { true => opt::ok_or(v, `Missing), false => recent[0] })$
+    };
+    f("7", true)
+}"#,
+    refused("must be known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1230_01_recursive_union_bound_was_accepted,
+    r#"{
+    let f = |s, c| {
+        let v = json::read(s)$;
+        let w: [i64, null] = v;
+        (select c { true => opt::ok_or(v, `Q), false => map::get({"a" => v}, "a") })$
+    };
+    f("7", true)
+}"#,
+    is(Value::I64(7));
+    FuseExpect::Jit
+);
+
+run!(
+    rev1230_01_recursive_union_bound_read_into_state,
+    r#"{
+    let f = |s| {
+        let mut st = {n: 0, label: "none"};
+        let n = str::parse(s)$;
+        let next = select st {
+            {n: cur, ..} => {n: opt::or_default(n, cur), label: "some"}
+        };
+        st <- once(next);
+        st
+    };
+    array::group(f("3"), |n, _| n == 2)
+}"#,
+    prints(r#"[[["label", "none"], ["n", i64:0]], [["label", "some"], ["n", i64:3]]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_25_strip_field_chained_and_plain_var_callee,
+    r#"{
+    let pick = |a, b| {host: opt::or(a, b), n: 1};
+    let host = |a, b| pick(a, b).host$;
+    let chained = |a| {
+        let mut y = null;
+        y <- opt::ok_or(a, `Missing);
+        y$$
+    };
+    let once_beside_null = |a, ready| (select ready { true => once(a), false => null })$;
+    let id = |x| x;
+    let id_beside_null = |a, ready| (select ready { true => id(a), false => null })$;
+    (
+        host(null, "h"),
+        chained(3),
+        once_beside_null(3, true),
+        id_beside_null("x", true)
+    )
+}"#,
+    prints(r#"["h", i64:3, i64:3, "x"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_27_strip_after_ref_only_select,
+    r#"{
+    let f = |p| {
+        let mut x = null;
+        x <- p ~ 3;
+        select (p, &mut x) { (`A, r) => *r <- p ~ 4, _ => never() };
+        x$
+    };
+    array::group(f(`A), |n, _| n == 2)
+}"#,
+    prints("[i64:3, i64:4]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1229_27_strip_after_ref_only_select_param_payload_refused,
+    r#"{
+    let f = |p| {
+        let mut x = null;
+        select (p, &mut x) { (`A(v), r) => *r <- v, _ => never() };
+        x$
+    };
+    f(`A(error(`E)))
+}"#,
+    refused("not known here");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_32_arith_demands_sharing_only_null_refused,
+    r#"{
+    let v = json::read("7")$;
+    let a = opt::or_default(v, 0) + 1;
+    let b = opt::or_default(v, 1.5) + 1.5;
+    (a, b)
+}"#,
+    refused("ambiguous between [null, i64] and [null, f64]");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_32_wrapped_arith_demands_sharing_only_null_refused,
+    r#"{
+    let w = |x, y| opt::or_default(x, y);
+    let v = json::read("7")$;
+    let a = w(v, 0) + 1;
+    let b = w(v, 1.5) + 1.5;
+    (a, b)
+}"#,
+    refused("ambiguous between [null, i64] and [null, f64]");
+    FuseExpect::None
+);
+
+run!(
+    rev1230_06_json_read_select_arith_annotated_param_and_helper,
+    r#"{
+    let num = |txt| {
+        let c = json::read(txt)$;
+        select c { null as _ => 0, i64 as v => v + 1 }
+    };
+    let use_cfg = |c: [i64, null]| select c { null as _ => 0, i64 as v => v + 1 };
+    let via_param = |txt| {
+        let c = json::read(txt)$;
+        use_cfg(c)
+    };
+    let inc = |x| x + 1;
+    let via_helper = |txt| {
+        let c = json::read(txt)$;
+        select c { null as _ => 0, i64 as v => inc(v) }
+    };
+    (num("null"), num("4"), via_param("null"), via_param("1"), via_helper("4"))
+}"#,
+    prints("[i64:0, i64:5, i64:0, i64:2, i64:5]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1230_07_self_defaults_handlers_write_order_and_null_default,
+    r#"{
+    let two_self = {
+        let v = json::read("7")$;
+        let mut m = v;
+        m <- once(opt::or_default(m, 1));
+        m <- once(opt::or_default(m, 2));
+        m
+    };
+    let w = |x, y| opt::or_default(x, y);
+    let order_a = {
+        let v = json::read("7")$;
+        let mut a = v;
+        let mut b = v;
+        let r = opt::or(b, 1);
+        b <- once(w(a, 1));
+        a <- once(w(a, b));
+        (a, b, r)
+    };
+    let order_b = {
+        let v = json::read("7")$;
+        let mut a = v;
+        let mut b = v;
+        let r = opt::or(b, 1);
+        a <- once(w(a, b));
+        b <- once(w(a, 1));
+        (a, b, r)
+    };
+    let null_beside = {
+        let v = json::read("7")$;
+        (opt::or_default(v, 1), opt::or_default(v, null))
+    };
+    let two_nulls = {
+        let v = json::read("null")$;
+        (opt::or_default(v, null), opt::or_default(v, null))
+    };
+    (two_self, order_a, order_b, null_beside, two_nulls)
+}"#,
+    prints("[i64:7, [i64:7, i64:7, i64:7], [i64:7, i64:7, i64:7], [i64:7, i64:7], [null, null]]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1230_14_mut_ref_select_write_counts_at_other_arm_and_helper,
+    r#"{
+    let f = |ev| {
+        let mut mode = `Idle;
+        select (ev, &mut mode) { (`Go, r) => *r <- ev ~ `Busy, _ => never() };
+        mode == `Busy
+    };
+    let toggle = |ev, r| select (ev, r) { (`Go, r) => *r <- ev ~ `Busy, _ => never() };
+    let h = |ev| {
+        let mut mode = `Idle;
+        toggle(ev, &mut mode);
+        mode == `Busy
+    };
+    let g = |ev| {
+        let mut mode = `Idle;
+        let set = |e| select (e, &mut mode) { (`Go, r) => *r <- e ~ `Busy, _ => never() };
+        set(ev);
+        mode == `Busy
+    };
+    (
+        array::group(f(`Go), |n, _| n == 2),
+        f(`Stop),
+        array::group(h(`Go), |n, _| n == 2),
+        h(`Stop),
+        array::group(g(`Go), |n, _| n == 2),
+        g(`Stop)
+    )
+}"#,
+    prints("[[false, true], false, [false, true], false, [false, true], false]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1230_15_null_state_widened_by_select_arm_over_event,
+    r#"{
+    let f = |p| {
+        let mut x = null;
+        let a = select (p, x) { (`Go(v), null) => { x <- v; 0 }, _ => 1 };
+        (a, x)
+    };
+    let top = {
+        let p = `Go(2);
+        let mut x = null;
+        let a = select (p, x) { (`Go(v), null) => { x <- v; 0 }, _ => 1 };
+        (a, x)
+    };
+    (array::group(f(`Go(1)), |n, _| n == 2), array::group(top, |n, _| n == 2))
+}"#,
+    prints("[[[i64:0, null], [i64:1, i64:1]], [[i64:0, null], [i64:1, i64:2]]]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1230_16_ok_or_strip_beside_annotated_json_read,
+    r#"{
+    let load = |s| {
+        let cfg = json::read(s)$;
+        let shown: [i64, null] = cfg;
+        let n = opt::ok_or(cfg, `Missing)$;
+        n + 1
+    };
+    let top = {
+        let cfg = json::read("9")$;
+        let shown: [i64, null] = cfg;
+        let n = opt::ok_or(cfg, `Missing)$;
+        n + 1
+    };
+    (load("7"), top)
+}"#,
+    prints("[i64:8, i64:10]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1230_22_nofun_under_constructor_names_variable_refused,
+    r#"{
+    let g = 'q: NoFun |x: 'q| -> i64 1;
+    let f = |x: Array<'a>| -> i64 g(x);
+    f([1])
+}"#,
+    refused("add NoFun to the bound of 'a");
+    FuseExpect::None
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1230_17_with_257_kinds_order_independent_and_conditional_updates_scale()
+-> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::{
+        expr::Load,
+        typ::bounds::{begin_step_count, end_step_count},
+    };
+    use graphix_package_core::testing::init;
+    use std::fmt::Write;
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+
+    // 1. 257 kinds (> KINDS = 256): both orders (40-record kind first vs last) refuse identically.
+    let prims = ["i64", "string", "bool", "null", "f64", "bytes", "u64"];
+    let mut ws: Vec<(String, &str, &str)> = Vec::new();
+    'big: for a in prims {
+        for b in prims {
+            ws.push(("B".into(), a, b));
+            if ws.len() == 40 {
+                break 'big;
+            }
+        }
+    }
+    for k in 0..256 {
+        ws.push((format!("K{k}"), "i64", "i64"));
+    }
+    let fa = format!("[{}]", prims.join(", "));
+    let mut tgt = vec![format!("{{k: `B, a: {fa}, b: {fa}, c: i64}}")];
+    for w in &ws[40..] {
+        tgt.push(format!("{{k: `{}, a: i64, b: i64, c: i64}}", w.0));
+    }
+    let tgt_s = tgt.join(", ");
+    let mut big_last = ws.clone();
+    big_last.reverse();
+    for (name, order) in [("big-first", &ws), ("big-last", &big_last)] {
+        let mut s = String::from("{\nlet mut s = never();\n");
+        for (i, (k, a, b)) in order.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "let v{i}: {{k: `{k}, a: {a}, b: {b}, c: null}} = never(); s <- v{i};"
+            );
+        }
+        let _ = writeln!(s, "let t: [{tgt_s}] = {{s with c: 1}};\nt\n}}");
+        let res = ctx.rt.check(Load::Text(ArcStr::from(s)), None).await;
+        assert!(
+            res.is_err(),
+            "rev1230-17 257-kind order {name} should be refused identically"
+        );
+    }
+
+    // 2. Conditional `{s with f: i}` chains scale linearly in the number of tagged kinds.
+    let make_chain = |kinds: usize, ups: usize| {
+        let mut ms = Vec::with_capacity(kinds);
+        for k in 0..kinds {
+            let fs: Vec<String> = (0..8).map(|j| format!("f{j}: null")).collect();
+            ms.push(format!("{{k: `K{k}, {}}}", fs.join(", ")));
+        }
+        let mut s = format!(
+            "{{\nlet c: bool = never();\nlet s0: [{}] = never();\n",
+            ms.join(", ")
+        );
+        for i in 0..ups {
+            let _ = writeln!(
+                s,
+                "let s{} = select c {{ true => {{s{i} with f{}: {i}}}, false => s{i} }};",
+                i + 1,
+                i % 8
+            );
+        }
+        let _ = write!(s, "s{ups}.f0\n}}");
+        s
+    };
+    let measure = async |kinds: usize| -> Result<usize> {
+        let src = make_chain(kinds, 8);
+        begin_step_count();
+        let res = ctx.rt.check(Load::Text(ArcStr::from(src)), None).await;
+        let steps = end_step_count();
+        res.map_err(|e| anyhow::anyhow!("kinds={kinds} check failed: {e:#}"))?;
+        Ok(steps)
+    };
+    let steps_small = measure(20).await?;
+    let steps_big = measure(80).await?;
+    assert!(
+        steps_big <= steps_small * 6,
+        "conditional with-update chain grew super-linearly: 20 kinds took {steps_small}, \
+         80 kinds took {steps_big} (ratio {:.2}x)",
+        steps_big as f64 / steps_small as f64
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1230_24_cyclic_read_loop_scales_subcubically() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::{
+        expr::Load,
+        typ::bounds::{begin_step_count, end_step_count},
+    };
+    use graphix_package_core::testing::init;
+    use std::fmt::Write;
+    let make = |n: usize| {
+        let mut s = String::from("{\nlet v = json::read(\"7\")$;\n");
+        for i in 0..n {
+            let _ = writeln!(s, "let mut a{i} = v; let mut b{i} = v;");
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let _ = writeln!(
+                s,
+                "a{i} <- once(opt::or_default(a{j}, b{j})); \
+                 a{i} <- once(opt::or_default(b{j}, a{j})); \
+                 b{i} <- once(opt::or_default(a{j}, b{j})); \
+                 b{i} <- once(opt::or_default(b{j}, a{j}));"
+            );
+        }
+        s.push_str("let r: [i64, null] = a0;\nr\n}");
+        s
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let measure = async |n: usize| -> Result<usize> {
+        let src = make(n);
+        begin_step_count();
+        let res = ctx.rt.check(Load::Text(ArcStr::from(src)), None).await;
+        let steps = end_step_count();
+        res.map_err(|e| anyhow::anyhow!("n={n} check failed: {e:#}"))?;
+        Ok(steps)
+    };
+    let s8 = measure(8).await?;
+    let s32 = measure(32).await?;
+    // A 4x increase in n is 64x for cubic and ~16x for quadratic.
+    assert!(
+        s32 <= s8 * 24,
+        "cyclic read loop scaled cubically: n=8 took {s8}, n=32 took {s32} (ratio {:.2}x)",
+        s32 as f64 / s8 as f64
+    );
+    ctx.shutdown().await;
+    Ok(())
+}

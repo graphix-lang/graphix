@@ -1155,10 +1155,14 @@ pub struct Solving {
     /// resolved once `copies` is complete.
     pending_scheme_from: Vec<(Arc<SchemeGraph>, u32, TVar)>,
     pending_var_from: Vec<(TVar, TVar)>,
-    /// Copied scheme cells whose callee's own return type introduced `null`
-    /// (`STRIP_NULL`) and/or `Error` (`STRIP_ERROR`) before caller arguments
-    /// arrived.
-    callee_strippable: AHashMap<usize, u8>,
+    /// Nesting depth of argument subtyping inside [`Self::call_at`].
+    call_arg_depth: u32,
+    /// `(cell_addr, upper_idx)` upper bounds that were recorded while checking
+    /// a call argument (`call_arg_depth > 0`) and never also added directly.
+    call_upper_bounds: AHashSet<(usize, usize)>,
+    /// Undo log for `call_upper_bounds` mutations inside [`Self::trying`]:
+    /// `(cell_addr, upper_idx, was_added)`.
+    call_upper_bounds_log: Vec<(usize, usize, bool)>,
     /// The copies being made are a scheme's too ([`specialize`]): each is
     /// a variable of the copy, and keeps what the original left to its
     /// instances.
@@ -1330,6 +1334,7 @@ struct MonoCapture {
 /// at the join of the run ([`absorb`]).
 enum Kept {
     Upper(Type),
+    CallUpper(Type),
     Feeder(TVar),
     Sink(TVar),
     From(TVar),
@@ -1343,7 +1348,7 @@ enum Kept {
 impl Kept {
     fn make(self, c: &mut InferCell) -> Option<Added> {
         match self {
-            Kept::Upper(t) => {
+            Kept::Upper(t) | Kept::CallUpper(t) => {
                 c.above.push_upper(t);
                 Some(Added::Upper)
             }
@@ -2761,6 +2766,22 @@ impl Solving {
             }
             _ => false,
         };
+        let clear_direct_dup = |s: &mut Self, v: &TVar, t: &Type| {
+            if !lower && s.call_arg_depth == 0 && !s.call_upper_bounds.is_empty() {
+                let addr = v.cell_addr();
+                let upper = v.cell_upper();
+                for (i, u) in upper.iter().enumerate() {
+                    if s.call_upper_bounds.contains(&(addr, i))
+                        && strictly_identical(u, t)
+                    {
+                        s.call_upper_bounds.remove(&(addr, i));
+                        if s.attempts > 0 {
+                            s.call_upper_bounds_log.push((addr, i, false));
+                        }
+                    }
+                }
+            }
+        };
         let cur_len = v.peek(|c| if lower { c.lower.len() } else { c.above.all().len() });
         if cur_len <= Prints::FEW {
             let had: SmallVec<[Type; 1]> = v.peek(|c| {
@@ -2769,6 +2790,7 @@ impl Solving {
             });
             list_steps(had.len());
             if self.prints.among(&had, t) {
+                clear_direct_dup(self, v, t);
                 return None;
             }
         } else {
@@ -2848,6 +2870,7 @@ impl Solving {
                 }
             };
             if dup {
+                clear_direct_dup(self, v, t);
                 return None;
             }
         }
@@ -2873,7 +2896,19 @@ impl Solving {
                     self.has_type_directed = true;
                 }
                 let lower = v.cell_lower();
-                self.write(v, Kept::Upper(t.clone()));
+                let from_call = self.call_arg_depth > 0;
+                let upper_idx = v.peek(|c| c.above.upper().len());
+                let kept = if from_call {
+                    Kept::CallUpper(t.clone())
+                } else {
+                    Kept::Upper(t.clone())
+                };
+                if matches!(self.write(v, kept), WriteOutcome::Applied) && from_call {
+                    let key = (v.cell_addr(), upper_idx);
+                    if self.call_upper_bounds.insert(key) && self.attempts > 0 {
+                        self.call_upper_bounds_log.push((key.0, key.1, true));
+                    }
+                }
                 Some(lower)
             }
         }
@@ -2935,7 +2970,9 @@ impl Solving {
             copied_schemes: _,
             pending_scheme_from: _,
             pending_var_from: _,
-            callee_strippable,
+            call_arg_depth: _,
+            call_upper_bounds,
+            call_upper_bounds_log: _,
             scheming: _,
             walks: _,
             captures: _,
@@ -3005,9 +3042,7 @@ impl Solving {
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
         self.strips.extend(strips);
-        for (addr, flags) in callee_strippable {
-            *self.callee_strippable.entry(addr).or_insert(0) |= flags;
-        }
+        self.call_upper_bounds.extend(call_upper_bounds);
         for (k, v) in twins {
             self.twins.entry(k).or_insert(v);
         }
@@ -3046,6 +3081,11 @@ impl Solving {
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
+                Kept::CallUpper(t) => {
+                    self.call_arg_depth += 1;
+                    let _ = self.record(&v, &t, false);
+                    self.call_arg_depth -= 1;
+                }
                 Kept::From(u) => self.sent(&v, &u),
                 k => drop(self.write(&v, k)),
             }
@@ -3082,6 +3122,7 @@ impl Solving {
         let selects_touched_mark = self.selects_touched.len();
         let select_undo_mark = self.select_undo.len();
         let neg_owners_log_mark = self.neg_owners_log.len();
+        let call_upper_bounds_log_mark = self.call_upper_bounds_log.len();
         let with_shapes_undo_mark = self.with_shapes_undo.len();
         let (compared_mark, compared_kinds_mark) =
             (self.compared.len(), self.compared_kinds.len());
@@ -3143,6 +3184,15 @@ impl Solving {
                     if owners.is_empty() {
                         self.neg_owners.remove(&addr);
                     }
+                }
+            }
+            for (addr, idx, was_added) in
+                self.call_upper_bounds_log.drain(call_upper_bounds_log_mark..).rev()
+            {
+                if was_added {
+                    self.call_upper_bounds.remove(&(addr, idx));
+                } else {
+                    self.call_upper_bounds.insert((addr, idx));
                 }
             }
             for u in self.with_shapes_undo.drain(with_shapes_undo_mark..).rev() {
@@ -3220,6 +3270,7 @@ impl Solving {
             self.rigid_sinks_log.clear();
             self.select_undo.clear();
             self.neg_owners_log.clear();
+            self.call_upper_bounds_log.clear();
             self.with_shapes_undo.clear();
             self.related_log.clear();
         }
@@ -4113,7 +4164,7 @@ impl Solving {
                 work.push(cell.clone());
             }
             match k {
-                Kept::Upper(t) => push_cells(
+                Kept::Upper(t) | Kept::CallUpper(t) => push_cells(
                     t,
                     &mut seen_cells,
                     &mut seen_nodes,
@@ -4346,7 +4397,7 @@ impl Solving {
         }
         for (_, k) in self.kept[kept_start..].iter_mut() {
             match k {
-                Kept::Upper(t) => {
+                Kept::Upper(t) | Kept::CallUpper(t) => {
                     rw_ty(t, graphs, &mut memo, &mut rewrite);
                 }
                 Kept::Use(u, _, _) => {

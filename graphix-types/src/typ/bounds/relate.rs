@@ -8,7 +8,8 @@ use super::{
     flowing,
     generalize::takes_nothing,
     is_predicate, isolated, known, open, placed, quantified, reads_type, scheme,
-    settled_told, shallow, singleton, traced_cells, union_of, use_at, use_count, with,
+    settled_told, shallow, singleton, solver_step, traced_cells, union_of, use_at,
+    use_count, with,
 };
 use crate::{
     LambdaId, TypArc, TypSlice,
@@ -191,37 +192,137 @@ enum JoinHead {
     Broad,
 }
 
-fn join_head(env: &Env, t: &Type) -> JoinHead {
+fn join_head_unfolded(env: &Env, t: &Type) -> (JoinHead, Type) {
     let mut cur = shallow(t);
     for _ in 0..16 {
         match &cur {
             Type::Ref(r) if r.params.is_empty() && !cur.is_trait_ref(env) => {
                 match cur.lookup_ref(env) {
                     Ok(body) => cur = shallow(&body),
-                    Err(_) => return JoinHead::Broad,
+                    Err(_) => return (JoinHead::Broad, cur),
                 }
             }
             Type::Variant(tag, args, _) => {
-                return JoinHead::Variant(tag.clone(), args.len());
+                return (JoinHead::Variant(tag.clone(), args.len()), cur);
             }
-            Type::Tuple(ts) => return JoinHead::Tuple(ts.len()),
+            Type::Tuple(ts) => return (JoinHead::Tuple(ts.len()), cur),
             Type::Struct(fs) => {
                 let mut h = AHasher::default();
                 for (n, _, _) in fs.iter() {
                     n.hash(&mut h);
                 }
-                return JoinHead::Struct(h.finish(), fs.len());
+                return (JoinHead::Struct(h.finish(), fs.len()), cur);
             }
             Type::Abstract { id, params } => {
-                return JoinHead::Abstract(*id, params.len());
+                return (JoinHead::Abstract(*id, params.len()), cur);
             }
-            Type::List(_) => return JoinHead::List,
-            Type::Fn(_) => return JoinHead::Fn,
-            Type::ByRef(..) => return JoinHead::ByRef,
-            _ => return JoinHead::Broad,
+            Type::List(_) => return (JoinHead::List, cur),
+            Type::Fn(_) => return (JoinHead::Fn, cur),
+            Type::ByRef(..) => return (JoinHead::ByRef, cur),
+            _ => return (JoinHead::Broad, cur),
         }
     }
-    JoinHead::Broad
+    (JoinHead::Broad, cur)
+}
+
+#[derive(Default)]
+struct StructBucket {
+    disc_field: Option<usize>,
+    by_tag: LPooled<AHashMap<(ArcStr, usize), SmallVec<[usize; 2]>>>,
+    broad: SmallVec<[usize; 4]>,
+}
+
+impl StructBucket {
+    fn tag_of(&self, t: &Type) -> Option<(ArcStr, usize)> {
+        let d = self.disc_field?;
+        let Type::Struct(fs) = t else { return None };
+        let (_, ft, _) = fs.get(d)?;
+        match &shallow(ft) {
+            Type::Variant(tag, args, _) => Some((tag.clone(), args.len())),
+            _ => None,
+        }
+    }
+
+    fn init_disc(&mut self, t: &Type) {
+        if self.disc_field.is_none()
+            && self.by_tag.is_empty()
+            && self.broad.is_empty()
+            && let Type::Struct(fs) = t
+        {
+            self.disc_field =
+                fs.iter().position(|(_, ft, _)| matches!(shallow(ft), Type::Variant(..)));
+        }
+    }
+
+    fn retain_live(&mut self, kept: &[Option<(&Type, bool)>]) {
+        self.broad.retain(|i| kept[*i].is_some());
+        for bucket in self.by_tag.values_mut() {
+            bucket.retain(|i| kept[*i].is_some());
+        }
+    }
+}
+
+/// Structural fingerprint for `join_flows` deduplication: any two
+/// `union_identical` types produce the same key.
+fn flow_key(t: &Type) -> u64 {
+    let mut h = AHasher::default();
+    match t {
+        Type::Struct(fs) => {
+            1u8.hash(&mut h);
+            fs.len().hash(&mut h);
+            for (n, ft, _) in fs.iter() {
+                n.hash(&mut h);
+                match &shallow(ft) {
+                    Type::Variant(tag, args, _) => {
+                        1u8.hash(&mut h);
+                        tag.hash(&mut h);
+                        args.len().hash(&mut h);
+                    }
+                    Type::Primitive(p) => {
+                        2u8.hash(&mut h);
+                        p.bits().hash(&mut h);
+                    }
+                    Type::Set(_) => 3u8.hash(&mut h),
+                    Type::Tuple(xs) => {
+                        4u8.hash(&mut h);
+                        xs.len().hash(&mut h);
+                    }
+                    Type::Struct(xs) => {
+                        5u8.hash(&mut h);
+                        xs.len().hash(&mut h);
+                    }
+                    Type::Array(_) => 6u8.hash(&mut h),
+                    Type::List(_) => 7u8.hash(&mut h),
+                    _ => 0u8.hash(&mut h),
+                }
+            }
+        }
+        Type::Variant(tag, args, _) => {
+            2u8.hash(&mut h);
+            tag.hash(&mut h);
+            args.len().hash(&mut h);
+        }
+        Type::Tuple(xs) => {
+            3u8.hash(&mut h);
+            xs.len().hash(&mut h);
+        }
+        Type::Array(_) => 4u8.hash(&mut h),
+        Type::List(_) => 5u8.hash(&mut h),
+        Type::Map(_) => 6u8.hash(&mut h),
+        Type::Error(_) => 7u8.hash(&mut h),
+        Type::Fn(_) => 8u8.hash(&mut h),
+        Type::ByRef(m, _) => {
+            9u8.hash(&mut h);
+            (*m as u8).hash(&mut h);
+        }
+        Type::Abstract { id, params } => {
+            10u8.hash(&mut h);
+            id.hash(&mut h);
+            params.len().hash(&mut h);
+        }
+        _ => 0u8.hash(&mut h),
+    }
+    h.finish()
 }
 
 /// Whether a field alone, a primitive or a bare tag in both, says that the
@@ -272,6 +373,7 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
     }
     let mut kept: LPooled<Vec<Option<(&Type, bool)>>> = LPooled::take();
     let mut by_head: LPooled<AHashMap<JoinHead, SmallVec<[usize; 2]>>> = LPooled::take();
+    let mut by_struct: LPooled<AHashMap<(u64, usize), StructBucket>> = LPooled::take();
     let mut broad: LPooled<Vec<usize>> = LPooled::take();
     let mut all_decided: LPooled<Vec<usize>> = LPooled::take();
     for t in ts.iter() {
@@ -280,22 +382,12 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
             kept.push(Some((t, true)));
             continue;
         }
-        let head = join_head(env, t);
+        let (head, unfolded) = join_head_unfolded(env, t);
         let mut held = false;
-        if head == JoinHead::Broad {
-            for &i in all_decided.iter() {
-                if let Some((k, false)) = kept[i]
-                    && k.contains(env, t)?
-                {
-                    held = true;
-                    break;
-                }
-            }
-        } else {
-            if let Some(bucket) = by_head.get(&head) {
-                for &i in bucket.iter() {
+        match head {
+            JoinHead::Broad => {
+                for &i in all_decided.iter() {
                     if let Some((k, false)) = kept[i]
-                        && !apart(k, t)
                         && k.contains(env, t)?
                     {
                         held = true;
@@ -303,13 +395,91 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
                     }
                 }
             }
-            if !held {
-                for &i in broad.iter() {
-                    if let Some((k, false)) = kept[i]
-                        && k.contains(env, t)?
-                    {
-                        held = true;
-                        break;
+            JoinHead::Struct(fh, n) => {
+                if let Some(sb) = by_struct.get(&(fh, n)) {
+                    match sb.tag_of(&unfolded) {
+                        Some(tag) => {
+                            if let Some(bucket) = sb.by_tag.get(&tag) {
+                                solver_step(bucket.len());
+                                for &i in bucket.iter() {
+                                    if let Some((k, false)) = kept[i]
+                                        && !apart(k, t)
+                                        && k.contains(env, t)?
+                                    {
+                                        held = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !held {
+                                for &i in sb.broad.iter() {
+                                    if let Some((k, false)) = kept[i]
+                                        && !apart(k, t)
+                                        && k.contains(env, t)?
+                                    {
+                                        held = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            for &i in sb.broad.iter() {
+                                if let Some((k, false)) = kept[i]
+                                    && !apart(k, t)
+                                    && k.contains(env, t)?
+                                {
+                                    held = true;
+                                    break;
+                                }
+                            }
+                            if !held {
+                                'all_tags: for bucket in sb.by_tag.values() {
+                                    for &i in bucket.iter() {
+                                        if let Some((k, false)) = kept[i]
+                                            && !apart(k, t)
+                                            && k.contains(env, t)?
+                                        {
+                                            held = true;
+                                            break 'all_tags;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !held {
+                    for &i in broad.iter() {
+                        if let Some((k, false)) = kept[i]
+                            && k.contains(env, t)?
+                        {
+                            held = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(bucket) = by_head.get(&head) {
+                    for &i in bucket.iter() {
+                        if let Some((k, false)) = kept[i]
+                            && !apart(k, t)
+                            && k.contains(env, t)?
+                        {
+                            held = true;
+                            break;
+                        }
+                    }
+                }
+                if !held {
+                    for &i in broad.iter() {
+                        if let Some((k, false)) = kept[i]
+                            && k.contains(env, t)?
+                        {
+                            held = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -318,20 +488,10 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
             continue;
         }
         let mut evicted = false;
-        if head == JoinHead::Broad {
-            for &i in all_decided.iter() {
-                if let Some((k, false)) = kept[i]
-                    && t.contains(env, k)?
-                {
-                    kept[i] = None;
-                    evicted = true;
-                }
-            }
-        } else {
-            if let Some(bucket) = by_head.get(&head) {
-                for &i in bucket.iter() {
+        match head {
+            JoinHead::Broad => {
+                for &i in all_decided.iter() {
                     if let Some((k, false)) = kept[i]
-                        && !apart(t, k)
                         && t.contains(env, k)?
                     {
                         kept[i] = None;
@@ -339,33 +499,133 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
                     }
                 }
             }
-            for &i in broad.iter() {
-                if let Some((k, false)) = kept[i]
-                    && t.contains(env, k)?
-                {
-                    kept[i] = None;
-                    evicted = true;
+            JoinHead::Struct(fh, n) => {
+                if let Some(sb) = by_struct.get(&(fh, n)) {
+                    match sb.tag_of(&unfolded) {
+                        Some(tag) => {
+                            if let Some(bucket) = sb.by_tag.get(&tag) {
+                                solver_step(bucket.len());
+                                for &i in bucket.iter() {
+                                    if let Some((k, false)) = kept[i]
+                                        && !apart(t, k)
+                                        && t.contains(env, k)?
+                                    {
+                                        kept[i] = None;
+                                        evicted = true;
+                                    }
+                                }
+                            }
+                            for &i in sb.broad.iter() {
+                                if let Some((k, false)) = kept[i]
+                                    && !apart(t, k)
+                                    && t.contains(env, k)?
+                                {
+                                    kept[i] = None;
+                                    evicted = true;
+                                }
+                            }
+                        }
+                        None => {
+                            for &i in sb.broad.iter() {
+                                if let Some((k, false)) = kept[i]
+                                    && !apart(t, k)
+                                    && t.contains(env, k)?
+                                {
+                                    kept[i] = None;
+                                    evicted = true;
+                                }
+                            }
+                            for bucket in sb.by_tag.values() {
+                                for &i in bucket.iter() {
+                                    if let Some((k, false)) = kept[i]
+                                        && !apart(t, k)
+                                        && t.contains(env, k)?
+                                    {
+                                        kept[i] = None;
+                                        evicted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &i in broad.iter() {
+                    if let Some((k, false)) = kept[i]
+                        && t.contains(env, k)?
+                    {
+                        kept[i] = None;
+                        evicted = true;
+                    }
+                }
+            }
+            _ => {
+                if let Some(bucket) = by_head.get(&head) {
+                    for &i in bucket.iter() {
+                        if let Some((k, false)) = kept[i]
+                            && !apart(t, k)
+                            && t.contains(env, k)?
+                        {
+                            kept[i] = None;
+                            evicted = true;
+                        }
+                    }
+                }
+                for &i in broad.iter() {
+                    if let Some((k, false)) = kept[i]
+                        && t.contains(env, k)?
+                    {
+                        kept[i] = None;
+                        evicted = true;
+                    }
                 }
             }
         }
         if evicted {
             all_decided.retain(|&i| kept[i].is_some());
             broad.retain(|&i| kept[i].is_some());
-            if head == JoinHead::Broad {
-                for bucket in by_head.values_mut() {
-                    bucket.retain(|i| kept[*i].is_some());
+            match head {
+                JoinHead::Broad => {
+                    for bucket in by_head.values_mut() {
+                        bucket.retain(|i| kept[*i].is_some());
+                    }
+                    for sb in by_struct.values_mut() {
+                        sb.retain_live(&kept);
+                    }
                 }
-            } else if let Some(bucket) = by_head.get_mut(&head) {
-                bucket.retain(|i| kept[*i].is_some());
+                JoinHead::Struct(fh, n) => {
+                    if let Some(sb) = by_struct.get_mut(&(fh, n)) {
+                        match sb.tag_of(&unfolded) {
+                            Some(tag) => {
+                                sb.broad.retain(|i| kept[*i].is_some());
+                                if let Some(bucket) = sb.by_tag.get_mut(&tag) {
+                                    bucket.retain(|i| kept[*i].is_some());
+                                }
+                            }
+                            None => sb.retain_live(&kept),
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(bucket) = by_head.get_mut(&head) {
+                        bucket.retain(|i| kept[*i].is_some());
+                    }
+                }
             }
         }
         let idx = kept.len();
         kept.push(Some((t, false)));
         all_decided.push(idx);
-        if head == JoinHead::Broad {
-            broad.push(idx);
-        } else {
-            by_head.entry(head).or_default().push(idx);
+        match head {
+            JoinHead::Broad => broad.push(idx),
+            JoinHead::Struct(fh, n) => {
+                let sb = by_struct.entry((fh, n)).or_default();
+                sb.init_disc(&unfolded);
+                match sb.tag_of(&unfolded) {
+                    Some(tag) => sb.by_tag.entry(tag).or_default().push(idx),
+                    None => sb.broad.push(idx),
+                }
+            }
+            head => by_head.entry(head).or_default().push(idx),
         }
     }
     Ok(union_of(kept.drain(..).flatten().map(|(t, _)| t.clone())))
@@ -872,16 +1132,21 @@ pub(super) fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
                 || matches!(t, Type::Ref(r) if r.params.is_empty())
         };
         let mut seen = TypeSeen::new();
-        let mut complex: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut complex_by: LPooled<AHashMap<u64, SmallVec<[usize; 2]>>> =
+            LPooled::take();
         for t in many.iter().map(shallow) {
             if seen.contains(&t) {
                 continue;
             }
             let is_simple = simple(&t);
+            let key = if is_simple { 0 } else { flow_key(&t) };
             if !is_simple
-                && complex.iter().any(|&i| {
-                    one_node(&members[i], &t)
-                        || !apart(&members[i], &t) && union_identical(&members[i], &t)
+                && complex_by.get(&key).is_some_and(|bucket| {
+                    solver_step(bucket.len());
+                    bucket.iter().any(|&i| {
+                        one_node(&members[i], &t)
+                            || !apart(&members[i], &t) && union_identical(&members[i], &t)
+                    })
                 })
             {
                 continue;
@@ -890,7 +1155,7 @@ pub(super) fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
             seen.insert(t.clone());
             members.push(t);
             if !is_simple {
-                complex.push(idx);
+                complex_by.entry(key).or_default().push(idx);
             }
         }
     }
@@ -1728,7 +1993,9 @@ impl Solving {
                 continue;
             }
             for m in ms {
-                if matches!(shallow(&m), Type::Bottom)
+                let sm = shallow(&m);
+                if matches!(sm, Type::Bottom)
+                    || open(&sm).is_some_and(|u| !quantified(u))
                     || one.as_ref().is_some_and(|o| strictly_identical(o, &m))
                     || !ts.iter().all(|o| self.probe(env, &m, o))
                 {
@@ -1742,7 +2009,7 @@ impl Solving {
         Ok(one)
     }
 
-    // CR claude for claude: [bug/high] Saved state that two writers default from itself
+    // XCR claude for claude: [bug/high] Saved state that two writers default from itself
     // is refused. `let mut name = json::read(..)$; on load { name <-
     // opt::or_default(name, "anon") }; on reset { name <- opt::or_default(name,
     // "guest") }` gives `the type of this value is ambiguous between [null, 'a]:
@@ -1759,6 +2026,12 @@ impl Solving {
     // rev1230-07-two-self-defaults-refused.gx, rev1230-07-write-order-refused.gx,
     // rev1230-07-write-order-accepted.gx, rev1230-07-null-default-ambiguous.gx
     // (rev1230-07)
+    // 2026-12-29 gemini: Replaced is_null_only in bounds::relate with an open-member
+    // check requiring a null member and only null below open members, avoided premature
+    // fixing of null-only call demands in upper_demand ask_beside, and gated null-only
+    // skipping in meet_demands on has_non_null so two null defaults accept as null and
+    // write order no longer decides the verdict. Pinned by
+    // lang::types::rev1230_07_self_defaults_handlers_write_order_and_null_default.
     /// Meet `(demand, from_call)` upper demands. When `read_only` is true,
     /// candidate checks probe without committing solver writes. Call-derived
     /// demands whose only common value is `null` (and null-only call demands
@@ -1773,13 +2046,9 @@ impl Solving {
         if demands.is_empty() {
             return Ok(Type::Bottom);
         }
-        let null_ty = Type::Primitive(Typ::Null.into());
-        let is_null_only = |t: &Type| {
-            let d = deep(t);
-            !matches!(d, Type::Bottom) && null_ty.contains(env, &d).unwrap_or(false)
-        };
+        let has_non_null = demands.iter().any(|(d, _)| !is_null_only(env, d));
         let any_from_call = demands.iter().any(|(_, fc)| *fc);
-        let has_direct_null = demands.iter().any(|(d, fc)| !*fc && is_null_only(d));
+        let has_direct_null = demands.iter().any(|(d, fc)| !*fc && is_null_only(env, d));
         let ts: SmallVec<[Type; 4]> = demands.iter().map(|(d, _)| d.clone()).collect();
         let fits_all = |s: &mut Self, cand: &Type| {
             s.trying(!read_only, |s| {
@@ -1790,7 +2059,7 @@ impl Solving {
         // `'b := i64`, and a demand is taken whole before a member of one.
         for free in [false, true] {
             for (t, from_call) in demands.iter().filter(|(t, _)| t.has_free() == free) {
-                if *from_call && demands.len() > 1 && !has_direct_null && is_null_only(t)
+                if *from_call && has_non_null && !has_direct_null && is_null_only(env, t)
                 {
                     continue;
                 }
@@ -1799,8 +2068,10 @@ impl Solving {
                 }
             }
             if let Some(m) = self.one_member(env, &ts, free)? {
-                let null_call_meet =
-                    any_from_call && !has_direct_null && is_null_only(&m);
+                let null_call_meet = has_non_null
+                    && any_from_call
+                    && !has_direct_null
+                    && is_null_only(env, &m);
                 if !null_call_meet && fits_all(self, &m) {
                     return Ok(deep(&m));
                 }
@@ -1813,7 +2084,7 @@ impl Solving {
         let shown: SmallVec<[&Type; 4]> = {
             let filtered: SmallVec<[&Type; 4]> = demands
                 .iter()
-                .filter(|(d, fc)| !(*fc && is_null_only(d)))
+                .filter(|(d, fc)| !(*fc && is_null_only(env, d)))
                 .map(|(d, _)| d)
                 .collect();
             if filtered.len() >= 2 { filtered } else { ts.iter().collect() }
@@ -1849,6 +2120,92 @@ impl Solving {
             ts.iter().map(|t| (t.clone(), false)).collect();
         self.meet_demands(env, &demands, false)
     }
+}
+
+/// Whether `t` holds `null` and can hold nothing else, judging any open
+/// member by the concrete lower bounds that have flowed into it.
+pub(super) fn is_null_only(env: &Env, t: &Type) -> bool {
+    let d = deep(t);
+    if matches!(d, Type::Bottom) {
+        return false;
+    }
+    let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+    let mut seen_refs = TypeSeen::new();
+    let mut work: SmallVec<[Type; 4]> = SmallVec::from_iter([d]);
+    while let Some(m) = work.pop() {
+        let s = shallow(&m);
+        match &s {
+            Type::Bottom => (),
+            Type::Set(ms) => work.extend(ms.iter().cloned()),
+            Type::App(c, x) => match Type::app_filled(c, x) {
+                Some(filled) => work.push(filled),
+                None => members.push(s),
+            },
+            Type::Ref(_) if !s.is_trait_ref(env) => {
+                if seen_refs.insert(s.clone()) {
+                    match s.lookup_ref(env) {
+                        Ok(body) => work.push(body),
+                        Err(_) => members.push(s),
+                    }
+                }
+            }
+            _ => members.push(s),
+        }
+    }
+    if members.is_empty() {
+        return false;
+    }
+    let mut has_null = false;
+    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut cell_work: SmallVec<[TVar; 8]> = SmallVec::new();
+    for m in &members {
+        match m {
+            Type::Primitive(p) if p.len() == 1 && p.contains(Typ::Null) => {
+                has_null = true;
+            }
+            Type::TVar(u) if u.is_open() && !quantified(u) => {
+                if seen_cells.insert(u.cell_addr()) {
+                    cell_work.push(u.clone());
+                }
+            }
+            _ => return false,
+        }
+    }
+    if !has_null {
+        return false;
+    }
+    while let Some(c) = cell_work.pop() {
+        let mut lwork: SmallVec<[Type; 4]> = c.cell_lower().into_iter().collect();
+        lwork.extend(feeders(&c).into_iter().filter(|u| !quantified(u)).map(Type::TVar));
+        let mut lseen_refs = TypeSeen::new();
+        while let Some(l) = lwork.pop() {
+            let s = shallow(&l);
+            match &s {
+                Type::Bottom => (),
+                Type::Primitive(p) if p.len() == 1 && p.contains(Typ::Null) => (),
+                Type::Set(ms) => lwork.extend(ms.iter().cloned()),
+                Type::App(cc, xx) => match Type::app_filled(cc, xx) {
+                    Some(filled) => lwork.push(filled),
+                    None => return false,
+                },
+                Type::Ref(_) if !s.is_trait_ref(env) => {
+                    if lseen_refs.insert(s.clone()) {
+                        match s.lookup_ref(env) {
+                            Ok(body) => lwork.push(body),
+                            Err(_) => return false,
+                        }
+                    }
+                }
+                Type::TVar(u) if u.is_open() && !quantified(u) => {
+                    if seen_cells.insert(u.cell_addr()) {
+                        cell_work.push(u.clone());
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 fn fn_has_scheme(f: &FnType) -> bool {
@@ -2207,7 +2564,7 @@ impl SubMode for Solving {
         Ok(None)
     }
 
-    // CR claude for claude: [readability/low] Under a constructor the refusal for a
+    // XCR claude for claude: [readability/low] Under a constructor the refusal for a
     // missing `NoFun` names no variable: `the body needs Array<'a> to be NoFun, which
     // the bounds of the signature's variables do not say`, where `Data` says `add Data
     // to the bound of 'a`. `NoFun` is missing from the list of bounds here and from the
@@ -2217,6 +2574,12 @@ impl SubMode for Solving {
     // union with an unguarded variable. probe:
     // design/review-2026-12-26/repro/rev1230-22-nofun-refusal-names-no-variable
     // (rev1230-22)
+    // 2026-12-29 gemini: Added Bound::NoFun to relate_bound, hold_declared_in, and
+    // compared_vars (descending into ByRef, App, and Abstract params), documented NoFun
+    // in design/tvar_constraints.md and is_union_closed_bound in design/traits.md, and
+    // added Family::TraitUnionNoFun in graphix-fuzz/src/mustreject. Pinned by
+    // lang::types::rev1230_22_nofun_under_constructor_names_variable_refused and
+    // mustreject::test::rev1230_22_trait_union_nofun_family_refused_at_right_site.
     fn relate_bound(&mut self, env: &Env, a: &Type, bound: Bound) -> SubResult {
         let b = Type::Bound(bound);
         if let Type::Rigid(v) = a {
@@ -2247,6 +2610,7 @@ impl SubMode for Solving {
                     | Bound::Data
                     | Bound::Concrete
                     | Bound::PackData
+                    | Bound::NoFun
             ) {
                 let mut reached = SmallVec::new();
                 compared_vars(env, a, bound, false, &mut reached);

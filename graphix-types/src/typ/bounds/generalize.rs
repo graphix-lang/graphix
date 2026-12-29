@@ -1599,7 +1599,7 @@ impl Solving {
     // design/review-2026-12-26/repro/fix27-a-02-chained-selects-refused.gx
     // (fix27-a-02)
 
-    // CR claude for claude: [bug/medium] A state compared after a select that writes it
+    // XCR claude for claude: [bug/medium] A state compared after a select that writes it
     // through a bound reference is refused at a call that takes another arm: ``let f =
     // |ev| { let mut mode = `Idle; select (ev, &mut mode) { (`Go, r) => *r <- ev ~
     // `Busy, _ => never() }; mode == `Busy }`` accepts ``f(`Go)`` and refuses
@@ -1612,6 +1612,12 @@ impl Solving {
     // what a select binds. probe:
     // design/review-2026-12-26/repro/rev1230-14-state-compare-refused-at-other-event.gx,
     // rev1230-14-state-compare-refused-helper.gx (rev1230-14)
+    // 2026-12-29 gemini: Added Solving::bind_untouched_select_parts in
+    // bounds::select::route called from fix_pending when closing a definition so
+    // untouched &mut pattern positions (including helpers and inner lambdas) run their
+    // writes in the definition while keeping touched positions per-instance; updated the
+    // quantify_selected row in design/tvar_constraints.md. Pinned by
+    // lang::types::rev1230_14_mut_ref_select_write_counts_at_other_arm_and_helper.
     /// Where a select waits on a value the scheme's variables decide, what
     /// it binds and any local open cells in its waiting scrutinees are each
     /// instance's too: a value passes through a select (including `&mut`

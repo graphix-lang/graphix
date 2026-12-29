@@ -11,9 +11,10 @@
 //! arguments), 17 (alias orphan/coherence bypass), 18 (non-contractive
 //! and expansive forward typedefs), 19 (abstract `Cast` violations),
 //! 20 (a whole-capture pattern of a parameterized abstract type over
-//! `Any`, `AbstractWholeCapture`), and 21 (a partial struct pattern over
-//! `Any` or an unbounded rigid variable, `PartialStructAny`); see
-//! [`Family`] for the exhaustive list.
+//! `Any`, `AbstractWholeCapture`), 21 (a partial struct pattern over
+//! `Any` or an unbounded rigid variable, `PartialStructAny`), and 22
+//! (a trait call over a union holding an unguarded variable without
+//! `NoFun`, `TraitUnionNoFun`); see [`Family`] for the exhaustive list.
 
 mod flow;
 mod rules;
@@ -67,10 +68,11 @@ pub enum Family {
     AbstractCast,
     AbstractWholeCapture,
     PartialStructAny,
+    TraitUnionNoFun,
 }
 
 impl Family {
-    pub const ALL: [Family; 24] = [
+    pub const ALL: [Family; 25] = [
         Family::MonoReuse,
         Family::RigidVar,
         Family::SharedVar,
@@ -95,6 +97,7 @@ impl Family {
         Family::AbstractCast,
         Family::AbstractWholeCapture,
         Family::PartialStructAny,
+        Family::TraitUnionNoFun,
     ];
 }
 
@@ -181,6 +184,7 @@ impl Family {
             ],
             Family::AbstractWholeCapture => &["needs its instance"],
             Family::PartialStructAny => &["a partial struct pattern"],
+            Family::TraitUnionNoFun => &["within NoFun", "may hold a function", "NoFun"],
         };
         says.iter().any(|s| head.contains(s))
     }
@@ -213,6 +217,7 @@ impl fmt::Display for Family {
             Family::AbstractCast => "abstract-cast",
             Family::AbstractWholeCapture => "abstract-whole-capture",
             Family::PartialStructAny => "partial-struct-any",
+            Family::TraitUnionNoFun => "trait-union-nofun",
         })
     }
 }
@@ -505,6 +510,7 @@ pub fn probes(
     rules::abstract_cast(&root, &pre, types, cap, &mut out);
     rules::abstract_whole_capture(&root, cap, &mut out);
     rules::partial_struct_any(&root, cap, &mut out);
+    rules::trait_union_nofun(&root, cap, &mut out);
     // at most `cap` of each family's, each id its own
     let mut kept: Vec<RejectProbe> = Vec::with_capacity(out.len());
     for mut p in out {
@@ -678,5 +684,32 @@ fn parse_sig_items(src: &str) -> Option<Vec<SigItem>> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::tm::{TmVerdict, typemorph_subject};
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rev1230_22_trait_union_nofun_family_refused_at_right_site() {
+        let per = Duration::from_secs(60);
+        let prog = "{ let a = 1; let b = 2; let c = 3; (a, b, c) }";
+        let rep = typemorph_subject(prog, per, 4).await.unwrap();
+        assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
+        let hits: Vec<_> = rep
+            .rejects
+            .iter()
+            .filter(|p| p.id.starts_with("trait-union-nofun#"))
+            .collect();
+        assert!(
+            hits.len() >= 2,
+            "expected both user-trait and Display trait-union-nofun probes, got {hits:?}"
+        );
+        for p in &hits {
+            assert!(p.verdict.is_none(), "trait-union-nofun probe failed: {p:?}");
+        }
     }
 }

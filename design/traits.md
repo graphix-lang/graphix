@@ -347,7 +347,7 @@ head must take `T`'s own distinct type parameters with no concrete
 specialization (`impl Eq for Opt<i64>` and `impl<'a> Eq for Pair<'a,
 'a>` are refused), no bounds beyond what `T` itself declares, and every
 parameter bound must be **union-closed** (`Env::is_union_closed_bound`:
-allowing `Any`, `Ordered`, `Discernible`, `Data`, `NoError`, `Concrete`,
+allowing `Any`, `Ordered`, `Discernible`, `Data`, `NoError`, `NoFun`, `Concrete`,
 `Number`/`Real`/`Int`/primitives, and concrete types/unions covariant
 in head parameters; refusing `Singleton`, `OneNumber`, `Function`,
 `JsonData`/`TomlData`/`PackData`, all traits — including `Eq`, `Ord`,

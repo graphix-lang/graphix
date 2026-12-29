@@ -170,7 +170,57 @@ pub(super) fn same_params(
     known.then_some(true)
 }
 
+pub(super) struct BoundGuard<'a>(&'a std::cell::RefCell<Walks>);
+
+impl Drop for BoundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().bounds_of.pop();
+    }
+}
+
+/// Whether `t` is or unions (through `Set`, filled `App`, or transparent `Ref`)
+/// any variable whose address is currently in `active`.
+fn holds_active_union_member(env: &Env, t: &Type, active: &[usize]) -> bool {
+    let mut seen_refs = TypeSeen::new();
+    let mut work: SmallVec<[Type; 4]> = SmallVec::from_iter([t.clone()]);
+    while let Some(cur) = work.pop() {
+        let s = shallow(&cur);
+        match &s {
+            Type::TVar(w) if active.contains(&w.cell_addr()) => return true,
+            Type::Rigid(w) if active.contains(&w.slot_addr()) => return true,
+            Type::Set(ms) => work.extend(ms.iter().cloned()),
+            Type::App(c, x) => {
+                if let Some(filled) = Type::app_filled(c, x) {
+                    work.push(filled);
+                }
+            }
+            Type::Ref(_) if !s.is_trait_ref(env) => {
+                if seen_refs.insert(s.clone())
+                    && let Ok(body) = s.lookup_ref(env)
+                {
+                    work.push(body);
+                }
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
 impl Solving {
+    pub(super) fn enter_bound(&self, addr: usize) -> Option<BoundGuard<'_>> {
+        let mut walks = self.walks.borrow_mut();
+        if walks.bounds_of.contains(&addr) {
+            return None;
+        }
+        walks.bounds_of.push(addr);
+        Some(BoundGuard(&self.walks))
+    }
+
+    pub(super) fn bounds_of_empty(&self) -> bool {
+        self.walks.borrow().bounds_of.is_empty()
+    }
+
     /// `t` with a typedef at its top unfolded; a type with no value is
     /// nothing.
     pub(super) fn expand(&self, env: &Env, t: &Type) -> Type {
@@ -189,7 +239,7 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [bug/critical] The check runs out of memory on a small
+    // XCR claude for claude: [bug/critical] The check runs out of memory on a small
     // program. ``let f = |s, c| { let v = str::parse(s)$; let recent = [v]; (select c {
     // true => opt::ok_or(v, `Missing), false => recent[0] })$ }; f("7", true)`` takes 8
     // GB in 2 s, where 381c57248 asks for an annotation; about a dozen small variants
@@ -206,60 +256,99 @@ impl Solving {
     // design/review-2026-12-26/repro/rev1230-01-check-eats-memory-default-of-read.gx,
     // rev1230-01-check-eats-memory-was-accepted.gx,
     // rev1230-01-check-eats-memory-read-into-state.gx (rev1230-01)
-    /// What a declared variable is known to be: its bounds, anything with
-    /// none.
-    pub(super) fn bound_of(&self, env: &Env, v: &TVar) -> Type {
-        let addr = v.cell_addr();
-        {
-            let mut walks = self.walks.borrow_mut();
-            if walks.bounds_of.contains(&addr) {
-                return Type::Any;
-            }
-            walks.bounds_of.push(addr);
-        }
+    // 2026-12-29 gemini: Filter upper bounds holding any active variable as a top-level
+    // union member via holds_active_union_member and hold BoundGuard on walks.bounds_of
+    // across both_in, less_in, both_any_test, and route_in (with memo gated on
+    // bounds_of_empty) so self-referential and mutually recursive union bounds
+    // terminate. Pinned by
+    // typ::bounds::select::narrow::narrow_test::rev1230_01_self_and_mutually_recursive_union_bounds_terminate
+    // and
+    // lang::types::rev1230_01_recursive_union_bound_{default_of_read_refused,was_accepted,read_into_state}.
+    /// Compute the bound of `v` assuming `v.cell_addr()` is already pushed on
+    /// `walks.bounds_of`.
+    pub(super) fn bound_of_active(&self, env: &Env, v: &TVar) -> Type {
+        let active: SmallVec<[usize; 4]> = self.walks.borrow().bounds_of.clone();
         let res = v
             .cell_above()
             .iter()
             .filter(|u| {
                 let s = shallow(u);
                 open(&s).is_none()
-                    && !matches!(&s, Type::TVar(w) if w.same_cell(v))
+                    && !holds_active_union_member(env, &s, &active)
                     && !matches!(u, Type::Bound(_))
                     && !u.is_trait_ref(env)
             })
             .fold(Type::Any, |b, u| self.both(env, false, &b, &deep(u)));
-        self.walks.borrow_mut().bounds_of.pop();
         match super::rem::var_no_error(&Type::TVar(v.clone())) {
             true => self.less(env, false, &res, &Type::Primitive(Typ::Error.into())),
             false => res,
         }
     }
 
-    pub(super) fn bound_of_rigid(&self, env: &Env, v: &RigidRef) -> Type {
-        let addr = v.slot_addr();
-        {
-            let mut walks = self.walks.borrow_mut();
-            if walks.bounds_of.contains(&addr) {
-                return Type::Any;
-            }
-            walks.bounds_of.push(addr);
-        }
+    /// Compute the bound of `v` assuming `v.slot_addr()` is already pushed on
+    /// `walks.bounds_of`.
+    pub(super) fn bound_of_rigid_active(&self, env: &Env, v: &RigidRef) -> Type {
+        let active: SmallVec<[usize; 4]> = self.walks.borrow().bounds_of.clone();
         let res = v
             .bounds()
             .iter()
             .filter(|u| {
                 let s = shallow(u);
                 open(&s).is_none()
-                    && !matches!(&s, Type::Rigid(w) if w.same_rigid(v))
+                    && !holds_active_union_member(env, &s, &active)
                     && !matches!(u, Type::Bound(_))
                     && !u.is_trait_ref(env)
             })
             .fold(Type::Any, |b, u| self.both(env, false, &b, &deep(u)));
-        self.walks.borrow_mut().bounds_of.pop();
         match super::rem::var_no_error(&Type::Rigid(v.clone())) {
             true => self.less(env, false, &res, &Type::Primitive(Typ::Error.into())),
             false => res,
         }
+    }
+
+    /// Run `f` with `v`'s bound while keeping `v` on `walks.bounds_of` so a
+    /// bound cycle through `v` or mutually bounded variables terminates.
+    fn with_bound_of<R>(&self, env: &Env, v: &TVar, f: impl FnOnce(Type) -> R) -> R {
+        let Some(_guard) = self.enter_bound(v.cell_addr()) else {
+            let any = match super::rem::var_no_error(&Type::TVar(v.clone())) {
+                true => {
+                    self.less(env, false, &Type::Any, &Type::Primitive(Typ::Error.into()))
+                }
+                false => Type::Any,
+            };
+            return f(any);
+        };
+        let bound = self.bound_of_active(env, v);
+        f(bound)
+    }
+
+    fn with_bound_of_rigid<R>(
+        &self,
+        env: &Env,
+        v: &RigidRef,
+        f: impl FnOnce(Type) -> R,
+    ) -> R {
+        let Some(_guard) = self.enter_bound(v.slot_addr()) else {
+            let any = match super::rem::var_no_error(&Type::Rigid(v.clone())) {
+                true => {
+                    self.less(env, false, &Type::Any, &Type::Primitive(Typ::Error.into()))
+                }
+                false => Type::Any,
+            };
+            return f(any);
+        };
+        let bound = self.bound_of_rigid_active(env, v);
+        f(bound)
+    }
+
+    /// What a declared variable is known to be: its bounds, anything with
+    /// none.
+    pub(super) fn bound_of(&self, env: &Env, v: &TVar) -> Type {
+        self.with_bound_of(env, v, |b| b)
+    }
+
+    pub(super) fn bound_of_rigid(&self, env: &Env, v: &RigidRef) -> Type {
+        self.with_bound_of_rigid(env, v, |b| b)
     }
 
     /// The values in both `a` and `b`; where `b` is a `test`, the values
@@ -699,7 +788,10 @@ impl Solving {
             }
             let t = s.expand(env, &head);
             let addr = t.part_key();
-            let can_memo = s.walks.borrow().open.is_empty();
+            let can_memo = {
+                let w = s.walks.borrow();
+                w.open.is_empty() && w.bounds_of.is_empty()
+            };
             if can_memo
                 && let Some(a) = addr
                 && let Some(cached) = memo.get(&a)
@@ -767,22 +859,22 @@ impl Solving {
                         }
                     }
                 },
-                Type::Rigid(v) => {
-                    let r = s.both(env, true, &Type::Any, &s.bound_of_rigid(env, v));
+                Type::Rigid(v) => s.with_bound_of_rigid(env, v, |bound| {
+                    let r = s.both(env, true, &Type::Any, &bound);
                     let errors = Type::Primitive(Typ::Error.into());
                     match v.bounds().contains(&Type::Bound(Bound::NoError)) {
                         true => s.less(env, false, &r, &errors),
                         false => r,
                     }
-                }
-                Type::TVar(v) => {
-                    let r = s.both(env, true, &Type::Any, &s.bound_of(env, v));
+                }),
+                Type::TVar(v) => s.with_bound_of(env, v, |bound| {
+                    let r = s.both(env, true, &Type::Any, &bound);
                     let errors = Type::Primitive(Typ::Error.into());
                     match v.cell_above().contains(&Type::Bound(Bound::NoError)) {
                         true => s.less(env, false, &r, &errors),
                         false => r,
                     }
-                }
+                }),
                 _ => t.clone(),
             });
             if can_memo && let Some(a) = addr {
@@ -849,35 +941,27 @@ impl Solving {
             (Type::Any, t) => self.both_any_test(env, t),
             // what passes a test holding a declared variable's whole bound
             // is the variable
-            (Type::Rigid(v), t)
-                if test
-                    && nothing(&self.less(
-                        env,
-                        true,
-                        &self.bound_of_rigid(env, v),
-                        t,
-                    )) =>
-            {
-                a.clone()
-            }
-            (Type::Rigid(v), t) => {
-                let r = self.both(env, test, &self.bound_of_rigid(env, v), t);
+            (Type::Rigid(v), t) => self.with_bound_of_rigid(env, v, |bound| {
+                if test && nothing(&self.less(env, true, &bound, t)) {
+                    return a.clone();
+                }
+                let r = self.both(env, test, &bound, t);
                 let errors = Type::Primitive(Typ::Error.into());
                 match v.bounds().contains(&Type::Bound(Bound::NoError)) {
                     true => self.less(env, false, &r, &errors),
                     false => r,
                 }
-            }
-            (t, Type::Rigid(v)) => {
-                let r = self.both(env, test, t, &self.bound_of_rigid(env, v));
+            }),
+            (t, Type::Rigid(v)) => self.with_bound_of_rigid(env, v, |bound| {
+                let r = self.both(env, test, t, &bound);
                 let errors = Type::Primitive(Typ::Error.into());
                 match v.bounds().contains(&Type::Bound(Bound::NoError)) {
                     true => self.less(env, false, &r, &errors),
                     false => r,
                 }
-            }
-            (Type::TVar(v), t) => {
-                let r = self.both(env, test, &self.bound_of(env, v), t);
+            }),
+            (Type::TVar(v), t) => self.with_bound_of(env, v, |bound| {
+                let r = self.both(env, test, &bound, t);
                 // a variable that holds no error has none in common with
                 // anything
                 let errors = Type::Primitive(Typ::Error.into());
@@ -885,15 +969,15 @@ impl Solving {
                     true => self.less(env, false, &r, &errors),
                     false => r,
                 }
-            }
-            (t, Type::TVar(v)) => {
-                let r = self.both(env, test, t, &self.bound_of(env, v));
+            }),
+            (t, Type::TVar(v)) => self.with_bound_of(env, v, |bound| {
+                let r = self.both(env, test, t, &bound);
                 let errors = Type::Primitive(Typ::Error.into());
                 match v.cell_above().contains(&Type::Bound(Bound::NoError)) {
                     true => self.less(env, false, &r, &errors),
                     false => r,
                 }
-            }
+            }),
             (Type::Set(ms), t) => union_of(ms.iter().map(|m| self.both(env, test, m, t))),
             (t, Type::Set(ms)) => union_of(ms.iter().map(|m| self.both(env, test, t, m))),
             // a test tells a reference or a function from what is none,
@@ -1074,8 +1158,7 @@ impl Solving {
         match (&a, &b) {
             _ if strictly_identical(&a, &b) => Type::Bottom,
             (_, Type::Any) | (Type::Bottom, _) => Type::Bottom,
-            (Type::Rigid(v), _) => {
-                let bound = self.bound_of_rigid(env, v);
+            (Type::Rigid(v), _) => self.with_bound_of_rigid(env, v, |bound| {
                 let no_error = v.bounds().contains(&Type::Bound(Bound::NoError));
                 let errors = Type::Primitive(Typ::Error.into());
                 let b_is_error = nothing(&self.less(env, false, &b, &errors));
@@ -1095,9 +1178,8 @@ impl Solving {
                 } else {
                     rem
                 }
-            }
-            (Type::TVar(v), _) => {
-                let bound = self.bound_of(env, v);
+            }),
+            (Type::TVar(v), _) => self.with_bound_of(env, v, |bound| {
                 let no_error = v.cell_above().contains(&Type::Bound(Bound::NoError));
                 let errors = Type::Primitive(Typ::Error.into());
                 let b_is_error = nothing(&self.less(env, false, &b, &errors));
@@ -1111,7 +1193,7 @@ impl Solving {
                     false => rem,
                 };
                 if nothing(&rem) { Type::Bottom } else { rem }
-            }
+            }),
             (Type::Set(ms), _) => {
                 union_of(ms.iter().map(|m| self.less(env, test, m, &b)))
             }
@@ -1207,5 +1289,62 @@ impl Solving {
             }
             _ => a,
         }
+    }
+}
+
+#[cfg(test)]
+mod narrow_test {
+    use super::*;
+    use crate::typ::{
+        cast::tests::{parsed, typed},
+        tvar::{AtLevel, Level},
+    };
+
+    #[test]
+    fn rev1230_01_self_and_mutually_recursive_union_bounds_terminate() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let _at = AtLevel::enter(Level::TOP);
+            let mut s = Solving::default();
+
+            let v = TVar::empty_named(arcstr::literal!("v"));
+            let tv = Type::TVar(v.clone());
+            let i64_ty = parsed(&env, "i64");
+            let str_ty = parsed(&env, "string");
+            s.constrain(
+                &env,
+                &tv,
+                &Type::Set(TypSlice::from_iter([i64_ty.clone(), tv.clone()])),
+            )
+            .unwrap();
+
+            let b = s.both(&env, true, &tv, &str_ty);
+            assert!(strictly_identical(&b, &str_ty), "expected string, got {b}");
+            let l = s.less(&env, true, &tv, &i64_ty);
+            assert!(!nothing(&l));
+
+            // Mutually bounded variables: a <= [i64, b], b <= [string, a].
+            let a = TVar::empty_named(arcstr::literal!("a"));
+            let b_var = TVar::empty_named(arcstr::literal!("b"));
+            let ta = Type::TVar(a.clone());
+            let tb = Type::TVar(b_var.clone());
+            s.constrain(
+                &env,
+                &ta,
+                &Type::Set(TypSlice::from_iter([i64_ty.clone(), tb.clone()])),
+            )
+            .unwrap();
+            s.constrain(
+                &env,
+                &tb,
+                &Type::Set(TypSlice::from_iter([str_ty.clone(), ta.clone()])),
+            )
+            .unwrap();
+
+            let m = s.both(&env, true, &ta, &str_ty);
+            assert!(strictly_identical(&m, &str_ty), "expected string, got {m}");
+            let lm = s.less(&env, true, &ta, &i64_ty);
+            assert!(!nothing(&lm));
+        });
     }
 }

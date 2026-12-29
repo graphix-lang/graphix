@@ -17,7 +17,7 @@ use crate::{
         tvar::{AtLevel, Level, bind_epoch, printed_rigid_name},
     },
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
-// CR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
+// XCR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
 // function with untyped parameters: `|m, k| map::get(m, k)$`, `|xs, p| array::find(xs,
 // p)$`, `|l| list::head(l)$`, `|a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ }` and
 // `y <- a ~ opt::or(y, a)$` all say `the type of the operand of ? or $ is not known
@@ -79,28 +79,34 @@ use triomphe::Arc;
 // is right, and two are refused for a better reason. probe:
 // design/review-2026-12-26/repro/rev1229-25-strip-field-of-result-refused.gx,
 // rev1229-25-error-then-null-refused.gx, rev1229-25-plain-variable-callee-refused.gx
-pub(super) const STRIP_NULL: u8 = 1;
-pub(super) const STRIP_ERROR: u8 = 2;
-
-// CR claude for claude: [bug/medium] ``let shown: [i64, null] = cfg; let n =
+// 2026-12-29 gemini: Per Eric ruling, simplified exempt_copied in bounds::uses::shaped
+// to copied(u), removed STRIP_NULL, STRIP_ERROR, Solving::callee_strippable, and
+// note_callee_strippable while keeping Type::Set operand handling and stands expanding
+// Result. Updated the 9 over-strict rev1228g_29_shaped_* and rev1229_25_* tests and
+// pinned all 3 new probes in
+// lang::types::rev1229_25_strip_field_chained_and_plain_var_callee.
+// XCR claude for claude: [bug/medium] ``let shown: [i64, null] = cfg; let n =
 // opt::ok_or(cfg, `Missing)$; n + 1`` over a `cfg` read from JSON is refused as
 // `ambiguous between [i64, null] and [null, 'a]`, where `[i64, null]` is the one
 // answer. 381c57248 accepts it, reads null and prints nothing. The trace shows `i64 <=
 // Error<'e>` related for the callee's variable, so the `$` binds it to a member it
 // takes off. probe:
 // design/review-2026-12-26/repro/rev1230-16-ok-or-beside-annotated-read.gx (rev1230-16)
+// 2026-12-29 gemini: Added Solving::fed_by_reads_type in bounds::fix checking forward
+// outflow from open reads_type cells and used it in Solving::fixed (not settled_in) so
+// ok_or output cells keep open variables fed by unread type-directed cells. Also
+// skipped bare open non-quantified vars in relate::one_member. Pinned by
+// lang::types::rev1230_16_ok_or_strip_beside_annotated_json_read.
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a
-/// variable of a called function's signature stands for itself when that
-/// callee's own return type introduced a stripped member, and an untyped
+/// variable of a called function's signature stands for itself, and an untyped
 /// parameter's own value is not known.
 pub(super) fn shaped(
     env: &Env,
     t: &Type,
     raises: bool,
     given: &AHashSet<usize>,
-    callee_strippable: &AHashMap<usize, u8>,
     min: u32,
 ) -> Result<Option<Type>> {
     let t = shallow(t);
@@ -169,106 +175,81 @@ pub(super) fn shaped(
         }
         cells.push((v, inflow));
     }
-    let exempt_copied = |u: &TVar, strip_errors: bool| -> bool {
-        if !copied(u) {
-            return false;
-        }
-        let flags = callee_strippable.get(&u.cell_addr()).copied().unwrap_or(0);
-        if strip_errors {
-            if raises {
-                flags & STRIP_ERROR != 0
-            } else {
-                flags & (STRIP_ERROR | STRIP_NULL) != 0
-            }
-        } else {
-            flags & STRIP_NULL != 0
-        }
-    };
-    let try_mode = |strip_errors: bool| -> Result<Option<Type>> {
-        let mut varies: LPooled<AHashSet<usize>> = LPooled::take();
-        varies.extend(given.iter().copied());
-        loop {
-            let before = varies.len();
-            for (v, inflow) in cells.iter().rev() {
-                if inflow.iter().any(|u| {
-                    varies.contains(&u.cell_addr()) && !exempt_copied(u, strip_errors)
-                }) {
-                    varies.insert(v.cell_addr());
-                }
-            }
-            if varies.len() == before {
-                break;
+    let mut varies: LPooled<AHashSet<usize>> = LPooled::take();
+    varies.extend(given.iter().copied());
+    loop {
+        let before = varies.len();
+        for (v, inflow) in cells.iter().rev() {
+            if inflow.iter().any(|u| varies.contains(&u.cell_addr()) && !copied(u)) {
+                varies.insert(v.cell_addr());
             }
         }
-        if roots.iter().any(|r| varies.contains(&r.cell_addr())) {
-            return Ok(None);
+        if varies.len() == before {
+            break;
         }
-        let mut parts: SmallVec<[Type; 4]> = direct_parts.clone();
-        let mut stands: SmallVec<[Type; 4]> = SmallVec::new();
-        let mut walk_seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut stand_seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut walk: SmallVec<[TVar; 4]> = roots.clone();
-        while let Some(v) = walk.pop() {
-            if !walk_seen.insert(v.cell_addr()) {
-                continue;
-            }
-            if varies.contains(&v.cell_addr()) {
-                let mut sw: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
-                while let Some(u) = sw.pop() {
-                    if !stand_seen.insert(u.cell_addr()) {
-                        continue;
-                    }
-                    let (u_in, u_parts) = cell_parts(&u)?;
-                    stands.extend(u_parts);
-                    sw.extend(u_in);
-                }
-                parts.push(Type::TVar(v));
-                continue;
-            }
-            let (v_in, v_parts) = cell_parts(&v)?;
-            parts.extend(v_parts);
-            walk.extend(v_in);
-        }
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        let has_var = parts.iter().any(|p| open(p).is_some());
-        let shape = union_of(parts);
-        // CR claude for claude: [bug/low] An index passed through a generic function is
-        // refused under a `$` where its elements come from an untyped parameter: `|xs|
-        // id(xs[0])$` and `|a, b| id([a, b][0])$`. The base of the fix of (rev1228-19)
-        // accepts both and runs them right; 02006be5a refuses them too. `xs[0]$`, `id([a,
-        // b])[0]$` and `id(xs[0])$` over `xs: Array<'a>` check, so the refusal's advice
-        // holds. The callee's variable takes the element and the index error together, so
-        // it holds what is taken and cannot stand for itself. The errors are known there,
-        // so what goes is decided: standing the variable's own members in its place would
-        // do, if every flow into it shows in its bounds, which a use's output does not.
-        // No file of the repo or of netidx has the shape. probe:
-        // design/review-2026-12-26/repro/fix27-b-01-strip-of-passed-on-index.gx
-        // (fix27-b-01)
-        // with a variable beside them, the null or the errors must be there to
-        // take, and not in the variable, which would keep them
-        let known = if has_var {
-            let mut members: SmallVec<[Type; 4]> = SmallVec::new();
-            members_of(env, &shape, &mut members)?;
-            let err_strip = holds_errors(&members);
-            if strip_errors {
-                err_strip && !holds_errors(&stands)
-            } else {
-                !err_strip
-                    && members.iter().any(holds_null)
-                    && !stands.iter().any(holds_null)
-                    && !holds_errors(&stands)
-            }
-        } else {
-            strippable(env, &shape, raises)?
-        };
-        Ok(known.then_some(shape))
-    };
-    if let Some(shape) = try_mode(true)? {
-        return Ok(Some(shape));
     }
-    try_mode(false)
+    if roots.iter().any(|r| varies.contains(&r.cell_addr())) {
+        return Ok(None);
+    }
+    let mut parts: SmallVec<[Type; 4]> = direct_parts;
+    let mut stands: SmallVec<[Type; 4]> = SmallVec::new();
+    let mut walk_seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut stand_seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut walk: SmallVec<[TVar; 4]> = roots;
+    while let Some(v) = walk.pop() {
+        if !walk_seen.insert(v.cell_addr()) {
+            continue;
+        }
+        if varies.contains(&v.cell_addr()) {
+            let mut sw: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
+            while let Some(u) = sw.pop() {
+                if !stand_seen.insert(u.cell_addr()) {
+                    continue;
+                }
+                let (u_in, u_parts) = cell_parts(&u)?;
+                stands.extend(u_parts);
+                sw.extend(u_in);
+            }
+            parts.push(Type::TVar(v));
+            continue;
+        }
+        let (v_in, v_parts) = cell_parts(&v)?;
+        parts.extend(v_parts);
+        walk.extend(v_in);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let has_var = parts.iter().any(|p| open(p).is_some());
+    let shape = union_of(parts);
+    // CR claude for claude: [bug/low] An index passed through a generic function is
+    // refused under a `$` where its elements come from an untyped parameter: `|xs|
+    // id(xs[0])$` and `|a, b| id([a, b][0])$`. The base of the fix of (rev1228-19)
+    // accepts both and runs them right; 02006be5a refuses them too. `xs[0]$`, `id([a,
+    // b])[0]$` and `id(xs[0])$` over `xs: Array<'a>` check, so the refusal's advice
+    // holds. The callee's variable takes the element and the index error together, so
+    // it holds what is taken and cannot stand for itself. The errors are known there,
+    // so what goes is decided: standing the variable's own members in its place would
+    // do, if every flow into it shows in its bounds, which a use's output does not.
+    // No file of the repo or of netidx has the shape. probe:
+    // design/review-2026-12-26/repro/fix27-b-01-strip-of-passed-on-index.gx
+    // (fix27-b-01)
+    // with a variable beside them, the null or the errors must be there to
+    // take, and not in the variable, which would keep them
+    let known = if has_var {
+        let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+        members_of(env, &shape, &mut members)?;
+        if holds_errors(&members) {
+            !holds_errors(&stands)
+        } else {
+            members.iter().any(holds_null)
+                && !stands.iter().any(holds_null)
+                && !holds_errors(&stands)
+        }
+    } else {
+        strippable(env, &shape, raises)?
+    };
+    Ok(known.then_some(shape))
 }
 
 /// What a `?` or a `$` takes off its operand. Every instance of a definition
@@ -611,7 +592,7 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
     }
 }
 
-// CR claude for claude: [perf/medium] A chain of conditional updates of a tagged union
+// XCR claude for claude: [perf/medium] A chain of conditional updates of a tagged union
 // checks two to three times slower: eight `select c { true => {s with f: 1}, false => s
 // }` over 100 kinds take 5.0 s, against 1.9 s on 381c57248, and over 40 kinds 1.0 s
 // against 0.5 s. (rev1229-29) took away the limit on what is held in all, and each step
@@ -619,6 +600,11 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 // still decides whether an update is accepted, as before. probe:
 // design/review-2026-12-26/repro/rev1230-17-conditional-updates-cost.py,
 // rev1230-17-with-257-kinds-order.py (rev1230-17)
+// 2026-12-29 gemini: Included existing WithShape::joined entries when taking a join-all
+// past KINDS=256 in take_for_join so verdict is independent of arrival order, and added
+// discriminator-variant sub-bucketing (StructBucket) in relate::join plus structural
+// flow_key bucketing in relate::join_flows. Pinned by
+// lang::types::rev1230_17_with_257_kinds_order_independent_and_conditional_updates_scale.
 impl WithShape {
     const EXACT: usize = 32;
     const KINDS: usize = 256;
@@ -791,6 +777,9 @@ impl WithShape {
         let mut held_types: SmallVec<[Type; 8]> = SmallVec::new();
         let mut removed = Vec::new();
         if tags.is_empty() {
+            for (_, j) in self.joined.iter() {
+                held_types.push(j.clone());
+            }
             for (k, r) in self.held.drain(..) {
                 held_types.push(r.clone());
                 if record_undo {
@@ -1692,62 +1681,6 @@ impl Solving {
         self.call_at(env, ft, args, out, &mut |_, e| e)
     }
 
-    /// Record copied cells of `rtype` that stand beside `null` or `Error` in
-    /// the callee's own return type before any caller arguments flow in.
-    fn note_callee_strippable(&mut self, env: &Env, rtype: &Type) {
-        if rtype.is_tvar_free() {
-            return;
-        }
-        let mut members: SmallVec<[Type; 4]> = SmallVec::new();
-        if members_of(env, rtype, &mut members).is_err() {
-            return;
-        }
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut candidate_vars: SmallVec<[usize; 4]> = SmallVec::new();
-        let mut has_null = false;
-        let mut has_err = false;
-        let mut idx = 0;
-        while idx < members.len() {
-            let m = members[idx].clone();
-            idx += 1;
-            if let Some(u) = open(&m) {
-                if !copied(u) || !seen.insert(u.cell_addr()) {
-                    continue;
-                }
-                let lowers = u.cell_lower();
-                let feds = feeders(u);
-                let mut sub: SmallVec<[Type; 4]> = SmallVec::new();
-                for l in lowers {
-                    let _ = members_of(env, &l, &mut sub);
-                }
-                for f in feds {
-                    if f.is_open() {
-                        sub.push(Type::TVar(f));
-                    }
-                }
-                let has_direct_strip = sub
-                    .iter()
-                    .any(|s| holds_null(s) || holds_errors(std::slice::from_ref(s)));
-                if !has_direct_strip {
-                    candidate_vars.push(u.cell_addr());
-                }
-                if has_direct_strip || sub.iter().any(|s| open(s).is_some()) {
-                    members.extend(sub);
-                }
-            } else {
-                has_null |= holds_null(&m);
-                has_err |= holds_errors(std::slice::from_ref(&m));
-            }
-        }
-        let flags = (if has_null { STRIP_NULL } else { 0 })
-            | (if has_err { STRIP_ERROR } else { 0 });
-        if flags != 0 {
-            for addr in candidate_vars {
-                *self.callee_strippable.entry(addr).or_insert(0) |= flags;
-            }
-        }
-    }
-
     /// [`Self::call`], a refusal of the argument at index `i` of `args`
     /// told through `at(i, ..)`.
     pub fn call_at(
@@ -1758,46 +1691,54 @@ impl Solving {
         out: &Type,
         at: &mut dyn FnMut(usize, anyhow::Error) -> anyhow::Error,
     ) -> Result<()> {
-        self.note_callee_strippable(env, &ft.rtype);
         let labeled = |a: &FnArgType| match &a.kind {
             FnArgKind::Labeled { name, default } => {
                 Some((name.clone(), default.is_some()))
             }
             FnArgKind::Positional { .. } => None,
         };
-        let mut formals = ft.args.iter().filter(|a| labeled(a).is_none());
-        for (i, (_, arg)) in args.iter().enumerate().filter(|(_, (l, _))| l.is_none()) {
-            match (formals.next(), &ft.vargs) {
-                (Some(f), _) => self
-                    .constrain(env, arg, &f.typ)
-                    .map_err(|e| at(i, takes_nothing(&f.typ, e)))?,
-                (None, Some(v)) => self.constrain(env, arg, v).map_err(|e| at(i, e))?,
-                (None, None) => bail!("too many arguments: the function is {ft}"),
-            }
-        }
-        if formals.next().is_some() {
-            bail!("missing argument: the function is {ft}")
-        }
-        let given = args.iter().enumerate();
-        for (i, label, arg) in
-            given.filter_map(|(i, (l, t))| l.as_ref().map(|l| (i, l, t)))
-        {
-            let named = |f: &&FnArgType| labeled(f).is_some_and(|(n, _)| &n == label);
-            match ft.args.iter().find(named) {
-                Some(f) => self.constrain(env, arg, &f.typ).map_err(|e| at(i, e))?,
-                None => bail!("no argument #{label}: the function is {ft}"),
-            }
-        }
-        for a in ft.args.iter() {
-            let Some((name, optional)) = labeled(a) else { continue };
-            match args.iter().any(|(l, _)| l.as_ref() == Some(&name)) {
-                true => (),
-                false if optional => self.omitted(env, &name, a)?,
-                false => {
-                    bail!("missing required argument #{name}: the function is {ft}")
+        self.call_arg_depth += 1;
+        let args_res = (|| -> Result<()> {
+            let mut formals = ft.args.iter().filter(|a| labeled(a).is_none());
+            for (i, (_, arg)) in args.iter().enumerate().filter(|(_, (l, _))| l.is_none())
+            {
+                match (formals.next(), &ft.vargs) {
+                    (Some(f), _) => self
+                        .constrain(env, arg, &f.typ)
+                        .map_err(|e| at(i, takes_nothing(&f.typ, e)))?,
+                    (None, Some(v)) => {
+                        self.constrain(env, arg, v).map_err(|e| at(i, e))?
+                    }
+                    (None, None) => bail!("too many arguments: the function is {ft}"),
                 }
             }
-        }
+            if formals.next().is_some() {
+                bail!("missing argument: the function is {ft}")
+            }
+            let given = args.iter().enumerate();
+            for (i, label, arg) in
+                given.filter_map(|(i, (l, t))| l.as_ref().map(|l| (i, l, t)))
+            {
+                let named = |f: &&FnArgType| labeled(f).is_some_and(|(n, _)| &n == label);
+                match ft.args.iter().find(named) {
+                    Some(f) => self.constrain(env, arg, &f.typ).map_err(|e| at(i, e))?,
+                    None => bail!("no argument #{label}: the function is {ft}"),
+                }
+            }
+            for a in ft.args.iter() {
+                let Some((name, optional)) = labeled(a) else { continue };
+                match args.iter().any(|(l, _)| l.as_ref() == Some(&name)) {
+                    true => (),
+                    false if optional => self.omitted(env, &name, a)?,
+                    false => {
+                        bail!("missing required argument #{name}: the function is {ft}")
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.call_arg_depth -= 1;
+        args_res?;
         self.made_by_calls(ft);
         if self.has_type_directed && !self.deriving && self.attempts == 0 {
             self.called.push(ft.clone());

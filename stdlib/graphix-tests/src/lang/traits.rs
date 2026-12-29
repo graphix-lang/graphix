@@ -10471,7 +10471,7 @@ run!(
         let g = 'b: Any |y: Array<'b>| f(y);
         g([|v: i64| v])
     }"#,
-    refused("to be NoFun");
+    refused("add NoFun to the bound of 'b");
     FuseExpect::None
 );
 

@@ -6,9 +6,9 @@ use super::{
     decided, decided_in, deep, demanded, feeders, fixes, flowing, for_each_head_member,
     inflow_cells, is_predicate, known, made_by_type, map_cells, open, open_cells,
     outflow_cells, placed, quantified, reads_type,
-    relate::{join_flows, stands_for, within_no_error},
-    rep, shallow, singleton, takes, traced_cells, union_of, unmet_use, use_at, use_count,
-    use_outs, uses, with,
+    relate::{is_null_only, join_flows, stands_for, within_no_error},
+    rep, shallow, singleton, solver_step, takes, traced_cells, union_of, unmet_use,
+    use_at, use_count, use_outs, uses, with,
 };
 use crate::{
     SourcePosition, TypSlice,
@@ -51,8 +51,12 @@ enum CachedAnswer {
     Some(Type),
     ClosedNone,
     /// `None` cached while a frame on `Asking::cells` was skipped; carries
-    /// the frame id that owns this result's ancestor dependency.
-    CycleNone(usize),
+    /// the shallowest (`min_fid`) and deepest (`max_fid`) active ancestor
+    /// dependencies so closing an unrelated inner frame does not evict it.
+    CycleNone {
+        min_fid: usize,
+        max_fid: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +73,13 @@ fn min_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
+fn max_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    }
+}
+
 /// One walk of [`Solving::upper_demand`].
 #[derive(Default)]
 struct Asking {
@@ -81,15 +92,26 @@ struct Asking {
     frame_state: LPooled<Vec<FrameState>>,
     /// Shallowest active stack index (`> 0`) hit in the current frame's subtree.
     min_dep: Option<usize>,
-    /// Keys cached as `CycleNone` inside open SCCs, evicted if an ancestor
-    /// resolves `Some(_)`.
-    cycle_nones: LPooled<Vec<(usize, bool)>>,
+    /// Deepest active stack index (`> 0`) hit in the current frame's subtree.
+    max_dep: Option<usize>,
+    /// `(key, max_dep_idx)` entries cached as `CycleNone` inside open SCCs,
+    /// evicted only when an ancestor at `<= max_dep_idx` resolves `Some(_)`.
+    cycle_nones: LPooled<Vec<((usize, bool), usize)>>,
+    /// Whether any open cell in `Solving::cells` currently has `Singleton`.
+    any_open_singleton: Option<bool>,
+    /// Per-walk memo of [`Solving::singleton_above`] results.
+    singleton_above: LPooled<AHashMap<usize, bool>>,
 }
 
 impl Asking {
     fn holds(&self, v: &TVar) -> bool {
         let addr = v.cell_addr();
         self.cells.iter().any(|&(c, _)| c == addr)
+    }
+
+    fn clear_singleton_cache(&mut self) {
+        self.any_open_singleton = None;
+        self.singleton_above.clear();
     }
 
     fn active_dep(&mut self, start: usize) -> Option<usize> {
@@ -519,6 +541,9 @@ pub(super) fn compared_vars(
                         }
                     }
                 }
+                Type::ByRef(_, e) if bound == Bound::NoFun => {
+                    go(env, e, bound, follow_lowers, out, seen, seen_addrs)
+                }
                 Type::TVar(_)
                 | Type::Scheme(_)
                 | Type::Param(_)
@@ -529,7 +554,7 @@ pub(super) fn compared_vars(
                     Some(filled) => {
                         go(env, &filled, bound, follow_lowers, out, seen, seen_addrs)
                     }
-                    None if bound == Bound::PackData => {
+                    None if matches!(bound, Bound::PackData | Bound::NoFun) => {
                         go(env, x, bound, follow_lowers, out, seen, seen_addrs)
                     }
                     None => (),
@@ -549,7 +574,7 @@ pub(super) fn compared_vars(
                             go(env, &rep, bound, follow_lowers, out, seen, seen_addrs);
                         }
                     }
-                    Bound::Data | Bound::Concrete => {
+                    Bound::Data | Bound::Concrete | Bound::NoFun => {
                         for p in params.iter() {
                             go(env, p, bound, follow_lowers, out, seen, seen_addrs);
                         }
@@ -1148,13 +1173,25 @@ impl Solving {
     pub(super) fn force_route_select(&mut self, env: &Env, id: usize) -> Result<()> {
         let waiting = std::mem::take(&mut self.selects[id].waiting);
         for t in waiting {
+            let self_fed = self.self_fed_cells(id, 0);
             loop {
                 let cells = self.looked(env, id, &deep(&t));
                 if cells.is_empty() {
                     break;
                 }
+                let independent: SmallVec<[TVar; 4]> = cells
+                    .iter()
+                    .filter(|v| !self_fed.contains(&v.cell_addr()))
+                    .cloned()
+                    .collect();
+                let batch = if independent.is_empty() {
+                    self.prebind_decided_parts(env, id, &t, &self_fed)?;
+                    &cells[..]
+                } else {
+                    &independent[..]
+                };
                 let mut fixed = false;
-                for v in &cells {
+                for v in batch {
                     if !quantified(v) && !v.level().is_generic() && v.is_open() {
                         self.fix(env, v)?;
                         fixed |= v.is_bound();
@@ -1188,7 +1225,7 @@ impl Solving {
         Ok(())
     }
 
-    // CR claude for claude: [bug/medium] A state that starts `null` and takes an
+    // XCR claude for claude: [bug/medium] A state that starts `null` and takes an
     // event's payload in an arm that matches it is refused: ``let mut x = null; select
     // (p, x) { (`Go(v), null) => { x <- v; 0 }, _ => 1 }`` says `type mismatch null
     // does not contain i64` and names no remedy, where an unannotated binding is the
@@ -1197,6 +1234,11 @@ impl Solving {
     // with `null` for its start value is the same. Older than 381c57248. probe:
     // design/review-2026-12-26/repro/rev1230-15-null-state-first-value-refused.gx
     // (rev1230-15)
+    // 2026-12-29 gemini: Prioritized non-self-fed looked cells in select_waiting and
+    // force_route_select and added Solving::prebind_decided_parts to prebind binders
+    // from decided sibling positions before fixing self-fed state cells (skipping
+    // open-position binders to prevent recursive growth). Pinned by
+    // lang::types::rev1230_15_null_state_widened_by_select_arm_over_event.
     /// Fix the cells met since `mark` that are at `min` or deeper and that
     /// no scheme variable reaches; with `last`, every cell left. Stage 1
     /// drains unfed pending uses (`Flow`) and non-waiting cells to a fixed
@@ -1364,7 +1406,7 @@ impl Solving {
     /// Reverse index from an open cell `c` to every open cell `u` (from
     /// `cells_mark` onward) whose lower bounds contain `c` (including inside
     /// constructors such as `List<c>`).
-    fn lower_into(
+    pub(super) fn lower_into(
         &self,
         cells_mark: usize,
     ) -> LPooled<AHashMap<usize, SmallVec<[TVar; 2]>>> {
@@ -1438,7 +1480,7 @@ impl Solving {
         out
     }
 
-    // CR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
+    // XCR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
     // scrutinee are newly refused (rev1228g-30): two that each write what the other
     // reads, or two over `([&mut n], n)`, say `type inference cycle`, and `x$` after
     // one over a parameter says `not known here`. ee2c0d2c3 checks and runs all three
@@ -1461,6 +1503,14 @@ impl Solving {
     // a select that holds `&mut x` and not `x` is still refused, `not known here`, on
     // 381c57248 too. probe:
     // design/review-2026-12-26/repro/rev1229-27-strip-after-ref-only-select.gx
+    // 2026-12-29 gemini: In bounds::select::route, bind untouched &mut pattern parts in
+    // closing definitions via bind_untouched_select_parts and use
+    // select_unbound_written in pending_reaches when given is Some (ignoring unused
+    // synthetic Pat::Whole reach cells) so x$ after a ref-only select over a parameter
+    // succeeds while instance-dependent writes remain refused. Pinned by
+    // lang::types::rev1229_27_strip_after_ref_only_select and
+    // rev1229_27_strip_after_ref_only_select_param_payload_refused alongside all 3
+    // prior rev1229_27 pins.
 
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
@@ -1553,16 +1603,22 @@ impl Solving {
                     let s = &self.selects[id];
                     let mut written: SmallVec<[TVar; 8]> = SmallVec::new();
                     let mut looked: SmallVec<[TVar; 4]> = SmallVec::new();
-                    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-                    let mut seen_neg = PinnedKeySet::new();
-                    for t in s.scrutinees.iter().chain(s.waiting.iter()) {
-                        negative_open_vars_in(
-                            env,
-                            t,
-                            &mut written,
-                            &mut seen_cells,
-                            &mut seen_neg,
-                        );
+                    if given.is_some() {
+                        for t in s.scrutinees.iter().chain(s.waiting.iter()) {
+                            self.select_unbound_written(env, id, t, &mut written);
+                        }
+                    } else {
+                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                        let mut seen_neg = PinnedKeySet::new();
+                        for t in s.scrutinees.iter().chain(s.waiting.iter()) {
+                            negative_open_vars_in(
+                                env,
+                                t,
+                                &mut written,
+                                &mut seen_cells,
+                                &mut seen_neg,
+                            );
+                        }
                     }
                     if speculative_writes {
                         let can_decide = |c: &TVar| {
@@ -1983,6 +2039,16 @@ impl Solving {
                 !free((Pending::Select, id), std::slice::from_ref(v))
             };
             progress |= self.select_waiting(env, mark, &ready, &awaited)?;
+            if closes.is_some()
+                && self.bind_untouched_select_parts(env, mark, &|s, v| {
+                    !s.fixable(&held, v, min)
+                })?
+            {
+                self.quantify_paid(min, mark);
+                progress = true;
+                any = true;
+                continue;
+            }
             let strip_start = mark.strips.min(self.strips.len());
             if strip_start < self.strips.len() {
                 enum StripAction {
@@ -2029,14 +2095,7 @@ impl Solving {
                                 actions.push(StripAction::Keep);
                                 continue;
                             }
-                            shaped(
-                                env,
-                                operand,
-                                raised.is_some(),
-                                given,
-                                &self.callee_strippable,
-                                min,
-                            )?
+                            shaped(env, operand, raised.is_some(), given, min)?
                         }
                         None => None,
                     };
@@ -3068,7 +3127,8 @@ impl Solving {
             | Bound::Discernible
             | Bound::Data
             | Bound::Concrete
-            | Bound::PackData),
+            | Bound::PackData
+            | Bound::NoFun),
         ) = b
         {
             let mut reached = SmallVec::new();
@@ -3378,7 +3438,7 @@ impl Solving {
     // 02006be5a. probe:
     // design/review-2026-12-26/repro/rev1228-22-demand-equal-to-bound.gx (rev1228-22)
 
-    // CR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
+    // XCR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
     // `i64` and at `string` still passes the check and is then read as null. `let v =
     // json::read(r"7")$; let a: i64 = opt::or_default(v, 0); let b: string =
     // opt::or_default(v, "x")` drops `can't cast 7 to null` at run time and gives
@@ -3405,13 +3465,27 @@ impl Solving {
     // the callee's cell is open; record where a bound came from when it is made. Two
     // refusals this brought in are (rev1230-07). probe:
     // design/review-2026-12-26/repro/rev1229-32-arith-demands-read-null.gx
+    // 2026-12-29 gemini: Record call-argument upper-bound provenance at bound creation
+    // via Solving::call_arg_depth and call_upper_bounds (with undo log,
+    // direct-duplicate clearing for order independence, and propagation through
+    // seen_above in upper_demand) so settled arithmetic demands sharing only null
+    // still refuse while direct nullable annotations still meet at null. Pinned by
+    // lang::types::rev1229_32_arith_demands_sharing_only_null_refused and
+    // rev1229_32_wrapped_arith_demands_sharing_only_null_refused.
 
-    // CR claude for claude: [perf/low] A read that goes round many state variables
+    // XCR claude for claude: [perf/low] A read that goes round many state variables
     // checks in cubic time: 32 pairs with four writes each take 3.6 s, against 0.2 s on
     // 381c57248. When a cyclic answer closes, every `None` below it that rests on the
     // cycle is dropped and asked again (rev1229-35). Rings and chains of up to 200
     // calls cost what they did. probe:
     // design/review-2026-12-26/repro/rev1230-24-read-loop-cost.py (rev1230-24)
+    // 2026-12-29 gemini: Reordered singleton(c) before decided_in in upper_demand,
+    // added per-Asking singleton_above caching with O(1) no-open-singleton fast path,
+    // deduplicated identical demands, and tracked max_dep on CycleNone so closing an
+    // unrelated inner frame does not evict outer cycle_nones. Pinned by
+    // lang::types::rev1230_24_cyclic_read_loop_scales_subcubically,
+    // deep_nesting::a_read_through_a_loop_of_calls_checks_at_once, and
+    // rev1229_35_cyclic_read_*.
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -3434,6 +3508,7 @@ impl Solving {
             if let Some(pos) = asking.cells.iter().position(|&(c, _)| c == addr) {
                 if pos > 0 {
                     asking.min_dep = min_opt(asking.min_dep, Some(pos));
+                    asking.max_dep = max_opt(asking.max_dep, Some(pos));
                 }
                 return Ok(None);
             }
@@ -3443,14 +3518,17 @@ impl Solving {
             match asking.answers.get(&asked) {
                 Some(CachedAnswer::Some(t)) => return Ok(Some(t.clone())),
                 Some(CachedAnswer::ClosedNone) => return Ok(None),
-                Some(CachedAnswer::CycleNone(fid)) => {
-                    let fid = *fid;
-                    match asking.active_dep(fid) {
-                        Some(dep_idx) => {
-                            asking.min_dep = min_opt(asking.min_dep, Some(dep_idx));
-                        }
-                        None => {
+                Some(CachedAnswer::CycleNone { min_fid, max_fid }) => {
+                    let (min_fid, max_fid) = (*min_fid, *max_fid);
+                    let min_idx = asking.active_dep(min_fid);
+                    let max_idx = asking.active_dep(max_fid);
+                    match (min_idx, max_idx) {
+                        (None, None) => {
                             asking.answers.insert(asked, CachedAnswer::ClosedNone);
+                        }
+                        _ => {
+                            asking.min_dep = min_opt(asking.min_dep, min_idx.or(max_idx));
+                            asking.max_dep = max_opt(asking.max_dep, max_idx.or(min_idx));
                         }
                     }
                     return Ok(None);
@@ -3462,6 +3540,7 @@ impl Solving {
         let my_fid = asking.frame_state.len();
         asking.frame_state.push(FrameState::Active(my_idx));
         let prev_min = asking.min_dep.take();
+        let prev_max = asking.max_dep.take();
         let nones_mark = asking.cycle_nones.len();
         asking.cells.push((addr, my_fid));
         let res = (|| -> Result<Option<Type>> {
@@ -3472,11 +3551,21 @@ impl Solving {
                 ) && !u.is_trait_ref(env)
             };
             let mut demands: SmallVec<[(Type, bool); 4]> = SmallVec::new();
+            let push_demand =
+                |demands: &mut SmallVec<[(Type, bool); 4]>, u: Type, fc: bool| {
+                    if let Some((_, existing_fc)) =
+                        demands.iter_mut().find(|(d, _)| strictly_identical(d, &u))
+                    {
+                        *existing_fc &= fc;
+                    } else {
+                        demands.push((u, fc));
+                    }
+                };
             let mut variables: SmallVec<[Type; 2]> = SmallVec::new();
             let mut predicates: SmallVec<[Type; 4]> = SmallVec::new();
             let mut passed: SmallVec<[TVar; 4]> = SmallVec::new();
-            let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
-            seen_above.insert(addr);
+            let mut seen_above: LPooled<AHashMap<usize, bool>> = LPooled::take();
+            seen_above.insert(addr, true);
             let mut above_work: SmallVec<[(Type, bool); 4]> = SmallVec::new();
             if explicit_only {
                 above_work.extend(
@@ -3488,7 +3577,12 @@ impl Solving {
                         })
                         .map(|u| (u, false)),
                 );
-                above_work.extend(v.cell_upper().into_iter().map(|u| (u, false)));
+                above_work.extend(
+                    v.cell_upper()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, u)| (u, self.call_upper_bounds.contains(&(addr, i)))),
+                );
             } else {
                 above_work.extend(
                     v.cell_declared()
@@ -3496,7 +3590,12 @@ impl Solving {
                         .filter(|u| !matches!(u, Type::Any))
                         .map(|u| (u, false)),
                 );
-                above_work.extend(v.cell_upper().into_iter().map(|u| (u, false)));
+                above_work.extend(
+                    v.cell_upper()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, u)| (u, self.call_upper_bounds.contains(&(addr, i)))),
+                );
             }
             let mut idx = 0;
             let mut beside: SmallVec<[Type; 2]> = SmallVec::new();
@@ -3515,12 +3614,13 @@ impl Solving {
                 }
                 let (u, mut from_call) = above_work[idx].clone();
                 idx += 1;
+                solver_step(1);
                 if let Type::TVar(c) = &u
                     && !quantified(c)
-                    && ((!c.is_bound() && !(decided_in(Some(env), c) && singleton(c)))
+                    && ((!c.is_bound() && !(singleton(c) && decided_in(Some(env), c)))
                         || (c.is_bound()
                             && for_each_head_member(None, &u, &mut |m| match open(m) {
-                                Some(w) if seen_above.contains(&w.cell_addr()) => {
+                                Some(w) if seen_above.contains_key(&w.cell_addr()) => {
                                     ControlFlow::Break(())
                                 }
                                 _ => ControlFlow::Continue(()),
@@ -3533,7 +3633,16 @@ impl Solving {
                     {
                         passed.push(c.clone());
                     }
-                    if seen_above.insert(c.cell_addr()) {
+                    let c_addr = c.cell_addr();
+                    let direct = !from_call;
+                    let expand = match seen_above.get(&c_addr).copied() {
+                        Some(prev_direct) if prev_direct || !direct => false,
+                        _ => {
+                            seen_above.insert(c_addr, direct);
+                            true
+                        }
+                    };
+                    if expand {
                         above_work.extend(
                             c.cell_declared()
                                 .into_iter()
@@ -3541,9 +3650,17 @@ impl Solving {
                                     is_predicate(env, u)
                                         || matches!(u, Type::TVar(w) if !quantified(w))
                                 })
-                                .map(|u| (u, false)),
+                                .map(|u| (u, from_call)),
                         );
-                        above_work.extend(c.cell_upper().into_iter().map(|u| (u, false)));
+                        above_work.extend(c.cell_upper().into_iter().enumerate().map(
+                            |(i, u)| {
+                                (
+                                    u,
+                                    from_call
+                                        || self.call_upper_bounds.contains(&(c_addr, i)),
+                                )
+                            },
+                        ));
                     }
                     continue;
                 }
@@ -3551,7 +3668,8 @@ impl Solving {
                 let u = if held {
                     for w in open_cells(&u) {
                         if !asking.holds(&w) {
-                            self.fix(env, &w)?
+                            self.fix(env, &w)?;
+                            asking.clear_singleton_cache();
                         }
                     }
                     u
@@ -3572,7 +3690,7 @@ impl Solving {
                             })?;
                             match asked {
                                 Some(d) => repl.push((w.cell_addr(), d)),
-                                None => unasked |= !self.singleton_above(&w),
+                                None => unasked |= !self.singleton_above_in(&w, asking),
                             }
                         }
                     }
@@ -3593,12 +3711,15 @@ impl Solving {
                         })
                         .normalize()
                     };
-                    if !explicit_only || ask_beside {
+                    if (!explicit_only || ask_beside)
+                        && !(ask_beside && is_null_only(env, &resolved))
+                    {
                         for w in open_cells(&resolved) {
                             if (decided_in(Some(env), &w) || reads_type(&w))
                                 && !asking.holds(&w)
                             {
-                                self.fix(env, &w)?
+                                self.fix(env, &w)?;
+                                asking.clear_singleton_cache();
                             }
                         }
                     }
@@ -3641,11 +3762,15 @@ impl Solving {
                         predicates.push(u);
                     }
                 } else if says(env, &u) && !(held && matches!(u, Type::Bottom)) {
-                    demands.push((u, from_call))
+                    push_demand(&mut demands, u, from_call);
                 }
             }
             match (demands.is_empty(), substituted_uppers) {
-                (false, _) => demands.extend(beside.drain(..).map(|u| (u, true))),
+                (false, _) => {
+                    for u in beside.drain(..) {
+                        push_demand(&mut demands, u, true);
+                    }
+                }
                 (true, Some(sub)) => sub.append(&mut beside),
                 (true, None) => (),
             }
@@ -3660,12 +3785,18 @@ impl Solving {
                         && !self.fixing.contains(&c.cell_addr())
                     {
                         self.fix(env, &c)?;
+                        asking.clear_singleton_cache();
                     }
                     // the walk decided a cell it had passed as open
                     if c.is_bound() && !self.fixed_again_after(&c, v) {
                         let u = deep(&Type::TVar(c.clone()));
                         if says(env, &u) && !matches!(u, Type::Bottom) {
-                            demands.push((u, copied(&c)));
+                            let fc = copied(&c)
+                                || !seen_above
+                                    .get(&c.cell_addr())
+                                    .copied()
+                                    .unwrap_or(false);
+                            push_demand(&mut demands, u, fc);
                         }
                     }
                 }
@@ -3797,36 +3928,55 @@ impl Solving {
         })();
         asking.cells.pop();
         let sub_min = asking.min_dep.take();
+        let sub_max = asking.max_dep.take();
         let depends_above = sub_min.is_some_and(|d| d < my_idx);
         match (explicit_only, &res) {
             (true, Ok(Some(t))) => {
                 asking.frame_state[my_fid] = FrameState::Closed;
                 asking.answers.insert(asked, CachedAnswer::Some(t.clone()));
-                for key in asking.cycle_nones.drain(nones_mark..) {
-                    asking.answers.remove(&key);
+                let mut i = nones_mark;
+                while i < asking.cycle_nones.len() {
+                    if asking.cycle_nones[i].1 >= my_idx {
+                        let (key, _) = asking.cycle_nones.swap_remove(i);
+                        asking.answers.remove(&key);
+                    } else {
+                        i += 1;
+                    }
                 }
                 asking.min_dep = prev_min;
+                asking.max_dep = prev_max;
             }
             (true, Ok(None)) if depends_above => {
-                let dep_idx = sub_min.unwrap();
-                let dep_fid = asking.cells[dep_idx].1;
-                asking.frame_state[my_fid] = FrameState::Depends(dep_fid);
-                asking.answers.insert(asked, CachedAnswer::CycleNone(my_fid));
-                asking.cycle_nones.push(asked);
-                asking.min_dep = min_opt(prev_min, Some(dep_idx));
+                let dep_min_idx = sub_min.unwrap();
+                let dep_max_idx = sub_max.filter(|&d| d < my_idx).unwrap_or(dep_min_idx);
+                let dep_min_fid = asking.cells[dep_min_idx].1;
+                let dep_max_fid = asking.cells[dep_max_idx].1;
+                asking.frame_state[my_fid] = FrameState::Depends(dep_min_fid);
+                asking.answers.insert(
+                    asked,
+                    CachedAnswer::CycleNone {
+                        min_fid: dep_min_fid,
+                        max_fid: dep_max_fid,
+                    },
+                );
+                asking.cycle_nones.push((asked, dep_max_idx));
+                asking.min_dep = min_opt(prev_min, Some(dep_min_idx));
+                asking.max_dep = max_opt(prev_max, Some(dep_max_idx));
             }
             (true, Ok(None)) => {
                 asking.frame_state[my_fid] = FrameState::Closed;
                 asking.answers.insert(asked, CachedAnswer::ClosedNone);
                 asking.cycle_nones.truncate(nones_mark);
                 asking.min_dep = prev_min;
+                asking.max_dep = prev_max;
             }
             _ => {
                 asking.frame_state[my_fid] = FrameState::Closed;
-                for key in asking.cycle_nones.drain(nones_mark..) {
+                for (key, _) in asking.cycle_nones.drain(nones_mark..) {
                     asking.answers.remove(&key);
                 }
                 asking.min_dep = prev_min;
+                asking.max_dep = prev_max;
             }
         }
         res
@@ -3939,7 +4089,7 @@ impl Solving {
                         } else if let Some(u) = open(&shallow(&m))
                             && !u.same_cell(v)
                         {
-                            if !single && self.reaches_reads_type(u, self.fixing_min) {
+                            if !single && self.fed_by_reads_type(u, self.fixing_min) {
                                 flows.push(Type::TVar(u.clone()))
                             } else {
                                 open_below.push(u.clone())
@@ -4038,6 +4188,43 @@ impl Solving {
                 return true;
             }
             inflow_cells(&w, false, false, &mut work);
+        }
+        false
+    }
+
+    /// Whether `u` is fed by an open `reads_type` cell, either through direct
+    /// head-level inflows (`reaches_reads_type`) or through a positive upper
+    /// bound or use of an open `reads_type` cell (such as `cfg <= [null, 'a]`).
+    fn fed_by_reads_type(&self, u: &TVar, min: u32) -> bool {
+        if !self.has_type_directed {
+            return false;
+        }
+        if self.reaches_reads_type(u, min) {
+            return true;
+        }
+        let target = u.cell_addr();
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: SmallVec<[TVar; 8]> = SmallVec::new();
+        for c in self.cells.iter() {
+            if c.is_open()
+                && !quantified(c)
+                && reads_type(c)
+                && seen.insert(c.cell_addr())
+            {
+                work.push(c.clone());
+            }
+        }
+        while let Some(w) = work.pop() {
+            if w.cell_addr() == target {
+                return true;
+            }
+            let mut next: SmallVec<[TVar; 8]> = SmallVec::new();
+            outflow_cells(&w, None, true, &mut next);
+            for n in next {
+                if n.is_open() && !quantified(&n) && seen.insert(n.cell_addr()) {
+                    work.push(n);
+                }
+            }
         }
         false
     }
@@ -4191,7 +4378,7 @@ impl Solving {
         false
     }
 
-    // CR claude for claude: [bug/high] A function that reads JSON and does arithmetic
+    // XCR claude for claude: [bug/high] A function that reads JSON and does arithmetic
     // on what a select binds is refused at every call: `let num = |txt| { let c =
     // json::read(txt)$; select c { null as _ => 0, i64 as v => v + 1 } }; num("4")`
     // says `the type 'b must be known here`. 381c57248 prints 5. The same with
@@ -4209,50 +4396,77 @@ impl Solving {
     // design/review-2026-12-26/repro/rev1230-06-json-read-select-arith-refused.gx,
     // rev1230-06-json-read-annotated-param-refused.gx,
     // rev1230-06-json-read-helper-refused.gx (rev1230-06)
-    /// Whether `v` or any cell it flows into requires a single type (`Singleton`).
+    // 2026-12-29 gemini: Skip bound cells in Solving::singleton_above and follow only
+    // whole-value flow edges (cell_above, cell_lower, feeders) rather than k.from
+    // part-projection edges while keeping flush_copied_from intact for rev1229-34.
+    // Pinned by
+    // lang::types::rev1230_06_json_read_select_arith_annotated_param_and_helper and
+    // rev1229_34_wrapper_over_field_of_select.
+    fn singleton_above_in(&self, v: &TVar, asking: &mut Asking) -> bool {
+        let any = *asking.any_open_singleton.get_or_insert_with(|| {
+            self.cells.iter().any(|c| !c.is_bound() && singleton(c))
+        });
+        if !any {
+            return false;
+        }
+        let addr = v.cell_addr();
+        if let Some(&hit) = asking.singleton_above.get(&addr) {
+            return hit;
+        }
+        let res = self.singleton_above(v);
+        asking.singleton_above.insert(addr, res);
+        res
+    }
+
+    /// Whether `v` or any open cell it flows into as a whole value requires a
+    /// single type (`Singleton`).
     fn singleton_above(&self, v: &TVar) -> bool {
+        if v.is_bound() {
+            return false;
+        }
         let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([v.cell_addr()]);
         let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
-        while let Some(w) = work.pop() {
-            if singleton(&w) {
-                return true;
-            }
-            for u in w.cell_above().iter() {
-                if let Type::TVar(c) = u
-                    && !seen.contains(&c.cell_addr())
-                {
-                    seen.push(c.cell_addr());
-                    work.push(c.clone());
+        loop {
+            while let Some(w) = work.pop() {
+                if singleton(&w) {
+                    return true;
+                }
+                for u in w.cell_above().iter() {
+                    if let Some(c) = open(&shallow(u))
+                        && !seen.contains(&c.cell_addr())
+                    {
+                        seen.push(c.cell_addr());
+                        work.push(c.clone());
+                    }
                 }
             }
-        }
-        // A cell at a deeper level (e.g. a quantified arithmetic cell copied
-        // into this instance) keeps `v` in its `lower` / `from` rather than
-        // itself in `v.above`.
-        let mut expanded = true;
-        while expanded {
-            expanded = false;
+            // A deeper open cell keeps a shallower feeder in its `lower` or
+            // `feeders` rather than itself in the feeder's `above`.
+            let mut expanded = false;
             for c in self.cells.iter() {
+                solver_step(1);
                 let addr = c.cell_addr();
-                if seen.contains(&addr) {
+                if seen.contains(&addr) || c.is_bound() {
                     continue;
                 }
-                let holds = c.cell_lower().iter().any(|l| match &shallow(l) {
-                    Type::TVar(u) => seen.contains(&u.cell_addr()),
-                    _ => false,
-                }) || known(c, |k| {
-                    k.from.iter().any(|u| seen.contains(&u.cell_addr()))
-                });
+                let holds =
+                    c.cell_lower().iter().any(|l| match &shallow(l) {
+                        Type::TVar(u) => seen.contains(&u.cell_addr()),
+                        _ => false,
+                    }) || feeders(c).iter().any(|u| seen.contains(&u.cell_addr()));
                 if holds {
                     if singleton(c) {
                         return true;
                     }
                     seen.push(addr);
+                    work.push(c.clone());
                     expanded = true;
                 }
             }
+            if !expanded {
+                return false;
+            }
         }
-        false
     }
 }
 

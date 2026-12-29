@@ -1,7 +1,8 @@
 use super::super::{
-    ScopeMark, Solving, alike, deep,
+    ScopeMark, Solving, TypeSeen, alike, deep,
     fix::{negative_open_vars_in, positive_open_cells},
-    map_cells, rep, shallow, strict_hash_in, union_of,
+    flowing, known, map_cells, open, outflow_cells, quantified, rep, shallow,
+    strict_hash_in, union_of, uses,
 };
 use super::{Pat, SelectUndo, admitted, blind, empty, normalize_sets, nothing, rem::Rem};
 use crate::{
@@ -925,7 +926,7 @@ impl Solving {
             }
             let captured = pat.captures() as u32;
             self.captures.set(self.captures.get() + captured);
-            let r = match (memo, rem) {
+            let r = match (memo.filter(|_| self.bounds_of_empty()), rem) {
                 (Some(memo), Rem::Plain(t)) => {
                     let pat_ptr = pat as *const Pat as usize;
                     let bits = opts.key_bits(self.captures.get() > 0);
@@ -1076,13 +1077,28 @@ impl Solving {
         // a pattern that looks into a declared variable sees its bound,
         // or what the arms before left of it; what it leaves is still
         // the variable, for an arm that names it
+        let mut _bound_guard = None;
         let within = match &cur {
             Rem::Within(w) => Some((w.0.clone(), w.1.clone())),
             Rem::Plain(Type::TVar(v)) => {
-                Some((Type::TVar(v.clone()), Rem::Plain(self.bound_of(env, v))))
+                let bound = match self.enter_bound(v.cell_addr()) {
+                    Some(guard) => {
+                        _bound_guard = Some(guard);
+                        self.bound_of_active(env, v)
+                    }
+                    None => Type::Any,
+                };
+                Some((Type::TVar(v.clone()), Rem::Plain(bound)))
             }
             Rem::Plain(Type::Rigid(v)) => {
-                Some((Type::Rigid(v.clone()), Rem::Plain(self.bound_of_rigid(env, v))))
+                let bound = match self.enter_bound(v.slot_addr()) {
+                    Some(guard) => {
+                        _bound_guard = Some(guard);
+                        self.bound_of_rigid_active(env, v)
+                    }
+                    None => Type::Any,
+                };
+                Some((Type::Rigid(v.clone()), Rem::Plain(bound)))
             }
             _ => None,
         };
@@ -2338,6 +2354,807 @@ impl Solving {
         }
     }
 
+    /// Whether `t` (or what flows into an open non-quantified cell in it)
+    /// carries a writable `&mut` reference in data position.
+    fn holds_mut_ref(env: &Env, t: &Type) -> bool {
+        fn go(
+            env: &Env,
+            t: &Type,
+            seen_cells: &mut AHashSet<usize>,
+            seen_refs: &mut TypeSeen,
+            seen_nodes: &mut PinnedNodeSet,
+        ) -> bool {
+            let s = shallow(t);
+            if !seen_nodes.visit_part(&s) {
+                return false;
+            }
+            ensure_sufficient(|| match &s {
+                Type::ByRef(Mutability::Mut, _) => true,
+                Type::ByRef(Mutability::Shared, e)
+                | Type::Array(e)
+                | Type::List(e)
+                | Type::Error(e) => go(env, e, seen_cells, seen_refs, seen_nodes),
+                Type::Map(m) => {
+                    go(env, &m.key, seen_cells, seen_refs, seen_nodes)
+                        || go(env, &m.value, seen_cells, seen_refs, seen_nodes)
+                }
+                Type::Set(ms) | Type::Tuple(ms) | Type::Variant(_, ms, _) => {
+                    ms.iter().any(|m| go(env, m, seen_cells, seen_refs, seen_nodes))
+                }
+                Type::Struct(fs) => fs
+                    .iter()
+                    .any(|(_, ft, _)| go(env, ft, seen_cells, seen_refs, seen_nodes)),
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => go(env, &filled, seen_cells, seen_refs, seen_nodes),
+                    None => false,
+                },
+                Type::Ref(_) if !s.is_trait_ref(env) => {
+                    if !seen_refs.insert(s.clone()) {
+                        return false;
+                    }
+                    s.lookup_ref(env)
+                        .ok()
+                        .is_some_and(|b| go(env, &b, seen_cells, seen_refs, seen_nodes))
+                }
+                Type::TVar(u) if u.is_open() && !quantified(u) => {
+                    if !seen_cells.insert(u.cell_addr()) {
+                        return false;
+                    }
+                    let mut seen = SmallVec::new();
+                    flowing(u, &mut seen)
+                        .iter()
+                        .any(|l| go(env, l, seen_cells, seen_refs, seen_nodes))
+                }
+                _ => false,
+            })
+        }
+        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_refs = TypeSeen::new();
+        let mut seen_nodes = PinnedNodeSet::new();
+        go(env, t, &mut seen_cells, &mut seen_refs, &mut seen_nodes)
+    }
+
+    /// Collect `(binder, source_type)` pairs for `&mut`-carrying pattern
+    /// positions of `pat` against `t` that are not touched by an undecided
+    /// sibling pattern; also records `&mut` targets still behind an unbound
+    /// pattern (`Whole`, open `Test`, or an open cell whose `&mut` is not yet
+    /// flowing) into `unbound`.
+    fn walk_mut_select_parts(
+        env: &Env,
+        pat: &Pat,
+        t: &Type,
+        memo: &mut LookedMemo,
+        binds: &mut SmallVec<[(TVar, Type); 4]>,
+        mut unbound: Option<&mut SmallVec<[TVar; 8]>>,
+        seen_refs: &mut TypeSeen,
+        touched: &dyn Fn(&TVar) -> bool,
+    ) {
+        let s = shallow(t);
+        if of_another_form(env, pat, &s, memo, &mut false) {
+            return;
+        }
+        ensure_sufficient(|| match (pat, &s) {
+            (_, Type::Set(ms)) => {
+                for m in ms.iter() {
+                    Self::walk_mut_select_parts(
+                        env,
+                        pat,
+                        m,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+            }
+            (_, Type::App(c, x)) if let Some(filled) = Type::app_filled(c, x) => {
+                Self::walk_mut_select_parts(
+                    env, pat, &filled, memo, binds, unbound, seen_refs, touched,
+                );
+            }
+            (_, Type::Ref(_)) if !s.is_trait_ref(env) => {
+                if seen_refs.insert(s.clone())
+                    && let Ok(body) = s.lookup_ref(env)
+                {
+                    Self::walk_mut_select_parts(
+                        env, pat, &body, memo, binds, unbound, seen_refs, touched,
+                    );
+                }
+            }
+            (Pat::Any(None), _)
+            | (Pat::Bool(..), _)
+            | (Pat::Lit(..), _)
+            | (Pat::LitVal(..), _) => (),
+            (Pat::Any(Some(v)), _) => {
+                if Self::holds_mut_ref(env, &s) {
+                    binds.push((v.clone(), s.clone()));
+                    if let Some(unbound) = unbound.as_deref_mut()
+                        && v.is_open()
+                        && !v.cell_lower().iter().any(|l| Self::holds_mut_ref(env, l))
+                    {
+                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                        let mut seen_neg = PinnedKeySet::new();
+                        negative_open_vars_in(
+                            env,
+                            &s,
+                            unbound,
+                            &mut seen_cells,
+                            &mut seen_neg,
+                        );
+                    }
+                }
+            }
+            (Pat::Whole(v, p), _) => {
+                let v_used = !uses(v).is_empty()
+                    || !v.cell_upper().is_empty()
+                    || known(v, |k| !k.sinks.is_empty());
+                if v_used && let Some(unbound) = unbound.as_deref_mut() {
+                    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                    let mut seen_neg = PinnedKeySet::new();
+                    negative_open_vars_in(
+                        env,
+                        &s,
+                        unbound,
+                        &mut seen_cells,
+                        &mut seen_neg,
+                    );
+                }
+                Self::walk_mut_select_parts(
+                    env, p, &s, memo, binds, unbound, seen_refs, touched,
+                );
+            }
+            (Pat::Or(ps), _) => {
+                for p in ps {
+                    Self::walk_mut_select_parts(
+                        env,
+                        p,
+                        &s,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+            }
+            (Pat::Test(_, p), _) => {
+                if open(&s).is_some() {
+                    if let Some(unbound) = unbound.as_deref_mut() {
+                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                        let mut seen_neg = PinnedKeySet::new();
+                        negative_open_vars_in(
+                            env,
+                            &s,
+                            unbound,
+                            &mut seen_cells,
+                            &mut seen_neg,
+                        );
+                    }
+                } else {
+                    Self::walk_mut_select_parts(
+                        env, p, &s, memo, binds, unbound, seen_refs, touched,
+                    );
+                }
+            }
+            (Pat::Tuple(_, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
+                for (p, ft) in ps.iter().zip(ts.iter()) {
+                    Self::walk_mut_select_parts(
+                        env,
+                        p,
+                        ft,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+            }
+            (Pat::Variant(_, tag, ps), Type::Variant(t2, ts, _))
+                if tag == t2 && ps.len() == ts.len() =>
+            {
+                for (p, ft) in ps.iter().zip(ts.iter()) {
+                    Self::walk_mut_select_parts(
+                        env,
+                        p,
+                        ft,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+            }
+            (Pat::Struct(_, fs, _), Type::Struct(ts)) => {
+                for (name, p) in fs {
+                    if let Some((_, ft, _)) = ts.iter().find(|(n, ..)| n == name) {
+                        Self::walk_mut_select_parts(
+                            env,
+                            p,
+                            ft,
+                            memo,
+                            binds,
+                            unbound.as_deref_mut(),
+                            seen_refs,
+                            touched,
+                        );
+                    }
+                }
+            }
+            (Pat::Abs(_, id, p), Type::Abstract { id: have, params }) if id == have => {
+                if let Some(body) = rep(env, have, params) {
+                    Self::walk_mut_select_parts(
+                        env, p, &body, memo, binds, unbound, seen_refs, touched,
+                    );
+                }
+            }
+            (Pat::Elems { elems, open: rest, .. }, Type::Array(e) | Type::List(e)) => {
+                for p in elems {
+                    Self::walk_mut_select_parts(
+                        env,
+                        p,
+                        e,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+                if let Some(Some(v)) = rest
+                    && Self::holds_mut_ref(env, &s)
+                {
+                    binds.push((v.clone(), s.clone()));
+                }
+            }
+            (
+                Pat::ElemsPrefix { elems, tail: rest, .. }
+                | Pat::ElemsSuffix { elems, head: rest, .. },
+                Type::Array(e) | Type::List(e),
+            ) => {
+                for p in elems {
+                    Self::walk_mut_select_parts(
+                        env,
+                        p,
+                        e,
+                        memo,
+                        binds,
+                        unbound.as_deref_mut(),
+                        seen_refs,
+                        touched,
+                    );
+                }
+                if let Some(v) = rest
+                    && Self::holds_mut_ref(env, &s)
+                {
+                    binds.push((v.clone(), s.clone()));
+                }
+            }
+            (_, Type::TVar(u)) if u.is_open() && !quantified(u) => {
+                if touched(u) {
+                    if let Some(unbound) = unbound.as_deref_mut() {
+                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                        let mut seen_neg = PinnedKeySet::new();
+                        negative_open_vars_in(
+                            env,
+                            &s,
+                            unbound,
+                            &mut seen_cells,
+                            &mut seen_neg,
+                        );
+                    }
+                    return;
+                }
+                let mut seen = SmallVec::new();
+                let fl = flowing(u, &mut seen);
+                if fl.is_empty() {
+                    if let Some(unbound) = unbound.as_deref_mut() {
+                        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+                        let mut seen_neg = PinnedKeySet::new();
+                        negative_open_vars_in(
+                            env,
+                            &s,
+                            unbound,
+                            &mut seen_cells,
+                            &mut seen_neg,
+                        );
+                    }
+                } else {
+                    for l in fl {
+                        Self::walk_mut_select_parts(
+                            env,
+                            pat,
+                            &l,
+                            memo,
+                            binds,
+                            unbound.as_deref_mut(),
+                            seen_refs,
+                            touched,
+                        );
+                    }
+                }
+            }
+            _ => (),
+        });
+    }
+
+    /// For waiting selects whose scrutinee waits on an unfixable cell in the
+    /// closing definition, bind `&mut`-carrying pattern positions untouched by
+    /// the undecided part so writes through those references count in the
+    /// definition. Returns true if any new constraint was added.
+    pub(in crate::typ::bounds) fn bind_untouched_select_parts(
+        &mut self,
+        env: &Env,
+        mark: ScopeMark,
+        unfixable: &dyn Fn(&Self, &TVar) -> bool,
+    ) -> Result<bool> {
+        let mut progress = false;
+        let ids = self.selects_since(mark);
+        for &id in ids.iter() {
+            if self.selects[id].waiting.is_empty()
+                || self.selects[id].template.annotated_let()
+            {
+                continue;
+            }
+            let waiting: SmallVec<[Type; 2]> =
+                self.selects[id].waiting.iter().cloned().collect();
+            let template = self.selects[id].template.clone();
+            let mut binds: SmallVec<[(TVar, Type); 4]> = SmallVec::new();
+            for t in &waiting {
+                if t.has_scheme() {
+                    continue;
+                }
+                let td = deep(t);
+                let ins = self.looked(env, id, &td);
+                if !ins.iter().any(|v| unfixable(self, v)) {
+                    continue;
+                }
+                let mut memo = LookedMemo::default();
+                let touched = |u: &TVar| unfixable(self, u);
+                for arm in &template.arms {
+                    let mut seen_refs = TypeSeen::new();
+                    Self::walk_mut_select_parts(
+                        env,
+                        &arm.pat,
+                        &td,
+                        &mut memo,
+                        &mut binds,
+                        None,
+                        &mut seen_refs,
+                        &touched,
+                    );
+                }
+            }
+            for (v, src) in binds {
+                if !v.is_open() {
+                    continue;
+                }
+                if v.cell_lower().iter().any(|l| strictly_identical(l, &src)) {
+                    continue;
+                }
+                let before = v.cell_lower().len();
+                self.constrain(env, &src, &Type::TVar(v.clone()))?;
+                if v.cell_lower().len() > before || !v.is_open() {
+                    progress = true;
+                }
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Collect `&mut`-referenced open cells in `t` that are still behind an
+    /// unbound pattern position of select `id`.
+    pub(in crate::typ::bounds) fn select_unbound_written(
+        &self,
+        env: &Env,
+        id: usize,
+        t: &Type,
+        out: &mut SmallVec<[TVar; 8]>,
+    ) {
+        let template = &self.selects[id].template;
+        let td = deep(t);
+        let mut memo = LookedMemo::default();
+        let mut binds = SmallVec::new();
+        for arm in &template.arms {
+            let mut seen_refs = TypeSeen::new();
+            Self::walk_mut_select_parts(
+                env,
+                &arm.pat,
+                &td,
+                &mut memo,
+                &mut binds,
+                Some(out),
+                &mut seen_refs,
+                &|_| false,
+            );
+        }
+    }
+
+    /// Cells reachable forward from select `id`'s own binders (excluding
+    /// unrelated `&mut` or invariant `Type::App` scrutinee variables).
+    pub(in crate::typ::bounds) fn self_fed_cells(
+        &self,
+        id: usize,
+        cells_mark: usize,
+    ) -> LPooled<AHashSet<usize>> {
+        let lower_into = self.lower_into(cells_mark);
+        let mut self_fed: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: SmallVec<[TVar; 8]> = self.select_cells(id).into_iter().collect();
+        while let Some(c) = work.pop() {
+            if !c.is_open() || !self_fed.insert(c.cell_addr()) {
+                continue;
+            }
+            outflow_cells(&c, Some(&lower_into), true, &mut work);
+        }
+        self_fed
+    }
+
+    /// Collect pattern binder cell addresses in `pat` whose matched position
+    /// in `t` still holds an open cell (so `prebind_decided_parts` only
+    /// prebinds variables extracted from already-decided sibling positions).
+    fn collect_open_pos_binders(
+        env: &Env,
+        pat: &Pat,
+        t: &Type,
+        out: &mut AHashSet<usize>,
+        seen_refs: &mut TypeSeen,
+    ) {
+        let s = shallow(t);
+        if !s.has_free_in_data() {
+            return;
+        }
+        let add_all = |p: &Pat, out: &mut AHashSet<usize>| {
+            let mut cs = SmallVec::new();
+            p.cells(&mut cs);
+            for v in cs {
+                out.insert(v.cell_addr());
+            }
+        };
+        ensure_sufficient(|| match (pat, &s) {
+            (_, Type::Set(ms)) => {
+                for m in ms.iter() {
+                    Self::collect_open_pos_binders(env, pat, m, out, seen_refs);
+                }
+            }
+            (_, Type::App(c, x)) => match Type::app_filled(c, x) {
+                Some(filled) => {
+                    Self::collect_open_pos_binders(env, pat, &filled, out, seen_refs);
+                }
+                None => add_all(pat, out),
+            },
+            (_, Type::Ref(_)) if !s.is_trait_ref(env) => {
+                if seen_refs.insert(s.clone()) {
+                    match s.lookup_ref(env) {
+                        Ok(body) => {
+                            Self::collect_open_pos_binders(
+                                env, pat, &body, out, seen_refs,
+                            );
+                        }
+                        Err(_) => add_all(pat, out),
+                    }
+                }
+            }
+            (Pat::Whole(_, p), _) | (Pat::Test(_, p), _) => {
+                Self::collect_open_pos_binders(env, p, &s, out, seen_refs);
+            }
+            (Pat::Or(ps), _) => {
+                for p in ps {
+                    Self::collect_open_pos_binders(env, p, &s, out, seen_refs);
+                }
+            }
+            (Pat::Tuple(whole, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
+                if let Some(v) = whole {
+                    out.insert(v.cell_addr());
+                }
+                for (p, ft) in ps.iter().zip(ts.iter()) {
+                    Self::collect_open_pos_binders(env, p, ft, out, seen_refs);
+                }
+            }
+            (Pat::Variant(whole, tag, ps), Type::Variant(t2, ts, _))
+                if tag == t2 && ps.len() == ts.len() =>
+            {
+                if let Some(v) = whole {
+                    out.insert(v.cell_addr());
+                }
+                for (p, ft) in ps.iter().zip(ts.iter()) {
+                    Self::collect_open_pos_binders(env, p, ft, out, seen_refs);
+                }
+            }
+            (Pat::Struct(whole, fs, _), Type::Struct(ts)) => {
+                if let Some(v) = whole {
+                    out.insert(v.cell_addr());
+                }
+                for (name, p) in fs {
+                    if let Some((_, ft, _)) = ts.iter().find(|(n, ..)| n == name) {
+                        Self::collect_open_pos_binders(env, p, ft, out, seen_refs);
+                    }
+                }
+            }
+            (Pat::Abs(whole, id, p), Type::Abstract { id: have, params })
+                if id == have =>
+            {
+                if let Some(v) = whole {
+                    out.insert(v.cell_addr());
+                }
+                if let Some(body) = rep(env, have, params) {
+                    Self::collect_open_pos_binders(env, p, &body, out, seen_refs);
+                }
+            }
+            (
+                Pat::Elems { all, elems, open: rest, .. },
+                Type::Array(e) | Type::List(e),
+            ) => {
+                if let Some(v) = all {
+                    out.insert(v.cell_addr());
+                }
+                if let Some(Some(v)) = rest {
+                    out.insert(v.cell_addr());
+                }
+                for p in elems {
+                    Self::collect_open_pos_binders(env, p, e, out, seen_refs);
+                }
+            }
+            (
+                Pat::ElemsPrefix { all, elems, tail: rest, .. }
+                | Pat::ElemsSuffix { all, elems, head: rest, .. },
+                Type::Array(e) | Type::List(e),
+            ) => {
+                if let Some(v) = all {
+                    out.insert(v.cell_addr());
+                }
+                if let Some(v) = rest {
+                    out.insert(v.cell_addr());
+                }
+                for p in elems {
+                    Self::collect_open_pos_binders(env, p, e, out, seen_refs);
+                }
+            }
+            _ => add_all(pat, out),
+        });
+    }
+
+    /// Before fixing cells in `self_fed`, under-approximate `t` by substituting
+    /// positive occurrences of open `self_fed` cells with their current lower
+    /// bounds and route it through select `id`'s arms so decided sibling parts
+    /// (whose matched positions contain no open cells) can widen `self_fed`
+    /// before fixing.
+    pub(in crate::typ::bounds) fn prebind_decided_parts(
+        &mut self,
+        env: &Env,
+        id: usize,
+        t: &Type,
+        self_fed: &AHashSet<usize>,
+    ) -> Result<()> {
+        if self_fed.is_empty() || self.selects[id].template.annotated_let() {
+            return Ok(());
+        }
+        fn approx_positive(
+            env: &Env,
+            t: &Type,
+            self_fed: &AHashSet<usize>,
+            active_cells: &mut SmallVec<[usize; 8]>,
+            seen_refs: &mut TypeSeen,
+        ) -> Type {
+            let s = shallow(t);
+            ensure_sufficient(|| match &s {
+                Type::TVar(c) if c.is_open() && self_fed.contains(&c.cell_addr()) => {
+                    let addr = c.cell_addr();
+                    if active_cells.contains(&addr) {
+                        return Type::Bottom;
+                    }
+                    active_cells.push(addr);
+                    let mut seen = SmallVec::new();
+                    let fl = flowing(c, &mut seen);
+                    let mut parts: SmallVec<[Type; 4]> = SmallVec::new();
+                    for l in fl {
+                        let a =
+                            approx_positive(env, &l, self_fed, active_cells, seen_refs);
+                        if !nothing(&a) {
+                            parts.push(a);
+                        }
+                    }
+                    active_cells.pop();
+                    union_of(parts)
+                }
+                Type::Set(ms) => {
+                    union_of(ms.iter().map(|m| {
+                        approx_positive(env, m, self_fed, active_cells, seen_refs)
+                    }))
+                }
+                Type::Tuple(xs) => {
+                    let mut out: SmallVec<[Type; 4]> = SmallVec::with_capacity(xs.len());
+                    for x in xs.iter() {
+                        let a =
+                            approx_positive(env, x, self_fed, active_cells, seen_refs);
+                        if nothing(&a) {
+                            return Type::Bottom;
+                        }
+                        out.push(a);
+                    }
+                    Type::Tuple(TypSlice::from_iter(out))
+                }
+                Type::Variant(tag, xs, at) => {
+                    let mut out: SmallVec<[Type; 4]> = SmallVec::with_capacity(xs.len());
+                    for x in xs.iter() {
+                        let a =
+                            approx_positive(env, x, self_fed, active_cells, seen_refs);
+                        if nothing(&a) {
+                            return Type::Bottom;
+                        }
+                        out.push(a);
+                    }
+                    Type::Variant(tag.clone(), TypSlice::from_iter(out), *at)
+                }
+                Type::Struct(fs) => {
+                    let mut out: SmallVec<[(ArcStr, Type, WrittenAt); 4]> =
+                        SmallVec::with_capacity(fs.len());
+                    for (n, ft, at) in fs.iter() {
+                        let a =
+                            approx_positive(env, ft, self_fed, active_cells, seen_refs);
+                        if nothing(&a) {
+                            return Type::Bottom;
+                        }
+                        out.push((n.clone(), a, *at));
+                    }
+                    Type::Struct(TypSlice::from_iter(out))
+                }
+                Type::Array(e) => Type::Array(TypArc::new(approx_positive(
+                    env,
+                    e,
+                    self_fed,
+                    active_cells,
+                    seen_refs,
+                ))),
+                Type::List(e) => Type::List(TypArc::new(approx_positive(
+                    env,
+                    e,
+                    self_fed,
+                    active_cells,
+                    seen_refs,
+                ))),
+                Type::Map(m) => Type::map(
+                    approx_positive(env, &m.key, self_fed, active_cells, seen_refs),
+                    approx_positive(env, &m.value, self_fed, active_cells, seen_refs),
+                ),
+                Type::Error(e) => {
+                    let a = approx_positive(env, e, self_fed, active_cells, seen_refs);
+                    if nothing(&a) { Type::Bottom } else { Type::Error(TypArc::new(a)) }
+                }
+                Type::ByRef(Mutability::Shared, e) => Type::ByRef(
+                    Mutability::Shared,
+                    TypArc::new(approx_positive(
+                        env,
+                        e,
+                        self_fed,
+                        active_cells,
+                        seen_refs,
+                    )),
+                ),
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => {
+                        approx_positive(env, &filled, self_fed, active_cells, seen_refs)
+                    }
+                    None => s,
+                },
+                Type::Ref(_) if s.has_free() && !s.is_trait_ref(env) => {
+                    if !seen_refs.insert(s.clone()) {
+                        return s;
+                    }
+                    match s.lookup_ref(env) {
+                        Ok(body) => {
+                            approx_positive(env, &body, self_fed, active_cells, seen_refs)
+                        }
+                        Err(_) => s,
+                    }
+                }
+                _ => s,
+            })
+        }
+
+        let template = self.selects[id].template.clone();
+        let td = deep(t);
+        let mut open_pos_binders: LPooled<AHashSet<usize>> = LPooled::take();
+        for arm in &template.arms {
+            let mut seen_refs = TypeSeen::new();
+            Self::collect_open_pos_binders(
+                env,
+                &arm.pat,
+                &td,
+                &mut open_pos_binders,
+                &mut seen_refs,
+            );
+        }
+        let tracked: SmallVec<[TVar; 8]> = self
+            .cells
+            .iter()
+            .filter(|c| c.is_open() && self_fed.contains(&c.cell_addr()))
+            .cloned()
+            .collect();
+        let max_passes = template.arms.len().clamp(1, 16);
+        for _ in 0..max_passes {
+            let before_lens: SmallVec<[usize; 8]> =
+                tracked.iter().map(|c| c.cell_lower().len()).collect();
+            let mut active = SmallVec::new();
+            let mut seen_refs = TypeSeen::new();
+            let approx = approx_positive(env, &td, self_fed, &mut active, &mut seen_refs);
+            if nothing(&approx) {
+                break;
+            }
+            let mut rem = Rem::Plain(approx);
+            let mut memo = RouteMemo::new();
+            let mut binds: SmallVec<[(TVar, Type); 4]> = SmallVec::new();
+            let last = template.arms.len().saturating_sub(1);
+            for (i, arm) in template.arms.iter().enumerate() {
+                if rem.is_empty() {
+                    break;
+                }
+                let r = self.route_memo(
+                    env,
+                    &arm.pat,
+                    &rem,
+                    RouteOpts {
+                        need_rest: i < last && !arm.guarded,
+                        coarsen_split: false,
+                        under_open_cell: false,
+                    },
+                    Some(&mut memo),
+                )?;
+                if !r.part.is_empty() {
+                    binds.extend(r.binds);
+                }
+                if !arm.guarded {
+                    rem = r.rest;
+                }
+            }
+            let mut name_idx: LPooled<AHashMap<usize, usize>> = LPooled::take();
+            let mut names: LPooled<Vec<(TVar, SmallVec<[Type; 2]>)>> = LPooled::take();
+            for (v, ty) in binds {
+                if !v.is_open()
+                    || nothing(&ty)
+                    || open_pos_binders.contains(&v.cell_addr())
+                    || ty.has_free_in_data()
+                {
+                    continue;
+                }
+                if let Type::TVar(u) = &shallow(&ty)
+                    && u.same_cell(&v)
+                {
+                    continue;
+                }
+                match name_idx.get(&v.cell_addr()).copied() {
+                    Some(idx) => names[idx].1.push(ty),
+                    None => {
+                        let idx = names.len();
+                        name_idx.insert(v.cell_addr(), idx);
+                        names.push((v, SmallVec::from_elem(ty, 1)));
+                    }
+                }
+            }
+            let mut any = false;
+            for (v, ts) in names.drain(..) {
+                let bound_t = self.absorbed(env, &union_of(ts));
+                if nothing(&bound_t) {
+                    continue;
+                }
+                let before = v.cell_lower().len();
+                self.constrain(env, &bound_t, &Type::TVar(v.clone()))?;
+                if v.cell_lower().len() > before || !v.is_open() {
+                    any = true;
+                }
+            }
+            let grew = tracked
+                .iter()
+                .zip(before_lens.iter())
+                .any(|(c, &n)| c.cell_lower().len() > n);
+            if !any && !grew {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Route what waited for a cell; true if anything was. A select waits
     /// while its scrutinee is not `ready`, or a cell an arm looks into is
     /// `awaited`: another pending use still gives it its type.
@@ -2366,10 +3183,11 @@ impl Solving {
                     &mut seen_cells,
                     &mut seen_neg,
                 );
+                let self_fed = self.self_fed_cells(id, mark.cells);
                 // what an arm looks into is fixed; what it only names stays
-                // open for the name's uses to reach. Non-written cells (e.g. a
-                // discriminant beside `&mut x`) fix first so eliminated arms
-                // do not prematurely fix a written target.
+                // open for the name's uses to reach. Non-written, non-self-fed
+                // cells fix first, then remaining non-self-fed cells, and
+                // finally self-fed state after prebinding decided sibling parts.
                 let stuck = loop {
                     let cells = self.looked(env, id, &deep(&t));
                     if cells.is_empty() {
@@ -2392,18 +3210,36 @@ impl Solving {
                     // probe:
                     // design/review-2026-12-26/repro/x-engine-collections-state-binder-fixed-early.gx
                     // (x-engine-collections-03)
-                    let non_written: SmallVec<[TVar; 4]> = cells
+                    let independent: SmallVec<[TVar; 4]> = cells
                         .iter()
-                        .filter(|v| !written.iter().any(|w| w.same_cell(v)))
+                        .filter(|v| {
+                            !written.iter().any(|w| w.same_cell(v))
+                                && !self_fed.contains(&v.cell_addr())
+                        })
                         .cloned()
                         .collect();
-                    let batch = if non_written.is_empty() {
-                        &cells[..]
+                    let non_self_fed: SmallVec<[TVar; 4]> = if independent.is_empty() {
+                        cells
+                            .iter()
+                            .filter(|v| !self_fed.contains(&v.cell_addr()))
+                            .cloned()
+                            .collect()
                     } else {
-                        &non_written[..]
+                        SmallVec::new()
+                    };
+                    let only_self_fed = independent.is_empty() && non_self_fed.is_empty();
+                    let batch = if !independent.is_empty() {
+                        &independent[..]
+                    } else if !non_self_fed.is_empty() {
+                        &non_self_fed[..]
+                    } else {
+                        &cells[..]
                     };
                     if batch.iter().any(|v| awaited(id, v)) {
                         break true;
+                    }
+                    if only_self_fed {
+                        self.prebind_decided_parts(env, id, &t, &self_fed)?;
                     }
                     batch.iter().try_for_each(|v| self.fix(env, v))?;
                     if !batch.iter().any(|v| v.is_bound()) {

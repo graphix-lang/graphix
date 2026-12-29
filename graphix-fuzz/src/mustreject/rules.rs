@@ -1091,3 +1091,42 @@ pub(super) fn partial_struct_any(root: &Expr, cap: usize, out: &mut Vec<RejectPr
         taken += 1;
     }
 }
+
+/// Family 22. A trait method call over a union holding a type variable without
+/// `NoFun` must be refused because the variable could instantiate to a
+/// function type whose runtime form cannot be distinguished at dispatch.
+pub(super) fn trait_union_nofun(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
+    let ExprKind::Block { exprs: block } = &root.kind else { return };
+    let mut taken = 0usize;
+    for si in spread(block.len()) {
+        if taken >= cap {
+            break;
+        }
+        if si + 1 >= block.len() {
+            continue;
+        }
+        if !matches!(block[si].kind, ExprKind::Bind(_)) {
+            continue;
+        }
+        let (src, expect_offset) = match taken % 2 {
+            0 => (
+                "trait Tm__Nf { val m: fn(self) -> i64 }; \
+                 impl Tm__Nf for i64 { let m = |s| s }; \
+                 let tm__nf = 'a: Tm__Nf |x: ['a, i64]| Tm__Nf::m(x)",
+                2,
+            ),
+            _ => ("let tm__nf = 'a: Display |x: ['a, i64]| Display::fmt(x)", 0),
+        };
+        let Some(stmts_in) = parse_stmts(src) else { continue };
+        insert_block_probe(
+            block,
+            si + 1,
+            stmts_in,
+            Family::TraitUnionNoFun,
+            si,
+            &[si + 1 + expect_offset],
+            out,
+        );
+        taken += 1;
+    }
+}
