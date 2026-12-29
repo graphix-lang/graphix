@@ -284,6 +284,9 @@ impl Type {
             (Type::Bound(Bound::NoError), _) => {
                 matches!(other, Type::Bound(Bound::NoError))
             }
+            (Type::Bound(Bound::NoFun), _) => {
+                matches!(other, Type::Bound(Bound::NoFun))
+            }
             (Type::Bound(Bound::Discernible), _) => {
                 matches!(other, Type::Bound(Bound::Discernible))
             }
@@ -425,6 +428,7 @@ impl Type {
                 matches!(other, Type::Bound(Bound::OneNumber))
             }
             Type::Bound(Bound::NoError) => matches!(other, Type::Bound(Bound::NoError)),
+            Type::Bound(Bound::NoFun) => matches!(other, Type::Bound(Bound::NoFun)),
             Type::Bound(Bound::Discernible) => {
                 matches!(other, Type::Bound(Bound::Discernible))
             }
@@ -623,6 +627,7 @@ impl Type {
             Type::Bound(Bound::JsonData) => 32,
             Type::Bound(Bound::TomlData) => 33,
             Type::Bound(Bound::PackData) => 34,
+            Type::Bound(Bound::NoFun) => 35,
         }
     }
 

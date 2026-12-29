@@ -5,8 +5,8 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Bound, CoreTrait, Indiscernible, Mutability, Open, PinnedKeySet, PinnedNodeMap,
-        PinnedNodeSet, SchemeRef, TraitId, Type, TypeDefId, setops::strictly_identical,
-        sub,
+        PinnedNodeSet, RigidRef, SchemeRef, TraitId, Type, TypeDefId,
+        setops::strictly_identical, sub,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -514,6 +514,77 @@ impl Type {
         Self::arms_of(env, t, Self::dispatch_members_of(env, tid, t)?)
     }
 
+    /// Whether no runtime value can inhabit `t`: `Bottom`, an empty primitive
+    /// set, a product (`Tuple`, `Variant`, `Struct`) with an empty part, a
+    /// union whose every member is empty, or an `Abstract`/`Ref` whose
+    /// expansion is empty. Collections (`Array`, `List`, `Map`) have empty
+    /// values (`[]`, `[<>]`, `{}`), so they are never empty.
+    fn is_empty_member(env: &Env, t: &Self) -> bool {
+        fn go(
+            env: &Env,
+            t: &Type,
+            seen_abs: &mut SmallVec<[Type; 4]>,
+            seen_refs: &mut SmallVec<[TypeDefId; 4]>,
+        ) -> bool {
+            ensure_sufficient(|| match t {
+                Type::Bottom => true,
+                Type::Settled(s) => s.is_bottom() || go(env, &s.typ, seen_abs, seen_refs),
+                Type::Primitive(p) => p.is_empty(),
+                Type::TVar(tv) => {
+                    tv.binding().is_some_and(|b| go(env, &b, seen_abs, seen_refs))
+                }
+                Type::App(c, a) => Type::app_filled(c, a)
+                    .is_some_and(|f| go(env, &f, seen_abs, seen_refs)),
+                Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                    ts.iter().any(|c| go(env, c, seen_abs, seen_refs))
+                }
+                Type::Struct(fs) => {
+                    fs.iter().any(|(_, c, _)| go(env, c, seen_abs, seen_refs))
+                }
+                Type::Set(ms) => ms.iter().all(|c| go(env, c, seen_abs, seen_refs)),
+                Type::Abstract { id, params } => {
+                    if seen_abs.len() >= 16
+                        || seen_abs.iter().any(|s| strictly_identical(s, t))
+                    {
+                        return false;
+                    }
+                    let Some(made) = env.abstract_reps.get(id) else {
+                        return false;
+                    };
+                    let body = made.instantiate_with(params);
+                    seen_abs.push(t.clone());
+                    let e = go(env, &body, seen_abs, seen_refs);
+                    seen_abs.pop();
+                    e
+                }
+                Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+                    let key = tr.resolve_peek(env).map(|r| r.def_key());
+                    if let Some(k) = key
+                        && seen_refs.contains(&k)
+                    {
+                        return false;
+                    }
+                    let Ok(body) = t.lookup_ref(env) else {
+                        return false;
+                    };
+                    if body == *t {
+                        return false;
+                    }
+                    if let Some(k) = key {
+                        seen_refs.push(k);
+                    }
+                    let e = go(env, &body, seen_abs, seen_refs);
+                    if key.is_some() {
+                        seen_refs.pop();
+                    }
+                    e
+                }
+                _ => false,
+            })
+        }
+        go(env, t, &mut SmallVec::new(), &mut SmallVec::new())
+    }
+
     fn arms_of(
         env: &Env,
         t: &Self,
@@ -523,6 +594,9 @@ impl Type {
         let mut arms: SmallVec<[Type; 8]> = SmallVec::new();
         let mut shared = false;
         for m in members {
+            if Self::is_empty_member(env, &m) {
+                continue;
+            }
             let mut holder = None;
             for (i, o) in arms.iter().enumerate() {
                 if !o.shares_constructor(&m) {
@@ -843,6 +917,15 @@ impl Type {
     }
 
     fn bound_implies_trait_in(&self, env: &Env, tid: TraitId) -> Result<bool> {
+        self.bound_implies_trait_with(env, tid, false)
+    }
+
+    fn bound_implies_trait_with(
+        &self,
+        env: &Env,
+        tid: TraitId,
+        excludes_fn: bool,
+    ) -> Result<bool> {
         let mut c = self;
         while let Self::Settled(s) = c {
             c = &s.typ;
@@ -893,7 +976,7 @@ impl Type {
                     }
                 }
             }
-            _ => Self::rigid_bound_implements_in(tid, env, c),
+            _ => Self::rigid_bound_implements_in(tid, env, c, excludes_fn),
         }
     }
 
@@ -1193,7 +1276,12 @@ impl Type {
     /// transitive rigid bound that does, an atomic type implementing `tid`, a
     /// composite covered for all subtypes by a single impl, or a union of such
     /// types when `tid` dispatches cleanly by member.
-    fn rigid_bound_implements_in(tid: TraitId, env: &Env, c: &Self) -> Result<bool> {
+    fn rigid_bound_implements_in(
+        tid: TraitId,
+        env: &Env,
+        c: &Self,
+        excludes_fn: bool,
+    ) -> Result<bool> {
         let mut c = c;
         while let Self::Settled(s) = c {
             c = &s.typ;
@@ -1210,9 +1298,10 @@ impl Type {
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, rkey);
+                let ex = excludes_fn || Self::type_excludes_fn(env, c);
                 for b in r.bounds().iter() {
                     let pmark = memo_provisional_mark();
-                    if b.bound_implies_trait_in(env, tid)? {
+                    if b.bound_implies_trait_with(env, tid, ex)? {
                         return Ok(true);
                     }
                     memo_invalidate_provisional_since(pmark);
@@ -1223,7 +1312,7 @@ impl Type {
                 Some(o) => Ok(env.trait_extends(o, tid)),
                 None if is_hole => Ok(env.find_impl(tid, c)?.is_some()),
                 None => {
-                    let cacheable = !c.has_free();
+                    let cacheable = !c.has_free() && !excludes_fn;
                     let id = sub::identity(env, c);
                     let mkey = (tid, true, id);
                     if cacheable && let Some(ans) = memo_get(mkey) {
@@ -1240,7 +1329,7 @@ impl Type {
                         return Ok(false);
                     }
                     let before = memo_snapshot();
-                    let ans = Self::rigid_bound_implements_in(tid, env, &e)?;
+                    let ans = Self::rigid_bound_implements_in(tid, env, &e, excludes_fn)?;
                     if cacheable {
                         memo_record(mkey, ans, before);
                     } else if !ans {
@@ -1280,13 +1369,14 @@ impl Type {
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
                     || (members.len() > 1
+                        && !excludes_fn
                         && members.iter().any(|m| !Self::type_excludes_fn(env, m)))
                 {
                     return Ok(false);
                 }
                 let pmark = memo_provisional_mark();
                 for m in members.iter() {
-                    if !Self::rigid_bound_implements_in(tid, env, m)? {
+                    if !Self::rigid_bound_implements_in(tid, env, m, excludes_fn)? {
                         memo_invalidate_provisional_since(pmark);
                         return Ok(false);
                     }
@@ -1374,7 +1464,7 @@ impl Type {
         }
     }
 
-    // CR claude for claude: [risk/high] (D106) A trait call over a union with a declared
+    // XCR claude for claude: [risk/high] (D106) A trait call over a union with a declared
     // variable in it is now refused at the definition unless the variable is bounded by
     // `Data`: `let f = 'a: Show |x: ['a, null]| Show::show(x)`, `[Array<'a>, null]`,
     // `'q: Display` over `['q, null]`, and `impl<'a: Show> Show for Row<'a>` over a
@@ -1398,6 +1488,14 @@ impl Type {
     // checking, introduce a dedicated `NoFun` bound ('holds no function') in
     // place of `Data` so non-Cast abstracts work, and name `NoFun` clearly in
     // the refusal message.
+    // 2026-12-29 gemini: Implemented D106(b): added Bound::NoFun (holds no function in
+    // dispatch-tested positions; Data/Concrete/PackData/JsonData/TomlData imply NoFun,
+    // non-Cast abstracts satisfy NoFun, OneNumber does not; union-closed), emitted
+    // refusal messages naming NoFun via UndeclaredBound, updated the 4 Data+ language
+    // tests to NoFun+, and documented NoFun in generics.md, polymorphism.md, traits.md,
+    // and graphix-highlight.js. Pinned by
+    // typ::trait_dispatch::test::no_fun_bound_excludes_functions_and_admits_non_cast_abstracts
+    // and lang::traits::rev1229_12_*.
     /// Whether every subtype of `b` has `!dispatch_holds_fn(env)`.
     fn bound_excludes_fn(
         env: &Env,
@@ -1418,11 +1516,12 @@ impl Type {
             }
             Self::Bound(bound) => matches!(
                 bound,
-                Bound::Data
+                Bound::NoFun
+                    | Bound::Data
+                    | Bound::Concrete
                     | Bound::PackData
                     | Bound::JsonData
                     | Bound::TomlData
-                    | Bound::OneNumber
             ),
             Self::TVar(tv) => tv.binding().is_some_and(|t| {
                 Self::bound_excludes_fn(env, &t, memo, active_refs, seen_rigids, cycles)
@@ -1525,7 +1624,7 @@ impl Type {
     }
 
     /// Whether every subtype of `t` has `!dispatch_holds_fn(env)`.
-    fn type_excludes_fn(env: &Env, t: &Self) -> bool {
+    pub(super) fn type_excludes_fn(env: &Env, t: &Self) -> bool {
         let mut memo: LPooled<AHashMap<u128, bool>> = LPooled::take();
         let mut active_refs: SmallVec<[u128; 4]> = SmallVec::new();
         let mut seen_rigids: SmallVec<[usize; 4]> = SmallVec::new();
@@ -1540,63 +1639,164 @@ impl Type {
         )
     }
 
-    /// Whether a union-dispatch member is/holds a function or contains a
-    /// `Type::Rigid` in a dispatch-tested position that can instantiate to one.
-    fn dispatch_member_holds_fn(env: &Env, m: &Self) -> bool {
-        m.dispatch_holds_fn(env) || Self::member_rigid_may_hold_fn(env, m)
+    /// Whether `NoFun ⊇ self` holds as the type stands: no function in any
+    /// dispatch-tested position, no `Any` or untyped container primitive, and
+    /// against fixed quantifiers (`rigid`) every reached rigid variable implies
+    /// `NoFun`. Open cells are admitted.
+    pub(super) fn no_fun_holds(
+        &self,
+        env: &Env,
+        rigid: super::tvar::RigidCheck,
+    ) -> Result<bool> {
+        fn go(
+            env: &Env,
+            t: &Type,
+            rigid: super::tvar::RigidCheck,
+            memo: &mut AHashMap<u128, bool>,
+            active_refs: &mut SmallVec<[u128; 4]>,
+            cycles: &mut u64,
+        ) -> bool {
+            ensure_sufficient(|| match t {
+                Type::Settled(s) => go(env, &s.typ, rigid, memo, active_refs, cycles),
+                Type::Bottom | Type::Scheme(_) => true,
+                Type::Any | Type::Fn(_) => false,
+                Type::Primitive(p) => {
+                    !p.intersects(Typ::Array | Typ::Map | Typ::Error | Typ::Abstract)
+                }
+                Type::Bound(b) => matches!(
+                    b,
+                    Bound::NoFun
+                        | Bound::Data
+                        | Bound::Concrete
+                        | Bound::PackData
+                        | Bound::JsonData
+                        | Bound::TomlData
+                ),
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => go(env, &b, rigid, memo, active_refs, cycles),
+                    None => true,
+                },
+                Type::Rigid(r) => match rigid.is_fixed(r) {
+                    true => Type::type_excludes_fn(env, t),
+                    false => true,
+                },
+                Type::App(c, a) => match Type::app_filled(c, a) {
+                    Some(filled) => go(env, &filled, rigid, memo, active_refs, cycles),
+                    None => go(env, a, rigid, memo, active_refs, cycles),
+                },
+                Type::Ref(tr) => {
+                    if env.trait_of_ref(tr).is_some() {
+                        return false;
+                    }
+                    let key = sub::identity(env, t);
+                    if let Some(&ans) = memo.get(&key) {
+                        return ans;
+                    }
+                    if active_refs.contains(&key) {
+                        *cycles = cycles.wrapping_add(1);
+                        return true;
+                    }
+                    let Ok(body) = t.lookup_ref(env) else {
+                        return false;
+                    };
+                    if body == *t {
+                        return false;
+                    }
+                    let before = *cycles;
+                    active_refs.push(key);
+                    let ans = go(env, &body, rigid, memo, active_refs, cycles);
+                    active_refs.pop();
+                    if *cycles == before {
+                        memo.insert(key, ans);
+                    }
+                    ans
+                }
+                Type::Abstract { params, .. } => {
+                    params.iter().all(|p| go(env, p, rigid, memo, active_refs, cycles))
+                }
+                Type::Array(e) | Type::List(e) | Type::Error(e) | Type::ByRef(_, e) => {
+                    go(env, e, rigid, memo, active_refs, cycles)
+                }
+                Type::Map(m) => {
+                    go(env, &m.key, rigid, memo, active_refs, cycles)
+                        && go(env, &m.value, rigid, memo, active_refs, cycles)
+                }
+                Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                    ts.iter().all(|c| go(env, c, rigid, memo, active_refs, cycles))
+                }
+                Type::Struct(fs) => fs
+                    .iter()
+                    .all(|(_, c, _)| go(env, c, rigid, memo, active_refs, cycles)),
+                Type::Hole | Type::Param(_) | Type::Local(_) => false,
+            })
+        }
+        let mut memo: LPooled<AHashMap<u128, bool>> = LPooled::take();
+        let mut active_refs: SmallVec<[u128; 4]> = SmallVec::new();
+        let mut cycles = 0u64;
+        Ok(go(env, self, rigid, &mut memo, &mut active_refs, &mut cycles))
     }
 
-    /// Whether a `Type::Rigid` in a dispatch-tested position of `t` (same
-    /// positions [`Self::dispatch_holds_fn`] walks) can instantiate to a type
-    /// holding a function.
-    fn member_rigid_may_hold_fn(env: &Env, t: &Self) -> bool {
+    /// Whether a union-dispatch member is/holds a function or contains a
+    /// `Type::Rigid` in a dispatch-tested position that can instantiate to one.
+    pub(super) fn dispatch_member_holds_fn(env: &Env, m: &Self) -> bool {
+        m.dispatch_holds_fn(env) || Self::member_rigid_holding_fn(env, m).is_some()
+    }
+
+    /// The first `Type::Rigid` in a dispatch-tested position of `t` (same
+    /// positions [`Self::dispatch_holds_fn`] walks) that can instantiate to a
+    /// type holding a function.
+    pub(super) fn member_rigid_holding_fn(env: &Env, t: &Self) -> Option<RigidRef> {
         if !t.has_rigid() {
-            return false;
+            return None;
         }
         fn walk(
             env: &Env,
             t: &Type,
             seen: &mut PinnedNodeSet,
             seen_refs: &mut AHashSet<u128>,
-        ) -> bool {
+        ) -> Option<RigidRef> {
             if !t.has_rigid() {
-                return false;
+                return None;
             }
             ensure_sufficient(|| match t {
                 Type::Settled(s) => walk(env, &s.typ, seen, seen_refs),
                 Type::TVar(tv) => {
-                    tv.binding().is_some_and(|b| walk(env, &b, seen, seen_refs))
+                    tv.binding().and_then(|b| walk(env, &b, seen, seen_refs))
                 }
-                Type::Rigid(_) => !Type::type_excludes_fn(env, t),
-                Type::Fn(_) => true,
+                Type::Rigid(r) => (!Type::type_excludes_fn(env, t)).then(|| r.clone()),
+                Type::Fn(_) => None,
                 Type::App(c, a) => {
-                    Type::app_filled(c, a).is_some_and(|f| walk(env, &f, seen, seen_refs))
+                    Type::app_filled(c, a).and_then(|f| walk(env, &f, seen, seen_refs))
                 }
                 Type::Ref(tr) => {
                     if env.trait_of_ref(tr).is_some() {
-                        return false;
+                        return None;
                     }
                     let key = sub::identity(env, t);
                     if !seen_refs.insert(key) {
-                        return false;
+                        return None;
                     }
                     match t.lookup_ref(env) {
                         Ok(body) if body != *t => walk(env, &body, seen, seen_refs),
-                        _ => false,
+                        _ => None,
                     }
                 }
                 Type::Abstract { params, .. } => {
-                    params.iter().any(|p| walk(env, p, seen, seen_refs))
+                    params.iter().find_map(|p| walk(env, p, seen, seen_refs))
                 }
                 t => {
                     if !seen.visit_part(t) {
-                        return false;
+                        return None;
                     }
-                    t.try_for_each_child(&mut |c| match walk(env, c, seen, seen_refs) {
-                        true => std::ops::ControlFlow::Break(()),
-                        false => std::ops::ControlFlow::Continue(()),
-                    })
-                    .is_break()
+                    match t.try_for_each_child(&mut |c| match walk(
+                        env, c, seen, seen_refs,
+                    ) {
+                        Some(r) => std::ops::ControlFlow::Break(r),
+                        None => std::ops::ControlFlow::Continue(()),
+                    }) {
+                        std::ops::ControlFlow::Break(r) => Some(r),
+                        std::ops::ControlFlow::Continue(()) => None,
+                    }
                 }
             })
         }
@@ -1658,7 +1858,7 @@ impl Type {
         Ok(true)
     }
 
-    // CR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
+    // XCR claude for claude: [bug/low] The check accepts a generic over ``[`Some('a),
     // `None]`` that the build refuses: with an impl for `` `Some('a)`` and one for ``
     // `None``, `` let f = 'a: Data |x: [`Some('a), `None]| Show::show(x); f(`None) ``
     // fails to build with ``pattern `Some(_) will never match``. The dispatch arm the
@@ -1666,6 +1866,13 @@ impl Type {
     // Older than 4429f6c87. probe:
     // design/review-2026-12-26/repro/rev1229-19-variant-none-build-refused.gx
     // (rev1229-19)
+    // 2026-12-29 gemini: Filtered uninhabited union members out of
+    // Type::dispatch_arms_of via is_empty_member and lowered lower_trait_union with
+    // the inhabited member union as scrutinee type (or lower_bottom_self when all
+    // members are empty), eliminating dead-arm and missing-case refusals at concrete
+    // calls. Pinned by
+    // typ::trait_dispatch::test::dispatch_arms_drops_uninhabited_members and
+    // lang::traits::rev1229_19_*.
     fn trait_holds_in(tid: TraitId, env: &Env, t: &Self, may_fit: bool) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {
@@ -1747,9 +1954,10 @@ impl Type {
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, key);
+                let excludes_fn = Self::type_excludes_fn(env, t);
                 for c in r.bounds().iter() {
                     let pmark = memo_provisional_mark();
-                    if c.bound_implies_trait_in(env, tid)? {
+                    if c.bound_implies_trait_with(env, tid, excludes_fn)? {
                         return Ok(true);
                     }
                     memo_invalidate_provisional_since(pmark);

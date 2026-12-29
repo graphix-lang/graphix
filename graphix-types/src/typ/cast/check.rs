@@ -617,6 +617,7 @@ impl Type {
                 | Bound::Concrete
                 | Bound::Singleton
                 | Bound::NoError
+                | Bound::NoFun
                 | Bound::Discernible => true,
             }),
             _ => None,

@@ -285,7 +285,11 @@ impl Requirement {
         // only in the view of its body
         ctx.with_restored(def.env.clone(), |ctx| {
             let mut facts = analysis::method_def_facts(def, m, ctx);
-            if inits.captures_varying(def, ctx) {
+            let varying = facts
+                .is_pure_function()
+                .then(|| inits.captures_varying(def, ctx))
+                .flatten();
+            if varying.is_some() {
                 facts = facts.join(LambdaFacts::READS_WRITTEN)
             }
             for name in requires.iter() {
@@ -293,9 +297,15 @@ impl Requirement {
                 if let Some(message) =
                     analysis::assertion_failure(kind, def, Some(facts), ctx)
                 {
-                    return Err(anyhow!(
-                        "method {method} of trait {trait_name} requires {message}"
-                    )
+                    return Err(match (kind, &varying) {
+                        (DefAssertionKind::Pure, Some(why)) => anyhow!(
+                            "method {method} of trait {trait_name} requires {message} \
+                             ({why})"
+                        ),
+                        _ => anyhow!(
+                            "method {method} of trait {trait_name} requires {message}"
+                        ),
+                    }
                     .at(at));
                 }
             }
@@ -2731,7 +2741,10 @@ impl CallSite {
                 return Err(why.at(&self.spec));
             }
             let members = Type::dispatch_arms_of(&ctx.env, def.id, &self_t)?;
-            return self.lower_trait_union(ctx, &def, tm.index, &self_t, &members);
+            if members.is_empty() {
+                return self.lower_bottom_self(ctx);
+            }
+            return self.lower_trait_union(ctx, &def, tm.index, &members);
         }
         // A constructor trait selects by the receiver's outermost form.
         if def.hole {
@@ -2892,7 +2905,6 @@ impl CallSite {
         ctx: &mut CompileCtx,
         def: &TraitDef,
         index: usize,
-        self_t: &Type,
         members: &[Type],
     ) -> Result<Option<Node>> {
         let m = &def.methods[index];
@@ -2981,6 +2993,10 @@ impl CallSite {
             arg: Arc::new(mk(ExprKind::Ref { name: ModPath::from([literal!("#s")]) })),
             arms: Arc::from_iter(arms),
         }));
+        let scrutinee_t = match members {
+            [only] => only.clone(),
+            ms => Type::Set(TypSlice::from_iter(ms.iter().cloned())),
+        };
         let scope = self.scope.clone();
         let node = lower_over_operands(
             ctx,
@@ -2989,7 +3005,7 @@ impl CallSite {
             &spec,
             self.top_id,
             operands.drain(..).map(|(n, node)| {
-                let typ = (n == "#s").then(|| self_t.clone());
+                let typ = (n == "#s").then(|| scrutinee_t.clone());
                 (n, node, typ)
             }),
             select,

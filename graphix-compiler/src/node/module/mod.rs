@@ -896,8 +896,9 @@ impl Module {
         })
     }
 
-    /// Map each signature `BindId` to its impl binding's `LambdaDef`, and
-    /// to the builtin it names, so cross-module calls resolve statically.
+    /// Map each immutable alias binding and signature `BindId` to its target's
+    /// `LambdaDef` or builtin info, so cross-module calls and sibling aliases
+    /// (`let g = m0::h0`) resolve statically once parallel module tasks join.
     /// Returns whether any new mapping was inserted.
     pub(crate) fn proxy_lambda_defs(&self, ctx: &mut CompileCtx) -> bool {
         // a dynamic body's outer bindings are rebound at each load, so a
@@ -905,7 +906,51 @@ impl Module {
         if let Body::Dynamic { .. } = self.body {
             return false;
         }
+        fn propagate_aliases(nodes: &[Node], ctx: &mut CompileCtx, changed: &mut bool) {
+            for n in nodes {
+                match n.view() {
+                    crate::NodeView::Bind(b) => {
+                        let Some(id) = b.pattern.single_bind_id() else { continue };
+                        if ctx.var_written(id)
+                            || ctx.env.by_id.get(&id).is_some_and(|e| e.mutable)
+                        {
+                            continue;
+                        }
+                        let mut val = &b.node;
+                        while let crate::NodeView::ExplicitParens(p) = val.view() {
+                            val = &p.n;
+                        }
+                        let crate::NodeView::Ref(r) = val.view() else { continue };
+                        if ctx.var_written(r.id)
+                            || ctx.env.by_id.get(&r.id).is_some_and(|e| e.mutable)
+                        {
+                            continue;
+                        }
+                        if !ctx.bind_to_lambda.contains_key(&id)
+                            && let Some(fv) = ctx.bind_to_lambda.get(&r.id).cloned()
+                        {
+                            ctx.bind_to_lambda.insert(id, fv);
+                            *changed = true;
+                        }
+                        if !ctx.builtin_bindings.contains_key(&id)
+                            && let Some(info) = ctx.builtin_bindings.get(&r.id).cloned()
+                        {
+                            ctx.builtin_bindings.insert(id, info);
+                            *changed = true;
+                        }
+                    }
+                    crate::NodeView::Block(blk) => {
+                        propagate_aliases(&blk.children, ctx, changed);
+                    }
+                    crate::NodeView::Module(m) => {
+                        *changed |= m.proxy_lambda_defs(ctx);
+                    }
+                    _ => (),
+                }
+            }
+        }
         let mut changed = false;
+        propagate_aliases(&self.loaded.nodes, ctx, &mut changed);
         for Proxy { inner, outer, .. } in self.loaded.proxy.iter() {
             let hit = ctx.bind_to_lambda.contains_key(inner);
             if crate::dbgenv::gxdbg_resolve() {

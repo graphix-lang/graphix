@@ -2233,6 +2233,7 @@ fn list_is_a_reserved_type_name() {
         "Singleton",
         "OneNumber",
         "NoError",
+        "NoFun",
         "Discernible",
         "Ordered",
         "PackData",

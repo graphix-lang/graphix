@@ -607,8 +607,8 @@ run!(
         impl<'a, 'b> Show for ('a, 'b) { let show = |x| "tup" };
         type B<'a> = Abstract<Array<'a>>;
         impl<'a> Show for B<'a> { let show = |x| "box" };
-        let f = 'a: Data + Show |x: ['a, null]| Show::show(x);
-        let g = 'a: Data |x: [Array<'a>, null]| Show::show(x);
+        let f = 'a: NoFun + Show |x: ['a, null]| Show::show(x);
+        let g = 'a: NoFun |x: [Array<'a>, null]| Show::show(x);
         let t: [(i64, i64), (string, string)] = (1, 1);
         let u: [(i64, [i64, string]), ([i64, string], [i64, string])] = (1, 1);
         let b: B<[i64, string]> = B([1]);
@@ -741,7 +741,7 @@ run!(
         let y: [(L<i64>, i64), (L<string>, string)] = l;
         let p: (P<string>, i64) = (("a", 1), 1);
         let z: [(P<i64>, i64), (P<string>, i64)] = p;
-        let g = 'a: Data |x: [W<'a>, W<i64>]| Show::show(x);
+        let g = 'a: NoFun |x: [W<'a>, W<i64>]| Show::show(x);
         let ws: W<string> = W(["a", "b"]);
         let wi: W<i64> = W([1]);
         let result = "[Show::show(x)] [Show::show(y)] [Show::show(z)] [g(ws)] [g(wi)]"
@@ -758,7 +758,7 @@ run!(
         trait Show { val show: fn(self) -> string };
         type W<'a> = Abstract<Array<'a>>;
         impl<'a> Show for W<'a> { let show = |x| "w [array::len(x.0)]" };
-        let g = 'a: Data |x: [W<'a>, W<i64>]| Show::show(x);
+        let g = 'a: NoFun |x: [W<'a>, W<i64>]| Show::show(x);
         let e = W([]);
         let wi: W<i64> = W([1]);
         let result = "[g(e)] [g(wi)]"
@@ -8215,8 +8215,8 @@ run!(
 run!(
     core_eq_undecided_bottom_param_dedup_matches_eq,
     r#"{
-        type Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>;
-        impl<'a: Discernible> Eq for Opt<'a> {
+        type Opt<'a: Ordered> = Abstract<[`None, `Some('a)]>;
+        impl<'a: Ordered> Eq for Opt<'a> {
             let eq = |a, b| a.0 == b.0;
             let hash = |a| select a.0 { `None => 0, `Some(x) => x }
         };
@@ -9164,8 +9164,8 @@ run!(
 run!(
     d100_eq_parametric_calls_eq_eq_on_param,
     r#"{
-        type Box<'a: Discernible> = Abstract<(i64, ['a, null])>;
-        impl<'a: Discernible> Eq for Box<'a> { let eq = |a, b| Eq::eq(a.0.1, b.0.1) };
+        type Box<'a: Ordered> = Abstract<(i64, ['a, null])>;
+        impl<'a: Ordered> Eq for Box<'a> { let eq = |a, b| Eq::eq(a.0.1, b.0.1) };
         let u: Any = Box((1, [1]));
         let v: Any = Box((2, ["a"]));
         let w: Any = Box((3, [1]));
@@ -9190,8 +9190,8 @@ run!(
 run!(
     d100_eq_parametric_method_holds_a_let_rec,
     r#"{
-        type Stack<'a: Discernible> = Abstract<List<'a>>;
-        impl<'a: Discernible> Eq for Stack<'a> {
+        type Stack<'a: Ordered> = Abstract<List<'a>>;
+        impl<'a: Ordered> Eq for Stack<'a> {
             let eq = |a, b| {
                 let rec go = |x: List<'a>, y: List<'a>| -> bool select (x, y) {
                     ([<>], [<>]) => true,
@@ -9214,8 +9214,8 @@ run!(
 run!(
     d100_eq_parametric_inner_function_captures_the_payload,
     r#"{
-        type T<'a: Discernible> = Abstract<'a>;
-        impl<'a: Discernible> Eq for T<'a> {
+        type T<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Eq for T<'a> {
             let eq = |a, b| { let av = a.0; let f = |x: 'b| (x, av); f(1).1 == b.0 }
         };
         let u: Any = T(1);
@@ -9228,8 +9228,8 @@ run!(
 run!(
     d100_eq_parametric_labelled_default_reads_the_payload,
     r#"{
-        type T<'a: Discernible> = Abstract<'a>;
-        impl<'a: Discernible> Eq for T<'a> {
+        type T<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Eq for T<'a> {
             let eq = |a, b| { let f = |#d: 'a = a.0, x: 'a| d == x; f(b.0) }
         };
         let u: Any = T(1);
@@ -9366,7 +9366,7 @@ run!(
 run!(
     display_fmt_through_a_second_function_refused,
     r#"{
-        let show = 'q: Data + Display |x: ['q, null]| Display::fmt(x);
+        let show = 'q: NoFun + Display |x: ['q, null]| Display::fmt(x);
         let through = |x| show(x);
         let u: [Array<i64>, Array<string>] = [1];
         through(u)
@@ -9379,7 +9379,7 @@ run!(
     display_fmt_of_a_declared_variable,
     r#"{
         type W = Abstract<i64>;
-        let some = 'q: Data + Display |x: ['q, null]| Display::fmt(x);
+        let some = 'q: NoFun + Display |x: ['q, null]| Display::fmt(x);
         let number = 'q: Number |x: ['q, null]| Display::fmt(x);
         let few = 'q: [W, {x: i64}, (i64, string), Array<i64>] |x: 'q| Display::fmt(x);
         let tagged = 'q: [`N, `C([i64, string])] |x: 'q| Display::fmt(x);
@@ -9666,7 +9666,7 @@ run!(
         let g = |v: i64| v + 1;
         P(f) == P(g)
     }"#,
-    refused("does not implement Display");
+    refused("write 'q: NoFun");
     FuseExpect::None
 );
 
@@ -9679,7 +9679,7 @@ run!(
         let h = 'r: Ordered + Display |y: 'r| some(y);
         h(Q((|v: i64| v, 1)))
     }"#,
-    refused("does not implement Display");
+    refused("write 'q: Ordered + Display + NoFun");
     FuseExpect::None
 );
 
@@ -9689,7 +9689,7 @@ run!(
         let some = 'q: Concrete + Display |x: ['q, null]| Display::fmt(x);
         some(|v: i64| v)
     }"#,
-    refused("does not implement Display");
+    refused("is not data");
     FuseExpect::None
 );
 
@@ -9720,7 +9720,7 @@ run!(
         let u: U = null;
         Display::fmt(u)
     }"#,
-    refused("Display does not contain U");
+    refused("a Display call over U tests each member, and fn(x: i64) -> i64 is a function");
     FuseExpect::None
 );
 
@@ -10304,3 +10304,579 @@ async fn pure_method_in_dynamic_module_captures_host_varying_helper_refused(
 }
 
 modes!(pure_method_in_dynamic_module_captures_host_varying_helper_refused);
+
+run!(
+    rev1229_12_nullable_generic_refusal_names_no_fun,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl Show for null { let show = |x| "null" };
+        let f = 'a: Show |x: ['a, null]| Show::show(x);
+        f(1)
+    }"#,
+    refused("write 'a: Show + NoFun");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_nullable_generic_with_no_fun_admits_non_cast_abstract,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl Show for null { let show = |x| "null" };
+        type C = Abstract<i64>;
+        impl Show for C { let show = |x| "c[x.0]" };
+        type H = Abstract<fn(x: i64) -> i64>;
+        impl Show for H { let show = |x| "h" };
+        let f = 'a: Show + NoFun |x: ['a, null]| Show::show(x);
+        "[f(1)] [f(C(2))] [f(H(|x| x))] [f(null)]"
+    }"#,
+    is(Value::from("i1 c2 h null"))
+);
+
+run!(
+    rev1229_12_nullable_generic_impl_refusal_names_no_fun,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl Show for null { let show = |x| "null" };
+        type Row<'a> = Abstract<{cell: ['a, null], n: i64}>;
+        impl<'a: Show> Show for Row<'a> { let show = |r| "[r.0.n]: [Show::show(r.0.cell)]" };
+        let row: Row<i64> = Row({cell: 3, n: 1});
+        Show::show(row)
+    }"#,
+    refused("write 'a: Show + NoFun");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_nullable_generic_impl_with_no_fun_accepted,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl Show for null { let show = |x| "null" };
+        type C = Abstract<i64>;
+        impl Show for C { let show = |x| "c[x.0]" };
+        type Row<'a> = Abstract<{cell: ['a, null], n: i64}>;
+        impl<'a: Show + NoFun> Show for Row<'a> { let show = |r| "[r.0.n]: [Show::show(r.0.cell)]" };
+        let r1: Row<i64> = Row({cell: 3, n: 1});
+        let r2: Row<C> = Row({cell: C(2), n: 2});
+        let r3: Row<C> = Row({cell: null, n: 3});
+        "[Show::show(r1)] | [Show::show(r2)] | [Show::show(r3)]"
+    }"#,
+    is(Value::from("1: i3 | 2: c2 | 3: null"))
+);
+
+run!(
+    rev1229_12_hole_through_a_function_refused_without_no_fun,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl Show for fn(x: i64) -> i64 { let show = |x| "fn" };
+        impl Show for null { let show = |x| "null" };
+        let f = 'a: Show + NoFun |x: ['a, null]| Show::show(x);
+        let through = 'b: Show |x: 'b| f(x);
+        through(|x: i64| x)
+    }"#,
+    refused("add NoFun to the bound of 'b");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_hole_through_a_function_refuses_fn_at_call,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl Show for fn(x: i64) -> i64 { let show = |x| "fn" };
+        impl Show for null { let show = |x| "null" };
+        let f = 'a: Show + NoFun |x: ['a, null]| Show::show(x);
+        let through = 'b: Show + NoFun |x: 'b| f(x);
+        through(|x: i64| x)
+    }"#,
+    refused("must be NoFun here");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_hole_impl_eq_structural_refusal_names_no_fun,
+    r#"{
+        trait Show { #[pure] val show: fn(self) -> string };
+        impl<'a> Show for ('a, i64) { let show = |p| "pair" };
+        impl Show for null { let show = |_| "null" };
+        type P<'a> = Abstract<'a>;
+        let h = |x: [('q, i64), null]| Show::show(x);
+        impl<'a> Eq for P<'a> { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) };
+        let f = |v: i64| v;
+        let g = |v: i64| v + 1;
+        P(f) == P(g)
+    }"#,
+    refused("write 'q: NoFun");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_hole_impl_eq_with_no_fun_runs_custom_eq_and_refuses_fn,
+    r#"{
+        trait Show { #[pure] val show: fn(self) -> string };
+        impl<'a> Show for ('a, i64) { let show = |p| "pair" };
+        impl Show for null { let show = |_| "null" };
+        type P<'a: NoFun> = Abstract<'a>;
+        let h = 'q: NoFun |x: [('q, i64), null]| Show::show(x);
+        impl<'a: NoFun> Eq for P<'a> { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) };
+        type C = Abstract<i64>;
+        (P(1) == P(2), P(C(1)) == P(C(2)))
+    }"#,
+    prints("[true, true]")
+);
+
+run!(
+    rev1229_12_hole_impl_eq_with_no_fun_refuses_fn_instantiation,
+    r#"{
+        trait Show { #[pure] val show: fn(self) -> string };
+        impl<'a> Show for ('a, i64) { let show = |p| "pair" };
+        impl Show for null { let show = |_| "null" };
+        type P<'a: NoFun> = Abstract<'a>;
+        let h = 'q: NoFun |x: [('q, i64), null]| Show::show(x);
+        impl<'a: NoFun> Eq for P<'a> { let eq = |a, b| h((a.0, 1)) == h((b.0, 1)) };
+        let f = |v: i64| v;
+        P(f) == P(f)
+    }"#,
+    refused("must be NoFun here");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_data_bounds_imply_no_fun_and_rigid_union_with_no_fun_works,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a> Show for Array<'a> { let show = |_| "arr" };
+        impl Show for null { let show = |_| "null" };
+        let f = 'a: NoFun |x: 'a| x;
+        let from_data = 'a: Data |x: 'a| f(x);
+        let from_conc = 'a: Concrete |x: 'a| f(x);
+        let from_pack = 'a: PackData |x: 'a| f(x);
+        let from_json = 'a: JsonData |x: 'a| f(x);
+        let from_toml = 'a: TomlData |x: 'a| f(x);
+        let h = 'q: NoFun, 'r: [Array<'q>, null] |x: 'r| Show::show(x);
+        let a: Array<i64> = [1];
+        (from_data(1), from_conc(2), from_pack(3), from_json(4), from_toml(5), h(a), h(null))
+    }"#,
+    prints(r#"[i64:1, i64:2, i64:3, i64:4, i64:5, "arr", "null"]"#)
+);
+
+run!(
+    rev1229_12_no_fun_refuses_nested_rigid_and_late_fn_write,
+    r#"{
+        let f = 'a: NoFun |x: 'a| x;
+        let g = 'b: Any |y: Array<'b>| f(y);
+        g([|v: i64| v])
+    }"#,
+    refused("to be NoFun");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_no_fun_refuses_late_fn_write_into_array,
+    r#"{
+        let mut z = never();
+        let f = 'a: NoFun |x: 'a| x;
+        let _ = f([z]);
+        z <- |v: i64| v;
+        0
+    }"#,
+    refused("must be NoFun here");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_one_number_does_not_imply_no_fun,
+    r#"{
+        let f = 'a: NoFun |x: 'a| x;
+        let g = 'b: OneNumber |x: 'b| f(x);
+        g(|v: i64| v)
+    }"#,
+    refused("add NoFun to the bound of 'b");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_12_no_fun_gxi_interface_must_be_declared,
+    refused("the implementation requires 'a: NoFun, which the signature does not declare"),
+    "/test.gx" => "mod m; let result = m::f(1)",
+    "/test/m.gxi" => "val f: fn<'a: Any>(x: 'a) -> 'a;",
+    "/test/m.gx" => "let f = 'q: NoFun |x: 'q| -> 'q x"
+    ; FuseExpect::None
+);
+
+run!(
+    rev1229_12_no_fun_gxi_interface_accepts_declared_and_non_cast_abstract,
+    is(Value::from("c7 null")),
+    "/test.gx" => r#"
+        mod m;
+        type C = Abstract<i64>;
+        impl m::Show for C { let show = |c| "c[c.0]" };
+        let result = "[m::f(C(7))] [m::f(null)]"
+    "#,
+    "/test/m.gxi" => r#"
+        trait Show { val show: fn(self) -> string };
+        val f: fn<'a: Show + NoFun>(x: ['a, null]) -> string;
+    "#,
+    "/test/m.gx" => r#"
+        impl Show for null { let show = |_| "null" };
+        let f = 'a: Show + NoFun |x: ['a, null]| Show::show(x)
+    "#
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn rev1229_13_mutually_recursive_trait_methods_scale_polynomially() -> Result<()> {
+    const N: usize = 10;
+    let run_clique = |impure: bool| async move {
+        let (tx, _rx) = mpsc::channel(100);
+        let mut src = String::from("trait S { val s: fn(self) -> string };\n");
+        for i in 0..N {
+            let fields = (0..N)
+                .map(|j| format!("k{j}: Array<T{j}>"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            src.push_str(&format!("type T{i} = Abstract<{{{fields}, v: i64}}>;\n"));
+        }
+        for i in 0..N {
+            let calls = (0..N)
+                .map(|j| format!(" [array::map(t.0.k{j}, |x| S::s(x))]"))
+                .collect::<String>();
+            let head = if impure && i == N - 1 { "[count(t.0.v)]" } else { "[t.0.v]" };
+            src.push_str(&format!(
+                "impl S for T{i} {{ let s = |t| \"{head}{calls}\" }};\n"
+            ));
+        }
+        src.push_str("impl Display for T0 { let fmt = |t| S::s(t) };\n");
+        let empty = (0..N).map(|j| format!("k{j}: []")).collect::<Vec<_>>().join(", ");
+        src.push_str(&format!("let result = \"[T0({{{empty}, v: 1}})]\""));
+        let ctx =
+            TestCtx::start(config(tx, &crate::TEST_REGISTER, vec![], |_| {})?).await?;
+        let t0 = std::time::Instant::now();
+        let res = ctx.rt.check(Load::Text(ArcStr::from(src)), None).await;
+        let elapsed = t0.elapsed();
+        ctx.shutdown().await;
+        Ok::<_, anyhow::Error>((res.map(|_| ()), elapsed))
+    };
+    let (ok_res, ok_elapsed) = run_clique(false).await?;
+    ok_res?;
+    assert!(
+        ok_elapsed < std::time::Duration::from_secs(5),
+        "pure N={N} clique took {ok_elapsed:?}"
+    );
+    let (err_res, err_elapsed) = run_clique(true).await?;
+    let err = format!("{:#}", err_res.expect_err("impure N=10 clique must be refused"));
+    assert!(err.contains(IMPURE_FMT), "unexpected error: {err}");
+    assert!(
+        err_elapsed < std::time::Duration::from_secs(5),
+        "impure N={N} clique took {err_elapsed:?}"
+    );
+    Ok(())
+}
+
+run!(
+    rev1229_14_sibling_opaque_abstract_accessor_allowed,
+    is(Value::from("Wn")),
+    "/test.gx" => "mod b;\nmod a;\nlet result = \"[a::mk(1)]\"",
+    "/test/b.gxi" => "type T;\nval mk: fn(n: string, f: fn(x: i64) -> i64) -> T;\nval name: fn(t: T) -> string;",
+    "/test/b.gx" => "type T = Abstract<{name: string, f: fn(x: i64) -> i64}>;\nlet mk = |n, f| T({name: n, f});\nlet name = |t| t.0.name",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => "use super::b;\ntype W = Abstract<b::T>;\nimpl Display for W { let fmt = |w| \"W[b::name(w.0)]\" };\nlet mk = |x: i64| W(b::mk(\"n\", |x| x))"
+    ; FuseExpect::None
+);
+
+run!(
+    rev1229_14_sibling_opaque_abstract_destructuring_caller_refused,
+    refused(IMPURE_FMT),
+    "/test.gx" => "mod b;\nmod a;\nlet result = \"[a::mk(1)]\"",
+    "/test/b.gxi" => "type T;\nval mk: fn(n: string, f: fn(x: i64) -> i64) -> T;\nval run: fn(t: T, x: i64) -> string;",
+    "/test/b.gx" => "type T = Abstract<{name: string, f: fn(x: i64) -> i64}>;\nlet mk = |n, f| T({name: n, f});\nlet run = |T({name, f}), x| \"[name][f(x)]\"",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => "use super::b;\ntype W = Abstract<b::T>;\nimpl Display for W { let fmt = |w| \"W[b::run(w.0, 1)]\" };\nlet mk = |x: i64| W(b::mk(\"n\", |x| count(x)))"
+    ; FuseExpect::None
+);
+
+run!(
+    rev1229_15_sibling_default_captured_in_let_allowed,
+    is(Value::from("W5")),
+    "/test.gx" => "mod m0;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/m0.gxi" => "val h0: fn(x: i64) -> i64;",
+    "/test/m0.gx" => "let h0 = |x: i64| x + 1",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => r#"
+        use super::m0;
+        let d = |#f = |y: i64| m0::h0(y), x: i64| f(x);
+        let k = d(1);
+        let h = |x: i64| x + k;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "W[h(w.0)]" };
+        let mk = |x: i64| W(x)
+    "#
+);
+
+run!(
+    rev1229_15_sibling_default_captured_in_let_impure_refused,
+    refused(IMPURE_FMT),
+    "/test.gx" => "mod m0;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/m0.gxi" => "val h0: fn(x: i64) -> i64;",
+    "/test/m0.gx" => "let h0 = |x: i64| count(x)",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => r#"
+        use super::m0;
+        let d = |#f = |y: i64| m0::h0(y), x: i64| f(x);
+        let k = d(1);
+        let h = |x: i64| x + k;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "W[h(w.0)]" };
+        let mk = |x: i64| W(x)
+    "#
+    ; FuseExpect::None
+);
+
+run!(
+    rev1229_15_captured_untraced_init_refusal_names_binding_and_init,
+    r#"{
+        let cfg = {f: |x: i64| x + 1, n: 3};
+        let b = cfg.f(1);
+        let h = |x: i64| x + b;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "P([h(w.0)])" };
+        "[W(1)]"
+    }"#,
+    |v: Result<&Value>| match v {
+        Err(e) => {
+            let msg = format!("{e:#}");
+            msg.contains(IMPURE_FMT)
+                && msg.contains("reads binding `b`")
+                && msg.contains("`cfg.f(1)`")
+        }
+        Ok(_) => false,
+    };
+    FuseExpect::None
+);
+
+run!(
+    rev1229_16_method_bound_only_type_variable_allowed,
+    r#"{
+        trait S { val s: fn(self) -> i64 };
+        impl S for i64 { let s = |x| x };
+        trait T { val m: fn<'b: S, 'c: Array<'b>>(self, x: 'c) -> i64 };
+        impl T for i64 { let m = |s, x| S::s(x[0]$) };
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[T::m(w.0, [2])]" };
+        "[W(1)]"
+    }"#,
+    is(Value::from("2"))
+);
+
+run!(
+    rev1229_16_method_bound_only_type_variable_impure_refused,
+    r#"{
+        trait S { val s: fn(self) -> i64 };
+        impl S for i64 { let s = |x| count(x) };
+        trait T { val m: fn<'b: S, 'c: Array<'b>>(self, x: 'c) -> i64 };
+        impl T for i64 { let m = |s, x| S::s(x[0]$) };
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "[T::m(w.0, [2])]" };
+        "[W(1)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    rev1229_16_sibling_default_calls_sibling_allowed,
+    is(Value::from("W4")),
+    "/test.gx" => "mod m0;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/m0.gxi" => "val h0: fn(x: i64) -> i64;",
+    "/test/m0.gx" => "let h0 = |x: i64| x + 1",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => r#"
+        use super::m0;
+        let d = |#f = |y: i64| m0::h0(y), x: i64| f(x);
+        let h = |x: i64| d(x);
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "W[h(w.0)]" };
+        let mk = |x: i64| W(x)
+    "#
+);
+
+run!(
+    rev1229_16_sibling_default_calls_sibling_impure_refused,
+    refused(IMPURE_FMT),
+    "/test.gx" => "mod m0;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/m0.gxi" => "val h0: fn(x: i64) -> i64;",
+    "/test/m0.gx" => "let h0 = |x: i64| count(x)",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => r#"
+        use super::m0;
+        let d = |#f = |y: i64| m0::h0(y), x: i64| f(x);
+        let h = |x: i64| d(x);
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "W[h(w.0)]" };
+        let mk = |x: i64| W(x)
+    "#
+    ; FuseExpect::None
+);
+
+run!(
+    rev1229_16_sibling_alias_chain_allowed,
+    is(Value::from("W4")),
+    "/test.gx" => "mod m0;\nmod m1;\nmod m2;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/m0.gxi" => "val h0: fn(x: i64) -> i64;",
+    "/test/m0.gx" => "let h0 = |x: i64| x + 1",
+    "/test/m1.gxi" => "val g: fn(x: i64) -> i64;",
+    "/test/m1.gx" => "use super::m0;\nlet g = m0::h0",
+    "/test/m2.gxi" => "val g2: fn(x: i64) -> i64;",
+    "/test/m2.gx" => "use super::m1;\nlet g2 = m1::g",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => r#"
+        use super::m2;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "W[m2::g2(w.0)]" };
+        let mk = |x: i64| W(x)
+    "#
+);
+
+run!(
+    rev1229_16_sibling_alias_impure_refused,
+    refused(IMPURE_FMT),
+    "/test.gx" => "mod m0;\nmod m1;\nmod a;\nlet result = \"[a::mk(3)]\"",
+    "/test/m0.gxi" => "val h0: fn(x: i64) -> i64;",
+    "/test/m0.gx" => "let h0 = |x: i64| count(x)",
+    "/test/m1.gxi" => "val g: fn(x: i64) -> i64;",
+    "/test/m1.gx" => "use super::m0;\nlet g = m0::h0",
+    "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+    "/test/a.gx" => r#"
+        use super::m1;
+        type W = Abstract<i64>;
+        impl Display for W { let fmt = |w| "W[m1::g(w.0)]" };
+        let mk = |x: i64| W(x)
+    "#
+    ; FuseExpect::None
+);
+
+run!(
+    rev1229_17_impl_discernible_var_ref_compare_refused,
+    r#"{
+        let mut st = 1;
+        type D<'a: Discernible> = Abstract<'a>;
+        impl<'a: Discernible> Display for D<'a> { let fmt = |d| "[d.0 == d.0]" };
+        "[D(&st)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    rev1229_17_impl_discernible_var_eq_eq_ref_compare_refused,
+    r#"{
+        let mut st = 1;
+        type D<'a: Discernible> = Abstract<'a>;
+        impl<'a: Discernible> Display for D<'a> { let fmt = |d| "[Eq::eq(d.0, d.0)]" };
+        "[D(&st)]"
+    }"#,
+    refused(IMPURE_FMT);
+    FuseExpect::None
+);
+
+run!(
+    rev1229_17_impl_ordered_var_compare_allowed,
+    r#"{
+        type D<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Display for D<'a> { let fmt = |d| "[d.0 == d.0]" };
+        "[D(3)]"
+    }"#,
+    is(Value::from("true"))
+);
+
+run!(
+    rev1229_17_impl_ordered_var_ref_arg_refused,
+    r#"{
+        let mut st = 1;
+        type D<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Display for D<'a> { let fmt = |d| "[d.0 == d.0]" };
+        "[D(&st)]"
+    }"#,
+    refused("must be Ordered here");
+    FuseExpect::None
+);
+
+run!(
+    rev1229_18_dynamic_module_in_function_called_above_capture_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let p1 = P(1);
+        let p2 = P(2);
+        let f = |x: i64| {
+            mod d dynamic {
+                sig { use core; use super::p1; use super::p2; val r: bool };
+                source "let r = p1 == p2"
+            };
+            d::r
+        };
+        let r0 = f(1);
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        r0
+    }"#,
+    |v: Result<&Value>| match v {
+        Err(e) => {
+            let msg = format!("{e:#}");
+            msg.contains("captures `k`") && msg.contains("`f(1)`")
+        }
+        Ok(_) => false,
+    };
+    FuseExpect::None
+);
+
+run!(
+    rev1229_18_dynamic_module_in_function_called_below_capture_allowed,
+    r#"{
+        type P = Abstract<i64>;
+        let p1 = P(1);
+        let p2 = P(2);
+        let f = |x: i64| {
+            mod d dynamic {
+                sig { use core; use super::p1; use super::p2; val r: bool };
+                source "let r = p1 == p2"
+            };
+            d::r
+        };
+        let k = 10;
+        let r0 = f(1);
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+        r0
+    }"#,
+    is(Value::Bool(false))
+);
+
+run!(
+    rev1229_19_dispatch_empty_variant_member_at_concrete_call_allowed,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a> Show for `Some('a) { let show = |x| "some" };
+        impl Show for `None { let show = |x| "none" };
+        let f = 'a: NoFun |x: [`Some('a), `None]| Show::show(x);
+        "[f(`Some(1))] [f(`None)]"
+    }"#,
+    is(Value::from("some none"))
+);
+
+run!(
+    rev1229_19_dispatch_empty_tuple_member_narrows_to_scalar_and_all_empty_bottoms,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'a> Show for ('a, i64) { let show = |x| "tup" };
+        impl Show for i64 { let show = |x| "i[x]" };
+        impl<'a> Show for `Some('a) { let show = |x| "some" };
+        impl<'a> Show for `Err('a) { let show = |x| "err" };
+        let f = 'a: NoFun |x: [('a, i64), i64]| Show::show(x);
+        let g = 'a: NoFun |x: [`Some('a), `Err('a)]| Show::show(x);
+        let _ = g(never());
+        "[f((true, 1))] [f(42)]"
+    }"#,
+    is(Value::from("tup i42"))
+);

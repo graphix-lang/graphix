@@ -347,9 +347,14 @@ fn union_closed_bound_classification() {
         assert!(env.trait_of_ref(tr).is_some(), "expected {name} to resolve as a trait");
     }
 
-    for b in
-        [Bound::Ordered, Bound::Discernible, Bound::Data, Bound::NoError, Bound::Concrete]
-    {
+    for b in [
+        Bound::Ordered,
+        Bound::Discernible,
+        Bound::Data,
+        Bound::NoError,
+        Bound::NoFun,
+        Bound::Concrete,
+    ] {
         assert!(
             env.is_union_closed_bound(&Type::Bound(b), &formals),
             "expected `{b:?}` to be union-closed"

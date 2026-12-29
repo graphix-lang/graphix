@@ -1124,6 +1124,7 @@ impl Env {
                     | Bound::Discernible
                     | Bound::Data
                     | Bound::NoError
+                    | Bound::NoFun
                     | Bound::Concrete
             ),
             Type::Ref(tr) if self.trait_of_ref(tr).is_some() => false,

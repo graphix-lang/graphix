@@ -107,7 +107,43 @@ fn display_holds_rejects_aliased_crossing_union_and_unbounded_nested_rigid() {
         ])),
         Type::Primitive(netidx_value::Typ::Null.into()),
     ]));
-    assert!(!Type::trait_holds(CoreTrait::Display.id(), &env, &nested_concrete).unwrap());
+    assert!(Type::trait_holds(CoreTrait::Display.id(), &env, &nested_concrete).unwrap());
+
+    let one_number_rigid = Type::Rigid(RigidRef::single(
+        literal!("q"),
+        [Type::Bound(Bound::OneNumber)],
+        [],
+        Level::TOP,
+        true,
+        0,
+    ));
+    let nested_one_number = Type::Set(crate::TypSlice::from_iter([
+        Type::Tuple(crate::TypSlice::from_iter([
+            one_number_rigid,
+            Type::Primitive(netidx_value::Typ::I64.into()),
+        ])),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(
+        !Type::trait_holds(CoreTrait::Display.id(), &env, &nested_one_number).unwrap()
+    );
+
+    let no_fun_rigid = Type::Rigid(RigidRef::single(
+        literal!("q"),
+        [Type::Bound(Bound::NoFun)],
+        [],
+        Level::TOP,
+        true,
+        0,
+    ));
+    let nested_no_fun = Type::Set(crate::TypSlice::from_iter([
+        Type::Tuple(crate::TypSlice::from_iter([
+            no_fun_rigid,
+            Type::Primitive(netidx_value::Typ::I64.into()),
+        ])),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(Type::trait_holds(CoreTrait::Display.id(), &env, &nested_no_fun).unwrap());
 
     let (env_fn, bad_ref): (Env, Type) =
         Env::typed_at_root(&[("Bad", "fn(x: i64) -> i64")], "Bad").unwrap();
@@ -152,4 +188,96 @@ fn display_holds_rejects_aliased_crossing_union_and_unbounded_nested_rigid() {
         Type::Primitive(netidx_value::Typ::Null.into()),
     ]));
     assert!(Type::trait_holds(CoreTrait::Display.id(), &env, &nested_data).unwrap());
+}
+
+#[test]
+fn no_fun_bound_excludes_functions_and_admits_non_cast_abstracts() {
+    use crate::typ::{Bound, RigidRef, tvar::Level};
+    use arcstr::literal;
+
+    let (env, _) = Env::typed_at_root(
+        &[
+            ("C", "Abstract<i64>"),
+            ("H", "Abstract<fn(x: i64) -> i64>"),
+            ("Bx<'a>", "Abstract<'a>"),
+            ("Tree", "{v: i64, next: [Tree, null]}"),
+            ("FnTree", "{f: fn(x: i64) -> i64, next: [FnTree, null]}"),
+        ],
+        "null",
+    )
+    .unwrap();
+    let no_fun = Type::Bound(Bound::NoFun);
+    for ok in ["i64", "Array<i64>", "C", "H", "Bx<i64>", "Tree", "[C, null]"] {
+        let t = crate::expr::parser::parse_type(ok).unwrap();
+        assert!(no_fun.contains(&env, &t).unwrap(), "expected NoFun to contain {ok}");
+    }
+    for bad in [
+        "fn(x: i64) -> i64",
+        "Array<fn(x: i64) -> i64>",
+        "Bx<fn(x: i64) -> i64>",
+        "Any",
+        "FnTree",
+        "[i64, fn(x: i64) -> i64]",
+    ] {
+        let t = crate::expr::parser::parse_type(bad).unwrap();
+        assert!(!no_fun.contains(&env, &t).unwrap(), "expected NoFun to reject {bad}");
+    }
+    for b in [
+        Bound::NoFun,
+        Bound::Data,
+        Bound::Concrete,
+        Bound::PackData,
+        Bound::JsonData,
+        Bound::TomlData,
+    ] {
+        let r = Type::Rigid(RigidRef::single(
+            literal!("a"),
+            [Type::Bound(b)],
+            [],
+            Level::TOP,
+            true,
+            0,
+        ));
+        assert!(r.implies(&env, &no_fun).unwrap(), "expected {b:?} to imply NoFun");
+    }
+    for b in [Bound::OneNumber, Bound::Discernible, Bound::Ordered, Bound::NoError] {
+        let r = Type::Rigid(RigidRef::single(
+            literal!("a"),
+            [Type::Bound(b)],
+            [],
+            Level::TOP,
+            true,
+            0,
+        ));
+        assert!(!r.implies(&env, &no_fun).unwrap(), "expected {b:?} not to imply NoFun");
+    }
+}
+
+#[test]
+fn dispatch_arms_drops_uninhabited_members() {
+    use crate::expr::WrittenAt;
+    use arcstr::literal;
+
+    let (env, _) = Env::typed_at_root(&[], "null").unwrap();
+    let some_bot = Type::Variant(
+        literal!("Some"),
+        crate::TypSlice::from_iter([Type::Bottom]),
+        WrittenAt::NOWHERE,
+    );
+    let none = Type::Variant(
+        literal!("None"),
+        crate::TypSlice::from_iter([]),
+        WrittenAt::NOWHERE,
+    );
+    let opt_bot = Type::Set(crate::TypSlice::from_iter([some_bot.clone(), none.clone()]));
+    let arms = Type::dispatch_arms_of(&env, CoreTrait::Display.id(), &opt_bot).unwrap();
+    assert_eq!(arms.as_slice(), &[none]);
+
+    let tup_bot = Type::Tuple(crate::TypSlice::from_iter([
+        Type::Bottom,
+        Type::Primitive(netidx_value::Typ::I64.into()),
+    ]));
+    let all_empty = Type::Set(crate::TypSlice::from_iter([some_bot, tup_bot]));
+    let arms = Type::dispatch_arms_of(&env, CoreTrait::Display.id(), &all_empty).unwrap();
+    assert!(arms.is_empty(), "expected no arms, got {arms:?}");
 }

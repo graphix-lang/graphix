@@ -237,7 +237,13 @@ added to the signature quietly, `Singleton` included. A comparison, an
 ordering, a sort or a map key over a variable bounded by less than
 `Discernible` or `Ordered` is refused, naming the bound to add ("add
 Discernible to the bound of 'a"), inside a tuple, a struct or an
-`Array<'a>` too. Arithmetic needs `Number + Singleton` and says so
+`Array<'a>` too. Dispatching a trait call over a union that holds a
+declared variable (such as `['a, null]` or `[Array<'a>, null]`) tests
+each member at runtime and cannot match a function, so it needs `NoFun`
+("write 'a: Show + NoFun"): `NoFun` excludes functions in dispatch-tested
+positions while admitting abstract types without `Cast` (`Data`,
+`Concrete`, `PackData`, `JsonData` and `TomlData` all imply `NoFun`).
+Arithmetic needs `Number + Singleton` and says so
 ("write 'a: Number + Singleton"). A call that takes a `Number`, or an
 `i64`, is refused "Number does not contain 'c", naming the bound that
 passes ("write 'c: Number"). A bound that implies what the body needs is
@@ -276,6 +282,12 @@ no "add Discernible to the bound of 'a" let f = 'a: Any |x: Array<'a>| uniq(x); 
 ok let f = |x, y| x == y; (f(1, 2), f("a", "b"))
 no "cannot compare i64 with string" let f = |x, y| x == y; f(1, "s")
 no "must be Ordered here" let f = |x, y| x < y; let g = |q: i64| q; f(g, g)
+no "write 'a: Show + NoFun" trait Show { val show: fn(self) -> string }; impl Show for null { let show = |x| "null" }; let f = 'a: Show |x: ['a, null]| Show::show(x); f
+ok trait Show { val show: fn(self) -> string }; impl Show for null { let show = |x| "null" }; type C = Abstract<i64>; impl Show for C { let show = |c| "C([c.0])" }; let f = 'a: Show + NoFun |x: ['a, null]| Show::show(x); f(C(1))
+no "write 'q: Display + NoFun" let f = 'q: Display |x: ['q, null]| Display::fmt(x); f
+ok let f = 'q: Display + NoFun |x: ['q, null]| Display::fmt(x); type C = Abstract<i64>; f(C(1))
+ok let f = 'a: NoFun |x: 'a| x; let g = 'b: Data |y: 'b| f(y); g(1)
+no "must be NoFun here" let f = 'a: NoFun |x: 'a| x; f(|x: i64| x)
 ```
 
 A typedef a signature applies writes its parameter's bound for the

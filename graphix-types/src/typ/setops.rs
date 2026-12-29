@@ -1356,6 +1356,7 @@ impl<'a> Identity<'a> {
             | (Type::Bound(Bound::Function), Type::Bound(Bound::Function))
             | (Type::Bound(Bound::OneNumber), Type::Bound(Bound::OneNumber))
             | (Type::Bound(Bound::NoError), Type::Bound(Bound::NoError))
+            | (Type::Bound(Bound::NoFun), Type::Bound(Bound::NoFun))
             | (Type::Bound(Bound::Discernible), Type::Bound(Bound::Discernible))
             | (Type::Bound(Bound::Ordered), Type::Bound(Bound::Ordered))
             | (Type::Bound(Bound::PackData), Type::Bound(Bound::PackData))

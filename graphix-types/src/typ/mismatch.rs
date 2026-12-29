@@ -97,6 +97,11 @@ impl Type {
                         | (Type::Bound(Bound::JsonData), Type::Bound(Bound::Data))
                         | (Type::Bound(Bound::TomlData), Type::Bound(Bound::PackData))
                         | (Type::Bound(Bound::TomlData), Type::Bound(Bound::Data))
+                        | (Type::Bound(Bound::Data), Type::Bound(Bound::NoFun))
+                        | (Type::Bound(Bound::Concrete), Type::Bound(Bound::NoFun))
+                        | (Type::Bound(Bound::PackData), Type::Bound(Bound::NoFun))
+                        | (Type::Bound(Bound::JsonData), Type::Bound(Bound::NoFun))
+                        | (Type::Bound(Bound::TomlData), Type::Bound(Bound::NoFun))
                 )
             {
                 return Ok(true);
@@ -146,6 +151,9 @@ impl Type {
             {
                 let rigid_self = self.skolemize_free(Level::TOP);
                 return rigid_self.bound_implies_trait(env, tid);
+            }
+            if matches!(c, Type::Bound(Bound::NoFun)) {
+                return Ok(Self::type_excludes_fn(env, self));
             }
             if self.is_predicate()
                 || matches!(c, Type::Bound(Bound::Concrete | Bound::Function))
@@ -1337,12 +1345,14 @@ impl Type {
         let Self::Ref(r) = c else { return None };
         let tid = env.trait_of_ref(r)?;
         let def = env.trait_def(tid)?;
-        if def.hole || CoreTrait::of_id(tid).is_some_and(CoreTrait::structural) {
+        if def.hole
+            || matches!(CoreTrait::of_id(tid), Some(CoreTrait::Eq | CoreTrait::Ord))
+        {
             return None;
         }
         let members = Self::dispatch_members_of(env, tid, t).ok()?;
         if members.len() <= 1
-            || !members.iter().any(|m| m.dispatch_holds_fn(env))
+            || !members.iter().any(|m| Self::dispatch_member_holds_fn(env, m))
             || def.self_beyond_receiver(env).is_some()
             || Self::dispatch_collision(env, &members).is_some()
             || Self::dispatch_crossing(env, &members).ok()?.is_some()
@@ -1359,8 +1369,20 @@ impl Type {
         t: &Self,
         members: &[Self],
     ) -> Option<anyhow::Error> {
-        let fn_mem = members.iter().find(|m| m.dispatch_holds_fn(env))?;
         let name = &def.name;
+        let Some(fn_mem) = members.iter().find(|m| m.dispatch_holds_fn(env)) else {
+            let (rigid_mem, r) = members
+                .iter()
+                .find_map(|m| Self::member_rigid_holding_fn(env, m).map(|r| (m, r)))?;
+            let _msg = super::tvar::Message::enter();
+            let note = UndeclaredBound::new(&r, env, &[&Type::Bound(Bound::NoFun)]);
+            return Some(anyhow::anyhow!(
+                "a {name} call over {} tests each member, and {} may hold a function, \
+                 which a runtime test cannot match: {note}",
+                Brief(t),
+                Brief(rigid_mem),
+            ));
+        };
         let what = match fn_mem {
             Self::Fn(_) => "is a function",
             _ => "holds a function",

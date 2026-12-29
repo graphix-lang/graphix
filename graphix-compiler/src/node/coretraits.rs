@@ -21,8 +21,8 @@ use crate::{
     SourcePosition, TagValue, TypArc, TypSlice,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
-    env::{Env, ImplDef, TraitMethodRef},
-    expr::{At, Expr, ExprId, ExprKind, ModPath, Origin},
+    env::{Env, Glob, ImplDef, ScopeNames, TraitMethodRef},
+    expr::{At, Expr, ExprId, ExprKind, ModPath, ModuleKind, Origin},
     fusion::for_each_node,
     typ::{AbstractId, CoreTrait, FnType, TVar, TraitId, Type, TypeDefId, TypeFlags},
 };
@@ -1080,7 +1080,7 @@ impl<'a> Site<'a> {
     }
 }
 
-// CR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
+// XCR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
 // function called above the captured `let` is not seen. With `let f = |x| { mod d
 // dynamic { .. source "let r = p1 == p2" }; d::r }; let r0 = f(1); let k = 10; impl Eq
 // for P { .. a.0 % k .. }`, the check and the build accept it and `p1 == p2` is `true`,
@@ -1088,6 +1088,10 @@ impl<'a> Site<'a> {
 // call reach a dynamic module in its callee's body as it reaches a comparison there.
 // probe: design/review-2026-12-26/repro/rev1229-18-dynamic-module-in-function.gx
 // (rev1229-18)
+// 2026-12-29 gemini: Collected dynamic module names inside LambdaDef bodies in
+// coretraits::Uses::name_def and walked their surviving ScopeNames via
+// name_dynamic_scopes so calls above a captured let reach dynamic modules inside their
+// callees. Pinned by lang::traits::rev1229_18_*.
 /// Whether `n` does no more than put its children's values together, so it
 /// can run no trait method. A map literal compares its keys; a dynamic module
 /// loads and runs its body where it stands.
@@ -1136,6 +1140,50 @@ fn sig_reaches(
         cur = parent;
     }
     false
+}
+
+/// Whether `sn` imports `(scope, name)` directly or imports an ancestor
+/// module through which the guest body can name it.
+fn scope_names_reaches(sn: &ScopeNames, scope: &ModPath, name: &str) -> bool {
+    let matches_direct = |s: &ModPath, n: &str| {
+        let in_chain = |anchor: &ModPath| {
+            crate::mod_root(anchor) == crate::mod_root(s)
+                && Path::is_parent(&**s, &**anchor)
+        };
+        sn.imports.into_iter().any(|(_, imp)| {
+            imp.name == n
+                && (imp.scope == *s || (imp.keyword_anchored && in_chain(&imp.scope)))
+        }) || sn.globs.iter().any(|g| match g {
+            Glob::Module(mp) => mp == s,
+            Glob::Chain(mp) => in_chain(mp),
+        })
+    };
+    if matches_direct(scope, name) {
+        return true;
+    }
+    let mut cur: &str = scope.as_ref();
+    while let (Some(parent), Some(seg)) = (Path::dirname(cur), Path::basename(cur)) {
+        let parent_mp = ModPath(Path::from(ArcStr::from(parent)));
+        if matches_direct(&parent_mp, seg) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Collect the module names of any `mod <name> dynamic { .. }` expressions
+/// inside `e`.
+fn collect_dynamic_mod_names(e: &Expr, out: &mut SmallVec<[ArcStr; 2]>) {
+    crate::stack::ensure_sufficient(|| {
+        if let ExprKind::Module { name, value } = &e.kind
+            && matches!(&**value, ModuleKind::Dynamic { .. })
+            && !out.contains(&name.name)
+        {
+            out.push(name.name.clone());
+        }
+        e.for_each_child(&mut |c| collect_dynamic_mod_names(c, out));
+    })
 }
 
 /// Whether `n` is a `trait` or an `impl`: standing there runs nothing, and its
@@ -1215,6 +1263,65 @@ impl<'a> Uses<'a, '_> {
         def.sig().for_each_type(&mut |t| self.name_type(t, named));
         def.for_each_table_expr_type(&mut |_, _, t| self.name_type(t, named));
         def.captured_ids(&mut |id| named.reads.push(id));
+        let mut dyn_names: SmallVec<[ArcStr; 2]> = SmallVec::new();
+        if let Some(body) = def.origin.body_expr() {
+            collect_dynamic_mod_names(body, &mut dyn_names);
+        }
+        for arg in def.argspec.iter() {
+            if let Some(d) = arg.kind.default() {
+                collect_dynamic_mod_names(d, &mut dyn_names);
+            }
+        }
+        if !dyn_names.is_empty()
+            && let Some(body_scope) = def.body_lexical()
+        {
+            let env = &self.ctx.env;
+            let scopes: SmallVec<[(&ModPath, &ScopeNames); 2]> = env
+                .names
+                .iter()
+                .filter(|(s, _)| {
+                    Path::is_parent(&**body_scope, &***s)
+                        && Path::basename(&***s)
+                            .is_some_and(|b| dyn_names.iter().any(|n| n.as_str() == b))
+                })
+                .collect();
+            if !scopes.is_empty() {
+                self.name_dynamic_scopes(&scopes, named);
+            }
+        }
+    }
+
+    fn name_dynamic_scopes(&self, scopes: &[(&ModPath, &ScopeNames)], named: &mut Named) {
+        let env = &self.ctx.env;
+        let reaches = |scope: &ModPath, name: &str| {
+            scopes.iter().any(|(_, sn)| scope_names_reaches(sn, scope, name))
+        };
+        let in_scope = |scope: &ModPath| scopes.iter().any(|(s, _)| **s == *scope);
+        for (&id, b) in env.by_id.iter() {
+            if in_scope(&b.scope) {
+                self.name_type(&b.typ, named);
+            } else if reaches(&b.scope, &b.name) {
+                named.reads.push(id);
+                self.name_type(&b.typ, named);
+            }
+        }
+        for (scope, defs) in env.lexical.typedefs.into_iter() {
+            for (name, td) in defs.into_iter() {
+                if in_scope(scope) || reaches(scope, name) {
+                    self.name_type(td.typ(), named);
+                }
+            }
+        }
+        for (scope, traits) in env.lexical.traits.into_iter() {
+            for (name, &tid) in traits.into_iter() {
+                if in_scope(scope) || reaches(scope, name) {
+                    named.traits.push(tid);
+                    if let Some(def) = env.trait_def(tid) {
+                        named.reads.extend(def.methods.iter().filter_map(|m| m.default));
+                    }
+                }
+            }
+        }
     }
 
     fn name_dynamic_module(&self, m: &Module, named: &mut Named) {

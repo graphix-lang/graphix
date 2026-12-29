@@ -354,6 +354,7 @@ impl Type {
             Self::Bound(Bound::Singleton) => write!(f, "Singleton"),
             Self::Bound(Bound::OneNumber) => write!(f, "OneNumber"),
             Self::Bound(Bound::NoError) => write!(f, "NoError"),
+            Self::Bound(Bound::NoFun) => write!(f, "NoFun"),
             Self::Bound(Bound::Discernible) => write!(f, "Discernible"),
             Self::Bound(Bound::Ordered) => write!(f, "Ordered"),
             Self::Bound(Bound::PackData) => write!(f, "PackData"),

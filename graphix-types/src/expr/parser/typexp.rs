@@ -56,13 +56,14 @@ fn typeprim(i: &mut Input) -> R<Typ> {
 
 /// The built-in bound predicate names and their [`Bound`] values.
 /// Also chained into [`super::KEYWORDS`] so user types cannot shadow them.
-pub(super) const BOUNDS: [(&str, Bound); 11] = [
+pub(super) const BOUNDS: [(&str, Bound); 12] = [
     ("Concrete", Bound::Concrete),
     ("Data", Bound::Data),
     ("Function", Bound::Function),
     ("Singleton", Bound::Singleton),
     ("OneNumber", Bound::OneNumber),
     ("NoError", Bound::NoError),
+    ("NoFun", Bound::NoFun),
     ("Discernible", Bound::Discernible),
     ("Ordered", Bound::Ordered),
     ("PackData", Bound::PackData),

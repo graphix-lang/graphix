@@ -2524,6 +2524,7 @@ impl SubMode for Decided<'_> {
             Bound::Singleton => t.singleton_holds(env, false, rigid)?,
             Bound::OneNumber => t.one_number_holds(env, false, rigid)?,
             Bound::NoError => !t.may_be_error(env, false, rigid)?,
+            Bound::NoFun => t.no_fun_holds(env, rigid)?,
             Bound::Discernible => {
                 t.discernible(env, false) && check_fixed_vars(env, p, t, rigid)?
             }

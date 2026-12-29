@@ -1545,6 +1545,10 @@ pub enum Bound {
     /// The conjunct `'a: NoError`: no value of whatever binds the cell is
     /// an error (`Result`'s success type).
     NoError,
+    /// The conjunct `'a: NoFun`: whatever binds the cell is not a function
+    /// and holds no function in any dispatch-tested position (outside a
+    /// parameterless abstract type's hidden payload).
+    NoFun,
     /// The conjunct `'a: Discernible`: no union anywhere in whatever binds
     /// the cell holds two members with one runtime form
     /// ([`Type::rep_ambiguity`]), so its values compare and hash as their
@@ -1738,6 +1742,7 @@ impl Debug for Type {
             Self::Bound(Bound::Singleton) => f.write_str("Singleton"),
             Self::Bound(Bound::OneNumber) => f.write_str("OneNumber"),
             Self::Bound(Bound::NoError) => f.write_str("NoError"),
+            Self::Bound(Bound::NoFun) => f.write_str("NoFun"),
             Self::Bound(Bound::Discernible) => f.write_str("Discernible"),
             Self::Bound(Bound::Ordered) => f.write_str("Ordered"),
             Self::Bound(Bound::PackData) => f.write_str("PackData"),
@@ -1840,6 +1845,7 @@ mod tag {
     pub const LOCAL: u8 = 32;
     pub const RIGID: u8 = 33;
     pub const PACK_DATA: u8 = 34;
+    pub const NO_FUN: u8 = 35;
 }
 
 pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
@@ -1908,6 +1914,7 @@ impl Type {
             Type::Bound(Bound::Singleton) => out.put_u8(tag::SINGLETON),
             Type::Bound(Bound::OneNumber) => out.put_u8(tag::ONE_NUMBER),
             Type::Bound(Bound::NoError) => out.put_u8(tag::NO_ERROR),
+            Type::Bound(Bound::NoFun) => out.put_u8(tag::NO_FUN),
             Type::Bound(Bound::Discernible) => out.put_u8(tag::DISCERNIBLE),
             Type::Bound(Bound::Ordered) => out.put_u8(tag::ORDERED),
             Type::Bound(Bound::PackData) => out.put_u8(tag::PACK_DATA),
@@ -2064,6 +2071,7 @@ impl Type {
             Type::Bound(Bound::Singleton) => Ok(buf.put_u8(tag::SINGLETON)),
             Type::Bound(Bound::OneNumber) => Ok(buf.put_u8(tag::ONE_NUMBER)),
             Type::Bound(Bound::NoError) => Ok(buf.put_u8(tag::NO_ERROR)),
+            Type::Bound(Bound::NoFun) => Ok(buf.put_u8(tag::NO_FUN)),
             Type::Bound(Bound::Discernible) => Ok(buf.put_u8(tag::DISCERNIBLE)),
             Type::Bound(Bound::Ordered) => Ok(buf.put_u8(tag::ORDERED)),
             Type::Bound(Bound::PackData) => Ok(buf.put_u8(tag::PACK_DATA)),
@@ -2168,6 +2176,7 @@ impl Type {
             tag::SINGLETON => Type::Bound(Bound::Singleton),
             tag::ONE_NUMBER => Type::Bound(Bound::OneNumber),
             tag::NO_ERROR => Type::Bound(Bound::NoError),
+            tag::NO_FUN => Type::Bound(Bound::NoFun),
             tag::DISCERNIBLE => Type::Bound(Bound::Discernible),
             tag::ORDERED => Type::Bound(Bound::Ordered),
             tag::PACK_DATA => Type::Bound(Bound::PackData),

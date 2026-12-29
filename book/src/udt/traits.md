@@ -234,7 +234,11 @@ because a runtime type test cannot match a function type. When only one member
 holds a function, write a `select` that matches the other members and binds the
 function-holding member as the catch-all arm. A parameterless abstract wrapper
 (`type Wrap = Abstract<fn(q: i64) -> i64>`) carries its own runtime tag and
-dispatches over a union normally.
+dispatches over a union normally. When a union member holds a declared type
+variable (`['a, null]`, `[Array<'a>, null]`), bound the variable with `NoFun`
+(or a stronger bound such as `Data`, `Concrete`, `PackData`, `JsonData` or
+`TomlData`) so no call can instantiate it to a function; `NoFun` accepts
+non-`Cast` abstract types as well.
 
 ## Traits as Bounds
 
@@ -411,7 +415,7 @@ rule of the previous section). For a parametric abstract type
 instantiations of `T`: it takes `T`'s own distinct parameters with no
 concrete specialization (`impl Eq for Opt<i64>` is refused), adds no
 bounds beyond what `T` itself declares, and every parameter bound must
-be union-closed (`Any`, `Ordered`, `Discernible`, `Data`, `NoError`,
+be union-closed (`Any`, `Ordered`, `Discernible`, `Data`, `NoError`, `NoFun`,
 `Concrete`, `Number`, `Real`, `Int`, `Primitive`, and concrete types or
 unions — not `Singleton`, `OneNumber`, `Function`, `JsonData`,
 `TomlData`, `PackData`, or any trait, including `Eq`/`Ord`/`Display`).

@@ -116,10 +116,13 @@ A written function type follows the same rule: `fn<'a: Number>(x: i64)
 A variable's bound is exactly what you write for it, `Any` where you
 write none, and a body may not ask more of the variable than that: a
 call, an operator or a builtin that needs `Number`, `Singleton`,
-`Ordered` or `Discernible` of a variable bounded by less is refused.
-`|y: 'c| -> 'c f(y)` over an `f` that needs `Number` is refused until
-the signature says `'c: Number`, and `|x: 'a, y: 'a| x == y` until it
-says `'a: Discernible`, which the message names. Nothing is added to the
+`Ordered`, `Discernible`, `NoError` or `NoFun` of a variable bounded by
+less is refused. `|y: 'c| -> 'c f(y)` over an `f` that needs `Number` is
+refused until the signature says `'c: Number`, `|x: 'a, y: 'a| x == y`
+until it says `'a: Discernible`, and a trait call over `['a, null]`
+until it says `'a: Show + NoFun`, which the message names (`NoFun`
+excludes functions in dispatch-tested positions while still accepting
+abstract types without `Cast`). Nothing is added to the
 signature quietly: whoever reads `'a` with no bound may pass anything
 for it. Where you want the check to work the bound out, leave the
 parameter untyped: `|x, y| x + y` is generic over one numeric type with

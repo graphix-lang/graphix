@@ -593,6 +593,7 @@ fn bound(inner: impl Strategy<Value = Type>) -> impl Strategy<Value = Type> {
         Bound::Singleton,
         Bound::OneNumber,
         Bound::NoError,
+        Bound::NoFun,
         Bound::Discernible,
         Bound::Ordered,
         Bound::PackData,
