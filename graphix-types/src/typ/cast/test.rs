@@ -2340,3 +2340,112 @@ fn holds_memo_linear_on_shared_dags_and_distinguishes_fn_producer_params() {
     assert!(!parsed(&env, "fn(&mut i64) -> i64").may_hold_ref_in(&env, &mut rm));
     assert!(parsed(&env, "fn(i64) -> &mut i64").may_hold_ref_in(&env, &mut rm));
 }
+
+#[test]
+fn rev1231_09_unmarked_union_order_keeps_documented_steps() {
+    use crate::{
+        BindId, SourcePosition,
+        abstract_value::{CastHook, ValueHookDispatch, with_value_hooks},
+        env::ImplDef,
+        expr::{ModPath, Origin},
+        typ::{AbstractId, CoreTrait},
+    };
+    use netidx_value::ValArray;
+    use triomphe::Arc;
+
+    let (mut env, _) = typed(
+        &[
+            ("P", "Abstract<i64>"),
+            ("Tp", "Abstract<(i64, i64)>"),
+            ("V1", "{id: u32, name: string}"),
+            ("V2", "{id: i64, name: string, note: [string, null]}"),
+        ],
+        "null",
+    );
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    for name in ["P", "Tp"] {
+        let id = AbstractId::of(&root, name);
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract { id, params: crate::TypSlice::from_iter([]) },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods: imhm::Map::new(),
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    }
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+    let arr = |xs: Vec<Value>| Value::Array(ValArray::from_iter(xs));
+    let cast_str = |env: &Env, t_str: &str, v: Value| {
+        let t = parsed(env, t_str);
+        let out = t.cast_value(env, v);
+        format!("{}", crate::typ::TVal { env, typ: &t, v: &out })
+    };
+    with_value_hooks(&hooks, || {
+        // 1: exact struct before filling struct despite numeric width
+        let d = arr(vec![
+            arr(vec![Value::String(literal!("id")), Value::I64(5)]),
+            arr(vec![Value::String(literal!("name")), Value::String(literal!("x"))]),
+        ]);
+        assert_eq!(cast_str(&env, "[V1, V2]", d), "{id: u32:5, name: \"x\"}");
+        // 2: tuple of exact arity before array of abstracts
+        let t = arr(vec![Value::I64(7), Value::I64(7), Value::I64(1)]);
+        assert_eq!(cast_str(&env, "[(i64, u8, u8), Array<P>]", t), "(7, u8:7, u8:1)");
+        // 3: Data tuple before Loose tuple
+        let u = arr(vec![Value::I64(2), Value::I64(1)]);
+        assert_eq!(cast_str(&env, "[(i64, u8), (P, i64)]", u), "(2, u8:1)");
+        // 4: converting Array<string> before List<i64> (as_other != crossed)
+        let s = arr(vec![Value::String(literal!("7")), Value::I64(2)]);
+        assert_eq!(cast_str(&env, "[Array<string>, List<i64>]", s), "[\"7\", \"2\"]");
+        // 5: canonical order within Loose (Tp before Array<P>)
+        let w = arr(vec![Value::I64(1000), Value::I64(0)]);
+        assert_eq!(cast_str(&env, "[Tp, Array<P>]", w), "Tp((1000, 0))");
+    });
+}
+
+#[test]
+fn rev1231_12_depth_counts_fixed_size_and_linear_on_deep_chains() {
+    use super::shape::{DepthCounts, FieldsChanged};
+    use crate::rep;
+
+    // DepthCounts and FieldsChanged must be fixed-size Copy values with no heap buffer.
+    assert!(std::mem::size_of::<DepthCounts>() <= 64);
+    assert!(std::mem::size_of::<FieldsChanged>() <= 128);
+
+    // A 3,000-deep marked record chain dropping field `x` casts linearly to New
+    // without quadratic memory growth in `fields_changed`.
+    let (env, _) = typed(&[("New", "{next: [New, null], v: i64}")], "null");
+    let target = parsed(&env, "[New, null]");
+    let mut cur = Value::Null;
+    for i in 0..3000i64 {
+        cur = rep::structure([
+            (literal!("next"), cur),
+            (literal!("v"), Value::I64(i)),
+            (literal!("x"), Value::I64(i)),
+        ]);
+    }
+    let out = target
+        .cast_with(&env, None, cur, CastInput::Marked, true, Unnamed::Dropped)
+        .expect("deep chain cast");
+    let fields = rep::struct_fields(&out).expect("New struct");
+    assert_eq!(rep::field_named(fields, "v").map(|(_, v)| v), Some(&Value::I64(2999)));
+    assert!(rep::field_named(fields, "x").is_none());
+}

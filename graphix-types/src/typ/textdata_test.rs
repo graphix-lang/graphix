@@ -1697,8 +1697,16 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
     reg_cast(opt_id, true, true);
     reg_cast(to_only_id, true, false);
 
+    struct OuterState {
+        target: std::cell::Cell<Option<(*const Env, *const Type)>>,
+        hooks: std::cell::Cell<*const ValueHookDispatch>,
+    }
+    let outer_state = OuterState {
+        target: std::cell::Cell::new(None),
+        hooks: std::cell::Cell::new(std::ptr::null()),
+    };
     let hooks = ValueHookDispatch {
-        state: std::ptr::null_mut(),
+        state: (&outer_state as *const OuterState).cast::<u8>().cast_mut(),
         eq: |_, _, _| None,
         eq_applies: |_, _| false,
         hash: |_, _| None,
@@ -1722,7 +1730,33 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
                 Some(CastHook::Representation)
             }
         },
-        from_value: |_, t, v| {
+        from_value: |state, t, v| {
+            if let Type::Abstract { id, .. } = t
+                && id.name().as_deref() == Some("Outer")
+            {
+                let st = unsafe { &*state.cast::<OuterState>() };
+                let (env_p, u_p) = st.target.get().expect("Outer target set");
+                let (env, u, h) = unsafe { (&*env_p, &*u_p, &*st.hooks.get()) };
+                let res = match with_value_hooks(h, || {
+                    u.cast_with(
+                        env,
+                        None,
+                        v.clone(),
+                        CastInput::Data,
+                        true,
+                        Unnamed::Dropped,
+                    )
+                }) {
+                    Ok(inner) => crate::abstract_value::wrap(
+                        *id,
+                        literal!("Outer"),
+                        crate::TypSlice::from_iter([]),
+                        inner,
+                    ),
+                    Err(e) => e,
+                };
+                return Some(CastHook::Ran(Some(res)));
+            }
             if let Type::Abstract { id, .. } = t
                 && id.name().as_deref() == Some("Day")
             {
@@ -1844,25 +1878,46 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
         out
     };
 
+    outer_state.hooks.set(&hooks as *const ValueHookDispatch);
+    let round_trip_one = |env: &Env, u: &Type, inner_val: &Value| {
+        let wrapped = crate::abstract_value::wrap(
+            outer_id,
+            literal!("Outer"),
+            crate::TypSlice::from_iter([]),
+            inner_val.clone(),
+        );
+        let marked = to_marked_data(&wrapped).unwrap();
+        let mut buf = Vec::new();
+        encode_marked_data(&marked, &mut buf).unwrap();
+        let decoded = decode_marked_data(&mut &*buf).unwrap();
+        let outer_ty =
+            Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) };
+        outer_state.target.set(Some((env as *const Env, u as *const Type)));
+        let back_outer = outer_ty
+            .cast_with(
+                env,
+                None,
+                decoded.clone(),
+                CastInput::Marked,
+                true,
+                Unnamed::Dropped,
+            )
+            .unwrap_or_else(|e| panic!("Outer({u}) cast failed on {decoded:?}: {e:#}"));
+        outer_state.target.set(None);
+        let back = crate::abstract_value::get(&back_outer)
+            .expect("Outer wrapper")
+            .payload
+            .clone();
+        assert!(
+            identical(inner_val, &back),
+            "bare-abstract {u}: wrote {inner_val:?}, decoded {decoded:?}, read {back:?}"
+        );
+    };
+
     let check_round_trip = |g: &mut Gen, env: &Env, u: &Type, tries: usize| {
         for _ in 0..tries {
             let inner_val = g.value(env, u);
-            let wrapped = crate::abstract_value::wrap(
-                outer_id,
-                literal!("Outer"),
-                crate::TypSlice::from_iter([]),
-                inner_val.clone(),
-            );
-            let marked = to_marked_data(&wrapped).unwrap();
-            let mut buf = Vec::new();
-            encode_marked_data(&marked, &mut buf).unwrap();
-            let decoded = decode_marked_data(&mut &*buf).unwrap();
-            let (_, bare) = rep::abstract_data(&decoded).unwrap();
-            let back = u.cast_value(env, bare.clone());
-            assert!(
-                identical(&inner_val, &back),
-                "bare-abstract {u}: wrote {inner_val:?}, bare {bare:?}, read {back:?}"
-            );
+            round_trip_one(env, u, &inner_val);
         }
     };
 
@@ -1975,22 +2030,7 @@ fn bare_abstract_stored_values_read_back_when_pack_admits() {
             let outer_ty =
                 Type::Abstract { id: outer_id, params: crate::TypSlice::from_iter([]) };
             assert!(outer_ty.pack_refusal(&env).is_none(), "should admit {union_str}");
-            let wrapped = crate::abstract_value::wrap(
-                outer_id,
-                literal!("Outer"),
-                crate::TypSlice::from_iter([]),
-                inner_val.clone(),
-            );
-            let marked = to_marked_data(&wrapped).unwrap();
-            let mut buf = Vec::new();
-            encode_marked_data(&marked, &mut buf).unwrap();
-            let decoded = decode_marked_data(&mut &*buf).unwrap();
-            let (_, bare) = rep::abstract_data(&decoded).unwrap();
-            let back = u.cast_value(&env, bare.clone());
-            assert!(
-                identical(&inner_val, &back),
-                "bare-abstract {u}: wrote {inner_val:?}, bare {bare:?}, read {back:?}"
-            );
+            round_trip_one(&env, &u, &inner_val);
         }
 
         // Colliding bare-abstract unions that must be refused.

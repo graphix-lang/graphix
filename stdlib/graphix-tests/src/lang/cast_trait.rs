@@ -822,3 +822,76 @@ run!(pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip, r#"{
     let b5: Array<W5> = pack::read(pack::write_bytes(xs5)$)$;
     [b1 == xs1, b2 == xs2, b3 == xs3, b4 == xs4, b5 == xs5]
 }"#, is(Value::Array([const { Value::Bool(true) }; 5].into_iter().collect())); FuseExpect::Jit);
+
+run!(rev1231_05_custom_from_value_waits_behind_held_and_rep_members, r#"{
+    type Name = Abstract<string>;
+    impl Cast for Name {
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            "" => error(`InvalidCast("empty name")),
+            s => Name(s)
+        }
+    };
+    type Who = [`Anonymous, Name];
+    type Count = Abstract<i64>;
+    impl Cast for Count {
+        let from_value = |v| select cast<i64>(v) {
+            error as e => e,
+            n if n < 0 => error(`InvalidCast("negative")),
+            n => Count(n)
+        }
+    };
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    type Price = Abstract<decimal>;
+    impl Cast for Price {
+        let to_value = |p: Price| -> Any "[p.0]";
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            s => select cast<decimal>(s) {
+                error as e => e,
+                p => Price(p)
+            }
+        }
+    };
+    type Qty = Abstract<i64>;
+    impl Cast for Qty {};
+    let db = sqlite::open(":memory:")$;
+    let rows: Array<{who: Who, size: [Count, Meters]}> = seq {
+        sqlite::exec_batch(db, "create table t (who text, size real); insert into t values ('Anonymous', 1.5)")$;
+        sqlite::query(db, "select who, size from t", [])$
+    };
+    let who: Who = str::parse("Anonymous")$;
+    let who_named: Who = str::parse("Alice")$;
+    let q: Any = [["amount", 5]];
+    let amount = cast<[{amount: Price}, {amount: Qty}]>(q)$;
+    let q_price: Any = [["amount", "12.5"]];
+    let amount_price = cast<[{amount: Price}, {amount: Qty}]>(q_price)$;
+    "[rows] | [who] | [who_named] | [amount] | [amount_price]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"[{size: Meters(1.5), who: `Anonymous}] | `Anonymous | Name("Alice") | {amount: Qty(5)} | {amount: Price(decimal:12.5)}"#)
+}; FuseExpect::Jit);
+
+run!(rev1231_09_unmarked_union_order_matches_documented_steps, r#"{
+    type P = Abstract<i64>;
+    impl Cast for P {};
+    type Tp = Abstract<(i64, i64)>;
+    impl Cast for Tp {};
+    type V1 = {id: u32, name: string};
+    type V2 = {id: i64, name: string, note: [string, null]};
+    let d: Any = [["id", 5], ["name", "x"]];
+    let r1 = cast<[V1, V2]>(d)$;
+    let t: Any = [7, 7, 1];
+    let r2 = cast<[(i64, u8, u8), Array<P>]>(t)$;
+    let u: Any = [2, 1];
+    let r3 = cast<[(i64, u8), (P, i64)]>(u)$;
+    let s: Any = ["7", 2];
+    let r4 = cast<[Array<string>, List<i64>]>(s)$;
+    let w: Any = [1000, 0];
+    let r5 = cast<[Tp, Array<P>]>(w)$;
+    "[r1] | [r2] | [r3] | [r4] | [r5]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"{id: u32:5, name: "x"} | (7, u8:7, u8:1) | (2, u8:1) | ["7", "2"] | Tp((1000, 0))"#)
+}; FuseExpect::Jit);

@@ -585,42 +585,45 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// CR claude for claude: [perf/medium] Reading a deeply nested stored record that lost a
+// XCR claude for claude: [perf/medium] Reading a deeply nested stored record that lost a
 // field now takes memory by the square of its depth. Each level keeps a count for every
 // level below it: 20,000 records read as a type whose record dropped a field take 6.9
 // GB and 2.4 s, where a09a539e8 takes 0.45 GB and 0.4 s, and 30,000 are stopped at 8 GB
 // (624 MB before). The data comes from outside the program. Count the first few levels
 // each and the rest as one. probe:
 // design/review-2026-12-26/repro/rev1231-12-deep-record-memory.sh (rev1231-12)
-/// Per-record-depth field counts, canonicalized with no trailing zeros so
-/// lexicographical ordering compares shallower depths before deeper ones.
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DepthCounts(SmallVec<[usize; 4]>);
+// 2026-12-29 gemini: Replaced SmallVec<[usize; 4]> in DepthCounts
+// (graphix-types/src/typ/cast/shape.rs) with a fixed-size Copy [u32; 8] (tracking
+// depths 0..6 individually and saturating deeper levels into slot 7), eliminating
+// quadratic memory growth on deep record chains (N=30000 runs in 0.48s / 776 MB under 4
+// GB prlimit). Pinned by
+// typ::cast::tests::rev1231_12_depth_counts_fixed_size_and_linear_on_deep_chains.
+/// Per-record-depth field counts (first 7 depths individually, deeper levels
+/// saturated into the tail bucket), so lexicographical ordering compares
+/// shallower depths before deeper ones in O(1) memory per node.
+const DEPTH_BUCKETS: usize = 8;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct DepthCounts([u32; DEPTH_BUCKETS]);
 
 impl DepthCounts {
     pub(super) fn is_zero(&self) -> bool {
-        self.0.is_empty()
+        self.0 == [0; DEPTH_BUCKETS]
     }
 
     fn add(&mut self, other: &Self) {
-        for (i, &n) in other.0.iter().enumerate() {
-            if i < self.0.len() {
-                self.0[i] = self.0[i].saturating_add(n);
-            } else {
-                self.0.push(n);
-            }
+        for (a, &b) in self.0.iter_mut().zip(&other.0) {
+            *a = a.saturating_add(b);
         }
     }
 
-    fn nest(outer: usize, mut inner: Self) -> Self {
-        if inner.0.is_empty() {
-            if outer != 0 {
-                inner.0.push(outer);
-            }
-        } else {
-            inner.0.insert(0, outer);
-        }
-        inner
+    fn nest(outer: usize, inner: Self) -> Self {
+        let mut out = [0u32; DEPTH_BUCKETS];
+        out[0] = u32::try_from(outer).unwrap_or(u32::MAX);
+        out[1..DEPTH_BUCKETS - 1].copy_from_slice(&inner.0[..DEPTH_BUCKETS - 2]);
+        out[DEPTH_BUCKETS - 1] =
+            inner.0[DEPTH_BUCKETS - 2].saturating_add(inner.0[DEPTH_BUCKETS - 1]);
+        Self(out)
     }
 }
 
@@ -628,7 +631,7 @@ impl DepthCounts {
 /// and how many it names that they lack, tracked per record depth outermost
 /// first so dropping a field in a shallower record never beats dropping fields
 /// inside a deeper one.
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct FieldsChanged {
     pub(super) dropped: DepthCounts,
     pub(super) filled: DepthCounts,

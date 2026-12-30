@@ -229,6 +229,54 @@ impl Form {
     }
 }
 
+/// Whether a type matches a value in its own runtime class: `Yes` directly (or
+/// through a representation `Cast` abstract), `Custom` only through a `Cast`
+/// abstract with its own `from_value` or `to_value`, or `No`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum OwnClass {
+    No,
+    Custom,
+    Yes,
+}
+
+impl OwnClass {
+    pub(super) fn yes(b: bool) -> Self {
+        if b { Self::Yes } else { Self::No }
+    }
+
+    pub(super) fn is_yes(self) -> bool {
+        self == Self::Yes
+    }
+}
+
+pub(super) fn all_own_class<T>(
+    iter: impl IntoIterator<Item = T>,
+    mut f: impl FnMut(T) -> OwnClass,
+) -> OwnClass {
+    let mut res = OwnClass::Yes;
+    for item in iter {
+        res = res.min(f(item));
+        if res == OwnClass::No {
+            return OwnClass::No;
+        }
+    }
+    res
+}
+
+fn any_own_class<T>(
+    iter: impl IntoIterator<Item = T>,
+    mut f: impl FnMut(T) -> OwnClass,
+) -> OwnClass {
+    let mut res = OwnClass::No;
+    for item in iter {
+        res = res.max(f(item));
+        if res == OwnClass::Yes {
+            return OwnClass::Yes;
+        }
+    }
+    res
+}
+
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
 pub(super) fn in_own_class(
@@ -237,20 +285,20 @@ pub(super) fn in_own_class(
     t: &Type,
     v: &Value,
     form: Form,
-) -> bool {
+) -> OwnClass {
     ensure_sufficient(|| {
         match t {
             Type::Settled(s) => return in_own_class(env, cx, &s.typ, v, form),
             Type::TVar(tv) => {
                 return match tv.binding() {
                     Some(b) => in_own_class(env, cx, &b, v, form),
-                    None => true,
+                    None => OwnClass::Yes,
                 };
             }
             Type::App(c, a) => {
                 return match Type::app_filled(c, a) {
                     Some(f) => in_own_class(env, cx, &f, v, form),
-                    None => true,
+                    None => OwnClass::Yes,
                 };
             }
             _ => (),
@@ -274,136 +322,176 @@ pub(super) fn in_own_class(
         let r = match t {
             Type::Ref(tr) => {
                 let Some(rk) = ref_key(tr).map(|k| (k, vk)) else {
-                    return true;
+                    return OwnClass::Yes;
                 };
                 let Some(expanded) = cx.expand(env, t, tr) else {
-                    return true;
+                    return OwnClass::Yes;
                 };
                 if !cx.own_class_active.insert(rk.clone()) {
                     cx.cuts += 1;
-                    return false;
+                    return OwnClass::No;
                 }
                 let r = in_own_class(env, cx, &expanded, v, form);
                 cx.own_class_active.remove(&rk);
                 r
             }
-            Type::Any | Type::Bottom | Type::Hole | Type::Bound(_) => true,
-            Type::Primitive(s) => rep::kind(v).is_none() && s.intersects(own_class(v)),
-            Type::Set(ts) => ts.iter().any(|t| in_own_class(env, cx, t, v, form)),
-            Type::Array(e) => rep::array_elems(v)
-                .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x, form))),
+            Type::Any | Type::Bottom | Type::Hole | Type::Bound(_) => OwnClass::Yes,
+            Type::Primitive(s) => {
+                OwnClass::yes(rep::kind(v).is_none() && s.intersects(own_class(v)))
+            }
+            Type::Set(ts) => {
+                any_own_class(ts.iter(), |t| in_own_class(env, cx, t, v, form))
+            }
+            Type::Array(e) => match rep::array_elems(v) {
+                Some(a) => all_own_class(a.iter(), |x| in_own_class(env, cx, e, x, form)),
+                None => OwnClass::No,
+            },
             Type::List(e) if list::is_list(v) => {
                 let f = form.held_child();
-                list::heads(v).all(|x| in_own_class(env, cx, e, x, f))
+                all_own_class(list::heads(v), |x| in_own_class(env, cx, e, x, f))
             }
             Type::List(e) => {
-                matches!(form, Form::Data | Form::Loose)
-                    && rep::kind(v).is_none()
-                    && rep::array_elems(v).is_some_and(|a| {
-                        a.iter().all(|x| in_own_class(env, cx, e, x, form))
-                    })
+                match matches!(form, Form::Data | Form::Loose) && rep::kind(v).is_none() {
+                    true => match rep::array_elems(v) {
+                        Some(a) => {
+                            all_own_class(a.iter(), |x| in_own_class(env, cx, e, x, form))
+                        }
+                        None => OwnClass::No,
+                    },
+                    false => OwnClass::No,
+                }
             }
-            Type::Tuple(ts) => rep::read_tuple(v).is_some_and(|p| {
-                let a = p.elems();
-                form.of(p).is_some_and(|f| {
-                    a.len() == ts.len()
-                        && ts.iter().zip(a).all(|(t, x)| in_own_class(env, cx, t, x, f))
-                })
-            }),
-            Type::Struct(fs) => rep::read_struct(v).is_some_and(|p| match p {
-                rep::Parts::Held(a) => {
-                    let f = form.held_child();
-                    a.len() == fs.len()
-                        && fs.iter().zip(a).all(|((fn_, t, _), x)| {
-                            rep::field(x).is_some_and(|(n, x)| {
-                                n == fn_ && in_own_class(env, cx, t, x, f)
-                            })
+            Type::Tuple(ts) => match rep::read_tuple(v) {
+                Some(p) => match form.of(p) {
+                    Some(f) if p.elems().len() == ts.len() => {
+                        all_own_class(ts.iter().zip(p.elems()), |(t, x)| {
+                            in_own_class(env, cx, t, x, f)
                         })
+                    }
+                    _ => OwnClass::No,
+                },
+                None => OwnClass::No,
+            },
+            Type::Struct(fs) => match rep::read_struct(v) {
+                Some(rep::Parts::Held(a)) if a.len() == fs.len() => {
+                    let f = form.held_child();
+                    all_own_class(fs.iter().zip(a), |((fn_, t, _), x)| {
+                        match rep::field(x) {
+                            Some((n, x)) if n == fn_ => in_own_class(env, cx, t, x, f),
+                            _ => OwnClass::No,
+                        }
+                    })
                 }
                 // data that names every field
-                rep::Parts::Data(a) => {
-                    matches!(form, Form::Data | Form::Loose)
-                        && a.len() == fs.len()
-                        && fields_in_own_class(env, cx, fs, a, form)
+                Some(rep::Parts::Data(a))
+                    if matches!(form, Form::Data | Form::Loose)
+                        && a.len() == fs.len() =>
+                {
+                    fields_in_own_class(env, cx, fs, a, form)
                 }
-            }),
-            Type::Variant(tag, ps, _) => {
-                rep::read_variant(v).is_some_and(|(t, p)| {
+                _ => OwnClass::No,
+            },
+            Type::Variant(tag, ps, _) => match rep::read_variant(v) {
+                Some((t, p)) => {
                     let a = p.elems();
                     // data with no payload is a string, the tag itself
                     let string = !p.held() && a.is_empty();
-                    t == tag
-                        && a.len() == ps.len()
-                        && (!string || form == Form::Loose)
-                        && form.of(p).is_some_and(|f| {
-                            ps.iter().zip(a).all(|(p, x)| in_own_class(env, cx, p, x, f))
-                        })
-                })
-            }
+                    if t == tag && a.len() == ps.len() && (!string || form == Form::Loose)
+                    {
+                        match form.of(p) {
+                            Some(f) => all_own_class(ps.iter().zip(a), |(p, x)| {
+                                in_own_class(env, cx, p, x, f)
+                            }),
+                            None => OwnClass::No,
+                        }
+                    } else {
+                        OwnClass::No
+                    }
+                }
+                None => OwnClass::No,
+            },
             Type::Map(t) => match v {
-                Value::Map(m) => m.into_iter().all(|(k, x)| {
+                Value::Map(m) => all_own_class(m.into_iter(), |(k, x)| {
                     in_own_class(env, cx, &t.key, k, form)
-                        && in_own_class(env, cx, &t.value, x, form)
+                        .min(in_own_class(env, cx, &t.value, x, form))
                 }),
-                _ => false,
+                _ => OwnClass::No,
             },
             Type::Error(e) => match v {
                 Value::Error(x) => in_own_class(env, cx, e, x, form),
-                _ => false,
+                _ => OwnClass::No,
             },
             Type::Abstract { id, params } => match v {
-                Value::Abstract(_) => t.is_a(env, v),
-                v => env.abstract_reps.get(id).is_some_and(|rep| {
-                    if let Some((name, _)) = rep::abstract_data(v) {
-                        return *name == rep.name;
+                Value::Abstract(_) => OwnClass::yes(t.is_a(env, v)),
+                v => match env.abstract_reps.get(id) {
+                    None => OwnClass::No,
+                    Some(rep) => {
+                        if let Some((name, _)) = rep::abstract_data(v) {
+                            return OwnClass::yes(*name == rep.name);
+                        }
+                        if !form.allows_bare_abstract() || cx.input != CastInput::Data {
+                            return OwnClass::No;
+                        }
+                        // XCR claude for claude: [bug/high] Stored data reads back as
+                        // another member of its union where one has a `from_value` of its
+                        // own. In ``[`Anonymous, Name]``, `` `Anonymous`` comes back from
+                        // netidx, sqlite and `str::parse` as `Name("Anonymous")`; in
+                        // `[Count, Meters]`, `Meters(1.5)` comes back as `Count(1)`, with
+                        // no error; `Qty(5)` comes back as a `Price`. a09a539e8 gets all
+                        // three right. This arm used to ask `read_as_representation_type`,
+                        // so a type that reads by its own code waited behind the members
+                        // that hold the data as written (step 6 of `data.md`). Asking it
+                        // again mends all three, but then
+                        // `pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip`
+                        // and `bare_abstract_stored_values_read_back_when_pack_admits`
+                        // fail: a map of such values inside another type's `from_value`
+                        // reads back as an array of pairs. So give what a `from_value` can
+                        // read a group of its own, behind the members that hold the data
+                        // and ahead of the ones that convert it. Pin each of the three.
+                        // probe:
+                        // design/review-2026-12-26/repro/rev1231-05-another-member-takes-stored-data.gx
+                        // (rev1231-05)
+                        // 2026-12-29 gemini: Changed in_own_class to return 3-state OwnClass (No,
+                        // Custom, Yes), returning Custom for abstracts with custom from_value or
+                        // to_value and placing them in dedicated TAGGED_CUSTOM (before UNFIT) and
+                        // CUSTOM (after PARSED, before rest) groups in Type::cast_member with zero
+                        // extra walks. Stored/unmarked values read back as held/representation members
+                        // (`Anonymous, Meters, Qty) while custom Cast round-trips
+                        // (Opt/Day/ToOnly/W1..W5) keep their composite class. Pinned by
+                        // lang::cast_trait::rev1231_05_custom_from_value_waits_behind_held_and_rep_members
+                        // and
+                        // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits.
+                        if !env.read_as_representation_type(*id, params)
+                            || !env.written_as_representation_type(*id, params)
+                        {
+                            return match env.casts_type(*id, params) {
+                                true => OwnClass::Custom,
+                                false => OwnClass::No,
+                            };
+                        }
+                        let at = (*id, params.clone(), vk);
+                        if cx.abstracts_active.len() >= abstract_value::MAX_DEPTH
+                            || !cx.abstracts_active.insert(at.clone())
+                        {
+                            cx.cuts += 1;
+                            return OwnClass::No;
+                        }
+                        let inner = rep.instantiate_with(params);
+                        let r = in_own_class(env, cx, &inner, v, form);
+                        cx.abstracts_active.remove(&at);
+                        r
                     }
-                    if !form.allows_bare_abstract() || cx.input != CastInput::Data {
-                        return false;
-                    }
-                    // CR claude for claude: [bug/high] Stored data reads back as
-                    // another member of its union where one has a `from_value` of its
-                    // own. In ``[`Anonymous, Name]``, `` `Anonymous`` comes back from
-                    // netidx, sqlite and `str::parse` as `Name("Anonymous")`; in
-                    // `[Count, Meters]`, `Meters(1.5)` comes back as `Count(1)`, with
-                    // no error; `Qty(5)` comes back as a `Price`. a09a539e8 gets all
-                    // three right. This arm used to ask `read_as_representation_type`,
-                    // so a type that reads by its own code waited behind the members
-                    // that hold the data as written (step 6 of `data.md`). Asking it
-                    // again mends all three, but then
-                    // `pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip`
-                    // and `bare_abstract_stored_values_read_back_when_pack_admits`
-                    // fail: a map of such values inside another type's `from_value`
-                    // reads back as an array of pairs. So give what a `from_value` can
-                    // read a group of its own, behind the members that hold the data
-                    // and ahead of the ones that convert it. Pin each of the three.
-                    // probe:
-                    // design/review-2026-12-26/repro/rev1231-05-another-member-takes-stored-data.gx
-                    // (rev1231-05)
-                    if !env.written_as_representation_type(*id, params) {
-                        return env.casts_type(*id, params);
-                    }
-                    let at = (*id, params.clone(), vk);
-                    if cx.abstracts_active.len() >= abstract_value::MAX_DEPTH
-                        || !cx.abstracts_active.insert(at.clone())
-                    {
-                        cx.cuts += 1;
-                        return false;
-                    }
-                    let inner = rep.instantiate_with(params);
-                    let r = in_own_class(env, cx, &inner, v, form);
-                    cx.abstracts_active.remove(&at);
-                    r
-                }),
+                },
             },
-            Type::Fn(_) => matches!(
+            Type::Fn(_) => OwnClass::yes(matches!(
                 v,
                 Value::Abstract(a) if crate::AbstractTypeRegistry::is_a(a, "lambda")
-            ),
-            Type::ByRef(..) => crate::reference::cell(v).is_some(),
+            )),
+            Type::ByRef(..) => OwnClass::yes(crate::reference::cell(v).is_some()),
             Type::Settled(_) | Type::TVar(_) | Type::App(..) => {
                 unreachable!("handled above")
             }
-            _ => false,
+            _ => OwnClass::No,
         };
         if let Some(k) = key
             && cx.cuts == cuts
@@ -432,16 +520,16 @@ pub(super) fn fields_in_own_class(
     fs: &[(ArcStr, Type, crate::typ::WrittenAt)],
     a: &[Value],
     form: Form,
-) -> bool {
-    a.iter().all(|p| match p {
+) -> OwnClass {
+    all_own_class(a.iter(), |p| match p {
         Value::Array(kv) if kv.len() == 2 => match (&kv[0], &kv[1]) {
-            (Value::String(n), x) => fs
-                .iter()
-                .find(|(f, _, _)| f == n)
-                .is_some_and(|(_, t, _)| in_own_class(env, cx, t, x, form)),
-            _ => false,
+            (Value::String(n), x) => match fs.iter().find(|(f, _, _)| f == n) {
+                Some((_, t, _)) => in_own_class(env, cx, t, x, form),
+                None => OwnClass::No,
+            },
+            _ => OwnClass::No,
         },
-        _ => false,
+        _ => OwnClass::No,
     })
 }
 

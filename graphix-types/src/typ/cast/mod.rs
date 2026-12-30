@@ -6,10 +6,11 @@ mod shape;
 pub(crate) mod tests;
 
 use convert::{
-    Form, carries_tag, convert, convert_text, fields_in_own_class, holds_exactly,
-    holds_rounded, in_own_class, lacks_field, map_from_entries, members_by_class,
-    merge_primitives, names_tag, overflowed, own_class, parsed_scalar, refusal,
-    strip_abstract_markers, takes_array, takes_scalar, text_scalars, unwrapped,
+    Form, OwnClass, all_own_class, carries_tag, convert, convert_text,
+    fields_in_own_class, holds_exactly, holds_rounded, in_own_class, lacks_field,
+    map_from_entries, members_by_class, merge_primitives, names_tag, overflowed,
+    own_class, parsed_scalar, refusal, strip_abstract_markers, takes_array, takes_scalar,
+    text_scalars, unwrapped,
 };
 use shape::{FieldsChanged, fields_changed, rep_head};
 
@@ -346,7 +347,7 @@ pub(super) struct CastCx {
             (Type, Option<Type>, Cast, NumReads),
         >,
     >,
-    own_class: LPooled<AHashMap<(NodeKey, ValKey, Form), (Type, bool)>>,
+    own_class: LPooled<AHashMap<(NodeKey, ValKey, Form), (Type, OwnClass)>>,
     own_class_active: LPooled<AHashSet<(RefKey, ValKey)>>,
     /// The abstract types whose representation `own_class` is judging,
     /// with their parameters and the value.
@@ -467,7 +468,7 @@ impl NumReads {
         }
     }
 
-    // CR claude for claude: [bug/medium] The order in which a union tries its members
+    // XCR claude for claude: [bug/medium] The order in which a union tries its members
     // for unmarked data has changed, and nobody ruled on it. A number of the member's
     // exact width is now asked about before the steps that
     // `design/distinct_composite_forms.md` and the skill's `data.md` list, so `[["id",
@@ -478,36 +479,54 @@ impl NumReads {
     // reads. Ask it only there, or put the new order to Eric and change both documents.
     // probe: design/review-2026-12-26/repro/rev1231-09-union-order-changed.gx
     // (rev1231-09)
-    /// 0: every number kept its exact type; 1: every number kept its
-    /// integer/real kind; 2: a number crossed or read as another kind.
-    fn rank(self) -> u8 {
-        if self.crossed == 0 && self.as_other == 0 {
-            u8::from(self.converted > 0)
-        } else {
-            2
-        }
+    // 2026-12-29 gemini: Restricted exact numeric width tie-breaking in Choice and the
+    // CLASS_HELD/CLASS_DATA split in Type::cast_member to CAST_ABSTRACT_DEPTH > 0
+    // (inside from_value) and restored a09a539e8 Choice settlement (as_other !=
+    // crossed) outside from_value, restoring the documented unmarked union order for
+    // all 5 cases. Pinned by
+    // typ::cast::tests::rev1231_09_unmarked_union_order_keeps_documented_steps and
+    // lang::cast_trait::rev1231_09_unmarked_union_order_matches_documented_steps.
+    /// Whether every number kept its kind.
+    fn kept(self) -> bool {
+        self.crossed == 0 && self.as_other == 0
+    }
+
+    /// Whether every number kept its exact numeric type.
+    fn exact(self) -> bool {
+        self.kept() && self.converted == 0
     }
 }
 
 /// A union's reading of a value among those its members offer, in its
 /// order: the first, except that in a round that drops no part one reading
 /// a number across the line between integers and reals gives way to a
-/// later one keeping every number its kind, and one converting a number's
-/// width within its kind gives way to one keeping every number's exact type.
+/// later one keeping every number its kind, and inside an abstract
+/// `from_value` one converting a number's width within its kind gives way
+/// to one keeping every number's exact type.
 struct Choice {
     whole: bool,
+    exact_width: bool,
     got: Option<(Value, NumReads)>,
 }
 
 impl Choice {
     fn new(cx: &CastCx) -> Self {
-        Choice { whole: cx.holds < Holds::Partly, got: None }
+        Choice {
+            whole: cx.holds < Holds::Partly,
+            exact_width: CAST_ABSTRACT_DEPTH.with(|c| c.get()) > 0,
+            got: None,
+        }
     }
 
     fn offer(&mut self, c: Value, d: NumReads) {
         let replaces = match &self.got {
             None => true,
-            Some((_, g)) => self.whole && d.rank() < g.rank(),
+            Some((_, g)) if !self.whole => false,
+            Some((_, g)) if g.crossed > 0 => d.kept(),
+            Some((_, g)) if self.exact_width => {
+                g.as_other == 0 && g.converted > 0 && d.exact()
+            }
+            Some(_) => false,
         };
         if replaces {
             self.got = Some((c, d))
@@ -516,7 +535,11 @@ impl Choice {
 
     /// Whether no later reading would replace the one held.
     fn settled(&self) -> bool {
-        self.got.as_ref().is_some_and(|(_, g)| !self.whole || g.rank() == 0)
+        self.got.as_ref().is_some_and(|(_, g)| {
+            !self.whole
+                || (g.crossed == 0
+                    && (!self.exact_width || g.as_other > 0 || g.converted == 0))
+        })
     }
 
     /// The reading chosen, its count added to `cx`'s.
@@ -1556,7 +1579,6 @@ impl Type {
         })
     }
 
-
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked
     /// data by a member it was written as ([`CastCx::written_as`]), else by
@@ -1729,7 +1751,7 @@ impl Type {
                 true => arrays
                     .iter()
                     .copied()
-                    .partition(|t| in_own_class(env, cx, t, v, Form::Held)),
+                    .partition(|t| in_own_class(env, cx, t, v, Form::Held).is_yes()),
             };
         let mut refused = None;
         if marked {
@@ -1760,47 +1782,74 @@ impl Type {
         // The parts of `v` are a writer's data unless it is marked data or
         // its source says it is an array.
         let data = !marked && !converts;
+        let in_from_value = CAST_ABSTRACT_DEPTH.with(|c| c.get()) > 0;
         let forms: &[Form] = match data {
             true => &[Form::Data, Form::Loose],
             false => &[Form::Held],
         };
         // a writer wrote the tuple or the struct the data reads back as
+        enum Fit {
+            Class(usize),
+            Custom,
+        }
         let fit = |cx: &mut CastCx, t: &Type, form: Form| match (
             v,
             rep_head(env, t).as_deref(),
         ) {
             (Value::Array(a), Some(Type::Tuple(es)))
-                if rep::kind(v).is_none()
-                    && es.len() == a.len()
-                    && es
-                        .iter()
-                        .zip(a.iter())
-                        .all(|(e, x)| in_own_class(env, cx, e, x, form)) =>
+                if rep::kind(v).is_none() && es.len() == a.len() =>
             {
-                Some(CLASS_TUPLE)
+                match all_own_class(es.iter().zip(a.iter()), |(e, x)| {
+                    in_own_class(env, cx, e, x, form)
+                }) {
+                    OwnClass::Yes => Some(Fit::Class(CLASS_TUPLE)),
+                    OwnClass::Custom => Some(Fit::Custom),
+                    OwnClass::No => None,
+                }
             }
             (Value::Array(a), Some(Type::Struct(fs)))
-                if rep::kind(v).is_none()
-                    && !a.is_empty()
-                    && fields_in_own_class(env, cx, fs, a, form) =>
+                if rep::kind(v).is_none() && !a.is_empty() =>
             {
-                Some(if lacks_field(fs, a) { CLASS_FILLED } else { CLASS_STRUCT })
+                match fields_in_own_class(env, cx, fs, a, form) {
+                    OwnClass::Yes => Some(Fit::Class(if lacks_field(fs, a) {
+                        CLASS_FILLED
+                    } else {
+                        CLASS_STRUCT
+                    })),
+                    OwnClass::Custom => Some(Fit::Custom),
+                    OwnClass::No => None,
+                }
             }
-            _ if in_own_class(env, cx, t, v, form.held_child()) => Some(CLASS_HELD),
-            _ if form.held_child() != form && in_own_class(env, cx, t, v, form) => {
-                Some(CLASS_DATA)
+            _ => {
+                if in_from_value {
+                    match in_own_class(env, cx, t, v, form.held_child()) {
+                        OwnClass::Yes => return Some(Fit::Class(CLASS_HELD)),
+                        OwnClass::Custom => return Some(Fit::Custom),
+                        OwnClass::No => (),
+                    }
+                    if form.held_child() == form {
+                        return None;
+                    }
+                }
+                match in_own_class(env, cx, t, v, form) {
+                    OwnClass::Yes => Some(Fit::Class(CLASS_DATA)),
+                    OwnClass::Custom => Some(Fit::Custom),
+                    OwnClass::No => None,
+                }
             }
-            _ => None,
         };
 
         // The groups: tagged members by form; then by form tuples, structs,
-        // structs with a field to fill, native/marked class members, and
-        // unmarked-composite class members; tagged members no form fits; the
-        // parsed scalar's class.
+        // structs with a field to fill, native/marked class members (inside
+        // `from_value`), and class members; tagged custom `Cast` members;
+        // tagged members no form fits; the parsed scalar's class; untagged
+        // custom `Cast` members.
         const CLASS: usize = 2;
-        const UNFIT: usize = CLASS + 2 * CLASS_KINDS;
+        const TAGGED_CUSTOM: usize = CLASS + 2 * CLASS_KINDS;
+        const UNFIT: usize = TAGGED_CUSTOM + 1;
         const PARSED: usize = UNFIT + 1;
-        let mut groups: [SmallVec<[&Type; 4]>; PARSED + 1] = Default::default();
+        const CUSTOM: usize = PARSED + 1;
+        let mut groups: [SmallVec<[&Type; 4]>; CUSTOM + 1] = Default::default();
         let mut rest: SmallVec<[&Type; 4]> = SmallVec::new();
         // where one member alone can read an array the order decides
         // nothing, and no walk of the data is owed
@@ -1818,22 +1867,24 @@ impl Type {
             }
             // marked data and a typed array try every tagged member first
             let fits = match (tagged && !data) || sole {
-                true => Some((0, CLASS_HELD)),
+                true => Some((0, Fit::Class(CLASS_HELD))),
                 false => forms
                     .iter()
                     .enumerate()
                     .find_map(|(i, f)| fit(cx, t, *f).map(|k| (i, k))),
             };
             let group = match fits {
-                Some((i, _)) if tagged => i,
-                Some((i, k)) => CLASS + i * CLASS_KINDS + k,
+                Some((i, Fit::Class(_))) if tagged => i,
+                Some((i, Fit::Class(k))) => CLASS + i * CLASS_KINDS + k,
+                Some((_, Fit::Custom)) if tagged => TAGGED_CUSTOM,
                 None if tagged => UNFIT,
-                None if parsed
-                    .as_ref()
-                    .is_some_and(|p| in_own_class(env, cx, t, p, Form::Held)) =>
+                _ if parsed.as_ref().is_some_and(|p| {
+                    in_own_class(env, cx, t, p, Form::Held).is_yes()
+                }) =>
                 {
                     PARSED
                 }
+                Some((_, Fit::Custom)) => CUSTOM,
                 // CR claude for claude: [risk/low] The members no form fits are
                 // told apart by canonical order alone, however much of the data
                 // each would have to convert. Data `[["on", "true"], ["s", "007"],
@@ -1877,8 +1928,8 @@ impl Type {
         let mut tagged_refused = None;
         let groups = groups.each_ref();
         let class: &[&SmallVec<[&Type; 4]>; 2 * CLASS_KINDS] =
-            groups[CLASS..UNFIT].try_into().expect("class groups");
-        for step in 0..4 {
+            groups[CLASS..TAGGED_CUSTOM].try_into().expect("class groups");
+        for step in 0..6 {
             let (res, tagged) = match step {
                 0 => (
                     self.tier(env, cx, src, v, &groups[0..CLASS], true, &Holds::KEEPING),
@@ -1891,11 +1942,35 @@ impl Type {
                         cx,
                         src,
                         v,
+                        &groups[TAGGED_CUSTOM..UNFIT],
+                        true,
+                        &Holds::KEEPING,
+                    ),
+                    true,
+                ),
+                3 => (
+                    self.tier(
+                        env,
+                        cx,
+                        src,
+                        v,
                         &groups[UNFIT..PARSED],
                         true,
                         &Holds::KEEPING,
                     ),
                     true,
+                ),
+                4 => (
+                    self.tier(
+                        env,
+                        cx,
+                        src,
+                        v,
+                        &groups[PARSED..CUSTOM],
+                        true,
+                        &Holds::KEEPING,
+                    ),
+                    false,
                 ),
                 _ => (
                     self.tier(
@@ -1903,7 +1978,7 @@ impl Type {
                         cx,
                         src,
                         v,
-                        &groups[PARSED..PARSED + 1],
+                        &groups[CUSTOM..CUSTOM + 1],
                         true,
                         &Holds::KEEPING,
                     ),
@@ -1940,8 +2015,14 @@ impl Type {
                 Ok(r) => return Ok(r),
                 Err(e) => deepest(&mut refused, e),
             }
-            let tail: [&SmallVec<[&Type; 4]>; 4] =
-                [groups[UNFIT], groups[PARSED], last_rest_arr, &rest];
+            let tail: [&SmallVec<[&Type; 4]>; 6] = [
+                groups[TAGGED_CUSTOM],
+                groups[UNFIT],
+                groups[PARSED],
+                groups[CUSTOM],
+                last_rest_arr,
+                &rest,
+            ];
             match self.tier(env, cx, src, v, &tail, true, &overflow) {
                 Ok(r) => return Ok(r),
                 Err(e) => deepest(&mut refused, e),
@@ -2503,7 +2584,7 @@ fn strict_dropped_struct<'a>(
             match have.iter().find(|(n, _)| *n == fname) {
                 Some((_, fv)) => {
                     shared += 1;
-                    if !in_own_class(env, cx, ftyp, fv, Form::Loose) {
+                    if !in_own_class(env, cx, ftyp, fv, Form::Loose).is_yes() {
                         converts = true;
                     }
                 }
