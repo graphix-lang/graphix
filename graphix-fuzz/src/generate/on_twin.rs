@@ -1232,7 +1232,7 @@ impl Hand<'_> {
                         } else {
                             let t = ctx.trigger();
                             format!(
-                                "(({cp}, any({t}, uniq((({rs}, any({t}, {rs})) ~! (c % 2))))) ~! (*{rs}).v)"
+                                "(({cp}, any({t}, uniq((({rs}, any({t}, {rs})) ~! rs_idx)))) ~! (*{rs}).v)"
                             )
                         }
                     }
@@ -1742,6 +1742,7 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
   let rows = [{{ v: x }}, {{ v: x + 1 }}];
   let rows2 = [x, x + 1];
   let rs = &rows[c % 2];
+  let rs_idx = c % 2;
   let h = |q: i64| q * 2 + y;
   let h2 = |p: i64, q: i64| p + count(q);
   let hof_a = |cb: fn(i64) -> i64, q: i64| cb(q);
