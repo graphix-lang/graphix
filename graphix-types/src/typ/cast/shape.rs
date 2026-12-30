@@ -585,11 +585,11 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
+const DEPTH_BUCKETS: usize = 8;
+
 /// Per-record-depth field counts (first 7 depths individually, deeper levels
 /// saturated into the tail bucket), so lexicographical ordering compares
 /// shallower depths before deeper ones in O(1) memory per node.
-const DEPTH_BUCKETS: usize = 8;
-
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct DepthCounts([u32; DEPTH_BUCKETS]);
 
@@ -604,13 +604,16 @@ impl DepthCounts {
         }
     }
 
-    // CR claude for claude: [doc-drift/low] Past seven nested records the rule that
+    // XCR claude for claude: [doc-drift/low] Past seven nested records the rule that
     // weighs a dropped field by its depth stops, since deeper levels share one bucket.
     // The probe's record is read by the declaration that drops two inner fields at a
     // depth of 3 to 6, and by the one that drops an outer field from 7 on. No real type
     // is so deep. Say so in `design/distinct_composite_forms.md`, and move the doc
     // comment from `DEPTH_BUCKETS` to `DepthCounts`, which it describes. probe:
     // design/review-2026-12-26/repro/rev1232-15-depth-past-seven.py (rev1232-15)
+    // 2026-12-30 gemini: Documented the 7-depth DepthCounts saturation cap in
+    // design/distinct_composite_forms.md and moved the doc comment from DEPTH_BUCKETS
+    // to DepthCounts in cast/shape.rs.
     fn nest(outer: usize, inner: Self) -> Self {
         let mut out = [0u32; DEPTH_BUCKETS];
         out[0] = u32::try_from(outer).unwrap_or(u32::MAX);

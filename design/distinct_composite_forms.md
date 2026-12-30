@@ -132,9 +132,11 @@ field with it, whose fields the record holds as they were written, at every
 depth. A field the record lacks must admit null, and one the member does not
 name is dropped, where the reader drops them (`Unnamed::Dropped`). Where
 there is such a member, the one that drops the fewest fields reads the
-record, counted per record depth outermost first (`fields_changed`, so
-dropping a field in a shallower record never beats dropping fields inside a
-deeper one): of those tied on dropped fields at every depth, one that holds
+record, counted per record depth outermost first (`fields_changed`, tracking
+the first 7 record depths individually and saturating deeper nesting into one
+tail bucket, so dropping a field in a shallower record never beats dropping
+fields inside a deeper one up to depth 7): of those tied on dropped fields at
+every depth, one that holds
 the rest as they were written comes before one that converts them, then the
 one that fills the fewest (likewise per record depth, outermost first). So
 `{id: 1, v: "05", x: true}` over `[{id: i64, v: i64}, {id: i64, v: string}]`
@@ -185,16 +187,19 @@ The whole order for unmarked data, the first member to read it winning:
 
 1. variants whose tag the data carries and whose payload is written so
    (`Form::Data`, then `Form::Loose`);
-2. in `Form::Data`: tuples of its length, structs naming every field,
+2. tagged variants whose payload reads by its own `from_value`;
+3. in `Form::Data`: tuples of its length, structs naming every field,
    structs with a field to fill, the rest of the class;
-3. the same in `Form::Loose`;
-4. structs with a field to fill that wait (above);
-5. tagged variants whose payload is not written so;
-6. for text, the members of the class of the scalar it parses as;
-7. the rest, converting, a struct that fills nothing before one that
+4. the same in `Form::Loose`;
+5. structs with a field to fill that wait (above);
+6. tagged variants whose payload is not written so;
+7. for text, the members of the class of the scalar it parses as;
+8. untagged abstract members (and composites holding them) that read by
+   their own `from_value`;
+9. the rest, converting, a struct that fills nothing before one that
    fills.
 
-Steps 2 to 4 are one `Type::tier`, so its exactness rounds (below) come
+Steps 3 to 5 are one `Type::tier`, so its exactness rounds (below) come
 before the step; each other step is its own.
 
 Where only one member of a union can read an array,

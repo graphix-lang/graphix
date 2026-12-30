@@ -998,6 +998,20 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Whether a value of `t`, written bare, may be one of `p`.
+    fn wire_overlaps(
+        &self,
+        cx: &mut WireCx,
+        t: &Type,
+        tb: bool,
+        p: BitFlags<Typ>,
+    ) -> bool {
+        !matches!(
+            self.wire_meet(cx, t, tb, &Type::Primitive(p), false, true),
+            WireMeet::Disjoint
+        )
+    }
+
     fn wire_meet_bare_abstract(
         &self,
         cx: &mut WireCx,
@@ -1019,6 +1033,14 @@ impl<'a> Walk<'a> {
                 .as_bare_collide();
         }
         let body = rep.instantiate_with(params);
+        // a member that reads by its own code waits behind the scalar its text
+        // parses as
+        if !self.env.read_as_representation_type(id, params)
+            && self.wire_overlaps(cx, &body, ab, Typ::String.into())
+            && self.wire_overlaps(cx, other, ob, super::cast::text_scalars())
+        {
+            return WireMeet::Collide(Collision::Bare);
+        }
         self.wire_meet(cx, &body, ab, other, ob, true).as_bare_collide()
     }
 

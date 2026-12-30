@@ -10,11 +10,12 @@ use convert::{
     fields_in_own_class, holds_exactly, holds_rounded, in_own_class, lacks_field,
     map_from_entries, members_by_class, merge_primitives, names_tag, overflowed,
     own_class, parsed_scalar, refusal, strip_abstract_markers, takes_array, takes_scalar,
-    text_scalars, unwrapped,
+    unwrapped,
 };
 use shape::{FieldsChanged, fields_changed, rep_head};
 
 pub use check::HoldsMemo;
+pub(crate) use convert::text_scalars;
 pub use shape::{Indiscernible, Open, ShallowScrutinee};
 
 use crate::{
@@ -59,7 +60,7 @@ pub enum IsAFlags {
 
 thread_local! {
     static CAST_ABSTRACT_DEPTH: Cell<usize> = const { Cell::new(0) };
-    // CR claude for claude: [bug/high] `pack` and `db` take a type, store it, and read
+    // XCR claude for claude: [bug/high] `pack` and `db` take a type, store it, and read
     // it back as another member. A `Contact` with a `from_value` and `place: [Zip,
     // i64]`, where `Zip` is a string with one of its own, gives zip code "02139" back
     // as `2139`; `[On, bool]` gives `On("true")` back as `true`. 3d48d1413 gets both
@@ -80,7 +81,12 @@ thread_local! {
     // design/review-2026-12-26/repro/rev1232-02-zip-code-becomes-number.gx,
     // rev1232-02-two-answers-for-one-cast.gx, rev1232-02-parallel-reads-differently.gx
     // (rev1232-02)
-    static IN_FROM_VALUE: Cell<bool> = const { Cell::new(false) };
+    // 2026-12-30 gemini: Deleted IN_FROM_VALUE thread-local switch and
+    // Choice::exact_width from cast/mod.rs (collapsing CLASS_HELD/CLASS_DATA to
+    // CLASS_OTHER), and added wire_overlaps check against cast::text_scalars() in
+    // textdata.rs::wire_meet_bare_abstract to refuse bare custom-from_value string
+    // abstracts beside parsed scalar types in pack/db. Pinned by
+    // lang::cast_trait::rev1232_02_*.
 }
 
 /// A step from a value to one it holds, as a refusal's path names it.
@@ -409,7 +415,6 @@ pub(super) struct CastCx {
     /// text held so its address names it.
     text: Option<(ArcStr, Option<Value>)>,
     input: CastInput,
-    in_from_value: bool,
     check_keys: bool,
     unnamed: Unnamed,
 }
@@ -451,27 +456,20 @@ impl NumKind {
 }
 
 /// How a reading took the numbers it met, values or text that reads as
-/// one: how many it read across the line between integers and reals, how
-/// many as a different numeric type within the same kind, and how many as
-/// no number.
+/// one: how many it read across the line between integers and reals, and
+/// how many as no number.
 #[derive(Debug, Clone, Copy, Default)]
 struct NumReads {
     crossed: usize,
-    converted: usize,
     as_other: usize,
 }
 
 impl NumReads {
     /// Count a value of primitive type `from` read as `c`.
     fn read(&mut self, c: &Value, from: Typ) {
-        let to_typ = Typ::get(c);
-        match (NumKind::of(from), NumKind::of(to_typ)) {
+        match (NumKind::of(from), NumKind::of(Typ::get(c))) {
             (None, _) => (),
-            (Some(k), Some(to)) if k == to => {
-                if from != to_typ {
-                    self.converted += 1;
-                }
-            }
+            (Some(k), Some(to)) if k == to => (),
             (Some(_), Some(_)) => self.crossed += 1,
             (Some(_), None) => self.as_other += 1,
         }
@@ -479,14 +477,12 @@ impl NumReads {
 
     fn add(&mut self, d: NumReads) {
         self.crossed += d.crossed;
-        self.converted += d.converted;
         self.as_other += d.as_other;
     }
 
     fn since(self, base: NumReads) -> NumReads {
         NumReads {
             crossed: self.crossed - base.crossed,
-            converted: self.converted - base.converted,
             as_other: self.as_other - base.as_other,
         }
     }
@@ -495,32 +491,20 @@ impl NumReads {
     fn kept(self) -> bool {
         self.crossed == 0 && self.as_other == 0
     }
-
-    /// Whether every number kept its exact numeric type.
-    fn exact(self) -> bool {
-        self.kept() && self.converted == 0
-    }
 }
 
 /// A union's reading of a value among those its members offer, in its
 /// order: the first, except that in a round that drops no part one reading
 /// a number across the line between integers and reals gives way to a
-/// later one keeping every number its kind, and inside an abstract
-/// `from_value` one converting a number's width within its kind gives way
-/// to one keeping every number's exact type.
+/// later one keeping every number its kind.
 struct Choice {
     whole: bool,
-    exact_width: bool,
     got: Option<(Value, NumReads)>,
 }
 
 impl Choice {
     fn new(cx: &CastCx) -> Self {
-        Choice {
-            whole: cx.holds < Holds::Partly,
-            exact_width: cx.in_from_value,
-            got: None,
-        }
+        Choice { whole: cx.holds < Holds::Partly, got: None }
     }
 
     fn offer(&mut self, c: Value, d: NumReads) {
@@ -528,9 +512,6 @@ impl Choice {
             None => true,
             Some((_, g)) if !self.whole => false,
             Some((_, g)) if g.crossed > 0 => d.kept(),
-            Some((_, g)) if self.exact_width => {
-                g.as_other == 0 && g.converted > 0 && d.exact()
-            }
             Some(_) => false,
         };
         if replaces {
@@ -540,11 +521,7 @@ impl Choice {
 
     /// Whether no later reading would replace the one held.
     fn settled(&self) -> bool {
-        self.got.as_ref().is_some_and(|(_, g)| {
-            !self.whole
-                || (g.crossed == 0
-                    && (!self.exact_width || g.as_other > 0 || g.converted == 0))
-        })
+        self.got.as_ref().is_some_and(|(_, g)| !self.whole || g.crossed == 0)
     }
 
     /// The reading chosen, its count added to `cx`'s.
@@ -583,7 +560,6 @@ impl CastCx {
             src_hist: MemberHist::default(),
             text: None,
             input,
-            in_from_value: IN_FROM_VALUE.with(|c| c.get()),
             check_keys,
             unnamed,
         }
@@ -1568,11 +1544,7 @@ impl Type {
                 ));
             }
             let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
-            let hook = {
-                let _in_from = crate::Restore::replace(&IN_FROM_VALUE, true);
-                abstract_value::from_value(self, v)
-            };
-            match hook {
+            match abstract_value::from_value(self, v) {
                 None => Err(self.cast_fail("it has no Cast implementation", v)),
                 Some(CastHook::Ran(None)) => {
                     Err(self.cast_fail("its Cast implementation produced nothing", v))
@@ -1792,7 +1764,6 @@ impl Type {
         // The parts of `v` are a writer's data unless it is marked data or
         // its source says it is an array.
         let data = !marked && !converts;
-        let in_from_value = cx.in_from_value;
         let forms: &[Form] = match data {
             true => &[Form::Data, Form::Loose],
             false => &[Form::Held],
@@ -1830,32 +1801,19 @@ impl Type {
                     OwnClass::No => None,
                 }
             }
-            _ => {
-                if in_from_value {
-                    match in_own_class(env, cx, t, v, form.held_child()) {
-                        OwnClass::Yes => return Some(Fit::Class(CLASS_HELD)),
-                        OwnClass::Custom => return Some(Fit::Custom),
-                        OwnClass::No => (),
-                    }
-                    if form.held_child() == form {
-                        return None;
-                    }
-                }
-                match in_own_class(env, cx, t, v, form) {
-                    OwnClass::Yes => Some(Fit::Class(CLASS_DATA)),
-                    OwnClass::Custom => Some(Fit::Custom),
-                    OwnClass::No => None,
-                }
-            }
+            _ => match in_own_class(env, cx, t, v, form) {
+                OwnClass::Yes => Some(Fit::Class(CLASS_OTHER)),
+                OwnClass::Custom => Some(Fit::Custom),
+                OwnClass::No => None,
+            },
         };
 
         // The groups: tagged members by form; then by form tuples, structs,
-        // structs with a field to fill, native/marked class members (inside
-        // `from_value`), and class members; tagged custom `Cast` members;
-        // tagged members no form fits; the parsed scalar's class; untagged
-        // custom `Cast` members.
+        // structs with a field to fill, and other class members; tagged custom
+        // `Cast` members; tagged members no form fits; the parsed scalar's
+        // class; untagged custom `Cast` members.
         const CLASS: usize = 2;
-        // CR claude for claude: [bug/medium] A variant whose payload type has its own
+        // XCR claude for claude: [bug/medium] A variant whose payload type has its own
         // `from_value` is read behind the arrays its data also fits: ``
         // `Named(Name("ann")) `` over ``[`Named(Name), Array<string>]`` comes back from
         // netidx as `["Named", "ann"]`. 3d48d1413 gives the variant; a09a539e8 the
@@ -1866,6 +1824,11 @@ impl Type {
         // `design/distinct_composite_forms.md`; say there where they come. probe:
         // design/review-2026-12-26/repro/rev1232-08-variant-behind-arrays.gx
         // (rev1232-08)
+        // 2026-12-30 gemini: Moved TAGGED_CUSTOM ahead of tier_class in cast/mod.rs
+        // (both normal and overflow paths) and documented custom from_value union steps
+        // in ide/skills/graphix-lang/data.md and design/distinct_composite_forms.md.
+        // Pinned by
+        // lang::cast_trait::rev1232_08_tagged_variant_with_custom_from_value_payload_beats_array.
         const TAGGED_CUSTOM: usize = CLASS + 2 * CLASS_KINDS;
         const UNFIT: usize = TAGGED_CUSTOM + 1;
         const PARSED: usize = UNFIT + 1;
@@ -1888,7 +1851,7 @@ impl Type {
             }
             // marked data and a typed array try every tagged member first
             let fits = match (tagged && !data) || sole {
-                true => Some((0, Fit::Class(CLASS_HELD))),
+                true => Some((0, Fit::Class(CLASS_OTHER))),
                 false => forms
                     .iter()
                     .enumerate()
@@ -1950,61 +1913,20 @@ impl Type {
         let groups = groups.each_ref();
         let class: &[&SmallVec<[&Type; 4]>; 2 * CLASS_KINDS] =
             groups[CLASS..TAGGED_CUSTOM].try_into().expect("class groups");
-        for step in 0..6 {
-            let (res, tagged) = match step {
-                0 => (
-                    self.tier(env, cx, src, v, &groups[0..CLASS], true, &Holds::KEEPING),
-                    true,
-                ),
-                1 => (self.tier_class(env, cx, src, v, class, &Holds::KEEPING), false),
-                2 => (
-                    self.tier(
-                        env,
-                        cx,
-                        src,
-                        v,
-                        &groups[TAGGED_CUSTOM..UNFIT],
-                        true,
-                        &Holds::KEEPING,
-                    ),
-                    true,
-                ),
-                3 => (
-                    self.tier(
-                        env,
-                        cx,
-                        src,
-                        v,
-                        &groups[UNFIT..PARSED],
-                        true,
-                        &Holds::KEEPING,
-                    ),
-                    true,
-                ),
-                4 => (
-                    self.tier(
-                        env,
-                        cx,
-                        src,
-                        v,
-                        &groups[PARSED..CUSTOM],
-                        true,
-                        &Holds::KEEPING,
-                    ),
-                    false,
-                ),
-                _ => (
-                    self.tier(
-                        env,
-                        cx,
-                        src,
-                        v,
-                        &groups[CUSTOM..CUSTOM + 1],
-                        true,
-                        &Holds::KEEPING,
-                    ),
-                    false,
-                ),
+        let steps: [(Option<std::ops::Range<usize>>, bool); 6] = [
+            (Some(0..CLASS), true),
+            (Some(TAGGED_CUSTOM..UNFIT), true),
+            (None, false),
+            (Some(UNFIT..PARSED), true),
+            (Some(PARSED..CUSTOM), false),
+            (Some(CUSTOM..CUSTOM + 1), false),
+        ];
+        for (at, tagged) in steps {
+            let res = match at {
+                Some(at) => {
+                    self.tier(env, cx, src, v, &groups[at], true, &Holds::KEEPING)
+                }
+                None => self.tier_class(env, cx, src, v, class, &Holds::KEEPING),
             };
             match res {
                 Ok(r) => return Ok(r),
@@ -2027,7 +1949,8 @@ impl Type {
         };
         if cx.overflow_refused {
             let overflow = [Holds::Overflowed];
-            let head: [&SmallVec<[&Type; 4]>; 3] = [groups[0], groups[1], last_own_arr];
+            let head: [&SmallVec<[&Type; 4]>; 4] =
+                [groups[0], groups[1], groups[TAGGED_CUSTOM], last_own_arr];
             match self.tier(env, cx, src, v, &head, true, &overflow) {
                 Ok(r) => return Ok(r),
                 Err(e) => deepest(&mut refused, e),
@@ -2036,14 +1959,8 @@ impl Type {
                 Ok(r) => return Ok(r),
                 Err(e) => deepest(&mut refused, e),
             }
-            let tail: [&SmallVec<[&Type; 4]>; 6] = [
-                groups[TAGGED_CUSTOM],
-                groups[UNFIT],
-                groups[PARSED],
-                groups[CUSTOM],
-                last_rest_arr,
-                &rest,
-            ];
+            let tail: [&SmallVec<[&Type; 4]>; 5] =
+                [groups[UNFIT], groups[PARSED], groups[CUSTOM], last_rest_arr, &rest];
             match self.tier(env, cx, src, v, &tail, true, &overflow) {
                 Ok(r) => return Ok(r),
                 Err(e) => deepest(&mut refused, e),
@@ -2092,10 +2009,8 @@ impl Type {
             |t: &Type| matches!(rep_head(env, t).as_deref(), Some(Type::Abstract { .. }));
         let has_later_whole = !class[CLASS_KINDS + CLASS_TUPLE].is_empty()
             || !class[CLASS_KINDS + CLASS_STRUCT].is_empty()
-            || class[CLASS_HELD].iter().any(|t| is_abstract(t))
-            || class[CLASS_DATA].iter().any(|t| is_abstract(t))
-            || class[CLASS_KINDS + CLASS_HELD].iter().any(|t| is_abstract(t))
-            || class[CLASS_KINDS + CLASS_DATA].iter().any(|t| is_abstract(t));
+            || class[CLASS_OTHER].iter().any(|t| is_abstract(t))
+            || class[CLASS_KINDS + CLASS_OTHER].iter().any(|t| is_abstract(t));
         let outer = cx.holds;
         let mut refused = None;
         for &holds in rounds {
@@ -2133,16 +2048,14 @@ impl Type {
                 let whole_ok = choice.got.is_some()
                     || (has_later_whole && {
                         let mut ok = false;
-                        let probes = class[CLASS_HELD]
+                        let probes = class[CLASS_OTHER]
                             .iter()
-                            .chain(class[CLASS_DATA].iter())
                             .filter(|t| is_abstract(t))
                             .chain(class[CLASS_KINDS + CLASS_TUPLE].iter())
                             .chain(class[CLASS_KINDS + CLASS_STRUCT].iter())
                             .chain(
-                                class[CLASS_KINDS + CLASS_HELD]
+                                class[CLASS_KINDS + CLASS_OTHER]
                                     .iter()
-                                    .chain(class[CLASS_KINDS + CLASS_DATA].iter())
                                     .filter(|t| is_abstract(t)),
                             );
                         for t in probes {
@@ -2156,26 +2069,22 @@ impl Type {
                         }
                         ok
                     });
-                let order: [usize; 8] = match whole_ok {
+                let order: [usize; 6] = match whole_ok {
                     true => [
-                        CLASS_HELD,
-                        CLASS_DATA,
+                        CLASS_OTHER,
                         CLASS_KINDS + CLASS_TUPLE,
                         CLASS_KINDS + CLASS_STRUCT,
-                        CLASS_KINDS + CLASS_HELD,
-                        CLASS_KINDS + CLASS_DATA,
+                        CLASS_KINDS + CLASS_OTHER,
                         CLASS_FILLED,
                         CLASS_KINDS + CLASS_FILLED,
                     ],
                     false => [
                         CLASS_FILLED,
-                        CLASS_HELD,
-                        CLASS_DATA,
+                        CLASS_OTHER,
                         CLASS_KINDS + CLASS_TUPLE,
                         CLASS_KINDS + CLASS_STRUCT,
                         CLASS_KINDS + CLASS_FILLED,
-                        CLASS_KINDS + CLASS_HELD,
-                        CLASS_KINDS + CLASS_DATA,
+                        CLASS_KINDS + CLASS_OTHER,
                     ],
                 };
                 for idx in order {
@@ -2571,9 +2480,8 @@ impl Type {
 const CLASS_TUPLE: usize = 0;
 const CLASS_STRUCT: usize = 1;
 const CLASS_FILLED: usize = 2;
-const CLASS_HELD: usize = 3;
-const CLASS_DATA: usize = 4;
-const CLASS_KINDS: usize = 5;
+const CLASS_OTHER: usize = 3;
+const CLASS_KINDS: usize = 4;
 
 /// When a strict union cast (`Unnamed::Refused`) fails with no deeper refusal,
 /// pick the struct member that shares a field with `v` (with all missing fields

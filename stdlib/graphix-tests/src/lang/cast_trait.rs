@@ -895,3 +895,165 @@ run!(rev1231_09_unmarked_union_order_matches_documented_steps, r#"{
     matches!(v, Ok(Value::String(s))
         if &**s == r#"{id: u32:5, name: "x"} | (7, u8:7, u8:1) | (2, u8:1) | ["7", "2"] | Tp((1000, 0))"#)
 }; FuseExpect::Jit);
+
+run!(rev1232_02_pack_refuses_custom_from_value_string_beside_i64, r#"{
+    type Zip = Abstract<string>;
+    impl Cast for Zip {
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            "" => error(`InvalidCast("empty")),
+            s => Zip(s)
+        }
+    };
+    type Rec = {place: [Zip, i64], n: i64};
+    type Contact = Abstract<Rec>;
+    impl Cast for Contact {
+        let from_value = |v| select cast<Rec>(v) {
+            error as e => e,
+            r => Contact(r)
+        }
+    };
+    let a = Contact({place: Zip("02139"), n: 1});
+    pack::write_bytes(a)
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(rev1232_02_pack_refuses_custom_from_value_string_beside_bool_or_time, r#"{
+    type On = Abstract<string>;
+    impl Cast for On {
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            s => On(s)
+        }
+    };
+    type Flag = Abstract<Array<[On, bool]>>;
+    impl Cast for Flag {
+        let from_value = |v| select cast<Array<[On, bool]>>(v) {
+            error as e => e,
+            r => Flag(r)
+        }
+    };
+    pack::write_bytes(Flag([On("true")]))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(rev1232_02_pack_refuses_custom_from_value_string_beside_datetime, r#"{
+    type Ts = Abstract<string>;
+    impl Cast for Ts {
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            s => Ts(s)
+        }
+    };
+    type Box = Abstract<[Ts, datetime]>;
+    impl Cast for Box {
+        let from_value = |v| select cast<[Ts, datetime]>(v) {
+            error as e => e,
+            r => Box(r)
+        }
+    };
+    pack::write_bytes(Box(Ts("2020-01-01T00:00:00Z")))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(rev1232_02_pack_refuses_two_custom_from_value_types_of_number_and_string, r#"{
+    type Cnt = Abstract<i64>;
+    impl Cast for Cnt {
+        let from_value = |v| select cast<i64>(v) {
+            error as e => e,
+            n => Cnt(n)
+        }
+    };
+    type Nm = Abstract<string>;
+    impl Cast for Nm {
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            s => Nm(s)
+        }
+    };
+    type Wrap = Abstract<[Cnt, Nm]>;
+    impl Cast for Wrap {
+        let from_value = |v| select cast<[Cnt, Nm]>(v) {
+            error as e => e,
+            r => Wrap(r)
+        }
+    };
+    pack::write_bytes(Wrap(Nm("7")))
+}"#, refused("PackData"); FuseExpect::None);
+
+run!(rev1232_02_cast_order_consistent_inside_and_outside_from_value, r#"{
+    type U = [{id: u32, name: string}, {id: i64, name: string, note: [string, null]}];
+    type Box = Abstract<U>;
+    impl Cast for Box {
+        let from_value = |v| select cast<U>(v) {
+            error as e => e,
+            r => Box(r)
+        }
+    };
+    let d: Any = [["id", 5], ["name", "x"]];
+    let outside = cast<U>(d)$;
+    let inside = cast<Box>(d)$;
+    "[outside] == [inside.0]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"{id: u32:5, name: "x"} == {id: u32:5, name: "x"}"#)
+}; FuseExpect::Jit);
+
+run!(rev1232_03_to_value_only_abstract_reads_as_representation, r#"{
+    type Temp = Abstract<f64>;
+    impl Cast for Temp { let to_value = |t: Temp| -> Any math::round(t.0 * 10.0) / 10.0 };
+    type Cents = Abstract<i64>;
+    impl Cast for Cents { let to_value = |c: Cents| -> Any c.0 };
+    type Amount = Abstract<i64>;
+    impl Cast for Amount {
+        let from_value = |v| select cast<i64>(v) {
+            error as e => e,
+            n if n < 0 => error(`InvalidCast("negative")),
+            n => Amount(n)
+        }
+    };
+    let u: Any = 1.5;
+    let bare = cast<[Temp, i64]>(u)$;
+    let l: Any = [5, 6];
+    let arr = cast<[Array<Cents>, Array<decimal>]>(l)$;
+    let db = sqlite::open(":memory:")$;
+    let rows: Array<{t: [Temp, i64]}> = seq {
+        sqlite::exec_batch(db, "create table t (t real); insert into t values (1.5)")$;
+        sqlite::query(db, "select t from t", [])$
+    };
+    let c: Any = 5;
+    let beside = cast<[Amount, Cents]>(c)$;
+    "[bare] | [arr] | [rows] | [beside]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"Temp(1.5) | [Cents(5), Cents(6)] | [{t: Temp(1.5)}] | Cents(5)"#)
+}; FuseExpect::Jit);
+
+run!(rev1232_07_marked_data_reads_array_into_list_without_converting_to_strings, r#"{
+    type U = [{xs: Array<string>}, {xs: List<i64>}];
+    let a: Result<U, `ParseError(string)> = str::parse(r"{xs: [1, 2]}");
+    type Old = {xs: Array<i64>};
+    let o: Old = {xs: [1, 2]};
+    let b: Result<U, pack::ReadError> = pack::read(pack::write_bytes(o)$);
+    let c: Result<[(i64, Array<string>), (i64, List<i64>)], `ParseError(string)> =
+        str::parse(r"(1, [1, 2])");
+    "[a$] | [b$] | [c$]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"{xs: [<1, 2>]} | {xs: [<1, 2>]} | (1, [<1, 2>])"#)
+}; FuseExpect::Jit);
+
+run!(rev1232_08_tagged_variant_with_custom_from_value_payload_beats_array, r#"{
+    type Name = Abstract<string>;
+    impl Cast for Name {
+        let from_value = |v| select cast<string>(v) {
+            error as e => e,
+            "" => error(`InvalidCast("empty")),
+            s => Name(s)
+        }
+    };
+    type Who = [`Named(Name), Array<string>];
+    let d1: Any = ["Named", "ann"];
+    let d2: Any = ["bob", "cy"];
+    "[cast<Who>(d1)$] | [cast<Who>(d2)$]"
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::String(s))
+        if &**s == r#"`Named(Name("ann")) | ["bob", "cy"]"#)
+}; FuseExpect::Jit);

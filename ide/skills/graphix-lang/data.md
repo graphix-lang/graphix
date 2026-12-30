@@ -155,7 +155,8 @@ and must round-trip unambiguously.
 A union tries its members for unmarked data in this order, the first to
 read it winning:
 
-1. a variant whose tag the data carries, its payload written that way;
+1. a variant whose tag the data carries, its payload written that way,
+   then a tagged variant whose payload reads by its own `from_value`;
 2. the members the data is written as, a data string staying a string: a
    tuple of its length, a struct naming every field, a struct with a field
    to fill with null, then the rest (arrays among them);
@@ -163,12 +164,14 @@ read it winning:
    abstract value's representation;
 4. a tagged variant whose payload would have to convert;
 5. for text, the members of the class of the scalar it parses as;
-6. every other member, converting.
+6. untagged abstract members (and composites holding them) that read by
+   their own `from_value`;
+7. every other member, converting.
 
 A struct with a field to fill waits behind the rest of 2 and 3 where a
 tuple, a struct or an abstract member is written as the data, and behind
-a struct that fills nothing in 6. `[]` is no struct's data: it becomes a
-struct of nulls only by conversion (6), as under `[{a: [i64, null]},
+a struct that fills nothing in 7. `[]` is no struct's data: it becomes a
+struct of nulls only by conversion (7), as under `[{a: [i64, null]},
 null]`. So
 `{b: 1}` published under `[{b: i64}, {a: [i64, null], b: i64}]` reads back
 whole, and `[]` under `[{a: [i64, null]}, Array<i64>]` is the array.
