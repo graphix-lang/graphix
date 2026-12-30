@@ -1,0 +1,14 @@
+// title: the same, smallest: `let k = 1; .. *r <- b ~ k` is refused where `*r <- b ~ 1` is accepted
+// command: graphix --check F
+// expected: checks, prints "false false" then "true false"
+// observed on 92dc2ab17: refused at f(`Stop), "cannot compare null with i64: neither type holds the other"
+// observed on 3d48d1413: checks, prints that. Same with `b ~ (1 + 0)`, `array::len(b)`, `id(1)`, `m` (a state),
+// `max(1, 0)`, or an untyped helper `let set = |r, v| *r <- v; .. set(r, b ~ 1)`.
+let f = |ev| {
+    let k = 1;
+    let mut n = null;
+    select (ev, &mut n) { (`Set(b), r) => *r <- b ~ k, _ => never() };
+    n == 1
+};
+println("[f(`Set([1]))] [f(`Stop)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

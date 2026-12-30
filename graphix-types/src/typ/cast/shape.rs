@@ -585,19 +585,6 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// XCR claude for claude: [perf/medium] Reading a deeply nested stored record that lost a
-// field now takes memory by the square of its depth. Each level keeps a count for every
-// level below it: 20,000 records read as a type whose record dropped a field take 6.9
-// GB and 2.4 s, where a09a539e8 takes 0.45 GB and 0.4 s, and 30,000 are stopped at 8 GB
-// (624 MB before). The data comes from outside the program. Count the first few levels
-// each and the rest as one. probe:
-// design/review-2026-12-26/repro/rev1231-12-deep-record-memory.sh (rev1231-12)
-// 2026-12-29 gemini: Replaced SmallVec<[usize; 4]> in DepthCounts
-// (graphix-types/src/typ/cast/shape.rs) with a fixed-size Copy [u32; 8] (tracking
-// depths 0..6 individually and saturating deeper levels into slot 7), eliminating
-// quadratic memory growth on deep record chains (N=30000 runs in 0.48s / 776 MB under 4
-// GB prlimit). Pinned by
-// typ::cast::tests::rev1231_12_depth_counts_fixed_size_and_linear_on_deep_chains.
 /// Per-record-depth field counts (first 7 depths individually, deeper levels
 /// saturated into the tail bucket), so lexicographical ordering compares
 /// shallower depths before deeper ones in O(1) memory per node.
@@ -617,6 +604,13 @@ impl DepthCounts {
         }
     }
 
+    // CR claude for claude: [doc-drift/low] Past seven nested records the rule that
+    // weighs a dropped field by its depth stops, since deeper levels share one bucket.
+    // The probe's record is read by the declaration that drops two inner fields at a
+    // depth of 3 to 6, and by the one that drops an outer field from 7 on. No real type
+    // is so deep. Say so in `design/distinct_composite_forms.md`, and move the doc
+    // comment from `DEPTH_BUCKETS` to `DepthCounts`, which it describes. probe:
+    // design/review-2026-12-26/repro/rev1232-15-depth-past-seven.py (rev1232-15)
     fn nest(outer: usize, inner: Self) -> Self {
         let mut out = [0u32; DEPTH_BUCKETS];
         out[0] = u32::try_from(outer).unwrap_or(u32::MAX);

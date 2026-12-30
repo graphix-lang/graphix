@@ -1,0 +1,20 @@
+// title: `live(v)` and an outer block's event are lost in a function with no parameters written in an `on` block
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected (skill: "`live(e)` reads live"; design/on_blocks.md: "`live(e)` reads `e` where it stands"; D110: called
+//   from a place still running it "also fires when the block's event brings it new values"): zero = one, nest0 = nest1
+// 92dc2ab17: zero and nest0 answer only at the event of the block that calls them
+// 3d48d1413: zero = one; nest0 = nest1 (both without the outer event, the mask of rev1231-04)
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let key = select step { 10 => 1, 20 => 2, 30 => 3, _ => never() };
+let open = select step { 3 => 1, 15 => 2, 25 => 3, _ => never() };
+let mut v = 100;
+v <- select step { 5 => 101, 14 => 102, 17 => 103, 25 => 104, _ => never() };
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+let one = log(on key { let cur = |_| live(v); "[key] [cur(key)]" });
+let zero = log(on key { let cur = || live(v); "[key] [cur()]" });
+let nest1 = log(on open { let d = open * 10; let f = |_| d; on key { (key, f(key)) } });
+let nest0 = log(on open { let d = open * 10; let f = || d; on key { (key, f()) } });
+let done_ = select step { 39 => null, _ => never() };
+println(done_ ~ "one   [one]\nzero  [zero]\nnest1 [nest1]\nnest0 [nest0]");
+sys::exit(done_ ~ 0)

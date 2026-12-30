@@ -1,0 +1,15 @@
+// title: the same, the storing function taken out of an array
+// command: graphix --no-cache seqq-old-value-helper-in-array.gx   (the same with --no-fusion)
+// expected: 101 102 103
+// observed on 92dc2ab17: 100 101 101
+// observed on 3d48d1413 and a09a539e8: 100 101 101
+type F = fn(x: i64) -> i64;
+let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+let mut k = 0;
+let mut price: F = |x| x;
+let puts = [|f: F| -> null { price <- step ~ f; null }];
+array::map(puts, |p| p(|x| x + k));
+let total = price(100);
+let go = select step { 6 | 9 | 12 => step, _ => never() };
+println(seqq go { k <- k + 1; let t = total; t });
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

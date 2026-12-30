@@ -1,0 +1,21 @@
+// title: the same, tabs of {title, draw} pages loaded through a helper with a local `get`
+// command: graphix --no-cache made-by-handed-function-tabs.gx   (the same with --no-fusion)
+// expected: 1 2 3 -1 -1 4 5 6 7 8 8
+// observed on 92dc2ab17: 1 2 3 -1 -1 1 2 3 4 4
+// observed on 3d48d1413: 1 2 3 -1 -1 4 5 6 7 8 8   (a09a539e8: as 92dc2ab17)
+type F = fn(x: i64) -> i64;
+type Page = {title: string, draw: F};
+let step = array::iter([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+let tabs = |open: bool, page: fn(i: i64) -> Page, x: i64| -> i64 {
+    let mut cur: [Page, null] = null;
+    let load = |i: i64| -> null {
+        let get = |i: i64| page(i);
+        cur <- i ~ get(i);
+        null
+    };
+    load(x);
+    select open { true => (cur$.draw)(x), false => -1 }
+};
+let open = select step { 6 | 7 => false, _ => true };
+println(tabs(open, |i| {title: "outer", draw: |x| tabs(true, |i| {title: "inner", draw: |x| count(x)}, x)}, step));
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

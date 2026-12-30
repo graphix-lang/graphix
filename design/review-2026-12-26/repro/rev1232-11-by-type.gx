@@ -1,0 +1,9 @@
+// title: `[xs[0], xs[1]][0]$` keeps the index error in its type, the same through a let does not
+// command: graphix --check F
+// expected: one type for both (i64: `$` takes every error off, and no error ever comes out)
+// observed on 92dc2ab17: `named(..) + 1` checks, `inline(..) + 1` is refused, "i64 does not contain Error<`ArrayIndexError(string)>"
+// observed on 3d48d1413: `inline` as on 92dc2ab17; `named` is refused at its `$`
+let named = |xs| { let t = [xs[0], xs[1]][0]; t$ };
+let inline = |xs| [xs[0], xs[1]][0]$;
+println("[named([1, 2]) + 1] [inline([1, 2]) + 1]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

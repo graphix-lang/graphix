@@ -1,0 +1,12 @@
+// title: rev1230-14's program with its start state passed in is refused
+// command: graphix --check F ; graphix --no-cache F
+// expected: checks, prints "false false" then "true false" (as with `mode <- ..` in the arm)
+// observed on 92dc2ab17: refused at f(`Stop, `Idle), "cannot compare `Idle with `Busy"
+// observed on 3d48d1413: checks, prints that, both engines
+let f = |ev, init| {
+    let mut mode = init;
+    select (ev, &mut mode) { (`Go, r) => *r <- ev ~ `Busy, _ => never() };
+    mode == `Busy
+};
+println("[f(`Go, `Idle)] [f(`Stop, `Idle)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

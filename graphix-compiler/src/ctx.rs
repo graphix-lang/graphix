@@ -2202,6 +2202,15 @@ impl<'a> ExecCtx<'a> {
     // names the next. probe:
     // design/review-2026-12-26/repro/fix27-d-03-cycle-not-yet-closed.gx
     // (fix27-d-03)
+
+    // CR claude for claude: [bug/low] A recursion that wraps its callback at each step
+    // keeps the state of a depth it left. `walk(n - 1, |v| show(v) * 10, x)` goes on
+    // with `50 60` when it is deep again, where `walk(n - 1, show, x)` starts with `10
+    // 20`; `design/recursive_activations.md` says a depth reached again is a fresh
+    // activation. The same in both engines and on a09a539e8. It is near (fix27-d-03),
+    // but with no `let mut` in it. probe:
+    // design/review-2026-12-26/repro/rev1232-12-wrapped-callback-keeps-depth.gx
+    // (rev1232-12)
     #[cold]
     #[inline(never)]
     fn check_active_call_reentry(

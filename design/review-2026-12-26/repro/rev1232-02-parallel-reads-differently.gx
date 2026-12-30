@@ -1,0 +1,19 @@
+// title: a cast in a `from_value` answers by which thread runs it: forked, the rows of one array read some as one member and some as the other
+// command: GRAPHIX_PAR=force graphix --no-cache [--no-fusion] parallel-cast-in-from-value.gx ; GRAPHIX_PAR=off graphix ..
+// observed 92dc2ab17: off and auto 0 ; force 1000
+// observed 3d48d1413: 0 in every mode ; a09a539e8: 1000 in every mode
+// expected: one answer in both (design/parallel_eval.md "A parallel run computes what the serial one computes"; CLAUDE.md "Forked evaluation .. never change[s] what a program computes")
+type P = {id: u32, name: string};
+type Q = {id: i64, name: string, note: [string, null]};
+let read = |x: Any| select cast<[P, Q]>(x) { error as _ => null, r => r };
+type Rows = Abstract<Array<[P, Q, null]>>;
+impl Cast for Rows {
+  let from_value = |v| select cast<array>(v) {
+    error as e => e,
+    xs => Rows(array::map(array::map(xs, |x| (0, read(x))), |r| r.1))
+  }
+};
+let d: Any = array::init(1000, |i| [["id", i], ["name", "a"]]);
+let r = cast<Rows>(d)$;
+println("of [array::len(r.0)] rows, read as P: [array::len(array::filter(r.0, |r| select r { P as _ => true, _ => false }))]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

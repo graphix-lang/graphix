@@ -1,0 +1,26 @@
+// title: (older) the build of 20 mutually recursive record types that swap two parameters takes 8 s, each 2 more types about 4 times that; the check takes 0.2 s
+// command: graphix --no-cache --expand mutual-types-swapped-parameters-slow-build.gx
+// expected: well under a second, as with one parameter or none
+// observed on 92dc2ab17, 3d48d1413 and a09a539e8: 7.7 s in fusion::kernel_abi::Freeze::freeze_inner
+type P0<'a, 'b> = {l: [null, P1<'b, 'a>], r: [null, P1<'a, 'b>], v: 'a};
+type P1<'a, 'b> = {l: [null, P2<'b, 'a>], r: [null, P4<'a, 'b>], v: 'a};
+type P2<'a, 'b> = {l: [null, P3<'b, 'a>], r: [null, P7<'a, 'b>], v: 'a};
+type P3<'a, 'b> = {l: [null, P4<'b, 'a>], r: [null, P10<'a, 'b>], v: 'a};
+type P4<'a, 'b> = {l: [null, P5<'b, 'a>], r: [null, P13<'a, 'b>], v: 'a};
+type P5<'a, 'b> = {l: [null, P6<'b, 'a>], r: [null, P16<'a, 'b>], v: 'a};
+type P6<'a, 'b> = {l: [null, P7<'b, 'a>], r: [null, P19<'a, 'b>], v: 'a};
+type P7<'a, 'b> = {l: [null, P8<'b, 'a>], r: [null, P2<'a, 'b>], v: 'a};
+type P8<'a, 'b> = {l: [null, P9<'b, 'a>], r: [null, P5<'a, 'b>], v: 'a};
+type P9<'a, 'b> = {l: [null, P10<'b, 'a>], r: [null, P8<'a, 'b>], v: 'a};
+type P10<'a, 'b> = {l: [null, P11<'b, 'a>], r: [null, P11<'a, 'b>], v: 'a};
+type P11<'a, 'b> = {l: [null, P12<'b, 'a>], r: [null, P14<'a, 'b>], v: 'a};
+type P12<'a, 'b> = {l: [null, P13<'b, 'a>], r: [null, P17<'a, 'b>], v: 'a};
+type P13<'a, 'b> = {l: [null, P14<'b, 'a>], r: [null, P0<'a, 'b>], v: 'a};
+type P14<'a, 'b> = {l: [null, P15<'b, 'a>], r: [null, P3<'a, 'b>], v: 'a};
+type P15<'a, 'b> = {l: [null, P16<'b, 'a>], r: [null, P6<'a, 'b>], v: 'a};
+type P16<'a, 'b> = {l: [null, P17<'b, 'a>], r: [null, P9<'a, 'b>], v: 'a};
+type P17<'a, 'b> = {l: [null, P18<'b, 'a>], r: [null, P12<'a, 'b>], v: 'a};
+type P18<'a, 'b> = {l: [null, P19<'b, 'a>], r: [null, P15<'a, 'b>], v: 'a};
+type P19<'a, 'b> = {l: [null, P0<'b, 'a>], r: [null, P18<'a, 'b>], v: 'a};
+let f = |t: P0<i64, string>, u: i64| t.v + u;
+let v: P0<i64, string> = {l: null, r: null, v: 1}; println(f(v, 1));

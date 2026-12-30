@@ -1078,6 +1078,11 @@ impl Freeze {
         Ok(t)
     }
 
+    // CR claude for claude: [perf/low] Building 20 record types that refer to each
+    // other and swap two parameters takes 9 s, about four times more for every two
+    // types; the check takes 0.15 s. The time is spent here. With one parameter or none
+    // it is instant. Contrived, and the same on a09a539e8. probe:
+    // design/review-2026-12-26/repro/rev1232-13-swapped-parameters.gx (rev1232-13)
     fn freeze_inner(&self, t: &Type) -> Result<Type, FreezeError> {
         use FreezeError::{NonCanonical, Unsupported};
         // The TVar lock is not reentrant: clone out of the guard before recursing.

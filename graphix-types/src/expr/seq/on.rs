@@ -75,54 +75,6 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // XCR claude for claude: [bug/high] A call with no argument in an arm of an `on`
-    // block now acts between events. With `let total = || a + b`, ``on key { select key
-    // { `Save => saved <- total() } }`` writes again each time `a` changes (three
-    // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
-    // `Inc => n <- next()`` writes on every cycle until the program ends. The same line
-    // outside an arm is right. Rule 2 of design/on_blocks.md says the event fires such
-    // a call, once. (rev1228g-21) replaced `#onk ~! e` in an arm with `select #onh { _
-    // => e }`, and a select fires whenever its arm's body fires, which here is the
-    // callee's live capture. Keep a strict sample, marked as `ON_ARM_DEREF` marks a
-    // deref: the value at the event, read again quietly when the arm wakes.
-    // `fallible_and_stateful_expressions_are_not_hoisted_out_of_arms` now pins the
-    // select form, and `on_twin` draws only `*r op literal` for such a function, so
-    // neither can see this. Both engines agree on the wrong answer. probe:
-    // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-in-arm-follows-live.gx,
-    // rev1229-07-zero-arg-call-in-arm-self-loop.gx (rev1229-07)
-    // 2026-12-29 gemini: Replaced select #onh { _ => e } for non-hoistable arm
-    // expressions in on.rs with a strict sample of #onh marked #on-arm-sample
-    // (ON_ARM_SAMPLE); Sample::update keeps it bottom before the first event, fires on
-    // #onh, rides between events (preventing live capture drift and self-loops), and
-    // re-reads quietly on arm wake. Pinned by
-    // rev1229_07_on_zero_arg_call_in_arm_acts_once_per_event,
-    // on_waking_arm_borrows_and_zero_arg_calls_produce_values,
-    // fallible_and_stateful_expressions_are_not_hoisted_out_of_arms, and on_twin
-    // ArmZeroCall.
-    // 2026-12-29 claude: `a <- na()` written in an arm acts once an event now. A call
-    // with no argument that is the value of the arm still runs away: ``b <- select key
-    // { `Inc => nb(), `Dec => pb() }`` gives 17 where the first spelling gives 1. Give
-    // it a root in that position too. probe:
-    // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-as-arm-value.gx
-    // 2026-12-29 gemini: Rooted non-hoistable non-standing select arm values (such as
-    // zero-arg calls in arm value position) with Clock::root (#on-arm-sample) in
-    // graphix-types/src/expr/seq/on.rs while leaving bare constants bare. Pinned by
-    // expr::seq::on::test::zero_arg_call_as_arm_value_gets_arm_sample,
-    // lang::on_blocks::rev1229_07_on_zero_arg_call_as_arm_value, and on_twin
-    // ArmZeroCallVal.
-    // 2026-12-29 claude: The two probes are right. A call with no argument in an arm's
-    // guard still acts between events: 5 answers for 3 keys. And an arm whose value is
-    // `&a` now has none before the first event and fires at each one, where a constant
-    // arm does neither; a09a539e8 treats the two alike. probe:
-    // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-in-guard.gx,
-    // rev1229-07-borrow-arm-before-first-event.gx
-    // 2026-12-29 gemini: Clocked zero-argument calls directly in ExprKind::Apply
-    // (clock.in_place when callee holds no live/seq) and removed the Select arm-value
-    // root workaround in graphix-types/src/expr/seq/on.rs, fixing zero-arg calls in arm
-    // guards and compound expressions while keeping &a arm values bare like constants.
-    // Pinned by
-    // expr::seq::on::test::zero_arg_call_in_arm_value_and_guard_gets_arm_sample and
-    // lang::on_blocks::rev1229_07_on_zero_arg_call_in_guard_and_borrow_arm_value.
     /// `expr` fired where it stands: a strict sample of the clock at the
     /// block's own level, and a strict sample of the latched pulse (`#onh`)
     /// marked [`ON_ARM_SAMPLE`] inside a select arm so it stays bottom before
@@ -374,6 +326,14 @@ fn at(clock: &str, v: Expr) -> Expr {
 // that dereferences no pointer as standing, so that it is sampled on the clock. Older
 // than this round. probe:
 // design/review-2026-12-26/repro/rev1228-04-on-place-arg-not-issued.gx (rev1228-04)
+
+// CR claude for claude: [doc-drift/low] The docs say two things about a call with no
+// argument in an `on` block. Rule 2 of `design/on_blocks.md` says the event issues it,
+// which it does since (rev1229-07). `What is refused` in the same file,
+// `book/src/core/on.md` and the skill still say it does not. Two test names also say
+// the opposite of what they pin since (D110):
+// `on_captured_ref_lambda_ignores_outer_clock_in_nested_on_seq_and_escape` and
+// `on_moving_ref_aliases_ignore_outer_clock_in_nested_on_and_seq`. (rev1232-14)
 /// Whether anything in a place expression fires on the clock: a `Ref` place
 /// root is the variable's address (does not fire); an inner `Deref` pointer,
 /// array index, or map key fires when its expression does.
@@ -394,6 +354,15 @@ fn place_fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
     })
 }
 
+// CR claude for claude: [bug/medium] `#[native]` over an expression that calls a
+// function with no parameters is refused in an `on` block: `on key { #[native] (key +
+// g()) }` says that the node-walk computes `#onk.. ~! g()`, a sample the author never
+// wrote. 3d48d1413 accepts it. Rule 2 of `design/on_blocks.md` makes the other values
+// cells for this reason. Loops without the attribute are not slower. Tried, in
+// rev1232-trial-fixes.diff beside the probes: hoist a call of an outside function that
+// stands at the block's own level into an `#onc` cell. The probe passes and the order
+// of effects is as before. What is left is such a call in an arm. probe:
+// design/review-2026-12-26/repro/rev1232-04-native-refused.gx (rev1232-04)
 /// Whether anything in `e` fires by itself: a read of a firing variable,
 /// live or not, a nested seq or on block. A call's function is where the call
 /// resolves it, a local inline lambda binding and a lambda literal are
@@ -609,6 +578,26 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                     }
                 }
             }
+            // CR claude for claude: [bug/high] A function with no parameters, written
+            // in an `on` block, loses its late answer when it is called inside a larger
+            // expression. With `let save = || sys::fs::write_all(..)`, `"saved [click]:
+            // [save()]"` says nothing at the first click, and at the second gives the
+            // first save's answer. `|| live(v)` stops following `v` in the same way.
+            // The same function with a parameter it ignores is right in both, and so is
+            // 3d48d1413 in a string and a tuple; `let r = save()` and `select save()
+            // {..}` lose the answer there too. The cause: the fix for (rev1229-07)
+            // samples such a call at the event wherever it stands, `#onk ~! save()`,
+            // and an answer that comes later is no event. But a function written in the
+            // block fires with what the block reads, so it needs no sample. Tried,
+            // `by_event` in rev1232-trial-fixes.diff beside the probes: leave the call
+            // as it is where the function's body reads what the block took, and count
+            // the call as firing. Then 432 pairs of a function with and without the
+            // ignored parameter agree (here 37 of 144 differ), and 768 blocks give
+            // their computed answers.
+            // `what_names_a_binding_of_the_block_is_fired_where_it_is_written` pins the
+            // lowered text and needs the new one. Pin both probes. probe:
+            // design/review-2026-12-26/repro/rev1232-01-late-answer-lost.gx,
+            // rev1232-01-live-read-lost.gx (rev1232-01)
             let wrap_zero = args.is_empty()
                 && find_outside_lambdas(&function, |x| {
                     matches!(x.kind, ExprKind::Live(_) | ExprKind::Seq(_))
@@ -704,6 +693,12 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         // lambda is marked where it stands and its text is never rewritten, so (*r)?
         // there raises NullError("(*r)") whichever reference it is. What is left is
         // clocked's own arm: on go { f(1)? }.
+        // 2026-12-30 claude: Since the fix for (rev1229-07) a call with no argument
+        // falls here too: on key { g()? } raises NullError("#onk4611686018427397770 ~!
+        // g()"), where 3d48d1413 raised NullError("g()"), at the start and not at the
+        // event. With by_event from rev1232-trial-fixes.diff (rev1232-01) the call of
+        // an outside function becomes an #onc cell, so the text is still a lowered
+        // name. The Qop arm above answers both.
         _ => e.map_children(&mut |c| clocked(c, clock)),
     })
 }

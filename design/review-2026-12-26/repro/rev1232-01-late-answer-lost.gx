@@ -1,0 +1,23 @@
+// title: a function with no parameters, written in an `on` block, loses its late answer inside a larger expression
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected (design/on_blocks.md rule 3, "the result of an async call the block starts .. arrive[s] later, off the
+//   clock"; the skill, "an async call started in the block answers later, off the clock"; D110, a function written in
+//   a block "is then a function like any other"): the status after click 1 is "saved 1 ..", as `one` (one ignored
+//   parameter) says it
+// 92dc2ab17: text and tuple say nothing at click 1, and at click 2 report the FIRST save's answer as the second's
+// 3d48d1413: text and tuple answer at click 1 (as `one` does)
+// both, and a09a539e8: `let r = save()` alone loses it too (let, scrut)
+let path = str::join(#sep: "/", sys::fs::tempdir::path(sys::fs::tempdir::create(null)$), "saved.txt");
+let mut ticks = 0;
+ticks <- sys::time::timer(duration:150.ms, true) ~ ticks + 1;
+let click = select ticks { 1 => 1, 3 => 2, _ => never() };
+let doc = "text";
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (ticks, x)); l };
+let one = log(on click { let save = |_| sys::fs::write_all(#path: path, "[doc] [click]"); "saved [click]: [save(click)]" });
+let text = log(on click { let save = || sys::fs::write_all(#path: path, "[doc] [click]"); "saved [click]: [save()]" });
+let tuple = log(on click { let save = || sys::fs::write_all(#path: path, "[doc] [click]"); (click, save()) });
+let let_ = log(on click { let save = || sys::fs::write_all(#path: path, "[doc] [click]"); let r = save(); r ~ "saved [click]" });
+let scrut = log(on click { let save = || sys::fs::write_all(#path: path, "[doc] [click]"); select save() { error as e => "failed [e]", _ => "saved [click]" } });
+let done_ = select ticks { 5 => null, _ => never() };
+println(done_ ~ "one   [one]\ntext  [text]\ntuple [tuple]\nlet   [let_]\nscrut [scrut]");
+sys::exit(done_ ~ 0)

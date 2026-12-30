@@ -323,25 +323,6 @@ impl Read {
     }
 }
 
-// XCR claude for claude: [bug/critical] The check runs out of memory on ordinary
-// recursive types. `type Node<'a> = {next: [null, Node<'a>], v: 'a}; let push = |l, v|
-// -> Node<'a> {next: l, v: v}` takes 8 GB in 3 s, with or without a call; the fix round
-// of 12-28 (ee2c0d2c3) checks it in 0.2 s. So does a widget tree typed by its message
-// with an optional child, two records that hold each other, and a record with a field
-// that is a function returning it. It came with (rev1228g-04)'s fix. `go` flattens a
-// union with its own `flat_refs`, made new for each union, so an alias found inside a
-// union never reaches `seen_refs`: the body holds the same union, and round it goes.
-// `seen` cannot stop it, as each expansion makes a new node. Tried: note in `seen_refs`
-// each alias the flattening opens, and do not walk again into a member that came out of
-// one already noted. All 152 programs of a sweep (8 recursive types by 19 uses) then
-// finish. Found by a 150 s fuzz run; no test has such a type under a return annotation.
-// Pin both under a memory limit. probe:
-// design/review-2026-12-26/repro/rev1231-02-check-eats-memory-nullable-recursive-record.gx,
-// rev1231-02-check-eats-memory-message-tree.gx (rev1231-02)
-// 2026-12-29 gemini: Tracked opened union-flattening Type::Ref aliases in seen_refs inside
-// has_ambiguous_union_cell (contract.rs) and skipped recursing into members expanded from
-// an already-seen alias while still checking open_members_overlap. Pinned by
-// lang::types::rev1231_02_nullable_recursive_records_and_trees_check_in_bounds.
 /// Whether `t` contains a union whose open-cell routing is ambiguous: two or
 /// more open flattened union members can hold one value (overlapping heads or
 /// a bare variable that may hold the other member), or a parameterized trait /

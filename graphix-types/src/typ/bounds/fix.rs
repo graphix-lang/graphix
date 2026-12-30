@@ -1282,6 +1282,11 @@ impl Solving {
     // states is refused where 16 are accepted: no such limit should decide a verdict.
     // probe: design/review-2026-12-26/repro/rev1230-15-first-event-latch-refused.gx,
     // rev1230-15-null-state-through-reference-refused.gx, rev1230-15-states-limit.py
+    // 2026-12-30 claude: The form through &mut is refused again since the fix for
+    // (rev1231-01): select (ev, st, &mut st) { (`Start(n), `Idle, r) => *r <- `Run(n),
+    // .. } says `Idle does not contain `Run(i64), where 3d48d1413 accepted it.
+    // a09a539e8 refuses it as well, and so does the walk in (rev1232-05). Writing st
+    // <- .. in the arm passes.
     /// Fix the cells met since `mark` that are at `min` or deeper and that
     /// no scheme variable reaches; with `last`, every cell left. Stage 1
     /// drains unfed pending uses (`Flow`) and non-waiting cells to a fixed
@@ -1522,7 +1527,6 @@ impl Solving {
         }
         out
     }
-
 
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)

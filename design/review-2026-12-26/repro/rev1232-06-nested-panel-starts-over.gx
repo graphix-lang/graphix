@@ -1,0 +1,15 @@
+// title: a component nested in itself starts its state over when shown again, if what its page function made is stored through a local closure
+// command: graphix --no-cache made-by-handed-function-stored-through-closure.gx   (the same with --no-fusion)
+// expected: 1 2 3 -1 -1 4 5 6 7 8 8   (what it prints when the inner call goes to a copy of `panel` named `panel2`; design/recursive_activations.md: "or in one such a function made")
+// observed on 92dc2ab17: 1 2 3 -1 -1 1 2 3 4 4
+// observed on 3d48d1413: 1 2 3 -1 -1 4 5 6 7 8 8   (a09a539e8: as 92dc2ab17). `content <- page(0)` with no `get` is right on both
+type F = fn(x: i64) -> i64;
+let step = array::iter([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+let panel = |open: bool, page: fn(i: i64) -> F, x: i64| -> i64 {
+    let mut content: [F, null] = null;
+    on x { let get = || page(0); content <- get() };
+    select open { true => content$(x), false => -1 }
+};
+let open = select step { 6 | 7 => false, _ => true };
+println(panel(open, |i| |x| panel(true, |i| |x| count(x), x), step));
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

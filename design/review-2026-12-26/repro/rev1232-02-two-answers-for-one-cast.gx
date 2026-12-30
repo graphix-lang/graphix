@@ -1,0 +1,36 @@
+// title: the same cast of the same data gives one member outside a `from_value` and another inside one; the documents give one order
+// command: graphix --no-cache [--no-fusion] from-value-reads-differently.gx
+// observed 92dc2ab17: 1, 3, 4, 8 {id: u32:5, name: "x"} ; 2, 5 {id: 5, name: "x", note: null} ; 6 P ; 7 Q
+// observed 3d48d1413: Q in every line ; a09a539e8: P in every line
+// doc: data.md "A union tries its members for unmarked data in this order", design/distinct_composite_forms.md "The whole order for unmarked data": no exception for a `from_value`
+type P = {id: u32, name: string};
+type Q = {id: i64, name: string, note: [string, null]};
+type Rows = Array<[P, Q]>;
+let read = |v: Any| cast<Rows>(v);
+let d: Any = [[["id", 5], ["name", "x"]]];
+println("1 a call of read           [read(d)$]");
+// the same function called by a type that only adds a check
+type Checked = Abstract<Rows>;
+impl Cast for Checked { let from_value = |v| select read(v) { error as e => e, rs => Checked(rs) } };
+println("2 the same call in from_value [cast<Checked>(d)$]");
+// the representation alone
+type Plain = Abstract<Rows>;
+impl Cast for Plain {};
+println("3 impl Cast for Plain {}   [cast<Plain>(d)$]");
+// a to_value a from_value runs
+type Out = Abstract<i64>;
+impl Cast for Out { let to_value = |o: Out| -> Any cast<[P, Q]>([["id", o.0], ["name", "x"]])$ };
+println("4 to_value                 [cast<Any>([Out(5)])] -> [cast<[P, Q]>(Out(5))$]");
+type Via = Abstract<[P, Q]>;
+impl Cast for Via { let from_value = |v| select v { i64 as n => select cast<[P, Q]>(Out(n)) { error as e => e, r => Via(r) }, _ => error(`InvalidCast("no")) } };
+println("5 to_value run by a from_value [cast<Via>(5)$]");
+// a printed value: Display reads through the same cast
+type Shown = Abstract<Any>;
+impl Display for Shown { let fmt = |s| select cast<[P, Q]>(s.0) { error as _ => "?", P as _ => "P", Q as _ => "Q" } };
+let s = Shown([["id", 5], ["name", "x"]]);
+println("6 printed outside [s]");
+type Pr = Abstract<string>;
+impl Cast for Pr { let from_value = |v| Pr("[Shown(v)]") };
+println("7 printed in a from_value [cast<Pr>([["id", 5], ["name", "x"]])$.0]");
+println("8 after them all           [read(d)$]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

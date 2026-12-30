@@ -773,27 +773,6 @@ impl ScopeMemo {
     }
 }
 
-// XCR claude for claude: [bug/medium] A function that is stored or handed on, and not
-// called where it stands, no longer passes on what it captures. A component nested in
-// itself whose callback is stored through a helper starts its count over when it is
-// shown again: `0 0 1 2 -1 -1 0 1 2 2`, where a09a539e8 goes on with `3 4 5 5`. By the
-// same loss a `seqq` step reads an old value of a variable written through a stored
-// closure: `100 101 101` for `101 102 103`. `make_frame` follows `fn_captures` only `if
-// call_deps`; before (rev1229-48)'s fix the captures were followed when the variable is
-// written or gives back a function. Tried: always follow them. Both are right again,
-// and the compiler and language tests pass. Pin both. probe:
-// design/review-2026-12-26/repro/rev1231-06-stored-callback-loses-state.gx,
-// rev1231-06-seqq-reads-old-value.gx (rev1231-06)
-// 2026-12-29 gemini: Fixed: expanded ScopeMemo/expand_invisible_tarjan with
-// ExpandKind::{Value,FnCaps,AllCaps} so invisible bindings referenced by <- / *r <- / ?
-// project uncalled fn_captures into fn_captures (preserving stored-callback ownership
-// across sleep) and all closure captures into captures (keeping seqq live-capture
-// tracking accurate for mutable, immutable, and wrapper stored closures) while leaving
-// direct-write Value flow and linear SCC memoization intact. Pins:
-// lang::functions::rev1231_06_stored_callback_keeps_state_across_sleep and
-// lang::functions::rev1231_06_seqq_reads_fresh_value_written_through_stored_closure
-// (all 4 modes, FuseExpect::Jit), plus
-// analysis::test::connect_fn_chain_records_reads_linearly.
 /// Iteratively expand invisible `(start, kind)` into visible bindings of
 /// `scope` using Tarjan's SCC algorithm, caching every reached SCC in `memo`
 /// so repeated queries within the same scope run in O(1).
@@ -1800,6 +1779,15 @@ fn close_reads(
     }
 }
 
+// CR claude for claude: [bug/medium] What is left of (rev1231-06): a `seqq` step reads
+// an old value when the function that stored the closure is chosen at run time. With
+// `let mut put = |f| { price <- step ~ f; null }` the probe prints `100 101 101`, where
+// `let put` prints `101 102 103`. A function taken out of an array does the same. The
+// plan is made before `put` has a body, so its write to `price` is in nobody's reads.
+// The same on a09a539e8. Not tried: count a variable as untraced when a lambda with no
+// instance yet writes it; `collect_lambda_writes` already walks such bodies. probe:
+// design/review-2026-12-26/repro/rev1232-09-runtime-helper.gx,
+// rev1232-09-helper-in-array.gx (rev1232-09)
 /// Close a `seqq` capture's transitive reads over both direct `ids` and lambda
 /// `captures`, keeping all named ids even across opaque calls and reporting
 /// whether the closure hit a genuinely untraced source (an untraced formal or

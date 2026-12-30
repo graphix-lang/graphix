@@ -1,0 +1,17 @@
+// title: a write through a select's `&mut` binder counts for every call only when it is a literal: one `let`, call or
+//        inner select on the way and the function is refused at a call whose event it ignores (rev1230-14 again)
+// command: graphix --check F ; graphix --no-cache F
+// expected: checks, prints "false false" then "true false" (as with `status <- ..` in the arm, and as with the
+//           literal `*r <- code ~ "missing"`)
+// observed on 92dc2ab17: refused at f(`Stop), "cannot compare null with string: neither type holds the other"
+// observed on 3d48d1413: checks, prints that, both engines. The CR's own trial fix accepts it too.
+let f = |ev| {
+    let mut status = null;
+    select (ev, &mut status) {
+        (`Err(code), r) => *r <- select code { 404 => "missing", _ => "failed" },
+        _ => never()
+    };
+    status == "missing"
+};
+println("[f(`Err(404))] [f(`Stop)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

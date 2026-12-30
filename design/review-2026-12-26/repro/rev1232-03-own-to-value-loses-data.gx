@@ -1,0 +1,30 @@
+// title: an abstract type that writes its own `to_value` and reads as its representation no longer reads its own data back: Temp(1.5) comes back from netidx as the integer 1
+// command: graphix --no-cache [--no-fusion] one-way-to-value-loses-place.gx
+// observed 92dc2ab17: net [{temp: 1}, {temp: 3}] ; bare 1 ; rows [{t: 1}] ; list [decimal:5., decimal:6.] ; beside a from_value Amount(5)
+// observed 3d48d1413: net [{temp: Temp(1.5)}, {temp: 3}] ; bare Temp(1.5) ; rows [{t: Temp(1.5)}] ; list [Cents(5), Cents(6)] ; beside a from_value Amount(5)
+// observed a09a539e8: as 3d48d1413, and beside a from_value Cents(5)
+// expected: as a09a539e8 and 3d48d1413. data.md step 3: "data as an abstract value's representation"; the type leaves `from_value` out, so it reads as its representation
+type Temp = Abstract<f64>;
+impl Cast for Temp { let to_value = |t: Temp| -> Any math::round(t.0 * 10.0) / 10.0 };
+type Cents = Abstract<i64>;
+impl Cast for Cents { let to_value = |c: Cents| -> Any c.0 };
+type R = [{temp: Temp}, {temp: i64}];
+let r: Array<R> = [{temp: Temp(1.5)}, {temp: 3}];
+sys::net::publish("/local/rev1232/r", r)$;
+let back: Array<R> = sys::net::subscribe("/local/rev1232/r")$;
+println("net [back]");
+let u: Any = 1.5;
+println("bare [cast<[Temp, i64]>(u)]");
+let l: Any = [5, 6];
+println("list [cast<[Array<Cents>, Array<decimal>]>(l)]");
+let db = sqlite::open(":memory:")$;
+let rows: Array<{t: [Temp, i64]}> = seq {
+  sqlite::exec_batch(db, "create table t (t real); insert into t values (1.5)")$;
+  sqlite::query(db, "select t from t", [])$
+};
+println("rows [rows]");
+type Amount = Abstract<i64>;
+impl Cast for Amount { let from_value = |v| select cast<i64>(v) { error as e => e, n if n < 0 => error(`InvalidCast("negative")), n => Amount(n) } };
+let c: Any = 5;
+println("beside a from_value [cast<[Amount, Cents]>(c)]");
+sys::exit(sys::time::after_idle(duration:600.ms, 0))

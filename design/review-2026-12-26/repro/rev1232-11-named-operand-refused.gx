@@ -1,0 +1,9 @@
+// title: naming `xs[0]` before a select over it turns an accepted `$` into a refused one
+// command: graphix --check F   (the second function is the first with its scrutinee in a let)
+// expected: one verdict for both
+// observed on 92dc2ab17: `inline` checks (alone it prints 1), `named` is refused, "the type of the operand of ? or $ is not known here"
+// observed on 3d48d1413: both are refused
+let inline = |xs, k| (select xs[0] { null as _ => (k ~ xs[0]), w => w })$;
+let named = |xs, k| { let a = xs[0]; (select a { null as _ => (k ~ xs[0]), w => w })$ };
+println("[inline([1], true)] [named([1], true)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

@@ -112,39 +112,6 @@ pub struct GXLambda {
     outer_on_call: Option<(BindId, ExprId)>,
 }
 
-// XCR claude for claude: [bug/high] The fix for (rev1230-04) and (rev1230-11) hides the
-// fires of a block's own bindings from a function written in the block and called
-// elsewhere. That was my suggestion there, and it breaks more than it mends. (1) A
-// `seq` step that calls such a function never gets an answer: `on click { save(#label:
-// doc, click, || sys::fs::write_all(#path: path, doc)) }`, where `save` runs a `seqq`,
-// stops after `saving a` and never writes the file, and `let r = f(open)` in a step can
-// give the last run's value with no sign of it. a09a539e8 is right. A step issues its
-// call by firing the captures, and the mask undoes that. (2) The engines disagree where
-// the call is inside a loop: the mask is asked about by `CallSite` and `GXLambda` but
-// not by `FoldQ` and `MapQ`. (3) `live(v)` of a block's local is no longer live in a
-// function of a nested `on`. (4) What is hidden depends on spelling: `let d = k * 10`
-// is, `let d = ten(k)`, a name bound by a select arm, or a capture read inside a `fold`
-// is not. (5) A loop calling such a function loses native code, 0.2 s to 3.1 s, and
-// `#[native]` on it is refused. (D110) asks for the rule. I would drop the mask: a
-// function written in a block is then a function like any other, whose captures are
-// live where it is called. Tried by making this return nothing: all five are gone,
-// every spelling of (rev1229-08) agrees, and the probes of (rev1230-04) and
-// (rev1230-11) stay right. probe:
-// design/review-2026-12-26/repro/rev1231-04-on-callback-in-seq-never-acts.gx,
-// rev1231-04-on-seq-step-call-stalls-or-is-stale.gx,
-// rev1231-04-on-engines-differ-in-a-loop.gx, rev1231-04-on-live-local-lost.gx,
-// rev1231-04-on-quiet-depends-on-spelling.gx,
-// rev1231-04-on-outer-lambda-loses-native.gx (rev1231-04)
-// 2026-12-29 gemini: Eric ruled (2026-12-29, D110): (a) hide nothing; drop the
-// quiet-capture mask so a function written in an on block behaves like any other
-// function whose captures are live where it is called.
-// 2026-12-29 gemini: Dropped the quiet-capture mask (#on-quiet, QuietState,
-// OnScope::quiet, collect_quiet_captures/with_quiet_captures) per Eric D110(a) so
-// lambdas written in an on block keep their captures live where called; updated on_twin
-// Hand oracle, design/on_blocks.md, and existing on_blocks expectations. Pinned by
-// lang::on_blocks::rev1231_04_on_lambda_captures_stay_live_in_seq_loops_and_native,
-// on_callback_program_image_round_trips, and on_twin_soak_300_seeds (0/300
-// divergences).
 /// Whether `e`, a lambda's body (or default), may run a clocked deref on a
 /// call clock: a marked deref directly, a call (which may invoke a helper or
 /// callback that reads through a reference), or a nested block whose trigger

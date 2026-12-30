@@ -1,0 +1,18 @@
+// title: in marked data (`str::parse`, `pack`, `db`) an array read over a List member and an Array of another element type now converts its elements: numbers become strings
+// command: graphix --no-cache [--no-fusion] marked-array-to-strings.gx
+// expected: the numbers kept, as a09a539e8 and 3d48d1413
+// observed 92dc2ab17: parse {xs: ["1", "2"]} ; pack {xs: ["1", "2"]} ; tuple (1, ["1", "2"]) ; cast and data {xs: [<1, 2>]}
+// observed 3d48d1413 and a09a539e8: {xs: [<1, 2>]} , (1, [<1, 2>]) in every line
+type U = [{xs: Array<string>}, {xs: List<i64>}];
+let a: Result<U, `ParseError(string)> = str::parse(r"{xs: [1, 2]}");
+println("parse [a]");
+type Old = {xs: Array<i64>};
+let o: Old = {xs: [1, 2]};
+let b: Result<U, pack::ReadError> = pack::read(pack::write_bytes(o)$);
+println("pack [b]");
+let c: Result<[(i64, Array<string>), (i64, List<i64>)], `ParseError(string)> = str::parse(r"(1, [1, 2])");
+println("tuple [c]");
+println("cast [cast<U>(o)]");
+let d: Any = [["xs", [1, 2]]];
+println("data [cast<U>(d)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

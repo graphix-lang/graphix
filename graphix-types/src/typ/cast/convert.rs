@@ -351,6 +351,15 @@ pub(super) fn in_own_class(
                 all_own_class(list::heads(v), |x| in_own_class(env, cx, e, x, f))
             }
             Type::List(e) => {
+                // CR claude for claude: [bug/medium] Marked data reads an array of
+                // numbers as strings: `{xs: [1, 2]}` from `str::parse`, `pack` or `db`
+                // over `[{xs: Array<string>}, {xs: List<i64>}]` is `{xs: ["1", "2"]}`,
+                // where a cast of the same value, 3d48d1413 and a09a539e8 give the
+                // list. The arm leaves `CastInput::Marked` out. Tried, in
+                // rev1232-trial-fixes.diff beside the probes: let a list take an array
+                // in every form. Pin the `str::parse` line. probe:
+                // design/review-2026-12-26/repro/rev1232-07-list-reads-as-strings.gx
+                // (rev1232-07)
                 let allows_array = matches!(form, Form::Data | Form::Loose)
                     || (form == Form::Held
                         && !cx.in_from_value
@@ -436,35 +445,22 @@ pub(super) fn in_own_class(
                         if !form.allows_bare_abstract() || cx.input != CastInput::Data {
                             return OwnClass::No;
                         }
-                        // XCR claude for claude: [bug/high] Stored data reads back as
-                        // another member of its union where one has a `from_value` of its
-                        // own. In ``[`Anonymous, Name]``, `` `Anonymous`` comes back from
-                        // netidx, sqlite and `str::parse` as `Name("Anonymous")`; in
-                        // `[Count, Meters]`, `Meters(1.5)` comes back as `Count(1)`, with
-                        // no error; `Qty(5)` comes back as a `Price`. a09a539e8 gets all
-                        // three right. This arm used to ask `read_as_representation_type`,
-                        // so a type that reads by its own code waited behind the members
-                        // that hold the data as written (step 6 of `data.md`). Asking it
-                        // again mends all three, but then
-                        // `pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip`
-                        // and `bare_abstract_stored_values_read_back_when_pack_admits`
-                        // fail: a map of such values inside another type's `from_value`
-                        // reads back as an array of pairs. So give what a `from_value` can
-                        // read a group of its own, behind the members that hold the data
-                        // and ahead of the ones that convert it. Pin each of the three.
-                        // probe:
-                        // design/review-2026-12-26/repro/rev1231-05-another-member-takes-stored-data.gx
-                        // (rev1231-05)
-                        // 2026-12-29 gemini: Changed in_own_class to return 3-state OwnClass (No,
-                        // Custom, Yes), returning Custom for abstracts with custom from_value or
-                        // to_value and placing them in dedicated TAGGED_CUSTOM (before UNFIT) and
-                        // CUSTOM (after PARSED, before rest) groups in Type::cast_member with zero
-                        // extra walks. Stored/unmarked values read back as held/representation members
-                        // (`Anonymous, Meters, Qty) while custom Cast round-trips
-                        // (Opt/Day/ToOnly/W1..W5) keep their composite class. Pinned by
-                        // lang::cast_trait::rev1231_05_custom_from_value_waits_behind_held_and_rep_members
-                        // and
-                        // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits.
+                        // CR claude for claude: [bug/high] A type that writes its own
+                        // `to_value` and leaves `from_value` out loses its own data.
+                        // `Temp(1.5)` in `[Temp, i64]` comes back from netidx and
+                        // sqlite as `1`, with no error, and `Cents` in `[Amount,
+                        // Cents]` comes back as an `Amount`. 3d48d1413 gets the first
+                        // right and a09a539e8 both. Such a type reads as its
+                        // representation, so step 3 of `data.md` holds for it; here it
+                        // waits behind the members that convert, with the types that
+                        // read by their own code. Tried, in rev1232-trial-fixes.diff
+                        // beside the probes: make a type wait only for its own
+                        // `from_value`; one with only a `to_value` is judged by its
+                        // representation, and waits only when that does not hold the
+                        // data. Both are right, and so are the probes of (rev1231-05).
+                        // Pin one of each. probe:
+                        // design/review-2026-12-26/repro/rev1232-03-own-to-value-loses-data.gx
+                        // (rev1232-03)
                         if !env.read_as_representation_type(*id, params)
                             || !env.written_as_representation_type(*id, params)
                         {

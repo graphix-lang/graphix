@@ -59,6 +59,27 @@ pub enum IsAFlags {
 
 thread_local! {
     static CAST_ABSTRACT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    // CR claude for claude: [bug/high] `pack` and `db` take a type, store it, and read
+    // it back as another member. A `Contact` with a `from_value` and `place: [Zip,
+    // i64]`, where `Zip` is a string with one of its own, gives zip code "02139" back
+    // as `2139`; `[On, bool]` gives `On("true")` back as `true`. 3d48d1413 gets both
+    // right and a09a539e8 refuses the types. The union tries the number the text parses
+    // as before a member with its own `from_value`. The switch this fix added for the
+    // inside of a `from_value` does not help, and has two faults of its own: one cast
+    // of one value gives two answers, by whether a `from_value` is running, even in a
+    // `Display` it calls; and it is a thread-local that other threads do not see, so
+    // under `GRAPHIX_PAR=force` 1000 of 1000 rows read as the other member. My
+    // (rev1231-09) asked for the switch; it was bad advice. Nothing needs it: with it
+    // off, all cast and pack tests pass and the same 8 of 3,492 random round trips are
+    // wrong, each a text beside a number. Tried, in rev1232-trial-fixes.diff beside the
+    // probes: delete the switch, so the order in `data.md` holds everywhere, and refuse
+    // in `pack` a member that reads text by its own code beside a number or a bool, as
+    // (D107) has it. Then nothing `pack` accepts reads back wrong in 520 random unions,
+    // and nothing a09a539e8 accepts is refused. Pin the refusal of `[Zip, i64]` and of
+    // two such types, `[Cnt, Nm]`. probe:
+    // design/review-2026-12-26/repro/rev1232-02-zip-code-becomes-number.gx,
+    // rev1232-02-two-answers-for-one-cast.gx, rev1232-02-parallel-reads-differently.gx
+    // (rev1232-02)
     static IN_FROM_VALUE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -470,29 +491,6 @@ impl NumReads {
         }
     }
 
-    // XCR claude for claude: [bug/medium] The order in which a union tries its members
-    // for unmarked data has changed, and nobody ruled on it. A number of the member's
-    // exact width is now asked about before the steps that
-    // `design/distinct_composite_forms.md` and the skill's `data.md` list, so `[["id",
-    // 5], ["name", "x"]]` read as `[{id: u32, name: string}, {id: i64, name: string,
-    // note: [string, null]}]` now gives the second with a null filled in, not the
-    // first, which names every field. Four more unions change the same way.
-    // (rev1230-20) needed the exact width only among the bare values a `from_value`
-    // reads. Ask it only there, or put the new order to Eric and change both documents.
-    // probe: design/review-2026-12-26/repro/rev1231-09-union-order-changed.gx
-    // (rev1231-09)
-    // 2026-12-29 gemini: Restricted exact numeric width tie-breaking in Choice and the
-    // CLASS_HELD/CLASS_DATA split in Type::cast_member to CAST_ABSTRACT_DEPTH > 0
-    // (inside from_value) and restored a09a539e8 Choice settlement (as_other !=
-    // crossed) outside from_value, restoring the documented unmarked union order for
-    // all 5 cases. Pinned by
-    // typ::cast::tests::rev1231_09_unmarked_union_order_keeps_documented_steps and
-    // lang::cast_trait::rev1231_09_unmarked_union_order_matches_documented_steps.
-    // 2026-12-29 gemini: Tightened the gate to a dedicated IN_FROM_VALUE flag
-    // snapshotted onto CastCx::in_from_value around abstract_value::from_value alone
-    // (not CastHook::Representation or to_value) and allowed Type::List to match
-    // unmarked arrays under Form::Held outside from_value and marked data, keeping
-    // cast<[List<i64>, Array<string>]>([1, 2]) returning List<i64>.
     /// Whether every number kept its kind.
     fn kept(self) -> bool {
         self.crossed == 0 && self.as_other == 0
@@ -1857,6 +1855,17 @@ impl Type {
         // tagged members no form fits; the parsed scalar's class; untagged
         // custom `Cast` members.
         const CLASS: usize = 2;
+        // CR claude for claude: [bug/medium] A variant whose payload type has its own
+        // `from_value` is read behind the arrays its data also fits: ``
+        // `Named(Name("ann")) `` over ``[`Named(Name), Array<string>]`` comes back from
+        // netidx as `["Named", "ann"]`. 3d48d1413 gives the variant; a09a539e8 the
+        // array. By step 1 of `data.md` the tag decides. Tried, in
+        // rev1232-trial-fixes.diff beside the probes: try this group right after the
+        // tagged members that hold the data. The groups for types that read by their
+        // own code are also missing from `data.md` and
+        // `design/distinct_composite_forms.md`; say there where they come. probe:
+        // design/review-2026-12-26/repro/rev1232-08-variant-behind-arrays.gx
+        // (rev1232-08)
         const TAGGED_CUSTOM: usize = CLASS + 2 * CLASS_KINDS;
         const UNFIT: usize = TAGGED_CUSTOM + 1;
         const PARSED: usize = UNFIT + 1;

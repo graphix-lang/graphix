@@ -1,0 +1,18 @@
+// title: a variant whose payload type has its own `from_value` is read behind the arrays and tuples its data also fits
+// command: graphix --no-cache [--no-fusion] tagged-custom-after-arrays.gx
+// expected: data.md step 1, "a variant whose tag the data carries, its payload written that way": Name leaves out to_value, so it is written as its string
+// observed 92dc2ab17 and a09a539e8: net [["Named", "ann"], ["bob", "cy"]]
+// observed 3d48d1413: net [`Named(Name("ann")), ["bob", "cy"]]
+type Name = Abstract<string>;
+impl Cast for Name { let from_value = |v| select cast<string>(v) { error as e => e, "" => error(`InvalidCast("empty")), s => Name(s) } };
+type Who = [`Named(Name), Array<string>];
+let w: Array<Who> = [`Named(Name("ann")), ["bob", "cy"]];
+sys::net::publish("/local/rev1232/who", w)$;
+let back: Array<Who> = sys::net::subscribe("/local/rev1232/who")$;
+println("net [back]");
+type Name2 = Abstract<string>;
+impl Cast for Name2 {};
+type Who2 = [`Named(Name2), Array<string>];
+let d: Any = ["Named", "ann"];
+println("same with an empty impl [cast<Who2>(d)$]");
+sys::exit(sys::time::after_idle(duration:600.ms, 0))

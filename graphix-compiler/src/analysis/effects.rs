@@ -141,23 +141,6 @@ fn match_scheme_args(
     match_scheme_args_in(formal, actual, env, out, &mut seen_slots, &mut seen_refs);
 }
 
-// XCR claude for claude: [bug/critical] The build runs out of memory on a program the
-// check accepts: a function with an optional recursive record as a parameter or a
-// result, `let get = |t: [null, Node<'b>], d| opt::or_default(t, d)`. ee2c0d2c3 builds
-// it. `match_scheme_args_in` opens an alias on whichever side is not a name, and the
-// opened body meets the same pair again; `seen_slots` only watches slots. Tried: keep
-// each pair of `formal` and `actual` where either is a `Type::Ref`, and stop at one
-// already met. The whole sweep of (rev1231-02) then builds. Pin it under a memory
-// limit, with `--expand`. probe:
-// design/review-2026-12-26/repro/rev1231-03-build-eats-memory-optional-recursive-record.gx
-// (rev1231-03)
-// 2026-12-29 gemini: Memoized visited (formal, actual) pairs involving Type::Ref via
-// strictly_identical in match_scheme_args_in / match_signature_in (effects.rs). Pinned by
-// lang::types::rev1231_03_optional_recursive_record_in_generic_call_builds.
-// 2026-12-29 gemini: Replaced the name-bucket linear scan with TypePairSeen (memoized
-// structural hashing via strict_hash_with, matching TypeSeen) and an early
-// !formal.has_scheme() return so deeply nested typedefs like
-// type-seen-nested-ref-dec2026/01_nested_typedef_fold.gx stay linear.
 fn match_scheme_args_in(
     formal: &Type,
     actual: &Type,

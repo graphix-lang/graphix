@@ -1,0 +1,26 @@
+// title: a value `pack` and `db` admit and store reads back as another member: a zip code "02139" inside a type with its own from_value comes back as the number 2139
+// command: graphix --no-cache pack-zip-becomes-number.gx   (same with --no-fusion)
+// expected: identity; data.md: "a value of a union reads back as the member that wrote it", and PackData admits the type
+// observed 92dc2ab17: pack Contact({n: 1, place: 2139}) same false ; db the same ; flag Flag([true, false]) same false
+// observed 3d48d1413: pack Contact({n: 1, place: Zip("02139")}) same true ; db the same ; flag same true
+// observed a09a539e8: PackData refuses Contact: i64 and Zip collide
+type Zip = Abstract<string>;
+impl Cast for Zip { let from_value = |v| select cast<string>(v) { error as e => e, "" => error(`InvalidCast("empty")), s => Zip(s) } };
+type Rec = {place: [Zip, i64], n: i64};
+type Contact = Abstract<Rec>;
+impl Cast for Contact { let from_value = |v| select cast<Rec>(v) { error as e => e, r if r.n < 0 => error(`InvalidCast("negative")), r => Contact(r) } };
+let a = Contact({place: Zip("02139"), n: 1});
+let b: Result<Contact, pack::ReadError> = pack::read(pack::write_bytes(a)$);
+println("pack [b$] same [b$ == a]");
+let d = db::open(sys::fs::tempdir::path(sys::fs::tempdir::create(null)$))$;
+let t: db::Tree<string, Contact> = db::tree(d, "contacts")$;
+let got = seq { db::insert(t, "k", a)$; db::get(t, "k")$ };
+println("db [got]");
+type On = Abstract<string>;
+impl Cast for On { let from_value = |v| select cast<string>(v) { error as e => e, "" => error(`InvalidCast("empty")), s => On(s) } };
+type Flag = Abstract<Array<[On, bool]>>;
+impl Cast for Flag { let from_value = |v| select cast<Array<[On, bool]>>(v) { error as e => e, r => Flag(r) } };
+let f = Flag([On("true"), false]);
+let g: Result<Flag, pack::ReadError> = pack::read(pack::write_bytes(f)$);
+println("flag [g$] same [g$ == f]");
+sys::exit(sys::time::after_idle(duration:600.ms, 0))

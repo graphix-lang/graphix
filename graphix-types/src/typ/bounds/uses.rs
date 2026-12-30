@@ -27,6 +27,14 @@ use smallvec::SmallVec;
 use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
+// CR claude for claude: [bug/low] Whether `$` is accepted still depends on spelling in
+// a few shapes: `(select xs[0] { null as _ => k ~ xs[0], w => w })$` checks, and the
+// same with `let a = xs[0]` before the select is refused. The refusals only ask for an
+// annotation, and what is accepted is never too narrow, so this can wait. The skill's
+// rule needs its exception too: it says that over an untyped parameter every call is
+// refused, and `xs[0]$` is accepted. probe:
+// design/review-2026-12-26/repro/rev1232-11-named-operand-refused.gx,
+// rev1232-11-by-type.gx (rev1232-11)
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a

@@ -1,0 +1,12 @@
+// title: (older) a recursion that wraps its callback keeps the state of a depth it left
+// command: graphix --no-cache rec-wrapped-callback-keeps-depth.gx   (the same with --no-fusion)
+// expected: 10 20 30 40 1 2 10 20 30 40   (design/recursive_activations.md: "Shrink = delete ... re-reaching it is a fresh activation"; with `walk(n - 1, show, x)` it prints 1 2 3 4 1 2 1 2 3 4)
+// observed on 92dc2ab17, 3d48d1413 and a09a539e8: 10 20 30 40 1 2 50 60 70 80
+let step = array::iter([1,2,3,4,5,6,7,8,9,10]);
+let depth = select step { 5 | 6 => 0, _ => 1 };
+let rec walk = |n: i64, show: fn(v: i64) -> i64, x: i64| -> i64 select n {
+  0 => show(count(x)),
+  _ => walk(n - 1, |v| show(v) * 10, x)
+};
+println(walk(depth, |v| v, step));
+sys::exit(sys::time::after_idle(duration:150.ms, step ~ 0))

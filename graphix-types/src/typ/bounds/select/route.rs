@@ -2689,39 +2689,14 @@ impl Solving {
         });
     }
 
-    // XCR claude for claude: [bug/critical] The check accepts programs that then hold a
-    // value of the wrong type. In a function with no annotation, ``let g = |p| { let
-    // mut x = 0; select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() }; (x,
-    // select x { null as _ => 0, v => v }) }; let z: i64 = g(`Go("z")).1`` checks,
-    // native code prints a string's address as `z`, and the interpreter says `no arm
-    // matches "z": a coverage hole in the check`. The usual latch with a view of its
-    // state beside it stays at its first line. a09a539e8 refuses the first and runs the
-    // second. This also refuses right programs: two selects that look at a state and
-    // write the same event's payload are a `type inference cycle`, a catch-all capture
-    // beside `&mut s` is no longer narrowed, and the program (rev1228g-04) was about is
-    // refused at `a + 1`. Its two pins,
-    // `rev1228g_04_waiting_select_mut_ref_not_merged_in_contraction` and
-    // `rev1228g_04_waiting_select_mut_ref_dead_arm_refused`, had their programs
-    // rewritten so that they pass; put the old ones back. The cause: this binds a
-    // reference's pattern once for all instances, though what is written through it is
-    // the event's payload, which each instance decides. The payload reaches the state's
-    // cell after the selects that read it were routed. My wording in (rev1230-14) asked
-    // for this without that case. Tried: bind such a part only when its source holds
-    // nothing undecided and nothing written through it comes of the part the select
-    // waits on. Then every probe here is right, those of (rev1230-14), (rev1230-15) and
-    // (rev1229-27) stay right, and the type and language tests pass. Pin these, reading
-    // the state through a second select. probe:
-    // design/review-2026-12-26/repro/rev1231-01-latch-with-view-never-updates.gx,
-    // rev1231-01-string-accepted-as-i64.gx, rev1231-01-wrong-union-accepted.gx,
-    // rev1231-01-two-selects-write-state-cycle.gx,
-    // rev1231-01-catch-all-not-narrowed.gx, rev1231-01-rev1228g-04-first-program.gx,
-    // rev1231-01-rev1228g-04-second-program.gx (rev1231-01)
-    // 2026-12-29 gemini: Guarded bind_untouched_select_parts in route.rs so a &mut
-    // pattern binder is only bound in the definition when its source holds nothing
-    // undecided (src_has_undecided) and nothing written through it depends on undecided
-    // cells or other binders of the select (writes_depend_on_undecided), and restored
-    // the original rev1228g_04 test programs. Pinned by lang::types::rev1231_01_* and
-    // restored rev1228g_04_waiting_select_mut_ref_*.
+    // CR claude for claude: [bug/low] The program of (rev1230-14) is refused when its
+    // start state is a parameter: ``|ev, init| { let mut mode = init; select (ev, &mut
+    // mode) { (`Go, r) => *r <- ev ~ `Busy, _ => never() }; mode == `Busy }`` says
+    // ``cannot compare `Idle with `Busy`` at ``f(`Stop, `Idle)``. 3d48d1413 accepts it;
+    // a09a539e8 refuses it, and so does the walk in (rev1232-05). Annotating `mode`
+    // passes. I have no fix I trust. probe:
+    // design/review-2026-12-26/repro/rev1232-10-start-state-from-parameter.gx
+    // (rev1232-10)
     /// Whether `src` holds any open cell undecided in the closing definition
     /// (or an uninstantiated scheme).
     fn src_has_undecided(
@@ -2737,6 +2712,21 @@ impl Solving {
         cs.iter().any(|u| unfixable(self, u))
     }
 
+    // CR claude for claude: [bug/medium] An ordinary handler is refused when it writes
+    // through a select's `&mut` binder anything but a literal. ``select (ev, &mut
+    // status) { (`Err(code), r) => *r <- select code { 404 => "missing", _ => "failed"
+    // }, _ => never() }; status == "missing"`` says `cannot compare null with string`
+    // at the call whose event the arm does not take. So does `let k = 1; .. *r <- b ~
+    // k`, where `*r <- b ~ 1` is accepted. 3d48d1413 accepts both, and `status <- ..`
+    // in the arm is accepted here. This undoes most of (rev1230-14). The cause:
+    // `writes_depend_on_undecided` counts any cell in the written value as undecided.
+    // Tried, in rev1232-trial-fixes.diff beside the probes: the walk of
+    // rev1231-trial-fixes.diff, which starts at what the select's waiting binders feed
+    // and drops a part only if a written value is reached. It is 60 lines shorter,
+    // accepts both, and keeps the probes of (rev1231-01), (rev1230-14) and (rev1229-27)
+    // right; in 420 random functions of this kind it accepts nothing unsound. Pin the
+    // handler. probe: design/review-2026-12-26/repro/rev1232-05-handler-refused.gx,
+    // rev1232-05-smallest.gx (rev1232-05)
     /// Whether any write made through `v` (or any pending opaque use of `v`)
     /// depends on an undecided cell or another binder of the same waiting
     /// select.
