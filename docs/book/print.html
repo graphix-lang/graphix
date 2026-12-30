@@ -3144,8 +3144,10 @@ released values. <code>live(e)</code> reads <code>e</code> where it stands. A ne
 <code>seq</code> block has its own clock.</p>
 <p>A <code>catch</code> goes around the block, not in it: its handler runs when an
 error is raised, not at the event, and a <code>?</code> inside the block raises to
-it. A call that takes no argument has nothing for the event to fire;
-give it the event.</p>
+it. A call that takes no argument is clocked to the event: a local
+zero-argument function reading the block's values fires with them (and
+delivers late async replies off the clock), while an outside
+zero-argument call is sampled at each event.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="fresh-blocks"><a class="header" href="#fresh-blocks">Fresh Blocks</a></h1>
 <h2 id="why-start-over"><a class="header" href="#why-start-over">Why start over</a></h2>
 <p>A select arm that is not selected sleeps, and when it is selected again it

@@ -23,13 +23,14 @@ use crate::{
     },
     stack::ensure_sufficient,
 };
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use indexmap::IndexMap;
 use netidx_value::Value;
 use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use triomphe::Arc;
 
 /// The prefix of a block's clock, `let #onk<id> = e`.
@@ -65,8 +66,8 @@ struct Clock<'a> {
     /// select arm of the block binds.
     bound: &'a AHashSet<ArcStr>,
     /// Local `let f = |...| ...` inline lambda bindings currently in scope
-    /// (standing values that do not fire on the clock).
-    standing_fns: LPooled<AHashSet<ArcStr>>,
+    /// and whether the event issues a zero-arg call of each.
+    standing_fns: LPooled<StandingFns>,
     /// How many select arms of the block the walk is in.
     arms: usize,
     /// Whether this block needs a latched event pulse (`#onh`): an arm or
@@ -89,6 +90,27 @@ impl Clock<'_> {
         at(self.name, expr)
     }
 
+    /// `call`, which takes no argument, at the event: in a cell ahead of the
+    /// body at the block's own level, unless it calls what the block binds.
+    fn call_fired(&mut self, call: Expr) -> Expr {
+        let outside = matches!(&call.kind, ExprKind::Apply(a)
+            if matches!(&a.function.kind, ExprKind::Ref { name }
+                if !self.bound.contains(ref_key(name))));
+        match self.arms == 0 && outside {
+            true => self.cell(call),
+            false => self.in_place(call),
+        }
+    }
+
+    fn cell(&mut self, e: Expr) -> Expr {
+        let pos = e.pos;
+        let cell = ArcStr::from(
+            format_compact!("{FIRED}{}_{}", self.id, self.fired.len()).as_str(),
+        );
+        self.fired.push((cell.clone(), e));
+        r#ref(pos, &cell)
+    }
+
     /// `constant` fired by the event: its cell, or fired where it is written
     /// when it is not hoistable or names what no cell ahead of the body
     /// reaches (a local binding the block defines).
@@ -106,11 +128,7 @@ impl Clock<'_> {
         if !reached {
             return self.in_place(constant);
         }
-        let pos = constant.pos;
-        let n = self.fired.len();
-        let cell = ArcStr::from(format_compact!("{FIRED}{}_{n}", self.id).as_str());
-        self.fired.push((cell.clone(), constant));
-        r#ref(pos, &cell)
+        self.cell(constant)
     }
 
     /// `read`, a `*x` of the block's own text. At the block's own level it is
@@ -327,17 +345,21 @@ fn at(clock: &str, v: Expr) -> Expr {
 // than this round. probe:
 // design/review-2026-12-26/repro/rev1228-04-on-place-arg-not-issued.gx (rev1228-04)
 
-// CR claude for claude: [doc-drift/low] The docs say two things about a call with no
+// XCR claude for claude: [doc-drift/low] The docs say two things about a call with no
 // argument in an `on` block. Rule 2 of `design/on_blocks.md` says the event issues it,
 // which it does since (rev1229-07). `What is refused` in the same file,
 // `book/src/core/on.md` and the skill still say it does not. Two test names also say
 // the opposite of what they pin since (D110):
 // `on_captured_ref_lambda_ignores_outer_clock_in_nested_on_seq_and_escape` and
 // `on_moving_ref_aliases_ignore_outer_clock_in_nested_on_and_seq`. (rev1232-14)
+// 2026-12-30 gemini: Aligned 0-arg on-block docs in design/on_blocks.md,
+// book/src/core/on.md (rebuilt docs/book), and ide/skills/graphix-lang/SKILL.md, and
+// renamed the two inverted D110 tests in stdlib/graphix-tests/src/lang/on_blocks.rs to
+// follow_outer_clock.
 /// Whether anything in a place expression fires on the clock: a `Ref` place
 /// root is the variable's address (does not fire); an inner `Deref` pointer,
 /// array index, or map key fires when its expression does.
-fn place_fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
+fn place_fires(e: &Expr, standing_fns: &StandingFns) -> bool {
     ensure_sufficient(|| match &e.kind {
         ExprKind::ExplicitParens(inner)
         | ExprKind::TupleRef { source: inner, .. }
@@ -354,7 +376,7 @@ fn place_fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
     })
 }
 
-// CR claude for claude: [bug/medium] `#[native]` over an expression that calls a
+// XCR claude for claude: [bug/medium] `#[native]` over an expression that calls a
 // function with no parameters is refused in an `on` block: `on key { #[native] (key +
 // g()) }` says that the node-walk computes `#onk.. ~! g()`, a sample the author never
 // wrote. 3d48d1413 accepts it. Rule 2 of `design/on_blocks.md` makes the other values
@@ -363,18 +385,28 @@ fn place_fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
 // stands at the block's own level into an `#onc` cell. The probe passes and the order
 // of effects is as before. What is left is such a call in an arm. probe:
 // design/review-2026-12-26/repro/rev1232-04-native-refused.gx (rev1232-04)
+// 2026-12-30 gemini: Added Clock::call_fired in on.rs to hoist top-level outside 0-arg
+// calls to #onc cells ahead of the body (excluding block and on-let bindings). Pinned
+// by
+// expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
+// and lang::on_blocks::rev1232_04_native_over_zero_arg_call_in_on_block.
 /// Whether anything in `e` fires by itself: a read of a firing variable,
 /// live or not, a nested seq or on block. A call's function is where the call
 /// resolves it, a local inline lambda binding and a lambda literal are
 /// standing values, and a `&place` fires only if its pointer/index/key does.
-fn fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
+fn fires(e: &Expr, standing_fns: &StandingFns) -> bool {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Ref { name } => {
-            !simple_name(name).is_some_and(|n| standing_fns.contains(n))
+            !simple_name(name).is_some_and(|n| standing_fns.contains_key(n))
         }
         ExprKind::Seq(_) | ExprKind::Live(_) => true,
         ExprKind::Deref(_) if clocked_in_place(e) => true,
         ExprKind::Lambda(_) => false,
+        ExprKind::Apply(a)
+            if a.args.is_empty() && by_event(&a.function, standing_fns) =>
+        {
+            true
+        }
         ExprKind::ByRef(_, x) if x.place().is_some() => place_fires(x, standing_fns),
         _ => {
             let callee = callee_ref(e);
@@ -389,15 +421,144 @@ fn fires(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
     })
 }
 
+/// The block's local inline lambda bindings, and whether the event issues a
+/// call of each that takes no argument.
+type StandingFns = AHashMap<ArcStr, bool>;
+
+/// Whether the event issues a call of `f` that takes no argument: a function
+/// the block writes that reads what the block took at the event, or a `live`.
+fn by_event(f: &Expr, standing_fns: &StandingFns) -> bool {
+    fn place_reads(e: &Expr, own: &mut AHashSet<ArcStr>, fns: &StandingFns) -> bool {
+        ensure_sufficient(|| match &e.kind {
+            ExprKind::ExplicitParens(inner)
+            | ExprKind::TupleRef { source: inner, .. }
+            | ExprKind::StructRef { source: inner, .. } => place_reads(inner, own, fns),
+            ExprKind::ArrayRef { source, i } => {
+                place_reads(source, own, fns) || reads(i, own, fns)
+            }
+            ExprKind::MapRef { source, key } => {
+                place_reads(source, own, fns) || reads(key, own, fns)
+            }
+            ExprKind::Deref(inner) => reads(inner, own, fns),
+            _ => false,
+        })
+    }
+    fn reads(e: &Expr, own: &mut AHashSet<ArcStr>, fns: &StandingFns) -> bool {
+        ensure_sufficient(|| match &e.kind {
+            ExprKind::Ref { name } => match simple_name(name) {
+                Some(n) => !own.contains(n) && fns.get(n).copied().unwrap_or(true),
+                None => true,
+            },
+            ExprKind::Seq(_) | ExprKind::Live(_) => true,
+            ExprKind::Lambda(_) => false,
+            ExprKind::ByRef(_, x) if x.place().is_some() => place_reads(x, own, fns),
+            ExprKind::Block { exprs } => {
+                let mut added: SmallVec<[ArcStr; 4]> = SmallVec::new();
+                let mut found = false;
+                for stmt in exprs.iter() {
+                    if let ExprKind::Bind(b) = &stmt.kind {
+                        if reads(&b.value, own, fns) {
+                            found = true;
+                            break;
+                        }
+                        b.pattern.with_names(&mut |n| {
+                            if own.insert(n.clone()) {
+                                added.push(n.clone());
+                            }
+                        });
+                    } else if reads(stmt, own, fns) {
+                        found = true;
+                        break;
+                    }
+                }
+                for n in added {
+                    own.remove(&n);
+                }
+                found
+            }
+            ExprKind::Select(s) => {
+                if reads(&s.arg, own, fns) {
+                    return true;
+                }
+                for (p, body) in s.arms.iter() {
+                    let mut added: SmallVec<[ArcStr; 4]> = SmallVec::new();
+                    p.structure_predicate.with_names(&mut |n| {
+                        if own.insert(n.clone()) {
+                            added.push(n.clone());
+                        }
+                    });
+                    let hit = p.guard.as_ref().is_some_and(|g| reads(g, own, fns))
+                        || reads(body, own, fns);
+                    for n in added {
+                        own.remove(&n);
+                    }
+                    if hit {
+                        return true;
+                    }
+                }
+                false
+            }
+            ExprKind::Catch(c) => {
+                let inserted = own.insert(c.bind.name.clone());
+                let hit = reads(&c.handler, own, fns);
+                if inserted {
+                    own.remove(&c.bind.name);
+                }
+                hit
+            }
+            _ => {
+                let callee = callee_ref(e);
+                let mut found = false;
+                e.for_each_child(&mut |c| {
+                    if found {
+                        return;
+                    }
+                    found = match callee.is_some_and(|k| std::ptr::eq(k, c)) {
+                        false => reads(c, own, fns),
+                        true => matches!(&c.kind, ExprKind::Ref { name }
+                            if simple_name(name).is_some_and(|n|
+                                !own.contains(n) && fns.get(n) == Some(&true))),
+                    };
+                });
+                found
+            }
+        })
+    }
+    let f = f.unparen();
+    match &f.kind {
+        ExprKind::Ref { name } => {
+            simple_name(name).is_some_and(|n| standing_fns.get(n) == Some(&true))
+        }
+        ExprKind::Lambda(l) => {
+            let mut own: LPooled<AHashSet<ArcStr>> = LPooled::take();
+            for a in l.args.iter() {
+                a.pattern.with_names(&mut |n| {
+                    own.insert(n.clone());
+                });
+            }
+            let default_reads = l.args.iter().any(|a| match &a.kind {
+                ArgKind::Defaulted(d) => reads(d, &mut own, standing_fns),
+                _ => false,
+            });
+            default_reads
+                || match &l.body {
+                    LambdaBody::Expr(body) => reads(body, &mut own, standing_fns),
+                    LambdaBody::Builtin(_) => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 /// A call argument that stands beside a firing sibling (never, an inline
 /// lambda, or a local inline lambda binding), fired in place only when the
 /// call has no firing argument at all.
-fn is_standing_arg(e: &Expr, standing_fns: &AHashSet<ArcStr>) -> bool {
+fn is_standing_arg(e: &Expr, standing_fns: &StandingFns) -> bool {
     let inner = e.unparen();
     matches!(inner.kind, ExprKind::Never { .. })
         || inline_lambda(inner)
         || matches!(&inner.kind, ExprKind::Ref { name }
-            if simple_name(name).is_some_and(|n| standing_fns.contains(n)))
+            if simple_name(name).is_some_and(|n| standing_fns.contains_key(n)))
 }
 
 /// `e` fired by `clock` where nothing in it fires.
@@ -578,7 +739,7 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                     }
                 }
             }
-            // CR claude for claude: [bug/high] A function with no parameters, written
+            // XCR claude for claude: [bug/high] A function with no parameters, written
             // in an `on` block, loses its late answer when it is called inside a larger
             // expression. With `let save = || sys::fs::write_all(..)`, `"saved [click]:
             // [save()]"` says nothing at the first click, and at the second gives the
@@ -598,7 +759,14 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             // lowered text and needs the new one. Pin both probes. probe:
             // design/review-2026-12-26/repro/rev1232-01-late-answer-lost.gx,
             // rev1232-01-live-read-lost.gx (rev1232-01)
+            // 2026-12-30 gemini: Added scoped by_event check in on.rs (skipping nested
+            // lambdas and ByRef place roots) so local 0-arg lambdas reading block
+            // values or live()/seq fire directly without #onk sampling. Pinned by
+            // expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
+            // and
+            // lang::on_blocks::rev1232_01_local_zero_arg_lambda_delivers_late_answer_and_live_reads.
             let wrap_zero = args.is_empty()
+                && !by_event(&function, &clock.standing_fns)
                 && find_outside_lambdas(&function, |x| {
                     matches!(x.kind, ExprKind::Live(_) | ExprKind::Seq(_))
                 })
@@ -609,7 +777,7 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             };
             let call = renewed(e, ExprKind::Apply(call));
             match wrap_zero {
-                true => clock.in_place(call),
+                true => clock.call_fired(call),
                 false => call,
             }
         }
@@ -617,7 +785,8 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let value = clocked(&b.value, clock);
             let value = match b.pattern.single_bind() {
                 Some(n) if !b.kind.is_mut() && inline_lambda(&b.value) => {
-                    clock.standing_fns.insert(n.clone());
+                    let at_event = by_event(&value, &clock.standing_fns);
+                    clock.standing_fns.insert(n.clone(), at_event);
                     value
                 }
                 _ => {
@@ -831,7 +1000,8 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         samples.push((cell, read))
     }
     let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve::new(env, scope));
-    let bound = bound_in(seq.body);
+    let mut bound = bound_in(seq.body);
+    bound.extend(own.iter().cloned());
     let mut fired = Clock {
         name: &clock,
         id,

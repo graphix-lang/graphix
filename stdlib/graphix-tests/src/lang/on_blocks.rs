@@ -2103,7 +2103,7 @@ run!(
 );
 
 run!(
-    on_captured_ref_lambda_ignores_outer_clock_in_nested_on_seq_and_escape,
+    on_captured_ref_lambda_follows_outer_clock_in_nested_on_seq_and_escape,
     r#"{
     let mut step = 0;
     step <- select step { n if n < 20 => n + 1, _ => never() };
@@ -2428,7 +2428,7 @@ run!(
 );
 
 run!(
-    on_moving_ref_aliases_ignore_outer_clock_in_nested_on_and_seq,
+    on_moving_ref_aliases_follow_outer_clock_in_nested_on_and_seq,
     r#"{
     let mut step = 0;
     step <- select step { n if n < 15 => n + 1, _ => never() };
@@ -3202,4 +3202,50 @@ run!(
     prints(
         "[i64:3, i64:3, i64:3, true, [[i64:0, i64:2], [i64:4, i64:1], [i64:8, i64:2], [i64:13, i64:1]]]"
     )
+);
+
+run!(
+    rev1232_01_local_zero_arg_lambda_delivers_late_answer_and_live_reads,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let click = select step { 5 => 1, 15 => 2, _ => never() };
+    let mut v = 100;
+    v <- select step { 3 => 101, 10 => 102, 20 => 103, _ => never() };
+    let late = |x: i64| -> i64 { let mut d = never(); d <- x; d };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let one = log(on click { let save = |_| late(click * 10); "[click]:[save(click)]" });
+    let text = log(on click { let save = || late(click * 10); "[click]:[save()]" });
+    let tup = log(on click { let save = || late(click * 10); (click, save()) });
+    let let_ = log(on click { let save = || late(click * 10); let r = save(); "[click]:[r]" });
+    let scrut = log(on click {
+        let save = || late(click * 10);
+        select save() { n => "[click]:[n]" }
+    });
+    let live1 = log(on click { let cur = |_| live(v); (click, cur(click)) });
+    let live0 = log(on click { let cur = || live(v); (click, cur()) });
+    select step {
+        29 => (text == one, let_ == one, scrut == one, tup, live0 == live1, live0),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[true, true, true, [[i64:6, [i64:1, i64:10]], [i64:15, [i64:2, i64:10]], [i64:16, [i64:2, i64:20]]], true, [[i64:5, [i64:1, i64:101]], [i64:11, [i64:1, i64:102]], [i64:15, [i64:2, i64:102]], [i64:21, [i64:2, i64:103]]]]"
+    )
+);
+
+run!(
+    rev1232_04_native_over_zero_arg_call_in_on_block,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let key = select step { 5 => 3, _ => never() };
+    let v = 100;
+    let g = || v;
+    let a = on key { #[native] (key + g()) };
+    let b = on key { let half = || key / 2; #[native] (key + half()) };
+    let c = on key { #[native] array::fold([1, 2, 3], g() + key, |acc, x| acc + x) };
+    select step { 9 => (a, b, c), _ => never() }
+}"#,
+    prints("[i64:103, i64:4, i64:109]")
 );

@@ -79,12 +79,22 @@ fn a_constant_in_an_arm_is_a_cell_ahead_of_the_body() {
 #[test]
 fn what_names_a_binding_of_the_block_is_fired_where_it_is_written() {
     let l = lowered("on k { let z = || 5; a <- f(z(), k); b <- z(); c <- g(); d <- 7 }");
-    assert!(l.contains("let #onc_0 = #onk ~! 7;"), "{l}");
-    assert!(!l.contains("#onc_1"), "{l}");
+    assert!(l.contains("let #onc_0 = #onk ~! g();"), "{l}");
+    assert!(l.contains("let #onc_1 = #onk ~! 7;"), "{l}");
+    assert!(!l.contains("#onc_2"), "{l}");
     assert!(l.contains("a <- f(#onk ~! z(), k)"), "{l}");
     assert!(l.contains("b <- #onk ~! z()"), "{l}");
-    assert!(l.contains("c <- #onk ~! g()"), "{l}");
-    assert!(l.ends_with("d <- #onc_0 }"), "{l}");
+    assert!(l.contains("c <- #onc_0"), "{l}");
+    assert!(l.ends_with("d <- #onc_1 }"), "{l}");
+    // a local zero-arg lambda that reads a block binding or live() fires with
+    // the event directly (not sampled on #onk), while one whose only block
+    // read sits inside an uncalled nested closure still samples at the event
+    let l = lowered(
+        "on k { let save = || h(k); let nest = || { let _ = |z| z + k; 1 }; a <- save(); b <- nest() }",
+    );
+    assert!(l.contains("a <- save()"), "{l}");
+    assert!(!l.contains("#onk ~! save()"), "{l}");
+    assert!(l.contains("b <- #onk ~! nest()"), "{l}");
     // declarations inside an on block outside lambdas are refused; inside a lambda they are allowed
     let e =
         refused("on k { select k { 1 => { use m; a <- (1, |y| h(y)) }, _ => a <- 2 } }");
