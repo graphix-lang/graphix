@@ -2418,6 +2418,17 @@ fn rev1231_09_unmarked_union_order_keeps_documented_steps() {
         // 5: canonical order within Loose (Tp before Array<P>)
         let w = arr(vec![Value::I64(1000), Value::I64(0)]);
         assert_eq!(cast_str(&env, "[Tp, Array<P>]", w), "Tp((1000, 0))");
+        // 6: statically typed Array<i64> prefers List<i64> over converting Array<string>
+        let src_arr = parsed(&env, "Array<i64>");
+        let list_union = parsed(&env, "[List<i64>, Array<string>]");
+        let xs = arr(vec![Value::I64(1), Value::I64(2)]);
+        let out = list_union
+            .cast_with(&env, Some(&src_arr), xs, CastInput::Data, true, Unnamed::Dropped)
+            .expect("cast [1, 2] to [List<i64>, Array<string>]");
+        assert_eq!(
+            format!("{}", crate::typ::TVal { env: &env, typ: &list_union, v: &out }),
+            "[<1, 2>]"
+        );
     });
 }
 

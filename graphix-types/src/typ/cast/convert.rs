@@ -351,7 +351,11 @@ pub(super) fn in_own_class(
                 all_own_class(list::heads(v), |x| in_own_class(env, cx, e, x, f))
             }
             Type::List(e) => {
-                match matches!(form, Form::Data | Form::Loose) && rep::kind(v).is_none() {
+                let allows_array = matches!(form, Form::Data | Form::Loose)
+                    || (form == Form::Held
+                        && !cx.in_from_value
+                        && cx.input != CastInput::Marked);
+                match allows_array && rep::kind(v).is_none() {
                     true => match rep::array_elems(v) {
                         Some(a) => {
                             all_own_class(a.iter(), |x| in_own_class(env, cx, e, x, form))

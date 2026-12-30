@@ -59,6 +59,7 @@ pub enum IsAFlags {
 
 thread_local! {
     static CAST_ABSTRACT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static IN_FROM_VALUE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A step from a value to one it holds, as a refusal's path names it.
@@ -387,6 +388,7 @@ pub(super) struct CastCx {
     /// text held so its address names it.
     text: Option<(ArcStr, Option<Value>)>,
     input: CastInput,
+    in_from_value: bool,
     check_keys: bool,
     unnamed: Unnamed,
 }
@@ -486,6 +488,11 @@ impl NumReads {
     // all 5 cases. Pinned by
     // typ::cast::tests::rev1231_09_unmarked_union_order_keeps_documented_steps and
     // lang::cast_trait::rev1231_09_unmarked_union_order_matches_documented_steps.
+    // 2026-12-29 gemini: Tightened the gate to a dedicated IN_FROM_VALUE flag
+    // snapshotted onto CastCx::in_from_value around abstract_value::from_value alone
+    // (not CastHook::Representation or to_value) and allowed Type::List to match
+    // unmarked arrays under Form::Held outside from_value and marked data, keeping
+    // cast<[List<i64>, Array<string>]>([1, 2]) returning List<i64>.
     /// Whether every number kept its kind.
     fn kept(self) -> bool {
         self.crossed == 0 && self.as_other == 0
@@ -513,7 +520,7 @@ impl Choice {
     fn new(cx: &CastCx) -> Self {
         Choice {
             whole: cx.holds < Holds::Partly,
-            exact_width: CAST_ABSTRACT_DEPTH.with(|c| c.get()) > 0,
+            exact_width: cx.in_from_value,
             got: None,
         }
     }
@@ -578,6 +585,7 @@ impl CastCx {
             src_hist: MemberHist::default(),
             text: None,
             input,
+            in_from_value: IN_FROM_VALUE.with(|c| c.get()),
             check_keys,
             unnamed,
         }
@@ -1562,7 +1570,11 @@ impl Type {
                 ));
             }
             let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
-            match abstract_value::from_value(self, v) {
+            let hook = {
+                let _in_from = crate::Restore::replace(&IN_FROM_VALUE, true);
+                abstract_value::from_value(self, v)
+            };
+            match hook {
                 None => Err(self.cast_fail("it has no Cast implementation", v)),
                 Some(CastHook::Ran(None)) => {
                     Err(self.cast_fail("its Cast implementation produced nothing", v))
@@ -1782,7 +1794,7 @@ impl Type {
         // The parts of `v` are a writer's data unless it is marked data or
         // its source says it is an array.
         let data = !marked && !converts;
-        let in_from_value = CAST_ABSTRACT_DEPTH.with(|c| c.get()) > 0;
+        let in_from_value = cx.in_from_value;
         let forms: &[Form] = match data {
             true => &[Form::Data, Form::Loose],
             false => &[Form::Held],
