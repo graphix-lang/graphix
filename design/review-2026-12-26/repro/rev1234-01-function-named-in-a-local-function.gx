@@ -1,0 +1,32 @@
+// title: in an `on` block, a function with no parameters that passes an imported function, or a `let rec` that passes itself, by name answers once when the program starts and never at an event
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected (design/on_blocks.md rule 2: a local one that answers a constant is clocked by the event): every list has steps 5 and 15
+// observed on 353d354b3: import, renamed, own and block have one entry, at step 0, before any click; path is right
+// observed on 23404e945: the same, but own is right
+// observed on 3d48d1413: steps 5 and 15 in every list
+let mut step = 0;
+step <- select step { n if n < 24 => n + 1, _ => never() };
+let click = select step { 5 => 1, 15 => 2, _ => never() };
+let text = |cb: fn(string) -> bool, s: string| cb(s);
+let num = |cb: fn(i64) -> i64, n: i64| cb(n);
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+let path = log(on click { let z = || text(str::is_empty, "x"); z() });
+let import = log(on click { let z = || { use str::is_empty; text(is_empty, "x") }; z() });
+let renamed = log(on click { let z = || { use str::is_empty as e; text(e, "x") }; z() });
+let own = log(on click {
+    let z = || {
+        let rec go = |n: i64| -> i64 select n <= 0 { true => 7, false => num(go, n - 1) };
+        go(2)
+    };
+    z()
+});
+let block = log(on click {
+    let rec go = |n: i64| -> i64 select n <= 0 { true => 7, false => num(go, n - 1) };
+    let z = || go(2);
+    z()
+});
+select step {
+    t@ 22 => println(t ~ "path    [path]\nimport  [import]\nrenamed [renamed]\nown     [own]\nblock   [block]"),
+    t@ 23 => sys::exit(t ~ 0),
+    _ => never()
+}

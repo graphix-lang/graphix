@@ -1,0 +1,19 @@
+// title: in an `on` block, a function reached through a `use` is read live, so when it changes the block answers between two events
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected (design/on_blocks.md rule 1; (t-seq-03): a name whose function changes stays sampled): both lists are [(5, 11), (20, 22)]
+// observed on 353d354b3, 23404e945 and 3d48d1413: import also has (11, 21), when the module reloads, with no click
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let click = select step { 5 => 1, 20 => 2, _ => never() };
+let mut src = "let inc = |x: i64| x + 10";
+src <- select step { 10 => "let inc = |x: i64| x + 20", _ => never() };
+mod dm dynamic { sig { val inc: fn(x: i64) -> i64 }; source src };
+let num = |cb: fn(i64) -> i64, n: i64| cb(n);
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+let path = log(on click { let z = |q| num(dm::inc, q); z(click) });
+let import = log(on click { let z = |q| { use dm::inc; num(inc, q) }; z(click) });
+select step {
+    t@ 28 => println(t ~ "path   [path]\nimport [import]"),
+    t@ 29 => sys::exit(t ~ 0),
+    _ => never()
+}

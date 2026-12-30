@@ -976,6 +976,19 @@ pub fn free_binds(
     binds
 }
 
+// CR claude for claude: [bug/low] An `on` block reads a function live when it reaches
+// it through a `use`, so when the function changes the block answers between two
+// events. With `on click { let z = |q| { use dm::inc; num(inc, q) }; z(click) }` over a
+// dynamic module, a reload answers with no click; written `dm::inc` it does not. It is
+// older than (t-seq-03), whose rule it breaks: a name whose function changes stays
+// sampled. The cause: `is_function` goes by type, here and in `lookup_redirect`, which
+// is right for a seq but not for an `on` block. Tried, in rev1234-trial-fixes.diff
+// beside the probe: the caller says which names stay as written, `is_static_fn` for an
+// `on` block, and `lookup_redirect` looks for a sample before it leaves a function in
+// place. It holds a test, which fails without it. probe:
+// design/review-2026-12-26/repro/rev1234-02-imported-function-that-changes.gx
+// (rev1234-02)
+
 /// Each read in `stmts` of a variable a `use` there imports from outside,
 /// spelled as the path it names, for the seq to take as it takes that
 /// path. A function stays where the call resolves it.

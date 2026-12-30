@@ -412,34 +412,6 @@ fn is_static_fn(env: &Env, id: BindId) -> bool {
     env.static_fns.contains(&id) || env.trait_methods.contains_key(&id)
 }
 
-// XCR claude for claude: [bug/high] A function with no parameters, written in an `on`
-// block, answers once when the program starts and never at an event, if its answer is a
-// constant. ``on click { let save = || { msg <- "bye [click]"; `Stop }; save() }``
-// gives `` `Stop `` before any click and nothing at the clicks; the write inside it
-// lands. Both engines agree. 92dc2ab17 and 3d48d1413 answer at every click, as the docs
-// say ("a constant acts once an event"). The cause: `reads` asks whether anything in
-// the body reads what the block took, so a write, an unused `let` or an earlier
-// statement counts, and the call then gets no sample of the event. It should ask
-// whether the answer comes of such a read. The fault is from my own `by_event` in
-// rev1232-trial-fixes.diff; my test compared `||` with `|_|`, which has the same gap.
-// Tried, rev1233-trial-fixes.diff beside the probe: judge the last statement, each
-// `let` by its value, an inner function by its own answer where it is called or passed
-// on, and a write as nothing. That is 44 lines shorter, also fixes what is left of
-// (rev1232-01), corrects rule 2 of `design/on_blocks.md`, the book and the skill, and
-// holds a test for each; both tests fail without it. Of 720 random pairs of a function
-// with and without a parameter, 4 differ, where the `||` form is the right one; here 48
-// of 144 do. It does not follow a function held in a struct field, which is sampled as
-// before. probe: design/review-2026-12-26/repro/rev1233-01-constant-answer-once.gx
-// (rev1233-01)
-// 2026-12-30 gemini: Replaced by_event's whole-body reads walk with
-// answers/place_answers in on.rs, checking whether the lambda's answer (last block
-// expr, tracked per let and inner lambda, writes non-firing, Catch non-firing) comes of
-// a firing read, and updated design/on_blocks.md, book/src/core/on.md (rebuilt
-// docs/book), and ide/skills/graphix-lang/SKILL.md. Pinned by
-// expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
-// and
-// lang::on_blocks::rev1233_01_local_zero_arg_lambda_answering_a_constant_answers_at_each_event.
-
 /// Whether what `f`, a function the block writes, answers fires by itself:
 /// it comes of what the block took at the event, or of a `live`. A call of any
 /// other that takes no argument is issued by the event.
@@ -486,6 +458,21 @@ fn place_answers(e: &Expr, stands: &StandingFns) -> bool {
         _ => answers(e, stands),
     })
 }
+
+// CR claude for claude: [bug/low] Two shapes are left of (rev1233-01). In an `on`
+// block, a function with no parameters that passes an imported function by name, `|| {
+// use str::is_empty; text(is_empty, "x") }`, answers once when the program starts and
+// never at an event. So does one over a `let rec` that passes itself by name; written
+// inside the function that one is new: 23404e945 was right, and it came with my own
+// rev1233-trial-fixes.diff. Both engines agree, and 3d48d1413 answers at every event.
+// The cause: `answers` skips a `use`, and `by_event` judges a `let rec` before its own
+// name is known, so either name counts as a value that fires and the call gets no
+// sample of the event. Tried, in rev1234-trial-fixes.diff beside the probe: count the
+// names a `use` binds, and the name a `let rec` binds in its own body, as standing. It
+// holds a test, which fails without it, and 480 random blocks that import a function
+// agree with the same ones that write its path (here 11 differ). probe:
+// design/review-2026-12-26/repro/rev1234-01-function-named-in-a-local-function.gx
+// (rev1234-01)
 
 /// Whether the value of `e`, in the body of a function the block writes, fires
 /// by itself; `stands` are the names that do not.
@@ -724,50 +711,6 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                     }
                 }
             }
-            // XCR claude for claude: [bug/high] A function with no parameters, written
-            // in an `on` block, loses its late answer when it is called inside a larger
-            // expression. With `let save = || sys::fs::write_all(..)`, `"saved [click]:
-            // [save()]"` says nothing at the first click, and at the second gives the
-            // first save's answer. `|| live(v)` stops following `v` in the same way.
-            // The same function with a parameter it ignores is right in both, and so is
-            // 3d48d1413 in a string and a tuple; `let r = save()` and `select save()
-            // {..}` lose the answer there too. The cause: the fix for (rev1229-07)
-            // samples such a call at the event wherever it stands, `#onk ~! save()`,
-            // and an answer that comes later is no event. But a function written in the
-            // block fires with what the block reads, so it needs no sample. Tried,
-            // `by_event` in rev1232-trial-fixes.diff beside the probes: leave the call
-            // as it is where the function's body reads what the block took, and count
-            // the call as firing. Then 432 pairs of a function with and without the
-            // ignored parameter agree (here 37 of 144 differ), and 768 blocks give
-            // their computed answers.
-            // `what_names_a_binding_of_the_block_is_fired_where_it_is_written` pins the
-            // lowered text and needs the new one. Pin both probes. probe:
-            // design/review-2026-12-26/repro/rev1232-01-late-answer-lost.gx,
-            // rev1232-01-live-read-lost.gx (rev1232-01)
-            // 2026-12-30 gemini: Added scoped by_event check in on.rs (skipping nested
-            // lambdas and ByRef place roots) so local 0-arg lambdas reading block
-            // values or live()/seq fire directly without #onk sampling. Pinned by
-            // expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
-            // and
-            // lang::on_blocks::rev1232_01_local_zero_arg_lambda_delivers_late_answer_and_live_reads.
-            // 2026-12-30 claude: Fixed for the shapes in the CR, and pinned by
-            // rev1232_01_local_zero_arg_lambda_delivers_late_answer_and_live_reads. What is left:
-            // the late answer is still lost when the block's value is read inside a callback or an
-            // inner function, ``on click { let save = || array::map([1, 2], |x| late(click * x)); ..
-            // save() }`` (also `opt::map`, and ``{ let one = |x| late(click * x); one(3) }``):
-            // nothing at the answer, and the old answer at the next click. 3d48d1413 delivers it.
-            // The cause is the same line as (rev1233-01), and rev1233-trial-fixes.diff fixes both,
-            // with a test. probe:
-            // design/review-2026-12-26/repro/rev1232-01-late-answer-through-callback.gx
-            // 2026-12-30 gemini: Follow-up: answers/place_answers now inspects inner lambdas and
-            // callback arguments (including non-place ByRef) so local 0-arg lambdas answering
-            // through array::map/opt::map/inner helpers fire directly without #onk sampling. Pinned
-            // by
-            // lang::on_blocks::rev1232_01_local_zero_arg_lambda_delivers_late_answer_of_a_callback.
-            // 2026-12-30 gemini: Correction: non-place ByRef (&expr) only fires its RefId at birth
-            // so answers treats it as non-firing (pinned by valref in rev1233_01), while place ByRef
-            // (&rows[idx]) uses place_answers (pinned by idx_ref in
-            // rev1232_01_local_zero_arg_lambda_delivers_late_answer_of_a_callback).
             let wrap_zero = args.is_empty()
                 && !by_event(&function, &clock.standing_fns)
                 && find_outside_lambdas(&function, |x| {
@@ -971,34 +914,6 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
                 _ => return,
             };
             let key = ref_key(name);
-            // XCR claude for claude: [perf/medium] This samples a function passed by
-            // name along with the values, so in `on k { o <- array::map(xs, f) }` the
-            // callback is a run-time value: the loop does not fuse, and `#[native]` on
-            // it is refused. Measured over 20000 elements, an event costs about 10
-            // times what it does with `|x| f(x)`. The same line fuses in a plain
-            // expression, in a seq and in a seqq, whose lowerings leave function names
-            // out, and design/on_blocks.md rule 2 says a function that is an argument
-            // stands as written. Leave out a name bound to a function definition (a
-            // `let` of a lambda or an alias of one, a `val`), and count it as standing
-            // in `fires` and `is_standing_arg`, so a call whose only argument is a
-            // function is still issued by the event. Do not reuse the seq's
-            // `is_function`, which goes by type: a name whose function changes (`let g
-            // = select b { true => f1, false => f2 }`, a `let mut`) must stay sampled,
-            // or `on k { o <- array::map(xs, g) }` writes `o` when `g` changes, between
-            // two events. Pin both. probe:
-            // design/review-2026-12-26/repro/t-seq-on-named-callback.sh (t-seq-03)
-            // 2026-12-30 gemini: Added Env::static_fns (serialized in Env images;
-            // bumped REGISTRATION_FORMAT 142 -> 143) tracking immutable static function
-            // definitions (let/let rec of lambdas/builtins, bare aliases of them, trait
-            // dispatchers, and static module vals implemented by them, excluding let
-            // mut, dynamic selects, sampled fns, and dynamic modules). on::desugar now
-            // leaves outer static functions unsampled and seeds Clock::standing_fns
-            // keyed by ref_key, while keeping sole-arg calls, 0-arg calls, and bare
-            // value positions clocked by the event. Pinned by
-            // expr::seq::on::test::outer_static_fn_stands_while_dynamic_fn_stays_sampled,
-            // lang::on_blocks::t_seq_03_on_named_static_callback_fuses_and_dynamic_stays_sampled,
-            // and
-            // graphix-fuzz/findings/soak-dec30a-dec2026/01_on_named_static_fn_arg.gx.
             if own.contains(key) || vars.contains_key(key) {
                 return;
             }

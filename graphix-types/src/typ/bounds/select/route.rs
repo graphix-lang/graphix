@@ -2781,18 +2781,6 @@ impl Solving {
                         let mut held: SmallVec<[TVar; 4]> = SmallVec::new();
                         cells_of(&deep(src), false, &mut held);
                         let mut given: SmallVec<[TVar; 4]> = SmallVec::new();
-                        // XCR claude for claude: [dead/low] The walk over `v`'s aliases
-                        // changes no verdict I can find. With only `uses(v)` read here,
-                        // 2,400 programs that write through `let`s, fields, elements,
-                        // arms, helpers and callbacks holding `r` are accepted and
-                        // refused alike, and
-                        // `rev1232_05_aliased_mut_ref_select_payload_write_refused_as_i64`
-                        // passes. Name a program that needs it and pin that, or drop
-                        // the walk. (rev1233-02)
-                        // 2026-12-30 gemini: Dropped the dead alias BFS over v in
-                        // route.rs::bind_untouched_select_parts and unused Use import,
-                        // reading uses(v) directly. Verified against rev1232_05_* and
-                        // rev1231_01_* tests.
                         for (u, _, _) in uses(v).iter() {
                             u.each(&mut |t| cells_of(t, false, &mut given));
                         }
