@@ -9030,3 +9030,59 @@ run!(
     prints(r#"["a!"]"#);
     FuseExpect::None
 );
+
+run!(
+    rev1231_06_stored_callback_keeps_state_across_sleep,
+    r#"{
+        type F = fn(x: i64) -> i64;
+        let empty = |x: i64| -> i64 0;
+        let mut step = 0;
+        step <- select step { n if n < 12 => n + 1, _ => never() };
+        let ev = select step { n if n > 0 && n <= 9 => n, _ => never() };
+        let panel = |open: bool, body: F, x: i64| -> i64 {
+            let mut content: fn() -> F = || empty;
+            let show = |f: fn() -> F| -> null { content <- x ~ f; null };
+            show(|| body);
+            let view = content();
+            select open { true => view(x), false => -1 }
+        };
+        let open = select ev { 5 | 6 => false, _ => true };
+        let out = panel(open, |x| panel(true, |x| count(x), x), ev);
+        let mut log = [];
+        log <- out ~ array::push(log, out);
+        select step { 12 => log, _ => never() }
+    }"#,
+    prints("[i64:0, i64:0, i64:1, i64:2, i64:-1, i64:-1, i64:3, i64:4, i64:5]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1231_06_seqq_reads_fresh_value_written_through_stored_closure,
+    r#"{
+        type F = fn(x: i64) -> i64;
+        let mut step = 0;
+        step <- select step { n if n < 12 => n + 1, _ => never() };
+        let mut k = 0;
+        let mut price: F = |x| x;
+        let mut price_imm: F = |x| x;
+        let mut price_wrap: F = |x| x;
+        let install = |t: i64| -> null {
+            let mut f: F = |x| x;
+            f <- t ~ (|x| x + k);
+            let g: F = |x| x + k;
+            price <- step ~ f;
+            price_imm <- step ~ g;
+            price_wrap <- step ~ (|x| g(x));
+            null
+        };
+        install(1);
+        let total = price(100);
+        let total_imm = price_imm(200);
+        let total_wrap = price_wrap(300);
+        let go = select step { 6 | 9 | 12 => step, _ => never() };
+        let res = seqq go { k <- k + 1; let t = (total, total_imm, total_wrap); t };
+        array::group(res, |n, _| n == 3)
+    }"#,
+    prints("[[i64:101, i64:201, i64:301], [i64:102, i64:202, i64:302], [i64:103, i64:203, i64:303]]");
+    FuseExpect::Jit
+);

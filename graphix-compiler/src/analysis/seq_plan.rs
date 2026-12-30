@@ -707,11 +707,51 @@ fn bind_visible_in(ctx: &CompileCtx, id: BindId, scope: &ModPath) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ExpandKind {
+    /// Direct value flow (`ids` + `writes`, plus `fn_captures` when
+    /// `call_deps`), also projecting any uncalled `fn_captures` into `fn_caps`
+    /// and any `captures` into `caps`.
+    Value(bool),
+    /// Captures of fn-returning closures (`ids` + `writes` + `fn_captures`).
+    FnCaps,
+    /// All closure captures (`ids` + `writes` + `captures`).
+    AllCaps,
+}
+
+#[derive(Clone, Default)]
+struct Expanded {
+    writes: Option<Arc<[BindId]>>,
+    fn_caps: Option<Arc<[BindId]>>,
+    caps: Option<Arc<[BindId]>>,
+    calls_fn: bool,
+}
+
+fn finish_ids(ids: &mut SmallVec<[BindId; 4]>) -> Option<Arc<[BindId]>> {
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(Arc::from_iter(ids.iter().copied()))
+}
+
+fn extend_ids(dst: &mut SmallVec<[BindId; 4]>, src: &[BindId]) {
+    if src.is_empty() {
+        return;
+    }
+    dst.extend_from_slice(src);
+    if dst.len() > 32 {
+        dst.sort_unstable();
+        dst.dedup();
+    }
+}
+
 struct ScopeMemo {
     scope_id: usize,
-    /// Memoized expansion of invisible `(BindId, called)` into visible bindings
-    /// of `scope_id`, paired with whether any fn-producing call was crossed.
-    entries: LPooled<AHashMap<(BindId, bool), (Arc<[BindId]>, bool)>>,
+    /// Memoized expansion of invisible `(BindId, ExpandKind)` into visible
+    /// bindings of `scope_id`.
+    entries: LPooled<AHashMap<(BindId, ExpandKind), Expanded>>,
 }
 
 impl ScopeMemo {
@@ -733,7 +773,7 @@ impl ScopeMemo {
     }
 }
 
-// CR claude for claude: [bug/medium] A function that is stored or handed on, and not
+// XCR claude for claude: [bug/medium] A function that is stored or handed on, and not
 // called where it stands, no longer passes on what it captures. A component nested in
 // itself whose callback is stored through a helper starts its count over when it is
 // shown again: `0 0 1 2 -1 -1 0 1 2 2`, where a09a539e8 goes on with `3 4 5 5`. By the
@@ -744,8 +784,18 @@ impl ScopeMemo {
 // and the compiler and language tests pass. Pin both. probe:
 // design/review-2026-12-26/repro/rev1231-06-stored-callback-loses-state.gx,
 // rev1231-06-seqq-reads-old-value.gx (rev1231-06)
-/// Iteratively expand invisible `(start, start_called)` into visible bindings
-/// of `scope` using Tarjan's SCC algorithm, caching every reached SCC in `memo`
+// 2026-12-29 gemini: Fixed: expanded ScopeMemo/expand_invisible_tarjan with
+// ExpandKind::{Value,FnCaps,AllCaps} so invisible bindings referenced by <- / *r <- / ?
+// project uncalled fn_captures into fn_captures (preserving stored-callback ownership
+// across sleep) and all closure captures into captures (keeping seqq live-capture
+// tracking accurate for mutable, immutable, and wrapper stored closures) while leaving
+// direct-write Value flow and linear SCC memoization intact. Pins:
+// lang::functions::rev1231_06_stored_callback_keeps_state_across_sleep and
+// lang::functions::rev1231_06_seqq_reads_fresh_value_written_through_stored_closure
+// (all 4 modes, FuseExpect::Jit), plus
+// analysis::test::connect_fn_chain_records_reads_linearly.
+/// Iteratively expand invisible `(start, kind)` into visible bindings of
+/// `scope` using Tarjan's SCC algorithm, caching every reached SCC in `memo`
 /// so repeated queries within the same scope run in O(1).
 #[allow(clippy::too_many_arguments)]
 fn expand_invisible_tarjan(
@@ -753,30 +803,32 @@ fn expand_invisible_tarjan(
     map: &TrackedMap<BindId, BindReads>,
     scope: &ModPath,
     scope_id: usize,
-    start: (BindId, bool),
+    start: (BindId, ExpandKind),
     memo: &mut ScopeMemo,
     memos: &mut TypeMemos,
     watch_scope: &mut impl FnMut(BindId, usize),
-) -> (Arc<[BindId]>, bool) {
+) -> Expanded {
     if let Some(hit) = memo.entries.get(&start) {
         return hit.clone();
     }
     struct Frame {
-        key: (BindId, bool),
+        key: (BindId, ExpandKind),
         index: usize,
         lowlink: usize,
-        neighbors: SmallVec<[(BindId, bool); 4]>,
+        neighbors: SmallVec<[(BindId, ExpandKind); 4]>,
         next_edge: usize,
-        vis: SmallVec<[BindId; 4]>,
+        writes: SmallVec<[BindId; 4]>,
+        fn_caps: SmallVec<[BindId; 4]>,
+        caps: SmallVec<[BindId; 4]>,
         calls_fn: bool,
     }
     let mut next_index = 1usize;
-    let mut index_of: LPooled<AHashMap<(BindId, bool), usize>> = LPooled::take();
-    let mut on_stack: LPooled<AHashSet<(BindId, bool)>> = LPooled::take();
-    let mut tarjan_stack: LPooled<Vec<(BindId, bool)>> = LPooled::take();
+    let mut index_of: LPooled<AHashMap<(BindId, ExpandKind), usize>> = LPooled::take();
+    let mut on_stack: LPooled<AHashSet<(BindId, ExpandKind)>> = LPooled::take();
+    let mut tarjan_stack: LPooled<Vec<(BindId, ExpandKind)>> = LPooled::take();
     let mut dfs: LPooled<Vec<Frame>> = LPooled::take();
 
-    let make_frame = |key: (BindId, bool),
+    let make_frame = |key: (BindId, ExpandKind),
                       index: usize,
                       memos: &mut TypeMemos,
                       watch_scope: &mut dyn FnMut(BindId, usize)|
@@ -784,43 +836,98 @@ fn expand_invisible_tarjan(
         #[cfg(test)]
         DEREF_WORK_STEPS.with(|c| c.set(c.get() + 1));
         watch_scope(key.0, scope_id);
-        let mut neighbors: SmallVec<[(BindId, bool); 4]> = SmallVec::new();
-        let mut vis: SmallVec<[BindId; 4]> = SmallVec::new();
+        let mut neighbors: SmallVec<[(BindId, ExpandKind); 4]> = SmallVec::new();
+        let mut writes: SmallVec<[BindId; 4]> = SmallVec::new();
+        let mut fn_caps: SmallVec<[BindId; 4]> = SmallVec::new();
+        let mut caps: SmallVec<[BindId; 4]> = SmallVec::new();
         let mut calls_fn = false;
         if let Some(deps) = map.get(&key.0) {
-            let call_deps = key.1 || deps.calls_fn;
-            calls_fn |= deps.calls_fn;
-            for &d in deps.ids.iter().chain(deps.writes.iter()) {
-                let d_called = call_deps
-                    && ctx.bind_may_produce_fn_in(
-                        d,
-                        &mut memos.prod_memo,
-                        &mut memos.fn_memo,
-                    );
-                if bind_visible_in(ctx, d, scope) {
-                    vis.push(d);
-                    calls_fn |= d_called;
-                } else {
-                    neighbors.push((d, d_called));
+            match key.1 {
+                ExpandKind::Value(called) => {
+                    let call_deps = called || deps.calls_fn;
+                    calls_fn |= deps.calls_fn;
+                    for &d in deps.ids.iter().chain(deps.writes.iter()) {
+                        let d_called = call_deps
+                            && ctx.bind_may_produce_fn_in(
+                                d,
+                                &mut memos.prod_memo,
+                                &mut memos.fn_memo,
+                            );
+                        if bind_visible_in(ctx, d, scope) {
+                            writes.push(d);
+                            calls_fn |= d_called;
+                        } else {
+                            neighbors.push((d, ExpandKind::Value(d_called)));
+                        }
+                    }
+                    for &d in deps.fn_captures.iter() {
+                        if call_deps {
+                            let d_called = ctx.bind_may_produce_fn_in(
+                                d,
+                                &mut memos.prod_memo,
+                                &mut memos.fn_memo,
+                            );
+                            if bind_visible_in(ctx, d, scope) {
+                                writes.push(d);
+                                calls_fn |= d_called;
+                            } else {
+                                neighbors.push((d, ExpandKind::Value(d_called)));
+                            }
+                        } else if bind_visible_in(ctx, d, scope) {
+                            fn_caps.push(d);
+                        } else {
+                            neighbors.push((d, ExpandKind::FnCaps));
+                        }
+                    }
+                    for &d in deps.captures.iter() {
+                        if bind_visible_in(ctx, d, scope) {
+                            caps.push(d);
+                        } else {
+                            neighbors.push((d, ExpandKind::AllCaps));
+                        }
+                    }
                 }
-            }
-            if call_deps {
-                for &d in deps.fn_captures.iter() {
-                    let d_called = ctx.bind_may_produce_fn_in(
-                        d,
-                        &mut memos.prod_memo,
-                        &mut memos.fn_memo,
-                    );
-                    if bind_visible_in(ctx, d, scope) {
-                        vis.push(d);
-                        calls_fn |= d_called;
-                    } else {
-                        neighbors.push((d, d_called));
+                ExpandKind::FnCaps => {
+                    for &d in deps
+                        .ids
+                        .iter()
+                        .chain(deps.writes.iter())
+                        .chain(deps.fn_captures.iter())
+                    {
+                        if bind_visible_in(ctx, d, scope) {
+                            fn_caps.push(d);
+                        } else {
+                            neighbors.push((d, ExpandKind::FnCaps));
+                        }
+                    }
+                }
+                ExpandKind::AllCaps => {
+                    for &d in deps
+                        .ids
+                        .iter()
+                        .chain(deps.writes.iter())
+                        .chain(deps.captures.iter())
+                    {
+                        if bind_visible_in(ctx, d, scope) {
+                            caps.push(d);
+                        } else {
+                            neighbors.push((d, ExpandKind::AllCaps));
+                        }
                     }
                 }
             }
         }
-        Frame { key, index, lowlink: index, neighbors, next_edge: 0, vis, calls_fn }
+        Frame {
+            key,
+            index,
+            lowlink: index,
+            neighbors,
+            next_edge: 0,
+            writes,
+            fn_caps,
+            caps,
+            calls_fn,
+        }
     };
 
     index_of.insert(start, 0);
@@ -832,13 +939,17 @@ fn expand_invisible_tarjan(
         if frame.next_edge < frame.neighbors.len() {
             let nbr = frame.neighbors[frame.next_edge];
             frame.next_edge += 1;
-            if let Some((cached_vis, cached_calls)) = memo.entries.get(&nbr) {
-                frame.vis.extend_from_slice(cached_vis);
-                frame.calls_fn |= *cached_calls;
-                if frame.vis.len() > 32 {
-                    frame.vis.sort_unstable();
-                    frame.vis.dedup();
+            if let Some(cached) = memo.entries.get(&nbr) {
+                if let Some(w) = &cached.writes {
+                    extend_ids(&mut frame.writes, w);
                 }
+                if let Some(fc) = &cached.fn_caps {
+                    extend_ids(&mut frame.fn_caps, fc);
+                }
+                if let Some(c) = &cached.caps {
+                    extend_ids(&mut frame.caps, c);
+                }
+                frame.calls_fn |= cached.calls_fn;
             } else if let Some(&nbr_idx) = index_of.get(&nbr) {
                 if on_stack.contains(&nbr) {
                     frame.lowlink = frame.lowlink.min(nbr_idx);
@@ -854,82 +965,95 @@ fn expand_invisible_tarjan(
         } else {
             let mut finished = dfs.pop().expect("non-empty dfs stack");
             if finished.lowlink == finished.index {
-                finished.vis.sort_unstable();
-                finished.vis.dedup();
-                let vis_arc: Arc<[BindId]> = Arc::from_iter(finished.vis.iter().copied());
-                let scc_calls = finished.calls_fn;
+                let res = Expanded {
+                    writes: finish_ids(&mut finished.writes),
+                    fn_caps: finish_ids(&mut finished.fn_caps),
+                    caps: finish_ids(&mut finished.caps),
+                    calls_fn: finished.calls_fn,
+                };
                 while let Some(w) = tarjan_stack.pop() {
                     on_stack.remove(&w);
-                    memo.entries.insert(w, (vis_arc.clone(), scc_calls));
+                    memo.entries.insert(w, res.clone());
                     if w == finished.key {
                         break;
                     }
                 }
                 if let Some(parent) = dfs.last_mut() {
                     parent.lowlink = parent.lowlink.min(finished.lowlink);
-                    parent.vis.extend_from_slice(&vis_arc);
-                    parent.calls_fn |= scc_calls;
-                    if parent.vis.len() > 32 {
-                        parent.vis.sort_unstable();
-                        parent.vis.dedup();
+                    if let Some(w) = &res.writes {
+                        extend_ids(&mut parent.writes, w);
                     }
+                    if let Some(fc) = &res.fn_caps {
+                        extend_ids(&mut parent.fn_caps, fc);
+                    }
+                    if let Some(c) = &res.caps {
+                        extend_ids(&mut parent.caps, c);
+                    }
+                    parent.calls_fn |= res.calls_fn;
                 }
             } else if let Some(parent) = dfs.last_mut() {
                 parent.lowlink = parent.lowlink.min(finished.lowlink);
-                parent.vis.extend_from_slice(&finished.vis);
+                extend_ids(&mut parent.writes, &finished.writes);
+                extend_ids(&mut parent.fn_caps, &finished.fn_caps);
+                extend_ids(&mut parent.caps, &finished.caps);
                 parent.calls_fn |= finished.calls_fn;
-                if parent.vis.len() > 32 {
-                    parent.vis.sort_unstable();
-                    parent.vis.dedup();
-                }
             }
         }
     }
 
-    memo.entries.get(&start).cloned().unwrap_or_else(|| (Arc::from_iter([]), false))
+    memo.entries.get(&start).cloned().unwrap_or_default()
 }
 
-/// Expand `seed` reads into `out` (and whether any fn-producing call was
-/// crossed into `out_calls_fn`), resolving any binding outside `target_scope`
-/// through `map` using `memo` so writes or raises from inside helper functions
-/// reach the caller-visible bindings they came from in linear time.
+/// Expand `raw_refs`, `raw_fn_caps`, and `raw_caps` into visible bindings of
+/// `target_scope`, resolving any invisible binding through `map` with `memo`
+/// so writes, stored closures, and raises from inside helper functions reach
+/// the caller-visible bindings they came from in linear time.
 #[allow(clippy::too_many_arguments)]
 fn expand_reads_for_scope(
     ctx: &CompileCtx,
     map: &TrackedMap<BindId, BindReads>,
     target: BindId,
     target_scope: Option<(&ModPath, usize)>,
-    seed: &[BindId],
-    seed_calls_fn: bool,
+    raw_refs: &[BindId],
+    raw_fn_caps: &[BindId],
+    raw_caps: &[BindId],
+    rhs_calls_fn: bool,
     memo: &mut ScopeMemo,
     memos: &mut TypeMemos,
-    out: &mut Vec<BindId>,
+    out_writes: &mut Vec<BindId>,
+    out_fn_caps: &mut Vec<BindId>,
+    out_caps: &mut Vec<BindId>,
     out_calls_fn: &mut bool,
     watch_scope: &mut impl FnMut(BindId, usize),
     record_user: &mut impl FnMut(usize),
 ) {
-    if seed.is_empty() {
-        return;
-    }
     let Some((scope, scope_id)) = target_scope else {
-        for &id in seed {
-            if id != target {
-                out.push(id);
-            }
-        }
-        *out_calls_fn |= seed_calls_fn;
-        out.sort_unstable();
-        out.dedup();
+        out_writes.extend(raw_refs.iter().copied().filter(|&id| id != target));
+        out_fn_caps.extend(raw_fn_caps.iter().copied().filter(|&id| id != target));
+        out_caps.extend(raw_caps.iter().copied().filter(|&id| id != target));
+        *out_calls_fn |= rhs_calls_fn;
+        out_writes.sort_unstable();
+        out_writes.dedup();
+        out_fn_caps.sort_unstable();
+        out_fn_caps.dedup();
+        out_caps.sort_unstable();
+        out_caps.dedup();
         return;
     };
     let mut used_memo = false;
-    for &id in seed {
+    let mut ensure_memo = |memo: &mut ScopeMemo| {
+        if !used_memo {
+            memo.reset_for(scope_id);
+            used_memo = true;
+        }
+    };
+    for &id in raw_refs {
         if id == target {
             continue;
         }
         if bind_visible_in(ctx, id, scope) {
-            out.push(id);
-            if seed_calls_fn
+            out_writes.push(id);
+            if rhs_calls_fn
                 && ctx.bind_may_produce_fn_in(
                     id,
                     &mut memos.prod_memo,
@@ -939,35 +1063,90 @@ fn expand_reads_for_scope(
                 *out_calls_fn = true;
             }
         } else {
-            if !used_memo {
-                memo.reset_for(scope_id);
-                used_memo = true;
-            }
-            let start_called = seed_calls_fn
+            ensure_memo(memo);
+            let start_called = rhs_calls_fn
                 && ctx.bind_may_produce_fn_in(
                     id,
                     &mut memos.prod_memo,
                     &mut memos.fn_memo,
                 );
-            let (vis, calls) = expand_invisible_tarjan(
+            let exp = expand_invisible_tarjan(
                 ctx,
                 map,
                 scope,
                 scope_id,
-                (id, start_called),
+                (id, ExpandKind::Value(start_called)),
                 memo,
                 memos,
                 watch_scope,
             );
-            out.extend(vis.iter().copied().filter(|&d| d != target));
-            *out_calls_fn |= calls;
+            if let Some(w) = &exp.writes {
+                out_writes.extend(w.iter().copied().filter(|&d| d != target));
+            }
+            if let Some(fc) = &exp.fn_caps {
+                out_fn_caps.extend(fc.iter().copied().filter(|&d| d != target));
+            }
+            if let Some(c) = &exp.caps {
+                out_caps.extend(c.iter().copied().filter(|&d| d != target));
+            }
+            *out_calls_fn |= exp.calls_fn;
+        }
+    }
+    for &id in raw_fn_caps {
+        if id == target {
+            continue;
+        }
+        if bind_visible_in(ctx, id, scope) {
+            out_fn_caps.push(id);
+        } else {
+            ensure_memo(memo);
+            let exp = expand_invisible_tarjan(
+                ctx,
+                map,
+                scope,
+                scope_id,
+                (id, ExpandKind::FnCaps),
+                memo,
+                memos,
+                watch_scope,
+            );
+            if let Some(fc) = &exp.fn_caps {
+                out_fn_caps.extend(fc.iter().copied().filter(|&d| d != target));
+            }
+        }
+    }
+    for &id in raw_caps {
+        if id == target {
+            continue;
+        }
+        if bind_visible_in(ctx, id, scope) {
+            out_caps.push(id);
+        } else {
+            ensure_memo(memo);
+            let exp = expand_invisible_tarjan(
+                ctx,
+                map,
+                scope,
+                scope_id,
+                (id, ExpandKind::AllCaps),
+                memo,
+                memos,
+                watch_scope,
+            );
+            if let Some(c) = &exp.caps {
+                out_caps.extend(c.iter().copied().filter(|&d| d != target));
+            }
         }
     }
     if used_memo {
         record_user(scope_id);
     }
-    out.sort_unstable();
-    out.dedup();
+    out_writes.sort_unstable();
+    out_writes.dedup();
+    out_fn_caps.sort_unstable();
+    out_fn_caps.dedup();
+    out_caps.sort_unstable();
+    out_caps.dedup();
 }
 
 #[cfg(test)]
@@ -1322,40 +1501,15 @@ fn record_deref_and_catch_reads<'a>(
                 target,
                 target_scope,
                 raw_refs,
+                raw_fn_caps,
+                raw_caps,
                 rhs_calls_fn,
                 &mut self.memo,
                 memos,
                 &mut self.t_writes,
-                &mut t_calls,
-                &mut watch_scope,
-                &mut record_user,
-            );
-            expand_reads_for_scope(
-                ctx,
-                map,
-                target,
-                target_scope,
-                raw_fn_caps,
-                rhs_calls_fn,
-                &mut self.memo,
-                memos,
                 &mut self.t_fn_caps,
-                &mut t_calls,
-                &mut watch_scope,
-                &mut record_user,
-            );
-            let mut dummy_calls = false;
-            expand_reads_for_scope(
-                ctx,
-                map,
-                target,
-                target_scope,
-                raw_caps,
-                false,
-                &mut self.memo,
-                memos,
                 &mut self.t_caps,
-                &mut dummy_calls,
+                &mut t_calls,
                 &mut watch_scope,
                 &mut record_user,
             );
