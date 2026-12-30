@@ -7314,10 +7314,24 @@ run!(
     FuseExpect::None
 );
 
-// The operand of `$` must be known where it is written: a member an
-// unannotated parameter gives it is one only each call decides.
 run!(
-    strip_over_open_member_beside_error_is_refused,
+    strip_over_open_member_beside_null_dollar_is_refused,
+    r#"{
+    let f = |a: [i64, null], b| {
+        let u = select false { true => a, false => b };
+        u$
+    };
+    let r = f(1, error(`E));
+    "[r] end"
+}"#,
+    refused("the type of the operand of ? or $ is not known here: annotate it");
+    FuseExpect::None
+);
+
+// An error member already decides `$` (`Taken::Errors`), even when an
+// unannotated parameter's cell sits beside it in a local `let` or `select`.
+run!(
+    strip_over_open_member_beside_error_is_decided,
     r#"{
     let f = |a: Error<`E>, b| {
         let u = select false { true => a, false => b };
@@ -7325,6 +7339,27 @@ run!(
     };
     let r = f(error(`E), 3);
     "[r] end"
+}"#,
+    prints("\"3 end\"");
+    FuseExpect::Jit
+);
+
+run!(
+    strip_over_block_wrapped_unannotated_index,
+    r#"{
+    let first = |xs| { let t = xs[0]; t }$;
+    let second = |acc, xs| { let t = xs[1]; t }$;
+    (first(["a"]), array::fold([["b", "c"]], "x", second))
+}"#,
+    prints("[\"a\", \"c\"]");
+    FuseExpect::Jit
+);
+
+run!(
+    qop_over_block_wrapped_unannotated_index_is_refused,
+    r#"{
+    let first = |xs| { let t = xs[0]; t }?;
+    first(["a"])
 }"#,
     refused("the type of the operand of ? or $ is not known here: annotate it");
     FuseExpect::None

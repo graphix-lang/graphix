@@ -118,9 +118,18 @@ pub(super) fn shaped(
             break;
         }
     }
-    if roots.iter().any(|r| varies.contains(&r.cell_addr())) {
+    let root_varies = roots.iter().any(|r| varies.contains(&r.cell_addr()));
+    if root_varies && raises {
         return Ok(None);
     }
+    let stop_at = |v: &TVar| {
+        let addr = v.cell_addr();
+        if root_varies {
+            given.contains(&addr) || (copied(v) && varies.contains(&addr))
+        } else {
+            varies.contains(&addr)
+        }
+    };
     let mut parts: SmallVec<[Type; 4]> = direct_parts;
     let mut stands: SmallVec<[Type; 4]> = SmallVec::new();
     let mut walk_seen: LPooled<AHashSet<usize>> = LPooled::take();
@@ -130,7 +139,7 @@ pub(super) fn shaped(
         if !walk_seen.insert(v.cell_addr()) {
             continue;
         }
-        if varies.contains(&v.cell_addr()) {
+        if stop_at(&v) {
             let mut sw: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
             while let Some(u) = sw.pop() {
                 if !stand_seen.insert(u.cell_addr()) {
@@ -171,6 +180,8 @@ pub(super) fn shaped(
         members_of(env, &shape, &mut members)?;
         if holds_errors(&members) {
             !holds_errors(&stands)
+        } else if root_varies {
+            false
         } else {
             members.iter().any(holds_null)
                 && !stands.iter().any(holds_null)

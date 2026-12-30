@@ -1,0 +1,4 @@
+// `shaped` unpacks local non-signature cells for non-raising `$` when an error
+// member is already present beside an unannotated parameter's cell, matching
+// `strippable` on `xs[0]$` and `{ let t = xs[0]; t }$`.
+{ let first = |xs| { let tm__0 = xs[0]; tm__0 }$; let second = |acc, xs| { let tm__0 = xs[1]; tm__0 }$; (first(["a"]), array::fold([["b", "c"]], "x", second)) }
