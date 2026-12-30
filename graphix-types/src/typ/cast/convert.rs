@@ -351,19 +351,6 @@ pub(super) fn in_own_class(
                 all_own_class(list::heads(v), |x| in_own_class(env, cx, e, x, f))
             }
             Type::List(e) => {
-                // XCR claude for claude: [bug/medium] Marked data reads an array of
-                // numbers as strings: `{xs: [1, 2]}` from `str::parse`, `pack` or `db`
-                // over `[{xs: Array<string>}, {xs: List<i64>}]` is `{xs: ["1", "2"]}`,
-                // where a cast of the same value, 3d48d1413 and a09a539e8 give the
-                // list. The arm leaves `CastInput::Marked` out. Tried, in
-                // rev1232-trial-fixes.diff beside the probes: let a list take an array
-                // in every form. Pin the `str::parse` line. probe:
-                // design/review-2026-12-26/repro/rev1232-07-list-reads-as-strings.gx
-                // (rev1232-07)
-                // 2026-12-30 gemini: Allowed Type::List to take an unmarked array in
-                // Form::Held regardless of CastInput::Marked in
-                // convert.rs::in_own_class. Pinned by
-                // lang::cast_trait::rev1232_07_marked_data_reads_array_into_list_without_converting_to_strings.
                 let allows_array = matches!(form, Form::Data | Form::Loose | Form::Held);
                 match allows_array && rep::kind(v).is_none() {
                     true => match rep::array_elems(v) {
@@ -446,28 +433,6 @@ pub(super) fn in_own_class(
                         if !form.allows_bare_abstract() || cx.input != CastInput::Data {
                             return OwnClass::No;
                         }
-                        // XCR claude for claude: [bug/high] A type that writes its own
-                        // `to_value` and leaves `from_value` out loses its own data.
-                        // `Temp(1.5)` in `[Temp, i64]` comes back from netidx and
-                        // sqlite as `1`, with no error, and `Cents` in `[Amount,
-                        // Cents]` comes back as an `Amount`. 3d48d1413 gets the first
-                        // right and a09a539e8 both. Such a type reads as its
-                        // representation, so step 3 of `data.md` holds for it; here it
-                        // waits behind the members that convert, with the types that
-                        // read by their own code. Tried, in rev1232-trial-fixes.diff
-                        // beside the probes: make a type wait only for its own
-                        // `from_value`; one with only a `to_value` is judged by its
-                        // representation, and waits only when that does not hold the
-                        // data. Both are right, and so are the probes of (rev1231-05).
-                        // Pin one of each. probe:
-                        // design/review-2026-12-26/repro/rev1232-03-own-to-value-loses-data.gx
-                        // (rev1232-03)
-                        // 2026-12-30 gemini: Judged to_value-only abstracts
-                        // (read_as_representation_type == true) by their representation in
-                        // convert.rs::in_own_class, falling back to OwnClass::Custom only when
-                        // representation does not fit and written_as_representation_type is
-                        // false. Pinned by
-                        // lang::cast_trait::rev1232_03_to_value_only_abstract_reads_as_representation.
                         let custom = match env.casts_type(*id, params) {
                             true => OwnClass::Custom,
                             false => OwnClass::No,

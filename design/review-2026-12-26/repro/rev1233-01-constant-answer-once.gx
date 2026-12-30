@@ -1,0 +1,27 @@
+// title: a function with no parameters, written in an `on` block, answers once when the program starts and never at an event, if its answer is a constant
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected (design/on_blocks.md rule 2; the skill, "A constant acts once an event"): each list has steps 5, 15 and 25
+// observed on 23404e945: let, text and unused have one entry, at step 0, before any click; arm is right
+// observed on 92dc2ab17 and 3d48d1413: steps 5, 15 and 25 in every list
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let click = select step { 5 => 1, 15 => 2, 25 => 3, _ => never() };
+let mut msg = "";
+let mut a: Array<(i64, i64)> = [];
+let mut b: Array<(i64, string)> = [];
+let mut c: Array<(i64, i64)> = [];
+let mut d: Array<(i64, i64)> = [];
+let r1 = on click { let save = || { msg <- "bye [click]"; 7 }; let r = save(); r };
+let r2 = on click { let save = || { msg <- "bye [click]"; 7 }; "saved [save()]" };
+let r3 = on click { let save = || { let _ = click; 7 }; save() };
+let r4 = on click { let save = || { msg <- "bye [click]"; 7 }; select click { 0 => 0, _ => save() } };
+a <- r1 ~ array::push(a, (step, r1));
+b <- r2 ~ array::push(b, (step, r2));
+c <- r3 ~ array::push(c, (step, r3));
+d <- r4 ~ array::push(d, (step, r4));
+let end = select step { 40 => 0, _ => never() };
+println(end ~ "let    [a]");
+println(end ~ "text   [b]");
+println(end ~ "unused [c]");
+println(end ~ "arm    [d]");
+sys::exit(sys::time::after_idle(end ~ duration:50.ms, end))

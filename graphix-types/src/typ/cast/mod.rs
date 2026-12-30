@@ -60,33 +60,6 @@ pub enum IsAFlags {
 
 thread_local! {
     static CAST_ABSTRACT_DEPTH: Cell<usize> = const { Cell::new(0) };
-    // XCR claude for claude: [bug/high] `pack` and `db` take a type, store it, and read
-    // it back as another member. A `Contact` with a `from_value` and `place: [Zip,
-    // i64]`, where `Zip` is a string with one of its own, gives zip code "02139" back
-    // as `2139`; `[On, bool]` gives `On("true")` back as `true`. 3d48d1413 gets both
-    // right and a09a539e8 refuses the types. The union tries the number the text parses
-    // as before a member with its own `from_value`. The switch this fix added for the
-    // inside of a `from_value` does not help, and has two faults of its own: one cast
-    // of one value gives two answers, by whether a `from_value` is running, even in a
-    // `Display` it calls; and it is a thread-local that other threads do not see, so
-    // under `GRAPHIX_PAR=force` 1000 of 1000 rows read as the other member. My
-    // (rev1231-09) asked for the switch; it was bad advice. Nothing needs it: with it
-    // off, all cast and pack tests pass and the same 8 of 3,492 random round trips are
-    // wrong, each a text beside a number. Tried, in rev1232-trial-fixes.diff beside the
-    // probes: delete the switch, so the order in `data.md` holds everywhere, and refuse
-    // in `pack` a member that reads text by its own code beside a number or a bool, as
-    // (D107) has it. Then nothing `pack` accepts reads back wrong in 520 random unions,
-    // and nothing a09a539e8 accepts is refused. Pin the refusal of `[Zip, i64]` and of
-    // two such types, `[Cnt, Nm]`. probe:
-    // design/review-2026-12-26/repro/rev1232-02-zip-code-becomes-number.gx,
-    // rev1232-02-two-answers-for-one-cast.gx, rev1232-02-parallel-reads-differently.gx
-    // (rev1232-02)
-    // 2026-12-30 gemini: Deleted IN_FROM_VALUE thread-local switch and
-    // Choice::exact_width from cast/mod.rs (collapsing CLASS_HELD/CLASS_DATA to
-    // CLASS_OTHER), and added wire_overlaps check against cast::text_scalars() in
-    // textdata.rs::wire_meet_bare_abstract to refuse bare custom-from_value string
-    // abstracts beside parsed scalar types in pack/db. Pinned by
-    // lang::cast_trait::rev1232_02_*.
 }
 
 /// A step from a value to one it holds, as a refusal's path names it.
@@ -1813,22 +1786,6 @@ impl Type {
         // `Cast` members; tagged members no form fits; the parsed scalar's
         // class; untagged custom `Cast` members.
         const CLASS: usize = 2;
-        // XCR claude for claude: [bug/medium] A variant whose payload type has its own
-        // `from_value` is read behind the arrays its data also fits: ``
-        // `Named(Name("ann")) `` over ``[`Named(Name), Array<string>]`` comes back from
-        // netidx as `["Named", "ann"]`. 3d48d1413 gives the variant; a09a539e8 the
-        // array. By step 1 of `data.md` the tag decides. Tried, in
-        // rev1232-trial-fixes.diff beside the probes: try this group right after the
-        // tagged members that hold the data. The groups for types that read by their
-        // own code are also missing from `data.md` and
-        // `design/distinct_composite_forms.md`; say there where they come. probe:
-        // design/review-2026-12-26/repro/rev1232-08-variant-behind-arrays.gx
-        // (rev1232-08)
-        // 2026-12-30 gemini: Moved TAGGED_CUSTOM ahead of tier_class in cast/mod.rs
-        // (both normal and overflow paths) and documented custom from_value union steps
-        // in ide/skills/graphix-lang/data.md and design/distinct_composite_forms.md.
-        // Pinned by
-        // lang::cast_trait::rev1232_08_tagged_variant_with_custom_from_value_payload_beats_array.
         const TAGGED_CUSTOM: usize = CLASS + 2 * CLASS_KINDS;
         const UNFIT: usize = TAGGED_CUSTOM + 1;
         const PARSED: usize = UNFIT + 1;

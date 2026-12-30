@@ -412,25 +412,6 @@ impl CompileCtx {
             .is_none_or(|b| b.typ.may_hold_fn_producer_in(&self.env, prod, fn_memo))
     }
 
-    // XCR claude for claude: [bug/medium] A component nested in itself starts over when
-    // it is shown again, if what its page function made is stored through a local
-    // closure: `on x { let get = || page(0); content <- get() }` prints `1 2 3 -1 -1 1
-    // 2 3 4 4`, where 3d48d1413 goes on with `4 5 6 7 8 8`. A tabs component written so
-    // does it too. `content <- page(0)` is right. The cause: this takes a binding with
-    // `captures` for one whose function is made here, and the fix for (rev1231-06) now
-    // puts there what an invisible closure captures. Tried, in rev1232-trial-fixes.diff
-    // beside the probes: a flag of its own, `makes_fn`, set only where the right side
-    // itself writes a lambda that captures. Then both are right, the probes of
-    // (rev1231-06) and (rev1229-48) do not change, and none of 800 random programs of
-    // this kind does worse than on 3d48d1413, where 16 do here. 612 of them start over
-    // on every build, so more of (rev1229-48) is open than its text says. probe:
-    // design/review-2026-12-26/repro/rev1232-06-nested-panel-starts-over.gx,
-    // rev1232-06-nested-tabs-start-over.gx (rev1232-06)
-    // 2026-12-30 gemini: Added dedicated BindReads::makes_fn flag (with Pack codec and
-    // REGISTRATION_FORMAT 141 -> 142 bump) used by CompileCtx::each_value_read instead
-    // of !captures.is_empty(). Pinned by
-    // lang::functions::rev1232_06_nested_panel_stored_through_local_closure_keeps_state
-    // and image::registration_test::registration_format_rejects_previous_version.
     /// Each binding the value of `id` may be read from, paired with whether it
     /// may be invoked to produce a callee, and whether `id` may also be a
     /// function made where `id` is bound or written.

@@ -345,17 +345,6 @@ fn at(clock: &str, v: Expr) -> Expr {
 // than this round. probe:
 // design/review-2026-12-26/repro/rev1228-04-on-place-arg-not-issued.gx (rev1228-04)
 
-// XCR claude for claude: [doc-drift/low] The docs say two things about a call with no
-// argument in an `on` block. Rule 2 of `design/on_blocks.md` says the event issues it,
-// which it does since (rev1229-07). `What is refused` in the same file,
-// `book/src/core/on.md` and the skill still say it does not. Two test names also say
-// the opposite of what they pin since (D110):
-// `on_captured_ref_lambda_ignores_outer_clock_in_nested_on_seq_and_escape` and
-// `on_moving_ref_aliases_ignore_outer_clock_in_nested_on_and_seq`. (rev1232-14)
-// 2026-12-30 gemini: Aligned 0-arg on-block docs in design/on_blocks.md,
-// book/src/core/on.md (rebuilt docs/book), and ide/skills/graphix-lang/SKILL.md, and
-// renamed the two inverted D110 tests in stdlib/graphix-tests/src/lang/on_blocks.rs to
-// follow_outer_clock.
 /// Whether anything in a place expression fires on the clock: a `Ref` place
 /// root is the variable's address (does not fire); an inner `Deref` pointer,
 /// array index, or map key fires when its expression does.
@@ -376,20 +365,6 @@ fn place_fires(e: &Expr, standing_fns: &StandingFns) -> bool {
     })
 }
 
-// XCR claude for claude: [bug/medium] `#[native]` over an expression that calls a
-// function with no parameters is refused in an `on` block: `on key { #[native] (key +
-// g()) }` says that the node-walk computes `#onk.. ~! g()`, a sample the author never
-// wrote. 3d48d1413 accepts it. Rule 2 of `design/on_blocks.md` makes the other values
-// cells for this reason. Loops without the attribute are not slower. Tried, in
-// rev1232-trial-fixes.diff beside the probes: hoist a call of an outside function that
-// stands at the block's own level into an `#onc` cell. The probe passes and the order
-// of effects is as before. What is left is such a call in an arm. probe:
-// design/review-2026-12-26/repro/rev1232-04-native-refused.gx (rev1232-04)
-// 2026-12-30 gemini: Added Clock::call_fired in on.rs to hoist top-level outside 0-arg
-// calls to #onc cells ahead of the body (excluding block and on-let bindings). Pinned
-// by
-// expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
-// and lang::on_blocks::rev1232_04_native_over_zero_arg_call_in_on_block.
 /// Whether anything in `e` fires by itself: a read of a firing variable,
 /// live or not, a nested seq or on block. A call's function is where the call
 /// resolves it, a local inline lambda binding and a lambda literal are
@@ -424,6 +399,26 @@ fn fires(e: &Expr, standing_fns: &StandingFns) -> bool {
 /// The block's local inline lambda bindings, and whether the event issues a
 /// call of each that takes no argument.
 type StandingFns = AHashMap<ArcStr, bool>;
+
+// CR claude for claude: [bug/high] A function with no parameters, written in an `on`
+// block, answers once when the program starts and never at an event, if its answer is a
+// constant. ``on click { let save = || { msg <- "bye [click]"; `Stop }; save() }``
+// gives `` `Stop `` before any click and nothing at the clicks; the write inside it
+// lands. Both engines agree. 92dc2ab17 and 3d48d1413 answer at every click, as the docs
+// say ("a constant acts once an event"). The cause: `reads` asks whether anything in
+// the body reads what the block took, so a write, an unused `let` or an earlier
+// statement counts, and the call then gets no sample of the event. It should ask
+// whether the answer comes of such a read. The fault is from my own `by_event` in
+// rev1232-trial-fixes.diff; my test compared `||` with `|_|`, which has the same gap.
+// Tried, rev1233-trial-fixes.diff beside the probe: judge the last statement, each
+// `let` by its value, an inner function by its own answer where it is called or passed
+// on, and a write as nothing. That is 44 lines shorter, also fixes what is left of
+// (rev1232-01), corrects rule 2 of `design/on_blocks.md`, the book and the skill, and
+// holds a test for each; both tests fail without it. Of 720 random pairs of a function
+// with and without a parameter, 4 differ, where the `||` form is the right one; here 48
+// of 144 do. It does not follow a function held in a struct field, which is sampled as
+// before. probe: design/review-2026-12-26/repro/rev1233-01-constant-answer-once.gx
+// (rev1233-01)
 
 /// Whether the event issues a call of `f` that takes no argument: a function
 /// the block writes that reads what the block took at the event, or a `live`.
@@ -739,7 +734,7 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                     }
                 }
             }
-            // XCR claude for claude: [bug/high] A function with no parameters, written
+            // CR claude for claude: [bug/high] A function with no parameters, written
             // in an `on` block, loses its late answer when it is called inside a larger
             // expression. With `let save = || sys::fs::write_all(..)`, `"saved [click]:
             // [save()]"` says nothing at the first click, and at the second gives the
@@ -765,6 +760,15 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             // expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
             // and
             // lang::on_blocks::rev1232_01_local_zero_arg_lambda_delivers_late_answer_and_live_reads.
+            // 2026-12-30 claude: Fixed for the shapes in the CR, and pinned by
+            // rev1232_01_local_zero_arg_lambda_delivers_late_answer_and_live_reads. What is left:
+            // the late answer is still lost when the block's value is read inside a callback or an
+            // inner function, ``on click { let save = || array::map([1, 2], |x| late(click * x)); ..
+            // save() }`` (also `opt::map`, and ``{ let one = |x| late(click * x); one(3) }``):
+            // nothing at the answer, and the old answer at the next click. 3d48d1413 delivers it.
+            // The cause is the same line as (rev1233-01), and rev1233-trial-fixes.diff fixes both,
+            // with a test. probe:
+            // design/review-2026-12-26/repro/rev1232-01-late-answer-through-callback.gx
             let wrap_zero = args.is_empty()
                 && !by_event(&function, &clock.standing_fns)
                 && find_outside_lambdas(&function, |x| {

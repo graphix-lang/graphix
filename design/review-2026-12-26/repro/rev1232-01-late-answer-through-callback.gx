@@ -1,0 +1,27 @@
+// title: (what is left of rev1232-01) a function with no parameters, written in an `on` block, still loses its late answer when the block's value is read inside a callback or an inner function it calls
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected (design/on_blocks.md rule 3): both lists of each pair alike: "1: .." at step 6, one after the first click
+// observed on 23404e945: the `||` lists have nothing at step 6 and give the first click's answer at the second click
+// observed on 3d48d1413: each pair alike. On 92dc2ab17 as on 23404e945
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let click = select step { 5 => 1, 15 => 2, 25 => 3, _ => never() };
+let late = |x: i64| -> i64 { let mut d = never(); d <- x; d };
+let mut a0: Array<(i64, string)> = [];
+let mut a1: Array<(i64, string)> = [];
+let mut b0: Array<(i64, string)> = [];
+let mut b1: Array<(i64, string)> = [];
+let ra0 = on click { let save = || array::map([1, 2], |x| late(click * x)); "[click]: [save()]" };
+let ra1 = on click { let save = |_| array::map([1, 2], |x| late(click * x)); "[click]: [save(click)]" };
+let rb0 = on click { let save = || { let one = |x| late(click * x); one(3) }; "[click]: [save()]" };
+let rb1 = on click { let save = |_| { let one = |x| late(click * x); one(3) }; "[click]: [save(click)]" };
+a0 <- ra0 ~ array::push(a0, (step, ra0));
+a1 <- ra1 ~ array::push(a1, (step, ra1));
+b0 <- rb0 ~ array::push(b0, (step, rb0));
+b1 <- rb1 ~ array::push(b1, (step, rb1));
+let end = select step { 40 => 0, _ => never() };
+println(end ~ "map   || [a0]");
+println(end ~ "map  |_| [a1]");
+println(end ~ "inner || [b0]");
+println(end ~ "inner|_| [b1]");
+sys::exit(sys::time::after_idle(end ~ duration:50.ms, end))

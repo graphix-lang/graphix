@@ -1,0 +1,12 @@
+// title: state written through a select's `&mut` and returned: a caller that cannot send the arm's event may not test for what the arm writes
+// command: graphix --check FILE
+// expected: checks, as it does with `s <- code ~ "missing"` in a plain select over `ev`, and as on 3d48d1413
+// observed on 92dc2ab17 and 23404e945: refused, "pattern s will never match"
+let status_of = |ev| {
+    let mut s = null;
+    select (ev, &mut s) { (`Err(code), r) => *r <- code ~ "missing", _ => never() };
+    s
+};
+let keys = |k: [`Up, `Down]| select status_of(k) { null as _ => "none", s => s };
+println("[keys(`Up)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

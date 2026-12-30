@@ -2697,27 +2697,12 @@ impl Solving {
     // passes. I have no fix I trust. probe:
     // design/review-2026-12-26/repro/rev1232-10-start-state-from-parameter.gx
     // (rev1232-10)
-    // XCR claude for claude: [bug/medium] An ordinary handler is refused when it writes
-    // through a select's `&mut` binder anything but a literal. ``select (ev, &mut
-    // status) { (`Err(code), r) => *r <- select code { 404 => "missing", _ => "failed"
-    // }, _ => never() }; status == "missing"`` says `cannot compare null with string`
-    // at the call whose event the arm does not take. So does `let k = 1; .. *r <- b ~
-    // k`, where `*r <- b ~ 1` is accepted. 3d48d1413 accepts both, and `status <- ..`
-    // in the arm is accepted here. This undoes most of (rev1230-14). The cause:
-    // `writes_depend_on_undecided` counts any cell in the written value as undecided.
-    // Tried, in rev1232-trial-fixes.diff beside the probes: the walk of
-    // rev1231-trial-fixes.diff, which starts at what the select's waiting binders feed
-    // and drops a part only if a written value is reached. It is 60 lines shorter,
-    // accepts both, and keeps the probes of (rev1231-01), (rev1230-14) and (rev1229-27)
-    // right; in 420 random functions of this kind it accepts nothing unsound. Pin the
-    // handler. probe: design/review-2026-12-26/repro/rev1232-05-handler-refused.gx,
-    // rev1232-05-smallest.gx (rev1232-05)
-    // 2026-12-30 gemini: Replaced src_has_undecided/writes_depend_on_undecided with a
-    // forward reach walk from waiting select binders in
-    // route.rs::bind_untouched_select_parts, checking uses across transitive ref
-    // aliases of each candidate mut-ref binder. Pinned by
-    // lang::types::rev1232_05_mut_ref_select_handler_accepts_non_literal_writes and
-    // rev1232_05_aliased_mut_ref_select_payload_write_refused_as_i64.
+    // 2026-12-30 claude: The same refusal without a start parameter: a function returns
+    // the state it writes through the select's `&mut`, and a caller whose event type
+    // lacks that arm tests the result for what the arm writes: "pattern s will never
+    // match". A plain `s <- ..` in the same arm is accepted, and 3d48d1413 accepts
+    // both. Annotating the result (``let s: [string, null] = status_of(k)``) passes. It
+    // can wait. probe: design/review-2026-12-26/repro/rev1232-10-returned-state.gx
     /// For waiting selects whose scrutinee waits on an unfixable cell in the
     /// closing definition, bind `&mut`-carrying pattern positions whose source
     /// holds nothing undecided and whose writes do not depend on the waited
@@ -2796,6 +2781,14 @@ impl Solving {
                         let mut held: SmallVec<[TVar; 4]> = SmallVec::new();
                         cells_of(&deep(src), false, &mut held);
                         let mut given: SmallVec<[TVar; 4]> = SmallVec::new();
+                        // CR claude for claude: [dead/low] The walk over `v`'s aliases
+                        // changes no verdict I can find. With only `uses(v)` read here,
+                        // 2,400 programs that write through `let`s, fields, elements,
+                        // arms, helpers and callbacks holding `r` are accepted and
+                        // refused alike, and
+                        // `rev1232_05_aliased_mut_ref_select_payload_write_refused_as_i64`
+                        // passes. Name a program that needs it and pin that, or drop
+                        // the walk. (rev1233-02)
                         let mut ref_seen: LPooled<AHashSet<usize>> = LPooled::take();
                         let mut ref_work: SmallVec<[TVar; 4]> =
                             SmallVec::from_iter([v.clone()]);

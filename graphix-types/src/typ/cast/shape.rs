@@ -604,16 +604,6 @@ impl DepthCounts {
         }
     }
 
-    // XCR claude for claude: [doc-drift/low] Past seven nested records the rule that
-    // weighs a dropped field by its depth stops, since deeper levels share one bucket.
-    // The probe's record is read by the declaration that drops two inner fields at a
-    // depth of 3 to 6, and by the one that drops an outer field from 7 on. No real type
-    // is so deep. Say so in `design/distinct_composite_forms.md`, and move the doc
-    // comment from `DEPTH_BUCKETS` to `DepthCounts`, which it describes. probe:
-    // design/review-2026-12-26/repro/rev1232-15-depth-past-seven.py (rev1232-15)
-    // 2026-12-30 gemini: Documented the 7-depth DepthCounts saturation cap in
-    // design/distinct_composite_forms.md and moved the doc comment from DEPTH_BUCKETS
-    // to DepthCounts in cast/shape.rs.
     fn nest(outer: usize, inner: Self) -> Self {
         let mut out = [0u32; DEPTH_BUCKETS];
         out[0] = u32::try_from(outer).unwrap_or(u32::MAX);
