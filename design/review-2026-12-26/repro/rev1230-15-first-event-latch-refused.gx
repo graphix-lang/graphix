@@ -1,0 +1,18 @@
+// title: rev1230-15 is fixed only where the event's payload is already taken apart: the plain latch, and two states, are still refused
+// command: gx --check FILE   (each of the three alone is refused; annotating `let mut x: [null, i64]` accepts it)
+// expected: accepted: "an unannotated binding is the union of what the program writes to it" (graphix-lang skill, Annotations)
+// head and base: "type mismatch null does not contain i64", at the binding `e` / the call, no remedy named
+let first = |ev| { let mut x = null; select (ev, x) { (e, null) => x <- e, _ => never() }; x };
+println("[first(1)]");
+let ev = 1;
+let mut last = null;
+select (ev, last) { (e, null) => last <- e, _ => never() };
+println("[last]");
+let two = |p| {
+  let mut x = null;
+  let mut y = null;
+  select (p, x, y) { (`Go(v), null, _) => x <- v, (`Go(_), w, null) => y <- w, _ => never() };
+  (x, y)
+};
+println(two(`Go(1)));
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

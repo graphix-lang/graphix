@@ -1,0 +1,25 @@
+// The callback an `on` handler hands to a helper that runs a seq never acts: the file is not written
+// command: gx-head --no-cache FILE   (the same with --no-fusion)
+// expected and base: status ["idle", "saving a", "saved a", "saving b", "saved b"]
+// head: status ["idle", "saving a"]; the write is never issued and the seqq is stuck for good
+let tick = sys::time::timer(duration:20.ms, true);
+let mut step = 0;
+step <- tick ~ step + 1;
+let click = select step { 5 => 1, 20 => 2, _ => never() };
+let mut doc = "a";
+doc <- select step { 12 => "b", _ => never() };
+let path = "/tmp/graphix-on-callback-doc";
+let mut status = "idle";
+let guarded = |#label: string, ev, act| seqq ev {
+    status <- "saving [label]";
+    let r = act()$;
+    status <- "saved [label]"
+};
+on click {
+    guarded(#label: doc, click, || sys::fs::write_all(#path: path, doc))
+};
+let mut hist = [];
+hist <- status ~ array::push(hist, status);
+let fin = select step { 40 => null, _ => never() };
+print(fin ~ "[hist]");
+sys::exit(fin ~ 0)

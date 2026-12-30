@@ -1,0 +1,9 @@
+// title: the check runs out of memory on a function that returns a recursive record with a nullable link
+// run: $GRAPHIX --check F      UNDER A MEMORY LIMIT
+// expected: checks, and prints {next: null, v: 1}
+// observed on b02fd936b and a09a539e8: killed at 8 GB in about 3 s, in `has_ambiguous_union_cell` (bounds/contract.rs)
+// observed on 1c39084dd's fix round (2026-12-28): checks in 0.2 s
+type Node<'a> = {next: [null, Node<'a>], v: 'a};
+let push = |l, v| -> Node<'a> {next: l, v: v};
+println(push(null, 1));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

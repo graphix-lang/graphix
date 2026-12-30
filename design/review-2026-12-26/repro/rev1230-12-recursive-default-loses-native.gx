@@ -1,0 +1,15 @@
+// In an `on` block, a default that calls a recursive function still loses native code (rev1230-12)
+// command: time gx-head --no-cache FILE
+// head 45 s, base 44 s; with the call `x + fact(3)` in the fold instead of the default 0.4 s, and outside an
+// `on` block (`tot <- k ~! (tot + ..)`) 0.4 s with the default
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let k = select step { n if n % 2 == 0 => n, _ => never() };
+let xs = array::init(100000, |i| i);
+let rec fact = |n: i64| -> i64 select n { 0 => 1, n => n * fact(n - 1) };
+let f = |#n = fact(3), x: i64| x + n;
+let mut tot = 0;
+on k { tot <- tot + array::fold(xs, 0, |acc, x| acc + f(x)) };
+let out = select step { 39 => tot, _ => never() };
+print(out);
+sys::exit(out ~ 0)

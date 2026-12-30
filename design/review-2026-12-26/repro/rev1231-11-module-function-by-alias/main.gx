@@ -1,0 +1,14 @@
+// title: in a seq step, a module's function whose type is written by a type alias, passed by
+//   path to a function that takes one, is sent through the call's argument snapshot
+// command: $GRAPHIX --no-cache r1_module_fn_by_alias.gx   (needs m.gx beside it, below)
+//   m.gx: type Op = fn(x: i64) -> i64; let op: Op = |x| x + 5000;
+// expected: [5001]
+// observed on base: [5001]
+// observed on head: refused, "#[native] expression did not fully fuse to native code"; without
+//   #[native] it prints [5001], a cycle later than base, by a dynamic call: fnm/perf.gx (a map over
+//   2,000,000 elements) takes 1.52 G instructions on base and 16.85 G on head
+mod m;
+let q = 1;
+let zz = seq { let y = #[native] array::map([q], m::op); y };
+println("[zz]");
+sys::exit(sys::time::after_idle(duration:50.ms, zz ~ 0))

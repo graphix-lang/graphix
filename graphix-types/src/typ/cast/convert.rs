@@ -360,6 +360,25 @@ pub(super) fn in_own_class(
                     if !form.allows_bare_abstract() || cx.input != CastInput::Data {
                         return false;
                     }
+                    // CR claude for claude: [bug/high] Stored data reads back as
+                    // another member of its union where one has a `from_value` of its
+                    // own. In ``[`Anonymous, Name]``, `` `Anonymous`` comes back from
+                    // netidx, sqlite and `str::parse` as `Name("Anonymous")`; in
+                    // `[Count, Meters]`, `Meters(1.5)` comes back as `Count(1)`, with
+                    // no error; `Qty(5)` comes back as a `Price`. a09a539e8 gets all
+                    // three right. This arm used to ask `read_as_representation_type`,
+                    // so a type that reads by its own code waited behind the members
+                    // that hold the data as written (step 6 of `data.md`). Asking it
+                    // again mends all three, but then
+                    // `pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip`
+                    // and `bare_abstract_stored_values_read_back_when_pack_admits`
+                    // fail: a map of such values inside another type's `from_value`
+                    // reads back as an array of pairs. So give what a `from_value` can
+                    // read a group of its own, behind the members that hold the data
+                    // and ahead of the ones that convert it. Pin each of the three.
+                    // probe:
+                    // design/review-2026-12-26/repro/rev1231-05-another-member-takes-stored-data.gx
+                    // (rev1231-05)
                     if !env.written_as_representation_type(*id, params) {
                         return env.casts_type(*id, params);
                     }

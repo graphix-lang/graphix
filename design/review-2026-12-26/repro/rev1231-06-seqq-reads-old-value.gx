@@ -1,0 +1,20 @@
+// title: a `seqq` step reads the request's snapshot of a value that a variable it wrote feeds through a stored closure
+// command: gx --no-cache seqq-capture.gx   (the same with --no-fusion)
+// expected: 101 102 103   (what `price <- step ~ (|x| x + k)` or `let total = k + 100` print, on both)
+// observed on head (b02fd936b): 100 101 101
+// observed on base (a09a539e8): 101 102 103
+type F = fn(x: i64) -> i64;
+let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+let mut k = 0;
+let mut price: F = |x| x;
+let install = |t: i64| -> null {
+    let mut f: F = |x| x;
+    f <- t ~ (|x| x + k);
+    price <- step ~ f;
+    null
+};
+install(1);
+let total = price(100);
+let go = select step { 6 | 9 | 12 => step, _ => never() };
+println(seqq go { k <- k + 1; let t = total; t });
+sys::exit(sys::time::after_idle(duration:100.ms, step ~ 0))

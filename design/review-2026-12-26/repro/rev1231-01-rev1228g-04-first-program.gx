@@ -1,0 +1,16 @@
+// title: a program two tests held is refused now, and the tests' program was changed so that they pass
+// command: gx --check FILE     (the program of rev1228g_04_waiting_select_mut_ref_not_merged_in_contraction at a09a539e8)
+// base: accepted, prints 1 0 then 2 1.  head: refused, "type mismatch i64 does not contain string" at `a + 1`
+// head accepts it with `w@ (`A, _) => { let q = w.1; .. }` in place of `(`A, q) => { .. }`, which is what the test now says
+let mid = |t| {
+    let mut m = 0;
+    let _ = select (t, &mut m) {
+        (`A, q) => { *q <- q ~ 1; 0 },
+        (`B, q) => { *q <- q ~ "s"; 1 }
+    };
+    m
+};
+let f = |t1, t2| (mid(t1), mid(t2));
+let (a, b) = f(`A, `B);
+println("[a + 1] [select b { i64 as n => n, string as s => str::len(s) }]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

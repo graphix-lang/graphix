@@ -1,0 +1,16 @@
+// `live(v)` of an outer block's local is not live in a function written and called in the nested `on`
+// command: gx-head --no-cache FILE   (the same with --no-fusion)
+// expected and base: the three lines are equal, [(4, 11), (9, 21), (12, 22), (16, 32), (20, 33)]
+// head: `named` loses the reads at 9 and 16 in both engines, `mapped` with --no-fusion only (the engines disagree)
+// skill: "`live(e)` reads live"; design/on_blocks.md quiets a function only "invoked outside its defining block"
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let k = select step { 2 => 1, 9 => 2, 16 => 3, _ => never() };
+let j = select step { 4 => 1, 12 => 2, 20 => 3, _ => never() };
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+let inline = log(on k { let v = k * 10; on j { j + live(v) } });
+let named = log(on k { let v = k * 10; on j { let f = |x| x + live(v); f(j) } });
+let mapped = log(on k { let v = k * 10; on j { array::map([j], |x| x + live(v))[0]$ } });
+let fin = select step { 29 => null, _ => never() };
+print(fin ~ "inline [inline]\nnamed  [named]\nmapped [mapped]");
+sys::exit(fin ~ 0)

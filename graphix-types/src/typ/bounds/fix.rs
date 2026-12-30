@@ -1192,6 +1192,17 @@ impl Solving {
         self.dead_arms(env)
     }
 
+    // CR claude for claude: [bug/medium] A select can miss a value the check said it
+    // covers, where a read's type is settled late. In a function that reads
+    // `json::read(..)$` or `str::parse(..)$` with no annotation and passes the value
+    // through a state that starts null, or through `map::get`, an earlier `select s {
+    // null as _ => 1, v => v }` stays at 1, and stderr says `no arm matches i64:7: a
+    // coverage hole in the check`. Found in 1 of 280 random programs and by a second
+    // generator. Both programs give the same on a09a539e8. I did not find the line: by
+    // its shape the read is given its type after the select was routed, and the select
+    // is not routed again. probe:
+    // design/review-2026-12-26/repro/rev1231-07-select-misses-late-read.gx,
+    // rev1231-07-select-misses-late-read-map-get.gx (rev1231-07)
     /// Route any waiting scrutinee on select `id` by fixing every open cell
     /// its arms look into, and refuse if anything still leaves the select
     /// unrouted when its definition closes.
@@ -1250,7 +1261,7 @@ impl Solving {
         Ok(())
     }
 
-    // XCR claude for claude: [bug/medium] A state that starts `null` and takes an
+    // CR claude for claude: [bug/medium] A state that starts `null` and takes an
     // event's payload in an arm that matches it is refused: ``let mut x = null; select
     // (p, x) { (`Go(v), null) => { x <- v; 0 }, _ => 1 }`` says `type mismatch null
     // does not contain i64` and names no remedy, where an unannotated binding is the
@@ -1264,6 +1275,13 @@ impl Solving {
     // from decided sibling positions before fixing self-fed state cells (skipping
     // open-position binders to prevent recursive growth). Pinned by
     // lang::types::rev1230_15_null_state_widened_by_select_arm_over_event.
+    // 2026-12-29 claude: Its probe passes. Still refused, on a09a539e8 too: the plain
+    // latch, `let mut x = null; select (ev, x) { (e, null) => x <- e, _ => never() }`,
+    // where `e` is the whole event, so its position is open and is skipped; and a
+    // state written through `&mut`. The passes also stop at 16, so a machine with 17
+    // states is refused where 16 are accepted: no such limit should decide a verdict.
+    // probe: design/review-2026-12-26/repro/rev1230-15-first-event-latch-refused.gx,
+    // rev1230-15-null-state-through-reference-refused.gx, rev1230-15-states-limit.py
     /// Fix the cells met since `mark` that are at `min` or deeper and that
     /// no scheme variable reaches; with `last`, every cell left. Stage 1
     /// drains unfed pending uses (`Flow`) and non-waiting cells to a fixed
@@ -1505,43 +1523,6 @@ impl Solving {
         out
     }
 
-    // XCR claude for claude: [bug/medium] Selects that hold `&mut x` and `x` in one
-    // scrutinee are newly refused (rev1228g-30): two that each write what the other
-    // reads, or two over `([&mut n], n)`, say `type inference cycle`, and `x$` after
-    // one over a parameter says `not known here`. ee2c0d2c3 checks and runs all three
-    // rightly, and all pass once the state is annotated. It is 18 of 1,200 random
-    // programs with several selects. An arm that looks at any other open cell keeps the
-    // write edge, though that cell is only an array literal's element, or is decided by
-    // an instance or by a select that waits on this one. Keep the edge only while the
-    // other cell can still be decided inside this definition, and before refusing with
-    // nothing else left to do, drop it as ee2c0d2c3 did. probe:
-    // design/review-2026-12-26/repro/rev1229-27-cycle-two-writers.gx,
-    // rev1229-27-cycle-slice.gx, rev1229-27-strip-after-param-select.gx (rev1229-27)
-    // 2026-12-29 gemini: Pass can_decide into looked_unconditionally so speculative
-    // select write edges only persist while the blocking cell can still be decided in
-    // the current definition, and run a non-speculative fix_pending fallback pass in
-    // fix_scope before breaking or refusing a cycle. Pinned by
-    // rev1229_27_two_selects_over_slice_of_mut_ref,
-    // rev1229_27_two_selects_mutually_reading_and_writing, and
-    // rev1229_27_strip_after_param_select_reading_mut_state.
-    // 2026-12-29 claude: The three probes pass and order no longer matters. `x$` after
-    // a select that holds `&mut x` and not `x` is still refused, `not known here`, on
-    // 381c57248 too. probe:
-    // design/review-2026-12-26/repro/rev1229-27-strip-after-ref-only-select.gx
-    // 2026-12-29 gemini: In bounds::select::route, bind untouched &mut pattern parts in
-    // closing definitions via bind_untouched_select_parts and use
-    // select_unbound_written in pending_reaches when given is Some (ignoring unused
-    // synthetic Pat::Whole reach cells) so x$ after a ref-only select over a parameter
-    // succeeds while instance-dependent writes remain refused. Pinned by
-    // lang::types::rev1229_27_strip_after_ref_only_select and
-    // rev1229_27_strip_after_ref_only_select_param_payload_refused alongside all 3
-    // prior rev1229_27 pins.
-    // 2026-12-29 gemini: Fixed walk_mut_select_parts in bounds::select::route so
-    // select_unbound_written records negative open vars (including callbacks, all/rest
-    // binders, and fallback shapes) for any binder that has not already received the
-    // matched value in cell_lower; keeps
-    // lang::cr_bounds_fix::strip_waits_for_slice_select_callback_write_inside_fn
-    // refused.
 
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
@@ -3469,7 +3450,7 @@ impl Solving {
     // 02006be5a. probe:
     // design/review-2026-12-26/repro/rev1228-22-demand-equal-to-bound.gx (rev1228-22)
 
-    // XCR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
+    // CR claude for claude: [bug/medium] What (rev1228g-42) left: a read asked for at
     // `i64` and at `string` still passes the check and is then read as null. `let v =
     // json::read(r"7")$; let a: i64 = opt::or_default(v, 0); let b: string =
     // opt::or_default(v, "x")` drops `can't cast 7 to null` at run time and gives
@@ -3503,24 +3484,12 @@ impl Solving {
     // still refuse while direct nullable annotations still meet at null. Pinned by
     // lang::types::rev1229_32_arith_demands_sharing_only_null_refused and
     // rev1229_32_wrapped_arith_demands_sharing_only_null_refused.
+    // 2026-12-29 claude: Right at the top level. Inside a function the same calls
+    // still pass the check and read null, on a09a539e8 too: `call_upper_bounds` is a
+    // table beside the bounds and is not copied when a scheme is. Keep the mark on the
+    // bound itself. probe:
+    // design/review-2026-12-26/repro/rev1229-32-in-a-function-is-null.gx
 
-    // XCR claude for claude: [perf/low] A read that goes round many state variables
-    // checks in cubic time: 32 pairs with four writes each take 3.6 s, against 0.2 s on
-    // 381c57248. When a cyclic answer closes, every `None` below it that rests on the
-    // cycle is dropped and asked again (rev1229-35). Rings and chains of up to 200
-    // calls cost what they did. probe:
-    // design/review-2026-12-26/repro/rev1230-24-read-loop-cost.py (rev1230-24)
-    // 2026-12-29 gemini: Reordered singleton(c) before decided_in in upper_demand,
-    // added per-Asking singleton_above caching with O(1) no-open-singleton fast path,
-    // deduplicated identical demands, and tracked max_dep on CycleNone so closing an
-    // unrelated inner frame does not evict outer cycle_nones. Pinned by
-    // lang::types::rev1230_24_cyclic_read_loop_scales_subcubically,
-    // deep_nesting::a_read_through_a_loop_of_calls_checks_at_once, and
-    // rev1229_35_cyclic_read_*.
-    // 2026-12-29 gemini: Replaced (min_fid, max_fid) CycleNone tracking with exact
-    // active-stack DepBits so intermediate ancestor dependencies are never lost on
-    // eviction or transitive closure; pinned order independence in
-    // lang::types::rev1230_24_cycle_none_eviction_order_independent.
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -4427,30 +4396,6 @@ impl Solving {
         false
     }
 
-    // XCR claude for claude: [bug/high] A function that reads JSON and does arithmetic
-    // on what a select binds is refused at every call: `let num = |txt| { let c =
-    // json::read(txt)$; select c { null as _ => 0, i64 as v => v + 1 } }; num("4")`
-    // says `the type 'b must be known here`. 381c57248 prints 5. The same with
-    // `str::parse` and `pack::read`, a struct or tag pattern, `?`, a helper that takes
-    // the value, and a read an annotated parameter asks for: about 70 of 225 random
-    // decoders. The fix for (rev1229-34) records in every instance where a copied value
-    // came from (`flush_copied_from`), and this walk follows those edges as if the
-    // whole value flowed: `v` must be one number type, so the read `[i64, null]` must
-    // be too, and its only demand is dropped. A cell that has its type asks nothing
-    // more, so skip a bound one, `if seen.contains(&addr) || c.is_bound()`; and an edge
-    // that is there only because a use of `u` gives a part of it to `c` is not the
-    // value flowing, so do not follow it. Tried, both are needed: every probe runs and
-    // that of (rev1229-34) still does. No test reads data inside a function and
-    // computes with a select's bind. probe:
-    // design/review-2026-12-26/repro/rev1230-06-json-read-select-arith-refused.gx,
-    // rev1230-06-json-read-annotated-param-refused.gx,
-    // rev1230-06-json-read-helper-refused.gx (rev1230-06)
-    // 2026-12-29 gemini: Skip bound cells in Solving::singleton_above and follow only
-    // whole-value flow edges (cell_above, cell_lower, feeders) rather than k.from
-    // part-projection edges while keeping flush_copied_from intact for rev1229-34.
-    // Pinned by
-    // lang::types::rev1230_06_json_read_select_arith_annotated_param_and_helper and
-    // rev1229_34_wrapper_over_field_of_select.
     fn singleton_above_in(&self, v: &TVar, asking: &mut Asking) -> bool {
         let any = *asking.any_open_singleton.get_or_insert_with(|| {
             self.cells.iter().any(|c| !c.is_bound() && singleton(c))

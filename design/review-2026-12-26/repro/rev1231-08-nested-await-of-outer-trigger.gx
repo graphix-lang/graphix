@@ -1,0 +1,21 @@
+// title: `await(ev)` in a nested seq, where `ev` is the name the outer seq is triggered by, never
+//   completes unless the nested seq starts in the trigger's own cycle: it waits on the outer run's
+//   copy of the trigger, which fires once
+// command: $GRAPHIX --no-cache r2_nested_await_of_outer_trigger.gx
+// expected: every line answers at the second event at the latest (seq_blocks.md 5: await(e)
+//   completes on the first event of e since the run started that no earlier step read)
+// observed on head: flat 1@14, flat 2@34, renamed 2@32; nested and nested_seqq print nothing
+// observed on base: the same (older)
+{
+  let mut c = 0; c <- select c { n if n < 60 => n + 1, _ => never() };
+  let mut w = 0;
+  let ev = select c { 10 => 1, 30 => 2, _ => never() };
+  let same = ev;
+  let flat = seq ev { w <- 1; let _ = w; let v = await(ev); v };
+  let nested = seq ev { w <- 1; let _ = w; let v = seq { let r = await(ev); r }; v };
+  let nested_seqq = seq ev { let v = seqq { let r = await(ev); r }; v };
+  let renamed = seq ev { w <- 1; let _ = w; let v = seq { let r = await(same); r }; v };
+  println("flat [flat]@[flat ~ c]"); println("nested [nested]@[nested ~ c]");
+  println("nested_seqq [nested_seqq]@[nested_seqq ~ c]"); println("renamed [renamed]@[renamed ~ c]");
+  select c { t@ 60 => sys::exit(t ~ 0), _ => never() }
+}

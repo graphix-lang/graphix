@@ -953,19 +953,6 @@ pub(crate) fn ref_target<'a>(ctx: &'a ExecCtx<'_>, cell: BindId) -> (BindId, &'a
     }
 }
 
-// XCR claude for claude: [bug/medium] An arm of an `on` block that wakes in the cycle
-// its list changes reads through `&rows[i]` as if an event had fired: `on open { select
-// live(array::len(rows)) { 0 => never(), _ => { let row = &rows[sel]; picked <- *row }
-// } }` writes when `rows` arrives, with no `open`. By value, and on 381c57248, it
-// writes only at the event. The first address a woken arm makes carries its root's
-// fire. Let it fire for its index or pointer only. probe:
-// design/review-2026-12-26/repro/rev1230-13-woken-arm-place-fires.gx (rev1230-13)
-// 2026-12-29 gemini: Split Place::update tags in graphix-compiler/src/node/place.rs
-// into mirror_tag (root + steps for mirror cell refresh) and addr_tag (index/key step
-// fires only when the root is a Ref, else mirror_tag) so a waking arm borrowing
-// &rows[sel] does not carry rows firing onto the reference address. Pinned by
-// lang::on_blocks::rev1230_13_woken_arm_indexed_place_does_not_fire_on_root and on_twin
-// WakeIndexPlace / WakeArm::IndexPlace.
 impl Update for ByRef {
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
         self.referent.each_ref(f)
@@ -1258,46 +1245,6 @@ impl OnClock {
     }
 }
 
-// XCR claude for claude: [bug/high] A lambda that left its `on` block loses a call made
-// in the cycle of the block's own event. `let load = on open { |doc: &string| log <-
-// *doc ~ .. }; load(open ~ &text)` loads twice for three `open`s, and `save(click ~
-// &text)` drops the click that lands with `open`; 381c57248 and the same function
-// written outside the block answer each time. In `Deref::update` a cycle where this
-// pulse fired quiets every fire of the reference, and a parameter's fire is the call.
-// (rev1229-08) asked for this rule in its text, which was wrong. design/on_blocks.md
-// now says both that `called outside it, the same *r is live` and that such a lambda
-// `ignores reference fires in any cycle where its defining block's pulse fired`; the
-// first is what (D104) ruled. The question is whether the fire came from the block's
-// own sample, not whether the block fired: deliver the block's `#ons`, `#onc` and
-// `#ond` quietly to its lambdas and this function can go, with (rev1230-11).
-// `on_escaped_lambda_local_ref_alias_fires_like_formal` had `[9, 20]` taken out of its
-// expected value and should get it back. No test calls an escaped lambda in its block's
-// own cycle. probe:
-// design/review-2026-12-26/repro/rev1230-04-escaped-handler-loses-a-call.gx,
-// rev1230-04-escaped-lambda-loses-a-call-reduced.gx (rev1230-04)
-// 2026-12-29 gemini: Removed foreign_pulse and DynScope::on_def_pulse (and the
-// contradictory line in design/on_blocks.md); replaced with quiet delivery (Tag::MOVED)
-// of foreign on-block #ons/#onc/#ond/#onk samples and immutable block-local captures to
-// GXLambda and ClockedDefault via collect_quiet_captures/with_quiet_captures (Option
-// A). Escaped lambdas called in their defining block event cycle now fire normally
-// while uncalled escaped lambdas stay uniform across all four rev1229-08 spellings
-// (plain, indexed, const, value all produce [(2, 10)]). Note on
-// on_escaped_lambda_local_ref_alias_fires_like_formal: tick fires at 3, 7, 11 (not 9),
-// so f4(tick ~ 0) is not called at step 9 and l4 intentionally stays without [9, 20]
-// (matching l1..l3, l5, l6 and rev1229_08 esc_idx); actual step-9 calls of escaped
-// lambdas (both &T formal and indexed f4(k ~ 0)) are pinned by
-// lang::on_blocks::rev1230_04_escaped_lambda_keeps_calls_in_defining_event_cycle,
-// on_callback_program_image_round_trips,
-// node::place::test::image_decode_records_on_clock_readers_for_rollback, and on_twin
-// escaped lambdas.
-// 2026-12-29 gemini: Refined quiet capture tracking to tag only strictly clock-driven
-// bindings (#onk/#ons/#onc/#ond, immutable on let, and immutable block-level locals
-// derived purely from them pre-strip_live) with internal #[#on-quiet] recorded on
-// OnScope via compiler.rs, replacing lexical-scope matching so live(...) locals, let
-// mut-derived locals, and nested-lambda locals stay live. Added pins
-// expr::seq::on::test::on_quiet_marks_only_clock_driven_bindings,
-// lang::on_blocks::rev1230_04_escaped_live_mut_and_factory_locals_stay_live, and
-// warm-image coverage in on_callback_program_image_round_trips.
 
 #[derive(Debug)]
 pub struct Deref {
@@ -1467,22 +1414,6 @@ impl Deref {
         }
     }
 
-    // XCR claude for claude: [bug/medium] A live reference in an outer block's lambda,
-    // called in a nested `on`, loses a fire that lands in the outer event's cycle: `on
-    // k { let f = |x| x + *(live(p)); on j { f(0) } }` misses the read at step 9 and
-    // stays stale until `p` fires again. 381c57248 reads it, and so does this commit
-    // when `live(p)` is passed as an argument or the lambda is written in the inner
-    // block, so the spelling changes what is read, which (D104) rules out. Same cause
-    // as (rev1230-04). probe:
-    // design/review-2026-12-26/repro/rev1230-11-live-reference-lost-in-nested-on.gx
-    // (rev1230-11)
-    // 2026-12-29 gemini: Fixed alongside rev1230-04 by removing
-    // foreign_pulse/on_def_pulse and delivering foreign on-block samples quietly via
-    // collect_quiet_captures/with_quiet_captures so live(p) in an outer on-block
-    // lambda called in a nested on fires on outer-event cycles identically to formal
-    // and inner-lambda spellings. Pinned by
-    // lang::on_blocks::rev1230_11_live_reference_in_outer_lambda_in_nested_on,
-    // on_callback_program_image_round_trips, and on_twin OuterLiveRef.
     /// Read the target where something makes the read run: a clock, the
     /// reference firing, or the entry or wake of the body it is in, which
     /// fires nothing.

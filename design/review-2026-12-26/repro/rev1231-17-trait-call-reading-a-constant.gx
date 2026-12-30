@@ -1,0 +1,15 @@
+// title: `#[native]` on a trait call in a seq step is refused when any impl reads an outer constant
+// command: $GRAPHIX --no-cache r3_trait_call_const_capture_not_native.gx
+// expected: 4. (the impl bodies are pure, and `pi` never fires after the first cycle)
+// observed on base: 4.
+// observed on head: refused, "a seq step's select reading live arm inputs tracks active arms in
+//   the node-walk"; without #[native] it prints 4., only the dispatch itself runs in the node-walk
+trait Area { val area: fn(self) -> f64; };
+type Sq = {side: f64}; type Ci = {r: f64};
+let pi = 3.14;
+impl Area for Sq { let area = |self| self.side * self.side };
+impl Area for Ci { let area = |self| pi * self.r * self.r };
+let s: [Sq, Ci] = {side: 2.0};
+let r = seq s { let o = #[native] Area::area(s); o };
+println("[r]");
+sys::exit(sys::time::after_idle(duration:50.ms, r ~ 0))

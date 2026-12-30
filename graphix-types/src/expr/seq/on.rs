@@ -80,7 +80,7 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // XCR claude for claude: [bug/high] A call with no argument in an arm of an `on`
+    // CR claude for claude: [bug/high] A call with no argument in an arm of an `on`
     // block now acts between events. With `let total = || a + b`, ``on key { select key
     // { `Save => saved <- total() } }`` writes again each time `a` changes (three
     // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
@@ -115,6 +115,12 @@ impl Clock<'_> {
     // expr::seq::on::test::zero_arg_call_as_arm_value_gets_arm_sample,
     // lang::on_blocks::rev1229_07_on_zero_arg_call_as_arm_value, and on_twin
     // ArmZeroCallVal.
+    // 2026-12-29 claude: The two probes are right. A call with no argument in an arm's
+    // guard still acts between events: 5 answers for 3 keys. And an arm whose value is
+    // `&a` now has none before the first event and fires at each one, where a constant
+    // arm does neither; a09a539e8 treats the two alike. probe:
+    // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-in-guard.gx,
+    // rev1229-07-borrow-arm-before-first-event.gx
     /// `expr` fired where it stands: a strict sample of the clock at the
     /// block's own level, and a strict sample of the latched pulse (`#onh`)
     /// marked [`ON_ARM_SAMPLE`] inside a select arm so it stays bottom before

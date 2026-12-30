@@ -1,0 +1,18 @@
+// Title: a dynamic module in a default is refused because of an unrelated dynamic module of the same name beside the function
+// Command: $GRAPHIX --check dyn-default-same-name-refused.gx ; then $GRAPHIX --no-cache [--no-fusion] dyn-default-same-name-refused.gx
+// Expected: accepted, prints `true` (the default's own `d` reads nothing of P; the `d` that compares p1 and p2 stands below `let k`)
+// Head (b02fd936b): refused by --check and by both runs: "impl Eq for P: method eq captures `k` .. evaluated after `P` is used at .. `f(1)`"
+// Base (a09a539e8): accepted, prints `true`
+type P = Abstract<i64>;
+let p1 = P(1);
+let p2 = P(2);
+let f = |#g = |y: i64| {
+    mod d dynamic { sig { use core; val r: bool }; source "let r = true" };
+    d::r
+}, x: i64| g(x);
+let r0 = f(1);
+let k = 10;
+impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+mod d dynamic { sig { use core; use super::p1; use super::p2; val r: bool }; source "let r = p1 == p2" };
+println("[r0]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

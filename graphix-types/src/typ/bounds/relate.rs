@@ -2009,29 +2009,6 @@ impl Solving {
         Ok(one)
     }
 
-    // XCR claude for claude: [bug/high] Saved state that two writers default from itself
-    // is refused. `let mut name = json::read(..)$; on load { name <-
-    // opt::or_default(name, "anon") }; on reset { name <- opt::or_default(name,
-    // "guest") }` gives `the type of this value is ambiguous between [null, 'a]:
-    // annotate it`, one candidate and a raw variable; 381c57248 runs it. Which of two
-    // writes comes first decides it in the second pair of probes, which no rule may do.
-    // The fix for (rev1229-32) skips a demand that holds nothing but null, and
-    // `is_null_only` asks whether `null` contains it: an open variable fits in
-    // anything, so `[null, 'a]` counts. Judge an open member by what has flowed into
-    // it. Tried: the demand is null-only where it has a null member and every open
-    // member holds only nulls below it; these programs run, and the probes of
-    // (rev1229-32) and (rev1229-33) keep their answers. Still wrong with that: two
-    // `opt::or_default(v, null)` say `ambiguous between [null, null]`. probe:
-    // design/review-2026-12-26/repro/rev1230-07-two-handlers-default-state.gx,
-    // rev1230-07-two-self-defaults-refused.gx, rev1230-07-write-order-refused.gx,
-    // rev1230-07-write-order-accepted.gx, rev1230-07-null-default-ambiguous.gx
-    // (rev1230-07)
-    // 2026-12-29 gemini: Replaced is_null_only in bounds::relate with an open-member
-    // check requiring a null member and only null below open members, avoided premature
-    // fixing of null-only call demands in upper_demand ask_beside, and gated null-only
-    // skipping in meet_demands on has_non_null so two null defaults accept as null and
-    // write order no longer decides the verdict. Pinned by
-    // lang::types::rev1230_07_self_defaults_handlers_write_order_and_null_default.
     /// Meet `(demand, from_call)` upper demands. When `read_only` is true,
     /// candidate checks probe without committing solver writes. Call-derived
     /// demands whose only common value is `null` (and null-only call demands
@@ -2564,22 +2541,6 @@ impl SubMode for Solving {
         Ok(None)
     }
 
-    // XCR claude for claude: [readability/low] Under a constructor the refusal for a
-    // missing `NoFun` names no variable: `the body needs Array<'a> to be NoFun, which
-    // the bounds of the signature's variables do not say`, where `Data` says `add Data
-    // to the bound of 'a`. `NoFun` is missing from the list of bounds here and from the
-    // one in `hold_declared_in` (bounds/fix.rs). It is also missing from the bounds
-    // listed in design/tvar_constraints.md and from `is_union_closed_bound` in
-    // design/traits.md, and the must-reject lane has no family for a trait call over a
-    // union with an unguarded variable. probe:
-    // design/review-2026-12-26/repro/rev1230-22-nofun-refusal-names-no-variable
-    // (rev1230-22)
-    // 2026-12-29 gemini: Added Bound::NoFun to relate_bound, hold_declared_in, and
-    // compared_vars (descending into ByRef, App, and Abstract params), documented NoFun
-    // in design/tvar_constraints.md and is_union_closed_bound in design/traits.md, and
-    // added Family::TraitUnionNoFun in graphix-fuzz/src/mustreject. Pinned by
-    // lang::types::rev1230_22_nofun_under_constructor_names_variable_refused and
-    // mustreject::test::rev1230_22_trait_union_nofun_family_refused_at_right_site.
     fn relate_bound(&mut self, env: &Env, a: &Type, bound: Bound) -> SubResult {
         let b = Type::Bound(bound);
         if let Type::Rigid(v) = a {

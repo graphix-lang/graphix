@@ -1,0 +1,417 @@
+diff --git a/graphix-compiler/src/analysis/effects.rs b/graphix-compiler/src/analysis/effects.rs
+index 289d79933..ccf3030c6 100644
+--- a/graphix-compiler/src/analysis/effects.rs
++++ b/graphix-compiler/src/analysis/effects.rs
+@@ -130,14 +130,22 @@ fn record_scheme_arg(out: &mut AHashMap<usize, Type>, slot: usize, actual: &Type
+     }
+ }
+ 
++/// What one match has met: the slots whose bounds it is in, and the pairs
++/// with a name on either side, which a recursive type meets again.
++#[derive(Default)]
++struct SchemeSeen {
++    slots: SmallVec<[usize; 8]>,
++    refs: Vec<(Type, Type)>,
++}
++
+ fn match_scheme_args(
+     formal: &Type,
+     actual: &Type,
+     env: &Env,
+     out: &mut AHashMap<usize, Type>,
+ ) {
+-    let mut seen_slots = SmallVec::<[usize; 8]>::new();
+-    match_scheme_args_in(formal, actual, env, out, &mut seen_slots);
++    let mut seen = SchemeSeen::default();
++    match_scheme_args_in(formal, actual, env, out, &mut seen);
+ }
+ 
+ fn match_scheme_args_in(
+@@ -145,9 +153,18 @@ fn match_scheme_args_in(
+     actual: &Type,
+     env: &Env,
+     out: &mut AHashMap<usize, Type>,
+-    seen_slots: &mut SmallVec<[usize; 8]>,
++    seen: &mut SchemeSeen,
+ ) {
+     crate::stack::ensure_sufficient(|| {
++        if matches!(formal, Type::Ref(_)) || matches!(actual, Type::Ref(_)) {
++            let met = |(f, a): &(Type, Type)| {
++                strictly_identical(f, formal) && strictly_identical(a, actual)
++            };
++            if seen.refs.iter().any(met) {
++                return;
++            }
++            seen.refs.push((formal.clone(), actual.clone()));
++        }
+         let Some(actual_d) = actual.deref_cloned() else {
+             if let Type::Scheme(sr) = formal {
+                 record_scheme_arg(out, sr.slot_addr(), actual);
+@@ -167,7 +184,7 @@ fn match_scheme_args_in(
+             && !matches!(formal, Type::Scheme(_))
+         {
+             for m in ms.iter() {
+-                match_scheme_args_in(formal, m, env, out, seen_slots);
++                match_scheme_args_in(formal, m, env, out, seen);
+             }
+             return;
+         }
+@@ -175,14 +192,14 @@ fn match_scheme_args_in(
+             Type::Scheme(sr) => {
+                 let addr = sr.slot_addr();
+                 record_scheme_arg(out, addr, actual);
+-                if !seen_slots.contains(&addr) {
+-                    seen_slots.push(addr);
++                if !seen.slots.contains(&addr) {
++                    seen.slots.push(addr);
+                     for b in sr.bounds().iter() {
+                         if b.has_scheme() {
+-                            match_scheme_args_in(b, actual, env, out, seen_slots);
++                            match_scheme_args_in(b, actual, env, out, seen);
+                         }
+                     }
+-                    seen_slots.pop();
++                    seen.slots.pop();
+                 }
+             }
+             Type::Set(fs) => {
+@@ -194,48 +211,48 @@ fn match_scheme_args_in(
+                         {
+                             matched_concrete = true;
+                         } else if f.has_scheme() {
+-                            match_scheme_args_in(f, actual, env, out, seen_slots);
++                            match_scheme_args_in(f, actual, env, out, seen);
+                         }
+                     }
+                 }
+                 if !matched_concrete {
+                     for f in fs.iter() {
+                         if matches!(f, Type::Scheme(_)) {
+-                            match_scheme_args_in(f, actual, env, out, seen_slots);
++                            match_scheme_args_in(f, actual, env, out, seen);
+                         }
+                     }
+                 }
+             }
+             Type::App(fc, fa) => {
+                 if let Ok(Some((ac, aa))) = Type::app_split(actual, env) {
+-                    match_scheme_args_in(fc, &ac, env, out, seen_slots);
+-                    match_scheme_args_in(fa, &aa, env, out, seen_slots);
++                    match_scheme_args_in(fc, &ac, env, out, seen);
++                    match_scheme_args_in(fa, &aa, env, out, seen);
+                 }
+             }
+             Type::Array(f) => {
+                 if let Type::Array(a) = actual {
+-                    match_scheme_args_in(f, a, env, out, seen_slots);
++                    match_scheme_args_in(f, a, env, out, seen);
+                 }
+             }
+             Type::List(f) => {
+                 if let Type::List(a) = actual {
+-                    match_scheme_args_in(f, a, env, out, seen_slots);
++                    match_scheme_args_in(f, a, env, out, seen);
+                 }
+             }
+             Type::Error(f) => {
+                 if let Type::Error(a) = actual {
+-                    match_scheme_args_in(f, a, env, out, seen_slots);
++                    match_scheme_args_in(f, a, env, out, seen);
+                 }
+             }
+             Type::ByRef(_, f) => {
+                 if let Type::ByRef(_, a) = actual {
+-                    match_scheme_args_in(f, a, env, out, seen_slots);
++                    match_scheme_args_in(f, a, env, out, seen);
+                 }
+             }
+             Type::Map(fm) => {
+                 if let Type::Map(am) = actual {
+-                    match_scheme_args_in(&fm.key, &am.key, env, out, seen_slots);
+-                    match_scheme_args_in(&fm.value, &am.value, env, out, seen_slots);
++                    match_scheme_args_in(&fm.key, &am.key, env, out, seen);
++                    match_scheme_args_in(&fm.value, &am.value, env, out, seen);
+                 }
+             }
+             Type::Tuple(fs) => {
+@@ -243,7 +260,7 @@ fn match_scheme_args_in(
+                     && fs.len() == as_.len()
+                 {
+                     for (f, a) in fs.iter().zip(as_.iter()) {
+-                        match_scheme_args_in(f, a, env, out, seen_slots);
++                        match_scheme_args_in(f, a, env, out, seen);
+                     }
+                 }
+             }
+@@ -253,7 +270,7 @@ fn match_scheme_args_in(
+                 {
+                     for ((fnm, ft, _), (anm, at, _)) in fs.iter().zip(as_.iter()) {
+                         if fnm == anm {
+-                            match_scheme_args_in(ft, at, env, out, seen_slots);
++                            match_scheme_args_in(ft, at, env, out, seen);
+                         }
+                     }
+                 }
+@@ -264,13 +281,13 @@ fn match_scheme_args_in(
+                     && fs.len() == as_.len()
+                 {
+                     for (f, a) in fs.iter().zip(as_.iter()) {
+-                        match_scheme_args_in(f, a, env, out, seen_slots);
++                        match_scheme_args_in(f, a, env, out, seen);
+                     }
+                 }
+             }
+             Type::Fn(f) => {
+                 if let Type::Fn(a) = actual {
+-                    match_signature_in(f, a, env, out, seen_slots);
++                    match_signature_in(f, a, env, out, seen);
+                 }
+             }
+             Type::Abstract { id: fid, params: fp } => {
+@@ -279,7 +296,7 @@ fn match_scheme_args_in(
+                     && fp.len() == ap.len()
+                 {
+                     for (f, a) in fp.iter().zip(ap.iter()) {
+-                        match_scheme_args_in(f, a, env, out, seen_slots);
++                        match_scheme_args_in(f, a, env, out, seen);
+                     }
+                 }
+             }
+@@ -291,13 +308,13 @@ fn match_scheme_args_in(
+                     };
+                     if same && fr.params.len() == ar.params.len() {
+                         for (f, a) in fr.params.iter().zip(ar.params.iter()) {
+-                            match_scheme_args_in(f, a, env, out, seen_slots);
++                            match_scheme_args_in(f, a, env, out, seen);
+                         }
+                     }
+                 }
+                 _ => {
+                     if let Ok(f) = formal.lookup_ref(env) {
+-                        match_scheme_args_in(&f, actual, env, out, seen_slots)
++                        match_scheme_args_in(&f, actual, env, out, seen)
+                     }
+                 }
+             },
+@@ -337,8 +354,8 @@ fn match_signature(
+     env: &Env,
+     out: &mut AHashMap<usize, Type>,
+ ) {
+-    let mut seen_slots = SmallVec::<[usize; 8]>::new();
+-    match_signature_in(formal, actual, env, out, &mut seen_slots);
++    let mut seen = SchemeSeen::default();
++    match_signature_in(formal, actual, env, out, &mut seen);
+ }
+ 
+ fn match_signature_in(
+@@ -346,15 +363,15 @@ fn match_signature_in(
+     actual: &FnType,
+     env: &Env,
+     out: &mut AHashMap<usize, Type>,
+-    seen_slots: &mut SmallVec<[usize; 8]>,
++    seen: &mut SchemeSeen,
+ ) {
+     for (f, a) in formal.args.iter().zip(actual.args.iter()) {
+-        match_scheme_args_in(&f.typ, &a.typ, env, out, seen_slots);
++        match_scheme_args_in(&f.typ, &a.typ, env, out, seen);
+         if let (Some(f), Some(a)) = (f.kind.own_default(), a.kind.own_default()) {
+-            match_scheme_args_in(f, a, env, out, seen_slots);
++            match_scheme_args_in(f, a, env, out, seen);
+         }
+     }
+-    match_scheme_args_in(&formal.rtype, &actual.rtype, env, out, seen_slots);
++    match_scheme_args_in(&formal.rtype, &actual.rtype, env, out, seen);
+ }
+ 
+ /// Canonical snapshot of [`Used`] for memoization and cycle detection.
+diff --git a/graphix-compiler/src/analysis/seq_plan.rs b/graphix-compiler/src/analysis/seq_plan.rs
+index ba61c8acd..137e6f72b 100644
+--- a/graphix-compiler/src/analysis/seq_plan.rs
++++ b/graphix-compiler/src/analysis/seq_plan.rs
+@@ -830,19 +830,17 @@ fn expand_invisible_tarjan(
+                     neighbors.push((d, d_called));
+                 }
+             }
+-            if call_deps {
+-                for &d in deps.fn_captures.iter() {
+-                    let d_called = ctx.bind_may_produce_fn_in(
+-                        d,
+-                        &mut memos.prod_memo,
+-                        &mut memos.fn_memo,
+-                    );
+-                    if bind_visible_in(ctx, d, scope) {
+-                        vis.push(d);
+-                        calls_fn |= d_called;
+-                    } else {
+-                        neighbors.push((d, d_called));
+-                    }
++            for &d in deps.fn_captures.iter() {
++                let d_called = ctx.bind_may_produce_fn_in(
++                    d,
++                    &mut memos.prod_memo,
++                    &mut memos.fn_memo,
++                );
++                if bind_visible_in(ctx, d, scope) {
++                    vis.push(d);
++                    calls_fn |= d_called;
++                } else {
++                    neighbors.push((d, d_called));
+                 }
+             }
+         }
+diff --git a/graphix-types/src/expr/seq/rewrite.rs b/graphix-types/src/expr/seq/rewrite.rs
+index 6222e8a75..56b6236cc 100644
+--- a/graphix-types/src/expr/seq/rewrite.rs
++++ b/graphix-types/src/expr/seq/rewrite.rs
+@@ -1308,6 +1308,7 @@ impl<'a> EnvRewriter<'a> {
+                     if matches!(redir, Redirect::Function(_))
+                         && !is_function(res.env, bind)
+                     {
++                        outer_by_key.insert(key.clone(), redir.clone());
+                         deferred_locals.push((key, redir));
+                     } else {
+                         outer_by_key.insert(key.clone(), redir.clone());
+diff --git a/graphix-types/src/typ/bounds/contract.rs b/graphix-types/src/typ/bounds/contract.rs
+index 79971d789..381e93bf3 100644
+--- a/graphix-types/src/typ/bounds/contract.rs
++++ b/graphix-types/src/typ/bounds/contract.rs
+@@ -448,44 +448,50 @@ fn has_ambiguous_union_cell(env: &Env, t: &Type) -> bool {
+             }
+             match &s {
+                 Type::Set(ms) => {
+-                    let mut flat: SmallVec<[Type; 4]> = SmallVec::new();
+-                    let mut stack: SmallVec<[Type; 4]> =
+-                        ms.iter().rev().cloned().collect();
++                    let mut flat: SmallVec<[(Type, bool); 4]> = SmallVec::new();
++                    let mut stack: SmallVec<[(Type, bool); 4]> =
++                        ms.iter().rev().map(|m| (m.clone(), true)).collect();
+                     let mut flat_refs = TypeSeen::new();
+-                    while let Some(cur) = stack.pop() {
++                    while let Some((cur, enter)) = stack.pop() {
+                         let cur = shallow(&cur);
+                         match &cur {
+                             Type::Set(inner) => {
+-                                stack.extend(inner.iter().rev().cloned());
++                                stack.extend(
++                                    inner.iter().rev().map(|m| (m.clone(), enter)),
++                                );
+                             }
+-                            Type::Settled(st) => stack.push(st.typ.clone()),
++                            Type::Settled(st) => stack.push((st.typ.clone(), enter)),
+                             Type::Ref(r) => {
+                                 if cur.is_trait_ref(env) {
+                                     if !r.params.is_empty() {
+                                         return true;
+                                     }
+-                                    flat.push(cur);
++                                    flat.push((cur, enter));
+                                 } else if flat_refs.insert(cur.clone()) {
+                                     match cur.lookup_ref_probe(env) {
+-                                        Some((_, body)) => stack.push(body),
++                                        Some((_, body)) => {
++                                            let enter = seen_refs.insert(cur) && enter;
++                                            stack.push((body, enter))
++                                        }
+                                         None if !r.params.is_empty() => return true,
+-                                        None => flat.push(cur),
++                                        None => flat.push((cur, enter)),
+                                     }
+                                 }
+                             }
+                             Type::App(c, x) => match Type::app_filled(c, x) {
+-                                Some(filled) => stack.push(filled),
+-                                None => flat.push(cur),
++                                Some(filled) => stack.push((filled, enter)),
++                                None => flat.push((cur, enter)),
+                             },
+-                            _ => flat.push(cur),
++                            _ => flat.push((cur, enter)),
+                         }
+                     }
++                    flat.retain(|(m, _)| !m.is_tvar_free());
+                     let open: SmallVec<[Type; 4]> =
+-                        flat.into_iter().filter(|m| !m.is_tvar_free()).collect();
++                        flat.iter().map(|(m, _)| m.clone()).collect();
+                     if open_members_overlap(env, &open) {
+                         return true;
+                     }
+-                    open.iter().any(|m| go(env, m, seen, seen_refs))
++                    flat.iter().any(|(m, enter)| *enter && go(env, m, seen, seen_refs))
+                 }
+                 Type::Ref(r) => {
+                     if s.is_trait_ref(env) {
+diff --git a/graphix-types/src/typ/bounds/select/route.rs b/graphix-types/src/typ/bounds/select/route.rs
+index 375ab450d..db3bc410e 100644
+--- a/graphix-types/src/typ/bounds/select/route.rs
++++ b/graphix-types/src/typ/bounds/select/route.rs
+@@ -1,5 +1,5 @@
+ use super::super::{
+-    ScopeMark, Solving, TypeSeen, alike, deep,
++    ScopeMark, Solving, TypeSeen, alike, cells_of, deep,
+     fix::{negative_open_vars_in, positive_open_cells},
+     flowing, known, map_cells, open, outflow_cells, quantified, rep, shallow,
+     strict_hash_in, union_of, uses,
+@@ -2699,6 +2699,7 @@ impl Solving {
+         mark: ScopeMark,
+         unfixable: &dyn Fn(&Self, &TVar) -> bool,
+     ) -> Result<bool> {
++        let lower_into = self.lower_into(mark.cells);
+         let mut progress = false;
+         let ids = self.selects_since(mark);
+         for &id in ids.iter() {
+@@ -2723,6 +2724,7 @@ impl Solving {
+                 let mut memo = LookedMemo::default();
+                 let touched = |u: &TVar| unfixable(self, u);
+                 for arm in &template.arms {
++                    let first = binds.len();
+                     let mut seen_refs = TypeSeen::new();
+                     Self::walk_mut_select_parts(
+                         env,
+@@ -2734,6 +2736,47 @@ impl Solving {
+                         &mut seen_refs,
+                         &touched,
+                     );
++                    // a part keeps to each instance where it holds what the
++                    // select waits on, or is written a value that comes of it
++                    let mut waits: LPooled<AHashSet<usize>> = LPooled::take();
++                    let mut seen = TypeSeen::new();
++                    Self::collect_open_pos_binders(
++                        env, &arm.pat, &td, &mut waits, &mut seen,
++                    );
++                    let mut cells = SmallVec::new();
++                    arm.pat.cells(&mut cells);
++                    let mut fed: LPooled<AHashSet<usize>> = LPooled::take();
++                    let mut work: SmallVec<[TVar; 8]> = cells
++                        .into_iter()
++                        .filter(|c: &TVar| {
++                            waits.contains(&c.cell_addr())
++                                && !binds[first..]
++                                    .iter()
++                                    .any(|(v, _)| v.cell_addr() == c.cell_addr())
++                        })
++                        .collect();
++                    while let Some(c) = work.pop() {
++                        if c.is_open() && fed.insert(c.cell_addr()) {
++                            outflow_cells(&c, Some(&lower_into), true, &mut work);
++                        }
++                    }
++                    let mut k = first;
++                    while k < binds.len() {
++                        let (v, src) = &binds[k];
++                        let mut held: SmallVec<[TVar; 4]> = SmallVec::new();
++                        cells_of(&deep(src), false, &mut held);
++                        let mut given: SmallVec<[TVar; 4]> = SmallVec::new();
++                        for (u, _, _) in uses(v).iter() {
++                            u.each(&mut |t| cells_of(t, false, &mut given));
++                        }
++                        if held.iter().any(|u| unfixable(self, u))
++                            || given.iter().any(|u| fed.contains(&u.cell_addr()))
++                        {
++                            binds.remove(k);
++                        } else {
++                            k += 1;
++                        }
++                    }
+                 }
+             }
+             for (v, src) in binds {

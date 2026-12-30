@@ -1,0 +1,27 @@
+// The engines disagree: a loop in a function of an outer `on` block, called from a loop in a nested one,
+// follows the outer event in fused code and not in the node-walk
+// command: gx-head --no-cache FILE, then gx-head --no-cache --no-fusion FILE
+// expected (design/on_blocks.md: "outer events update those captures without firing the invocation"):
+//   both lines one entry a click: [(10, ..), (30, ..)] with the prices of the `open` before it
+// head fused:     named [(10, [[21, 42], ..]), (30, ..)]  the click at 10 is written again at 15 and 25
+// head node-walk: named [(10, [[7, 14], ..]), (30, ..)]   right
+// base, both:     as head fused
+let mut step = 0;
+step <- select step { n if n < 50 => n + 1, _ => never() };
+let open = select step { 5 => 1, 15 => 2, 25 => 3, _ => never() };
+let click = select step { 10 => 1, 30 => 3, _ => never() };
+let rows = [1, 2];
+let mut named = [];
+let mut inline = [];
+on open {
+    let rate = open * 7;
+    let cells = |r: i64| array::map([r, r + 1], |c| c * rate);
+    on click { named <- array::push(named, (step, array::map(rows, |r| cells(r)))) }
+};
+on open {
+    let rate = open * 7;
+    on click { inline <- array::push(inline, (step, array::map(rows, |r| array::map([r, r + 1], |c| c * rate)))) }
+};
+let fin = select step { 49 => null, _ => never() };
+print(fin ~ "named  [named]\ninline [inline]");
+sys::exit(fin ~ 0)

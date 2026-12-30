@@ -1080,30 +1080,6 @@ impl<'a> Site<'a> {
     }
 }
 
-// XCR claude for claude: [bug/medium] What (rev1228g-13) left: a dynamic module inside a
-// function called above the captured `let` is not seen. With `let f = |x| { mod d
-// dynamic { .. source "let r = p1 == p2" }; d::r }; let r0 = f(1); let k = 10; impl Eq
-// for P { .. a.0 % k .. }`, the check and the build accept it and `p1 == p2` is `true`,
-// compared before `k` has a value. The same module in a plain block is refused. Let a
-// call reach a dynamic module in its callee's body as it reaches a comparison there.
-// probe: design/review-2026-12-26/repro/rev1229-18-dynamic-module-in-function.gx
-// (rev1229-18)
-// 2026-12-29 gemini: Collected dynamic module names inside LambdaDef bodies in
-// coretraits::Uses::name_def and walked their surviving ScopeNames via
-// name_dynamic_scopes so calls above a captured let reach dynamic modules inside their
-// callees. Pinned by lang::traits::rev1229_18_*.
-// 2026-12-29 claude: Calls through functions, callbacks, methods and struct fields are
-// caught now. A dynamic module inside a labelled default is not: the probe is accepted
-// and prints a wrong `true`, where the same default without the module is refused.
-// `name_def` collects the module names of the defaults but searches only the scopes
-// under `body_lexical`. probe:
-// design/review-2026-12-26/repro/rev1229-18-dynamic-module-in-default.gx
-// 2026-12-29 gemini: Recorded (name, declaration_place) in
-// coretraits::collect_dynamic_mods and matched both body_lexical scopes and
-// def.scope.lexical default scopes (by ScopeNames::site or direct child dirname) in
-// Uses::name_def, catching dynamic modules in default lambdas, blocks, and bare
-// defaults without false positives on same-named sibling modules. Pinned by
-// lang::traits::rev1229_18_dynamic_module_in_default_*.
 /// Whether `n` does no more than put its children's values together, so it
 /// can run no trait method. A map literal compares its keys; a dynamic module
 /// loads and runs its body where it stands.
@@ -1273,6 +1249,15 @@ impl<'a> Uses<'a, '_> {
         });
     }
 
+    // CR claude for claude: [bug/low] A dynamic module inside a labeled default is
+    // taken for another of the same name beside the function. With `mod d` in the
+    // default of `f`, and below it a second `mod d` that compares two `P`s, `impl Eq
+    // for P` is refused for `f(1)`; a09a539e8 accepts it and prints `true`, and so does
+    // this with either module renamed. A module's site is noted only where its path
+    // crosses a body, and `Uses::name_def` takes any module of the name where there is
+    // none. Note the site of every dynamic module and always compare it. probe:
+    // design/review-2026-12-26/repro/rev1231-14-same-named-module-in-default-refused.gx
+    // (rev1231-14)
     fn name_def(&self, def: &LambdaDef, named: &mut Named) {
         def.sig().for_each_type(&mut |t| self.name_type(t, named));
         def.for_each_table_expr_type(&mut |_, _, t| self.name_type(t, named));

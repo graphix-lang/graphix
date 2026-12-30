@@ -1,0 +1,26 @@
+// An earlier select is not told of a read whose type is settled late
+// command: graphix --no-cache FILE   (the same with --no-fusion)
+// expected: a0 (the third value) follows s1: 7 once s1 is 7
+// observed on b02fd936b and a09a539e8: "no arm matches i64:7: a coverage hole in the check", and a0 stays 1
+let w = |x, y| opt::or_default(x, y);
+let or2 = |x: ['a, null], y: 'a| -> 'a select x { null as _ => y, v => v };
+let inc = |x| x + 1;
+let put = |r, v| on v { *r <- v };
+let id = |x| x;
+let pick = |c, a, b| select c { true => a, false => b };
+let known = |c: [i64, null]| select c { null as _ => 0, v => v };
+let go2 = |ev, r| select (ev, r) { (`Go(v), r) => *r <- v, _ => never() };
+let f = |ev, go, c| {
+let r0 = json::read("7")$;
+let mut s0 = null;
+let mut s1 = null;
+let a0 = select s1 { null as _ => 1, v => v };
+on go { s0 <- w(s1, 2) };
+s1 <- once(w(s1, r0));
+select ev { `Go(v) => s0 <- v, _ => never() };
+let a1 = pick(c, s1, r0);
+select (s0, s1) { (null, _) => never(), (v, null) => s1 <- v, _ => never() };
+(s0, s1, a0, a1, 0)
+};
+println("[f(`Go(5), once(1), true)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

@@ -1,0 +1,19 @@
+// title: the same cause, seen from the check: a string is accepted as an i64
+// command: gx --check FILE ; gx --no-cache FILE ; gx --no-cache --no-fusion FILE
+// expected (base): refused, "type mismatch i64 does not contain string"
+// head: checks. The values printed are in the report: `y` and `z` are declared i64 and hold a string
+let f = |p| {
+  let mut x = {a: 1};
+  select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() };
+  (x, x.a)
+};
+let y: i64 = f(`Go({a: "z"})).1;
+println("y [y]");
+let g = |p| {
+  let mut x = 0;
+  select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() };
+  (x, select x { null as _ => 0, v => v })
+};
+let z: i64 = g(`Go("z")).1;
+println("z [z]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

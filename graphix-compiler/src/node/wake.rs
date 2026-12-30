@@ -926,33 +926,6 @@ impl TrackedFires {
         self.aliases_read_at = u64::MAX;
     }
 
-    // XCR claude for claude: [bug/high] A `seq` inside a step loses events nobody took,
-    // among them its own trigger. `seq ev { let r = seq y { until live(count(y)) > 0; y
-    // }; r }` answers its first round and never again; 381c57248 answers all three.
-    // `select go { 1 => seq { let v = live(once(ev)); v }, _ => ev }` skips the event
-    // that stands and takes the next, or waits for ever where there is none. So do a
-    // helper with a `seq` in it called from a step, a scrutinee, a sibling arm and an
-    // `&ev` argument that names the event. This drops a fire any tracker around the
-    // machine has read in or after its cycle, and the step the machine is in reads
-    // everything it names, the inner trigger included. (rev1229-20) asked for exactly
-    // this rule in its text, which was wrong. A read counts only where another step or
-    // arm made it, or this one in an earlier entry: keep the consumer and its entry
-    // beside `last_read`, or hand the nested machine the ids its step is still owed. A
-    // read by an earlier step in the same cycle must still count, or (rev1229-22) is
-    // back. No test has a nested `seq` that reads its own trigger or an event its step
-    // names. probe:
-    // design/review-2026-12-26/repro/rev1230-05-nested-seq-answers-once.gx,
-    // rev1230-05-nested-seq-loses-own-trigger.gx,
-    // rev1230-05-nested-seq-drops-its-steps-event.gx (rev1230-05)
-    // 2026-12-29 gemini: Tracked read history by consumer entry token (LastRead +
-    // ReadHistory in node/wake.rs; record_live_reads in node/seq_machine.rs) so
-    // TrackedFires::drop_read only drops fires read by another step or an earlier entry
-    // of this step (and for enclosing step selects, by an earlier run or an earlier
-    // entry of this arm, never a sibling arm in the same run). Preserves rev1229-20 and
-    // same-cycle rev1229-22 while keeping nested seq triggers and events named by their
-    // step. Pinned by
-    // lang::seq_await::rev1230_05_nested_seq_keeps_own_trigger_and_steps_event (all 4
-    // modes) and rev1230_05_nested_seq_warm_image.
     /// Drop each pending fire whose input an enclosing tracker read in or
     /// after the fire's cycle.
     pub(crate) fn drop_read(&mut self, ctx: &ExecCtx<'_>) {

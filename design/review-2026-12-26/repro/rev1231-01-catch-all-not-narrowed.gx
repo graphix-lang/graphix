@@ -1,0 +1,9 @@
+// A catch-all capture over (x, &mut s) no longer loses what the arm above took
+// command: $GRAPHIX --no-cache solve-03-catch-all-not-narrowed.gx
+// expected: prints 4
+// head b02fd936b: refused, "i64 does not contain [i64, null]"
+// base a09a539e8: prints 4
+let f = |x| { let mut s = 0; select (x, &mut s) { (null, _) => 0, w => w.0 + 1 } };
+let e: [i64, null] = 3;
+println("[f(e)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

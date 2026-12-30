@@ -1,0 +1,15 @@
+// The same hole: a value outside its declared type is accepted
+// command: $GRAPHIX --no-cache --check solve-01b-payload-through-ref-wrong-type-accepted.gx
+// expected: refused: string does not contain i64
+// head b02fd936b: accepted by --check
+// base a09a539e8: refused, "string does not contain i64"
+let f = |ev| {
+  let mut s = null;
+  select (ev, &mut s) { (`Go(v), r) => *r <- v, _ => never() };
+  let a = select s { null as _ => `None, v => `Some(v) };
+  (s, a)
+};
+let r = f(`Go(5));
+let q: [`None, `Some(string)] = r.1;
+println("[q]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

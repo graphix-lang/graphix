@@ -1,0 +1,16 @@
+// title: the second of the two tests: base refuses the dead arm, head accepts it, and the test's program was changed so that it is refused again
+// command: gx --check FILE     (the program of rev1228g_04_waiting_select_mut_ref_dead_arm_refused at a09a539e8)
+// base: refused, "will never match" (string as s).  head: accepted, prints 0 then 1
+let mid = |t| {
+    let mut m = 0;
+    let _ = select (t, &mut m) {
+        (`A, q) => { *q <- q ~ 1; 0 },
+        (`B, q) => { *q <- q ~ "s"; 1 }
+    };
+    m
+};
+let f = |t1, t2| (mid(t1), mid(t2));
+let (a, b) = f(`A, `B);
+let _ = b;
+println("[select a { string as s => str::len(s), i64 as n => n }]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

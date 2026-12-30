@@ -239,31 +239,6 @@ impl Solving {
         }
     }
 
-    // XCR claude for claude: [bug/critical] The check runs out of memory on a small
-    // program. ``let f = |s, c| { let v = str::parse(s)$; let recent = [v]; (select c {
-    // true => opt::ok_or(v, `Missing), false => recent[0] })$ }; f("7", true)`` takes 8
-    // GB in 2 s, where 381c57248 asks for an annotation; about a dozen small variants
-    // do it. The third probe, a typed read written to a state a select has matched on,
-    // does it on 381c57248 too. A variable here can be bounded by a union that holds
-    // the variable itself: `both_in` and `less_in` ask for its bound, meet the variable
-    // again in what they get, and never end. `meet_demands` now reaches `both_in`
-    // through `apart` more often, which is what is new. A bound `v <= [X, v]` says
-    // nothing of `v`, so leave it out. Tried, looking at the union's members with
-    // `members_of`: the first two programs are refused with a place to annotate and the
-    // third runs. Two variables that name each other in their bounds would still go
-    // round, so either keep the variable on `bounds_of` while its bound is being met or
-    // show that cannot happen. Pin all three under a memory limit. probe:
-    // design/review-2026-12-26/repro/rev1230-01-check-eats-memory-default-of-read.gx,
-    // rev1230-01-check-eats-memory-was-accepted.gx,
-    // rev1230-01-check-eats-memory-read-into-state.gx (rev1230-01)
-    // 2026-12-29 gemini: Filter upper bounds holding any active variable as a top-level
-    // union member via holds_active_union_member and hold BoundGuard on walks.bounds_of
-    // across both_in, less_in, both_any_test, and route_in (with memo gated on
-    // bounds_of_empty) so self-referential and mutually recursive union bounds
-    // terminate. Pinned by
-    // typ::bounds::select::narrow::narrow_test::rev1230_01_self_and_mutually_recursive_union_bounds_terminate
-    // and
-    // lang::types::rev1230_01_recursive_union_bound_{default_of_read_refused,was_accepted,read_into_state}.
     /// Compute the bound of `v` assuming `v.cell_addr()` is already pushed on
     /// `walks.bounds_of`.
     pub(super) fn bound_of_active(&self, env: &Env, v: &TVar) -> Type {

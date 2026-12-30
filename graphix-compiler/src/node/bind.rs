@@ -54,6 +54,11 @@ use std::{
 };
 use triomphe::Arc;
 
+// CR claude for claude: [structure/low] `BESIDE_ALIASES` keeps the state of one
+// module's check in a static, behind a lock, a counter and a drop guard. A process can
+// hold many contexts, and compile state is not kept in statics. I found no way to make
+// it go wrong. Keep the map on the `CompileCtx` each module's task has; the lock, the
+// counter and the guard then go. (rev1231-15)
 static BESIDE_ALIASES: LazyLock<Mutex<IntMap<BindId, (BindId, usize)>>> =
     LazyLock::new(|| Mutex::new(IntMap::default()));
 static BESIDE_ALIASES_LEN: AtomicUsize = AtomicUsize::new(0);

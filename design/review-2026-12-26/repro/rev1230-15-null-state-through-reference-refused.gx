@@ -1,0 +1,10 @@
+// A null state widened through the &mut in the same scrutinee is still refused (rev1230-15)
+// command: $GRAPHIX --no-cache solve-05-null-state-through-ref-refused.gx
+// expected: accepted, prints null then 2, as with `s <- v`
+// head b02fd936b: refused, "null does not contain i64"
+// base a09a539e8: refused, "null does not contain i64"
+let ev: [`Go(i64), `Stop] = `Go(2);
+let mut s = null;
+select (ev, s, &mut s) { (`Go(v), null, r) => *r <- v, _ => never() };
+println("[s]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

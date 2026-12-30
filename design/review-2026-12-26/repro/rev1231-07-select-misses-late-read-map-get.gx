@@ -1,0 +1,16 @@
+// title: older: a select over map::get of an unannotated str::parse has no arm for the value in the node-walk, inside a function only
+// command: gx --no-cache --no-fusion FILE     (and without --no-fusion)
+// expected: 7 in both engines
+// head and base alike: fused prints 7; node-walk prints no value and "no arm matches i64:7: a coverage hole in the check"
+let pk = |a: ['a, null], b: 'a| -> 'a select a { null as _ => b, v => v };
+let f = |s| {
+  let v0 = json::read(s)$;
+  let v1 = str::parse(s)$;
+  let mut s1 = never();
+  s1 <- (select (v0, v1) { (0, x) => 0, (x, null) => x, (x, y) => x });
+  s1 <- pk(map::get({"a" => v1}, "a"), 0);
+  select map::get({"a" => v1}, "a") { 0 => v0, x => x }
+};
+let r: [i64, null] = f("7");
+println("[r]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

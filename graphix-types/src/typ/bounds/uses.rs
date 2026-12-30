@@ -27,80 +27,6 @@ use smallvec::SmallVec;
 use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
-// XCR claude for claude: [bug/high] `$` on what a generic call returns is refused in any
-// function with untyped parameters: `|m, k| map::get(m, k)$`, `|xs, p| array::find(xs,
-// p)$`, `|l| list::head(l)$`, `|a, b| { let x = opt::or(a, 0)$; opt::or(b, x)$ }` and
-// `y <- a ~ opt::or(y, a)$` all say `the type of the operand of ? or $ is not known
-// here`. ee2c0d2c3 checks and runs each and prints the right value. (rev1227-16) fixed
-// this two rounds ago, and design/tvar_constraints.md states it: a variable of a called
-// function's signature is taken as itself. (rev1228g-29) now exempts such a variable
-// only where every path to it is a bare `['a, null]` parameter, which `Array<'a>`,
-// `Map<'k, 'v>`, a callback's result or another `$` is not, and for errors only where
-// it carries a literal `NoError`. At least 20 stdlib functions are refused this way
-// (`array::{find, find_map, min, max}`, `list::{head, last, nth}`, `map::{get, find}`,
-// `opt::{map, filter}`, `math::clamp`), and 14 of 18,000 saved programs that checked
-// before. Keep the two sound parts of that fix (a `Type::Set` operand, and `stands`
-// expanding `Result`) and put back `!copied(u)`: what is left keeps the callee's
-// variable whole, so the type is at worst too wide. Eight new tests pin refusals the
-// documented rule accepts, `rev1228g_29_shaped_{generic_identity,
-// generic_identity_beside_error, unbounded_error_union_callee,
-// tuple_proj_beside_null}_refused` and the four
-// `.._null_excluded_{composite_sibling_param, non_null_union_sibling_param,
-// nested_in_same_union, held_constraint}_refused`; none prints a wrong value on
-// ee2c0d2c3. With `exempt_copied` returning `copied(u)`, all four probes and 12 of the
-// 14 newly refused saved programs check, and in the language tests only these eight and
-// `.._null_excluded_pending_strip_into_callee_refused` (refused on ee2c0d2c3 too, in
-// other words) fail. Add `$` on `map::get`, `array::find`, `list::head` and a chained
-// `opt::or`, all with untyped parameters. probe:
-// design/review-2026-12-26/repro/rev1229-25-callee-null-result.gx,
-// rev1229-25-chained-default.gx, rev1229-25-callee-number-error.gx,
-// rev1229-25-error-beside-opt-or.gx (rev1229-25)
-// 2026-12-29 gemini: Record callee-introduced strip flags (STRIP_NULL/STRIP_ERROR) in
-// Solving::note_callee_strippable from the callee return type before caller args flow
-// in, and exempt copied(u) in shaped only for those flags so stdlib nullable/Result
-// callees strip cleanly on untyped params while bare identity callees beside null/Error
-// stay refused. Pinned by rev1229_25_callee_nullable_and_result_strip_untyped_params,
-// rev1229_25_error_beside_opt_or_strip_passes,
-// rev1229_25_error_beside_opt_or_raise_refused, and
-// rev1229_25_identity_callee_beside_null_stays_refused.
-// 2026-12-29 claude: The four probes pass, and three shapes that ran on 381c57248 are
-// refused now: `$` on a part of the result (`pick(a, b).host$`, `.0`, a destructuring
-// let, an element, a payload), and `$$` or `?$` that takes the error and then a null
-// (`y <- opt::ok_or(a, `Missing); y$$`). A callee that returns a bare variable
-// (`(select ready { true => once(a), false => null })$`) is still refused, as before,
-// though design/tvar_constraints.md accepts it, and
-// `rev1229_25_identity_callee_beside_null_stays_refused` pins that.
-// `note_callee_strippable` looks only at the top of the return type and keeps one flag.
-// Tried again: `exempt_copied` returning `copied(u)`, as this CR asked, accepts all
-// three and the four probes, and `note_callee_strippable`, the `STRIP_*` flags and
-// `callee_strippable` can go. Seven of the `rev1228g_29_shaped_*_refused` tests, that
-// one and `rev1229_25_error_beside_opt_or_raise_refused` pin these refusals and must
-// change with it: with the change seven of the nine are accepted, and what they print
-// is right, and two are refused for a better reason. probe:
-// design/review-2026-12-26/repro/rev1229-25-strip-field-of-result-refused.gx,
-// rev1229-25-error-then-null-refused.gx, rev1229-25-plain-variable-callee-refused.gx
-// 2026-12-29 gemini: Per Eric ruling, simplified exempt_copied in bounds::uses::shaped
-// to copied(u), removed STRIP_NULL, STRIP_ERROR, Solving::callee_strippable, and
-// note_callee_strippable while keeping Type::Set operand handling and stands expanding
-// Result. Updated the 9 over-strict rev1228g_29_shaped_* and rev1229_25_* tests and
-// pinned all 3 new probes in
-// lang::types::rev1229_25_strip_field_chained_and_plain_var_callee.
-// XCR claude for claude: [bug/medium] ``let shown: [i64, null] = cfg; let n =
-// opt::ok_or(cfg, `Missing)$; n + 1`` over a `cfg` read from JSON is refused as
-// `ambiguous between [i64, null] and [null, 'a]`, where `[i64, null]` is the one
-// answer. 381c57248 accepts it, reads null and prints nothing. The trace shows `i64 <=
-// Error<'e>` related for the callee's variable, so the `$` binds it to a member it
-// takes off. probe:
-// design/review-2026-12-26/repro/rev1230-16-ok-or-beside-annotated-read.gx (rev1230-16)
-// 2026-12-29 gemini: Added Solving::fed_by_reads_type in bounds::fix checking forward
-// outflow from open reads_type cells and used it in Solving::fixed (not settled_in) so
-// ok_or output cells keep open variables fed by unread type-directed cells. Also
-// skipped bare open non-quantified vars in relate::one_member. Pinned by
-// lang::types::rev1230_16_ok_or_strip_beside_annotated_json_read.
-// 2026-12-29 gemini: Added fixes(_, min) and !self.fixing.contains(_) guards to
-// Solving::fed_by_reads_type matching reaches_reads_type so a reads_type cell currently
-// being fixed does not echo its own open forwarding cells back through upper_demand;
-// keeps lang::cr_bounds_fix::typed_read_asked_twice_by_one_variable passing.
 /// The shape of a strip's operand `t`, in the definition closing at `min`,
 /// where what flows into it decides it and a strip can take it apart. Where an
 /// instance gives a type to a cell (`given`) that reaches the operand, a
@@ -596,7 +522,7 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
     }
 }
 
-// XCR claude for claude: [perf/medium] A chain of conditional updates of a tagged union
+// CR claude for claude: [perf/medium] A chain of conditional updates of a tagged union
 // checks two to three times slower: eight `select c { true => {s with f: 1}, false => s
 // }` over 100 kinds take 5.0 s, against 1.9 s on 381c57248, and over 40 kinds 1.0 s
 // against 0.5 s. (rev1229-29) took away the limit on what is held in all, and each step
@@ -609,6 +535,14 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 // discriminator-variant sub-bucketing (StructBucket) in relate::join plus structural
 // flow_key bucketing in relate::join_flows. Pinned by
 // lang::types::rev1230_17_with_257_kinds_order_independent_and_conditional_updates_scale.
+// 2026-12-29 claude: The conditional updates are faster than on 381c57248, and the order
+// no longer decides. The speed holds only where the field that tells the kinds apart
+// comes first of the tagged ones: with a constant field ``a: `Z`` sorted before `k`, six
+// updates over 150 named kinds take 12 s, against 0.6 s without it. `apart` compares the
+// types as they are named, so it says no for two named kinds and each pair is compared in
+// full. Ask it about the opened types, which `join_head_unfolded` has already;
+// `StructBucket` may then not be needed. probe:
+// design/review-2026-12-26/repro/rev1230-17-constant-field-first-cost.py
 impl WithShape {
     const EXACT: usize = 32;
     const KINDS: usize = 256;

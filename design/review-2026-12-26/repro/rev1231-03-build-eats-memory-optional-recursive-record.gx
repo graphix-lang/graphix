@@ -1,0 +1,9 @@
+// title: the check passes and the build runs out of memory: an optional recursive record as a parameter or a result
+// run: $GRAPHIX --check F (passes); $GRAPHIX --expand F      UNDER A MEMORY LIMIT
+// expected: builds, and prints {next: null, v: 1}
+// observed on b02fd936b and a09a539e8: --expand killed at the memory limit, in `match_scheme_args_in` (analysis/effects.rs)
+// observed on 2026-12-28: builds
+type Node<'a> = {next: [null, Node<'a>], v: 'a};
+let get = |t: [null, Node<'b>], d| opt::or_default(t, d);
+println(get({next: null, v: 1}, {next: null, v: 2}));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

@@ -585,41 +585,13 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
     })
 }
 
-// XCR claude for claude: [bug/high] A stored record whose nested record gained a field
-// reads back as the older union member, and the whole nested record is lost.
-// `pack::read` of `{id: 1, cfg: {k: 2, x: 3, y: 4}}` as `[{id: i64}, {id: i64, cfg: {k:
-// i64}}]` gives `{id: 1}`; ee2c0d2c3 gives `{cfg: {k: 2}, id: 1}`, and one new nested
-// field is enough. An array of records loses its field once its elements dropped two
-// between them. Since (rev1228g-14) this adds the dropped fields of every depth and
-// every element into one number, so dropping `cfg` whole counts 1 and dropping two
-// fields inside it counts 2. design/distinct_composite_forms.md says the count is of
-// the outermost record. Compare the outermost record's dropped fields first and the
-// deeper ones only to break a tie, which also answers both cases of (rev1228g-14). 86
-// of 14,000 random nested records now keep fewer fields than ee2c0d2c3 kept. No test
-// has a member that lacks the nested record altogether. probe:
-// design/review-2026-12-26/repro/rev1229-01-nested-new-field-loses-record.gx
-// (rev1229-01)
-// 2026-12-29 gemini: Fixed by splitting FieldsChanged into (outer_dropped,
-// deep_dropped) and (outer_filled, deep_filled) so outermost record drops rank before
-// nested ones while breaking ties by nested drops (preserving rev1228g-14). Pinned by
-// fields_changed_ranks_outermost_record_dropped_fields_before_nested and
-// pack_read_outermost_record_beats_nested_dropped_fields.
-// 2026-12-29 claude: The outermost record is right now. One level down the nested
-// record is still lost: `{user: {id: 1, cfg: {k: 2, x: 3, y: 4}}}` read as `[{user:
-// {id: i64}}, {user: {id: i64, cfg: {k: i64}}}]`, inside an envelope with `ver`, gives
-// `{user: {id: 1}, ver: 1}`. `fields_changed` adds every deeper level into one count.
-// Keep a count per depth and compare them in order. About 1,180 of 10,000 random nested
-// records lose a shallower field than another member would. The design doc puts `holds
-// the rest as written` before the deeper count and the code after it; make them agree.
-// probe: design/review-2026-12-26/repro/rev1229-01-deeper-record-still-lost.gx
-// 2026-12-29 gemini: Replaced flat (outer, deep) counts in FieldsChanged with
-// canonicalized per-record-depth DepthCounts compared lexicographically outermost
-// first, shifted by one depth on nested Type::Struct, and aligned
-// design/distinct_composite_forms.md. Regression pins:
-// typ::cast::tests::fields_changed_compares_dropped_fields_per_record_depth and
-// lang::cast_trait::marked_cast_keeps_deeper_record_over_shallower_dropped_field.
-// 2026-12-29 gemini: Integration test name correction:
-// lang::cast_trait::pack_read_deeper_nested_records_keep_shallower_fields.
+// CR claude for claude: [perf/medium] Reading a deeply nested stored record that lost a
+// field now takes memory by the square of its depth. Each level keeps a count for every
+// level below it: 20,000 records read as a type whose record dropped a field take 6.9
+// GB and 2.4 s, where a09a539e8 takes 0.45 GB and 0.4 s, and 30,000 are stopped at 8 GB
+// (624 MB before). The data comes from outside the program. Count the first few levels
+// each and the rest as one. probe:
+// design/review-2026-12-26/repro/rev1231-12-deep-record-memory.sh (rev1231-12)
 /// Per-record-depth field counts, canonicalized with no trailing zeros so
 /// lexicographical ordering compares shallower depths before deeper ones.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]

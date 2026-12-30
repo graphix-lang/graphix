@@ -1,0 +1,37 @@
+// title: data read as a union now takes an abstract type with its own from_value before a member the data is written as: a tag becomes a name, 1.5 becomes the count 1
+// command: $GRAPHIX --no-cache --no-netidx 01-written-from-value-taken-first.gx   (same with --no-fusion)
+// expected: as base. data.md: step 3 takes "data as an abstract value's representation", so a type with a written from_value waits for step 6;
+//   design/distinct_composite_forms.md: "an abstract value with a representation `Cast` [is written as] that representation"
+// observed base: net [{by: `Anonymous, size: Meters(1.5)}] true ; rows the same two members ; parse `Anonymous ; amount Qty(5)
+// observed head: net [{by: Name("Anonymous"), size: Count(1)}] false ; rows size: Count(1), who: Name("Anonymous") ; parse Name("Anonymous") ; amount Price(decimal:5.)
+type Name = Abstract<string>;
+impl Cast for Name { let from_value = |v| select cast<string>(v) { error as e => e, "" => error(`InvalidCast("empty name")), s => Name(s) } };
+type Who = [`Anonymous, Name];
+type Count = Abstract<i64>;
+impl Cast for Count { let from_value = |v| select cast<i64>(v) { error as e => e, n if n < 0 => error(`InvalidCast("negative")), n => Count(n) } };
+type Meters = Abstract<f64>;
+impl Cast for Meters {};
+type Post = {by: Who, size: [Count, Meters]};
+let posts: Array<Post> = [{by: `Anonymous, size: Meters(1.5)}];
+sys::net::publish("/local/r32/posts", posts)$;
+let back: Array<Post> = sys::net::subscribe("/local/r32/posts")$;
+println("net [back] [back == posts]");
+let db = sqlite::open(":memory:")$;
+let rows: Array<{who: Who, size: [Count, Meters]}> = seq {
+  sqlite::exec_batch(db, "create table t (who text, size real); insert into t values ('Anonymous', 1.5)")$;
+  sqlite::query(db, "select who, size from t", [])$
+};
+println("rows [rows]");
+let who: Who = str::parse("Anonymous")$;
+println("parse [who]");
+// a written to_value makes the type claim any data at all: a quantity becomes a price
+type Price = Abstract<decimal>;
+impl Cast for Price {
+  let to_value = |p: Price| -> Any "[p.0]";
+  let from_value = |v| select cast<string>(v) { error as e => e, s => select cast<decimal>(s) { error as e => e, p => Price(p) } }
+};
+type Qty = Abstract<i64>;
+impl Cast for Qty {};
+let q: Any = [["amount", 5]];
+println("amount [cast<[{amount: Price}, {amount: Qty}]>(q)]");
+sys::exit(sys::time::after_idle(duration:600.ms, 0))

@@ -2689,6 +2689,33 @@ impl Solving {
         });
     }
 
+    // CR claude for claude: [bug/critical] The check accepts programs that then hold a
+    // value of the wrong type. In a function with no annotation, ``let g = |p| { let
+    // mut x = 0; select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() }; (x,
+    // select x { null as _ => 0, v => v }) }; let z: i64 = g(`Go("z")).1`` checks,
+    // native code prints a string's address as `z`, and the interpreter says `no arm
+    // matches "z": a coverage hole in the check`. The usual latch with a view of its
+    // state beside it stays at its first line. a09a539e8 refuses the first and runs the
+    // second. This also refuses right programs: two selects that look at a state and
+    // write the same event's payload are a `type inference cycle`, a catch-all capture
+    // beside `&mut s` is no longer narrowed, and the program (rev1228g-04) was about is
+    // refused at `a + 1`. Its two pins,
+    // `rev1228g_04_waiting_select_mut_ref_not_merged_in_contraction` and
+    // `rev1228g_04_waiting_select_mut_ref_dead_arm_refused`, had their programs
+    // rewritten so that they pass; put the old ones back. The cause: this binds a
+    // reference's pattern once for all instances, though what is written through it is
+    // the event's payload, which each instance decides. The payload reaches the state's
+    // cell after the selects that read it were routed. My wording in (rev1230-14) asked
+    // for this without that case. Tried: bind such a part only when its source holds
+    // nothing undecided and nothing written through it comes of the part the select
+    // waits on. Then every probe here is right, those of (rev1230-14), (rev1230-15) and
+    // (rev1229-27) stay right, and the type and language tests pass. Pin these, reading
+    // the state through a second select. probe:
+    // design/review-2026-12-26/repro/rev1231-01-latch-with-view-never-updates.gx,
+    // rev1231-01-string-accepted-as-i64.gx, rev1231-01-wrong-union-accepted.gx,
+    // rev1231-01-two-selects-write-state-cycle.gx,
+    // rev1231-01-catch-all-not-narrowed.gx, rev1231-01-rev1228g-04-first-program.gx,
+    // rev1231-01-rev1228g-04-second-program.gx (rev1231-01)
     /// For waiting selects whose scrutinee waits on an unfixable cell in the
     /// closing definition, bind `&mut`-carrying pattern positions untouched by
     /// the undecided part so writes through those references count in the
@@ -2924,6 +2951,15 @@ impl Solving {
         });
     }
 
+    // CR claude for claude: [bug/low] Two small faults here. (1) A refusal met on the
+    // way has no place: `type mismatch i64 does not contain string` with no line, where
+    // a09a539e8 names line 9, so the editor has nothing to mark. (2) Each state written
+    // as a pair of the one before it doubles the time to check: 18 states take 2.2 s,
+    // 20 take 9 s and 22 more than 30 s, against 0.2 s for all of them before. The
+    // second is contrived. Carry the select's site into what this relates, and keep a
+    // memo by type so a shared one is walked once. probe:
+    // design/review-2026-12-26/repro/rev1231-13-refusal-without-a-place.gx,
+    // rev1231-13-states-of-pairs-cost.py (rev1231-13)
     /// Before fixing cells in `self_fed`, under-approximate `t` by substituting
     /// positive occurrences of open `self_fed` cells with their current lower
     /// bounds and route it through select `id`'s arms so decided sibling parts

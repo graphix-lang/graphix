@@ -1,0 +1,19 @@
+// A handler whose arm guard is a call with no argument answers between events
+// command: gx-head --no-cache FILE   (the same with --no-fusion, and base)
+// expected: 3 answers for 3 keys, as the guard written out gives (`w < 2`)
+// head and base: called 5, written 3
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let key = select step { 10 => 1, 20 => 2, 30 => 1, _ => never() };
+let mut w = 0;
+let more = || w < 2;
+let mut called = 0;
+let r = on key { select key { _ if more() => { w <- w + 1; `Stop }, _ => `Continue } };
+called <- r ~ called + 1;
+let mut w2 = 0;
+let mut written = 0;
+let r2 = on key { select key { _ if w2 < 2 => { w2 <- w2 + 1; `Stop }, _ => `Continue } };
+written <- r2 ~ written + 1;
+let fin = select step { 39 => null, _ => never() };
+print(fin ~ "called [called] written [written]");
+sys::exit(fin ~ 0)

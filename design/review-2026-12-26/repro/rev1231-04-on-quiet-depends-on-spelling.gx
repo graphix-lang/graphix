@@ -1,0 +1,23 @@
+// Whether an outer event fires a function of an `on` block called elsewhere depends on how it is spelled
+// command: gx-head --no-cache FILE   (the same with --no-fusion)
+// expected: every line [(10, 11), (20, 22), (30, 33)] nested, [(5, 10), (11, 11), (21, 22), (31, 33)] left:
+//   design/on_blocks.md, "receives its defining block's own samples and block-local immutable bindings quietly"
+// head: only `plain` is; `call`, `loop` and `made` also fire at 15 and 25, the outer event
+// base: all fire at 15 and 25
+let mut step = 0;
+step <- select step { n if n < 50 => n + 1, _ => never() };
+let k = select step { 5 => 1, 15 => 2, 25 => 3, _ => never() };
+let j = select step { 10 => 1, 20 => 2, 30 => 3, _ => never() };
+let mut arg = 0;
+arg <- j;
+let ten = |x: i64| x * 10;
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+let n_plain = log(on k { let d = k * 10; let f = |x: i64| x + d; on j { f(j) } });
+let n_call = log(on k { let d = ten(k); let f = |x: i64| x + d; on j { f(j) } });
+let l_plain = log(once(on k { let d = k * 10; |x: i64| x + d })(arg));
+let l_call = log(once(on k { let d = ten(k); |x: i64| x + d })(arg));
+let l_loop = log(once(on k { let d = k * 10; |x: i64| array::fold([x], 0, |acc, y| acc + y + d) })(arg));
+let l_made = log(once(on k { let d = k * 10; let mk = |z: i64| |y: i64| y + d; |x: i64| { let add = mk(x); add(x) } })(arg));
+let fin = select step { 49 => null, _ => never() };
+print(fin ~ "nested plain [n_plain]\nnested call  [n_call]\nleft   plain [l_plain]\nleft   call  [l_call]\nleft   loop  [l_loop]\nleft   made  [l_made]");
+sys::exit(fin ~ 0)

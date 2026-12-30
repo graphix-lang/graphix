@@ -295,7 +295,7 @@ impl KeptImpls<'_> {
     }
 }
 
-// XCR claude for claude: [perf/medium] In an `on` block, a call that leaves out a
+// CR claude for claude: [perf/medium] In an `on` block, a call that leaves out a
 // labeled default holding a call loses native code: `let f = |#n = g(3), x: i64| x + n;
 // on k { #[native] f(k) }` is refused with `clocked default runs on call clock`, and a
 // fold of 100k elements over such an `f` takes 8 s for 30 events, against 0.3 s on
@@ -315,6 +315,10 @@ impl KeptImpls<'_> {
 // lang::on_blocks::rev1230_12_non_deref_call_defaults_stay_native,
 // on_callback_program_image_round_trips, and
 // lang::on_blocks::rev1229_09_on_labeled_default_reads_at_call.
+// 2026-12-29 claude: The probes are native again. A default that calls a recursive
+// function still is not: with `#n = fact(3)` a fold in an `on` block takes 50 s,
+// against 0.4 s with the call written in the fold or outside `on`. probe:
+// design/review-2026-12-26/repro/rev1230-12-recursive-default-loses-native.gx
 /// Compile and type-check an omitted labeled default of `f` at bind time,
 /// in `f`'s lexical environment under the site's dynamic error handlers.
 #[allow(clippy::too_many_arguments)]

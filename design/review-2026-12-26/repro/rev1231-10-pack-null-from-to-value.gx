@@ -1,0 +1,16 @@
+// title: PackData accepts [Dn, null] where Dn's own to_value writes null: Dn(0) reads back as null (the trade (rev1230-09) made)
+// command: $GRAPHIX --no-cache 06-pack-null-to-value.gx
+// expected: a refusal, or the pair documented as the author's to keep apart, as for JSON
+// observed base: PackData refuses ; observed head: false [Box({d: null}), Box({d: Dn(3)})]
+type Dn = Abstract<i64>;
+impl Cast for Dn {
+  let to_value = |d: Dn| -> Any select d.0 { 0 => null, n => n };
+  let from_value = |v| select v { null as _ => Dn(0), i64 as n => Dn(n), _ => error(`InvalidCast("bad")) }
+};
+type U = {d: [Dn, null]};
+type Box = Abstract<U>;
+impl Cast for Box { let from_value = |v| select cast<U>(v) { error as e => e, x => Box(x) } };
+let xs = [Box({d: Dn(0)}), Box({d: Dn(3)})];
+let back: Array<Box> = pack::read(pack::write_bytes(xs)$)$;
+println("[back == xs] [back]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

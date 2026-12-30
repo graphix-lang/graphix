@@ -1,0 +1,5 @@
+mod m;
+let q = array::init(2000000, |i| i);
+let zz = seq { let y = array::map(q, m::op); array::len(y) };
+println("[zz]");
+sys::exit(sys::time::after_idle(duration:10.ms, zz ~ 0))

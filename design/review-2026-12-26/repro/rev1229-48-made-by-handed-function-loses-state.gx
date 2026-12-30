@@ -1,0 +1,14 @@
+// title: (older, the class of rev1229-48) a nested component whose handler is MADE by the function it was handed loses its state when hidden
+// command: $GRAPHIX --no-cache maker-callback-loses-state.gx (and with --no-fusion)
+// expected: 1 2 3 -1 -1 4 5 6 (design/recursive_activations.md: "written in a function the outer activation was handed, or in one such a function made")
+// observed on head (b02fd936b) and base (a09a539e8), both engines: 1 2 3 -1 -1 1 2 3 (a copy of `tabs` for the inner call prints the expected line)
+let tabs = |open: bool, page: fn(i: i64) -> {name: string, show: fn(x: i64) -> i64}, x: i64| -> i64 {
+    let empty = {name: "empty", show: |x: i64| x};
+    let cur = select x { n if n < 0 => empty, _ => page(0) };
+    select open { true => (cur.show)(x), false => -1 }
+};
+let step = array::iter([0, 1, 2, 3, 4, 5, 6, 7]);
+let open = select step { 3 | 4 => false, _ => true };
+let r = tabs(open, |i| {name: "outer", show: |x| tabs(true, |i| {name: "inner", show: |x| count(x)}, x)}, step);
+println(r);
+sys::exit(sys::time::after_idle(duration:100.ms, r ~ 0))

@@ -1,0 +1,13 @@
+// A read asked at two types is read as null when it is inside a function (rev1229-32)
+// command: $GRAPHIX --no-cache solve-04-read-at-two-types-null-in-function.gx
+// expected: refused, "ambiguous between", as at top level
+// head b02fd936b: accepted; logs InvalidCast(can't cast 7 to null), prints nothing
+// base a09a539e8: the same as head
+let f = |t| {
+  let v = json::read(t)$;
+  let a = opt::or_default(v, 0) + 1;
+  let b = opt::or_default(v, 1.5) + 1.5;
+  (a, b)
+};
+println("[f("7")]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

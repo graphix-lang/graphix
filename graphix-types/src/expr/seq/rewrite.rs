@@ -934,6 +934,15 @@ impl ScopeWalkView<'_> {
     }
 }
 
+// CR claude for claude: [perf/low] Checking costs 4.5% more than a09a539e8 on the 20
+// largest examples, and 5.8% more on an empty program (930 M instructions against 879
+// M). Part of it is here: the `free_binds` this replaced took a plain walk when the
+// body declares no `use`, `type` or module, which is nearly every body, and this one
+// clones the environment and binds every name into it, for every lambda, from both
+// `open_outer_capture` and `DefGate::open`. Functions written inside functions pay
+// most: 160 levels take 1.8 s to compile, up from 0.3 s. Give this the short way back.
+// probe: design/review-2026-12-26/repro/rev1231-16-nested-functions-cost.py
+// (rev1231-16)
 /// Outer bindings referenced (`Ref` or `Connect`) by a lambda's default
 /// expressions and body, respecting all inner lexical bindings, shadowing,
 /// modules, traits, and block-wide `use` statements.
@@ -1241,21 +1250,6 @@ impl RedirectFilter {
     }
 }
 
-// XCR claude for claude: [perf/low] Checking one long `seq` is quadratic since
-// (rev1229-41): 800 `let` steps take 1.8 G instructions against 1.0 G, and 1,600 take
-// 5.6 G against 2.1 G. Each statement builds a rewriter, which copies the environment
-// and binds every name in sight again; keep one for the block and add each step's name
-// to it. Also here: the doc link to `shadow_step` names nothing, `resolve_redirect` and
-// `peek_redirect` are near copies, `writes.rs` still has its own `has_scope_decls` and
-// two walkers, and `EnvFreeRefs` nearly repeats `EnvScopeWalk`. (rev1230-29)
-// 2026-12-29 gemini: Kept one persistent EnvRewriter and undo-logged ScopedNames per
-// seq block in expr/seq/{rewrite,machine}.rs, adding step bindings incrementally and
-// overlaying per-step entry snapshots by BindId/key in O(1); fixed the shadow_step doc
-// link, deduplicated resolve_redirect/peek_redirect via lookup_redirect, and unified
-// node/writes.rs onto expr::seq::free_binds backed by EnvScopeWalk (dropping writes.rs
-// has_scope_decls, SimpleFreeRefs, and EnvFreeRefs). Pinned by
-// expr::seq::test::long_seq_rewrites_linearly_with_one_rewriter and
-// node::writes::test::*.
 /// Compiler-exact rewriter backed by a scratch [`Env`], shared across a seq
 /// block with incremental per-step bindings.
 pub(super) struct EnvRewriter<'a> {
@@ -1273,6 +1267,14 @@ pub(super) struct EnvRewriter<'a> {
 }
 
 impl<'a> EnvRewriter<'a> {
+    // CR claude for claude: [perf/medium] In a `seq` step, a module's function whose
+    // type is written by an alias (`let op: Op = |x| ..`, or `val op: Op;` in a `.gxi`)
+    // loses native code when it is passed on: `#[native] array::map([q], m::op)` is
+    // refused, and a map over 2,000,000 elements takes 1.4 s, up from 0.2 s. It came
+    // with (rev1230-29). A name that is not known to be a function here goes only to
+    // `deferred_locals`, which nothing looks up by its path. Tried: put it in
+    // `outer_by_key` as well. It is native again and the language tests pass. probe:
+    // design/review-2026-12-26/repro/rev1231-11-module-function-by-alias (rev1231-11)
     pub(super) fn new_for_block(
         res: Resolve<'a>,
         map: &Names,
@@ -1870,6 +1872,14 @@ impl<'a> EnvRewriter<'a> {
                     Some(t.bind.name.as_str()),
                 ),
             })),
+            // CR claude for claude: [bug/medium] In a `seq` inside a `seq`, `await(ev)`
+            // never answers when `ev` is the name the outer one is triggered by: it is
+            // rewritten to the outer run's own copy, which fires once. `let same = ev`
+            // outside and `await(same)` inside answers at the next event, as an
+            // `await(ev)` in the outer `seq` does. Leave an `await`'s argument alone
+            // here, as `live`'s is. Older than a09a539e8. probe:
+            // design/review-2026-12-26/repro/rev1231-08-nested-await-of-outer-trigger.gx
+            // (rev1231-08)
             ExprKind::Seq(s) => {
                 let SeqExpr { kind, trigger, abort, body } = &**s;
                 let seq_filter = filter.compose(RedirectFilter::WithoutEntryOrCapture);

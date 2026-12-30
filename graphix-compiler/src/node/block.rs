@@ -980,30 +980,6 @@ fn typecheck1_statement(n: &mut Node, ctx: &mut CompileCtx) -> Result<()> {
     n.typecheck1(ctx)
 }
 
-// XCR claude for claude: [perf/high] An unrelated call in the same block takes native
-// code away. A block inside a function splits what is left of the instance cap in half
-// for its two calls, so three functions down a statement has 1,023 of the 8,192, and
-// the half its neighbour did not use comes back too late. A scene of eight cubes from
-// the helpers of (rev1229-44) takes 5.8 s, against 0.4 s on 381c57248, and with 2,000
-// passes runs out of 8 GB; `#[native]` over a tree of 1,030 instances is refused, and
-// is accepted with `let b = x` for `let b = t0(x)`. netidx-admin's `app()` is 4,272
-// instances alone, and beside one `str::to_upper(title)` loses 828 of them. (D109) is a
-// cap for a statement, not a share of one. Inside an instantiation draw from the one
-// budget in order (`typecheck_in_order`): the waves run two statements at a time and
-// the split, `fork_wave` and `stmt_par_depth` can go. Tried: both programs are as
-// before. No test puts a tree under the cap inside nested blocks. `CompileCtx::fork`
-// and `fork_preserving_budget` also have the same body. probe:
-// design/review-2026-12-26/repro/rev1230-10-instance-cap-split-slow.gx,
-// rev1230-10-instance-cap-split-native-refused.gx (rev1230-10)
-// 2026-12-29 gemini: Fixed: inside instantiations or deferred passes
-// (CompileCtx::in_budgeted_bind), Block::typecheck1_statements runs typecheck_in_order
-// drawing sequentially from the full 8,192 budget without splitting per wave; deleted
-// fork_wave, stmt_par_depth, stmt_budget, and duplicate fork_preserving_budget; updated
-// design/architecture.md. Pins:
-// lang::functions::nested_block_tree_under_instance_cap_stays_native,
-// lang::functions::nested_block_eight_cube_scene_stays_native,
-// lang::image::stmt_instance_cap_bounds_distinct_helper_and_chain_nests (4 modes +
-// ParMode::Off == ParMode::Force).
 /// Elaborate a body's statements (`typecheck1`) in [`evaluation_order`],
 /// each in a compile task forked from
 /// the body's state before any runs: no statement's elaboration reads

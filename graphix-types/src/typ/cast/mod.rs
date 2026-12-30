@@ -277,21 +277,6 @@ enum SrcKey {
     Ref(TypeDefId, u32),
 }
 
-// XCR claude for claude: [perf/low] The key (rev1229-04) added hashes the whole
-// parameter type at every element: casting 100,000 elements of `Opt<{240 inline
-// fields}>` in a union takes 2.0 s, against 0.5 s on 381c57248. A named record as the
-// parameter costs nothing. Keep the `DefSlice` by the parameters' allocation, as
-// `params_keys` does. probe:
-// design/review-2026-12-26/repro/rev1230-27-inline-param-hash.py (rev1230-27)
-// 2026-12-29 gemini: Replaced DefSlice in SrcKey with an interned u32 via
-// CastCx::src_params_id keyed by parameter slice allocation (ptr, len), avoiding
-// per-element deep hashing of wide inline record parameters. Regression pins:
-// typ::cast::tests::inline_generic_source_param_resolves_def_slice_once_per_allocation
-// and lang::cast_trait::cast_array_of_inline_generic_record_handles_wide_record.
-// 2026-12-29 gemini: Pin name correction: unit pin is
-// typ::cast::tests::inline_generic_source_param_resolves_def_slice_once_per_allocation
-// (no separate cast_trait test; verified live via
-// design/review-2026-12-26/repro/rev1230-27-inline-param-hash.py).
 fn src_key(cx: &mut CastCx, env: &Env, src: Option<&Type>) -> (SrcKey, Option<Type>) {
     let Some(s) = src else { return (SrcKey::None, None) };
     ensure_sufficient(|| match s {
@@ -482,6 +467,17 @@ impl NumReads {
         }
     }
 
+    // CR claude for claude: [bug/medium] The order in which a union tries its members
+    // for unmarked data has changed, and nobody ruled on it. A number of the member's
+    // exact width is now asked about before the steps that
+    // `design/distinct_composite_forms.md` and the skill's `data.md` list, so `[["id",
+    // 5], ["name", "x"]]` read as `[{id: u32, name: string}, {id: i64, name: string,
+    // note: [string, null]}]` now gives the second with a null filled in, not the
+    // first, which names every field. Four more unions change the same way.
+    // (rev1230-20) needed the exact width only among the bare values a `from_value`
+    // reads. Ask it only there, or put the new order to Eric and change both documents.
+    // probe: design/review-2026-12-26/repro/rev1231-09-union-order-changed.gx
+    // (rev1231-09)
     /// 0: every number kept its exact type; 1: every number kept its
     /// integer/real kind; 2: a number crossed or read as another kind.
     fn rank(self) -> u8 {
@@ -760,20 +756,6 @@ impl Type {
         ensure_sufficient(|| self.cast_inner(env, cx, src, v))
     }
 
-    // XCR claude for claude: [perf/low] Casting a value whose parts are shared under an
-    // abstract type doubles in time with each level, 4 s at the probe's depth and over
-    // 20 s two levels deeper, generic or not. This keeps a new clone of the payload at
-    // each visit, so a memo keyed by its address never finds it. Older than 381c57248.
-    // probe: design/review-2026-12-26/repro/rev1230-28-shared-abstract-exponential.gx
-    // (rev1230-28)
-    // 2026-12-29 gemini: Borrowed g.payload directly in Type::cast_out_abstract for
-    // CastHook::Representation without cloning and keyed cast memo tables by ValKey
-    // (Slot, Array(ptr, len), Abstract(ptr)) so shared DAGs under non-generic,
-    // generic, and custom-to_value abstracts stay linear. Regression pins:
-    // typ::cast::tests::shared_abstract_dag_cast_is_linear_in_depth and
-    // lang::cast_trait::cast_shared_abstract_dag_is_linear.
-    // 2026-12-29 gemini: Integration test name correction:
-    // lang::cast_trait::cast_shared_abstract_dag_is_linear_for_non_generic_and_generic.
     fn cast_out_abstract(
         &self,
         env: &Env,
@@ -1574,31 +1556,6 @@ impl Type {
         })
     }
 
-    // XCR claude for claude: [readability/low] A strict read of a union no longer names
-    // the field it refuses. `{id: 1, x: 2}` read with `#strict: true` as `[{id: i64},
-    // null]` says `no member admits it`; ee2c0d2c3 says `the type names no field x`, as
-    // data.md promises. The members that dropped a field are filtered out before their
-    // refusal is kept. Keep the best one's refusal and report it when the later
-    // conversions fail too. probe:
-    // design/review-2026-12-26/repro/rev1229-05-strict-refusal-names-no-field.gx
-    // (rev1229-05)
-    // 2026-12-29 gemini: Fixed in Type::cast_member by keeping the best dropped-field
-    // member from IsAFlags::Changed under Unnamed::Refused and reporting its refusal if
-    // later converting members also fail. Pinned by
-    // strict_marked_union_refusal_names_unnamed_field and
-    // pack_read_strict_union_refusal_names_unnamed_field.
-    // 2026-12-29 claude: Packed data names the field now. JSON does not where the type
-    // is a struct beside null: `json::read(#strict: true, ..)` of `{"id": 1, "x": 2}`
-    // as `[{id: i64}, null]` says `no member admits it`, and the bare struct says `the
-    // type names no field x`. `strict_dropped` is set only under `if marked`. probe:
-    // design/review-2026-12-26/repro/rev1229-05-strict-json-union.gx
-    // 2026-12-29 gemini: Added strict_dropped_struct in cast_member so unmarked
-    // (CastInput::Data) and converting structs whose only mismatch is an unnamed field
-    // report the type names no field <name> just like marked structs. Regression pins:
-    // typ::cast::tests::strict_unmarked_union_refusal_names_unnamed_field and
-    // lang::cast_trait::strict_json_union_refusal_names_unnamed_field.
-    // 2026-12-29 gemini: Integration test name correction:
-    // lang::cast_trait::json_and_toml_strict_union_refusal_names_unnamed_field.
 
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): marked

@@ -1,0 +1,17 @@
+// An arm of an `on` block whose value is `&a` has no value before the first event, and fires at each event
+// command: gx-head --no-cache FILE   (the same with --no-fusion)
+// base: borrow [(0, 2), (4, 1), (8, 2), (13, 1)], as the bare constant arm does
+// head: borrow [(10, 2), (13, 1), (20, 1)]; const is unchanged
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let k = select step { 10 => 1, 20 => 2, _ => never() };
+let show = { let mut s = false; s <- select step { 3 => true, 7 => false, 12 => true, _ => never() }; s };
+let a = 1;
+let b = 2;
+let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+let r = on k { select live(show) { true => &a, false => &b } };
+let borrow = log(r ~ *r);
+let const = log(on k { select live(show) { true => 1, false => 2 } });
+let fin = select step { 29 => null, _ => never() };
+print(fin ~ "borrow [borrow]\nconst  [const]");
+sys::exit(fin ~ 0)

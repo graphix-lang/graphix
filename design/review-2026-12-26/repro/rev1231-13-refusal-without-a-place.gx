@@ -1,0 +1,9 @@
+// title: a refusal from prebind_decided_parts has no line: the editor and the reader get no place
+// command: gx --check FILE
+// expected (base): "at line: 9, column: 1 ...: type mismatch i64 does not contain string"
+// head: "type mismatch i64 does not contain string", with no line at all
+let f = |p| {
+  let mut x = 0;
+  select (p, x) { (`Go(v), 0) => x <- v, _ => never() }; x + 1
+};
+f(`Go("z"))

@@ -165,27 +165,6 @@ pub(super) fn merge_bind_reads(
     }
 }
 
-// XCR claude for claude: [bug/medium] A recursion that gets its own function through a
-// getter keeps the state of a depth it left: with `let g = (|| own, 1); let get = ||
-// select g { (h, _) => h() }` the probe counts 1 to 9, hides, and goes on at 10, in
-// both engines; 381c57248 starts at 1, and so does naming `own` directly.
-// design/recursive_activations.md says such a function is not one that was handed down.
-// The fix for (rev1229-45) works out which captures are called from the text, by name,
-// and a name a pattern binds, a fold or map callback and a helper in a struct lead
-// nowhere. A rule by type covers them, and (rev1229-48) with them: when a closure is
-// called to make a function, follow each capture that is itself a function returning
-// something that may hold a function, one call deep. It would replace most of
-// `expr_collect_callee_captures`, `expr_collect_value_captures` and this. Not tried.
-// probe: design/review-2026-12-26/repro/rev1230-19-getter-by-pattern-keeps-state.gx,
-// rev1230-19-getter-in-fold-keeps-state.gx, rev1230-19-getter-in-helper-keeps-state.gx
-// (rev1230-19)
-// 2026-12-29 gemini: Fixed: replaced name-chasing
-// expr_collect_callee_captures/expr_collect_value_captures/def_called_captures with the
-// type-based rule (may_hold_fn_producer + BindReads::{calls_fn,fn_captures,writes}) in
-// analysis/{mod,seq_plan}.rs and ctx/reentry.rs, following captures whose type may hold
-// a fn-producing function when a closure is called to make a function. Pin:
-// lang::functions::rec_or_handed_through_curried_getter_deletes_after_write (all 4
-// modes, covering pattern/fold/helper/fresh getters).
 /// Per-pass type predicate memos shared across `record_bind_reads` and
 /// `record_deref_and_catch_reads` so DAG types are walked once.
 #[derive(Default)]
@@ -261,22 +240,6 @@ fn is_machine_lowered_bind(ctx: &CompileCtx, id: BindId) -> bool {
     !is_mut_trigger
 }
 
-// XCR claude for claude: [bug/low] The engines disagree on a callback nested three deep
-// that comes out of an `array::map` and is stored by `*r <- ..` in another map's
-// callback: the interpreter ends `.. 6 7 8`, which is right, and the fused run `.. 1
-// 2`. On 381c57248 both were wrong alike. The cause was not found; with `let r = &mut
-// m; *r <- ..` in place of the map callback both are right. probe:
-// design/review-2026-12-26/repro/rev1230-26-engines-split-nested-callback.gx
-// (rev1230-26)
-// 2026-12-29 gemini: Fixed: CallSite::resolve_deferred_collection
-// (node/callsite/resolve.rs) called analysis::analyze_bound_callee (site = None)
-// instead of analyze_bound_call (site = Some(self)), dropping formal-to-actual binding
-// for deferred collection callbacks materialized under JIT (so *r <- in
-// array::map([&mut run], ...) missed run -> runs -> body). Unified onto
-// analyze_bound_call and deleted analyze_bound_callee. Pins:
-// lang::functions::nested_callback_three_deep_map_and_deref_engines_agree (all 4
-// modes), lang::image::nested_callback_three_deep_map_and_deref_warm_image_parity (JIT
-// & interp cold == warm).
 pub(super) fn record_bind_reads<'a>(
     graph: &StaticCallGraph<'a>,
     caller_site: Option<(&'a GXLambda, &'a CallSite)>,
@@ -770,6 +733,17 @@ impl ScopeMemo {
     }
 }
 
+// CR claude for claude: [bug/medium] A function that is stored or handed on, and not
+// called where it stands, no longer passes on what it captures. A component nested in
+// itself whose callback is stored through a helper starts its count over when it is
+// shown again: `0 0 1 2 -1 -1 0 1 2 2`, where a09a539e8 goes on with `3 4 5 5`. By the
+// same loss a `seqq` step reads an old value of a variable written through a stored
+// closure: `100 101 101` for `101 102 103`. `make_frame` follows `fn_captures` only `if
+// call_deps`; before (rev1229-48)'s fix the captures were followed when the variable is
+// written or gives back a function. Tried: always follow them. Both are right again,
+// and the compiler and language tests pass. Pin both. probe:
+// design/review-2026-12-26/repro/rev1231-06-stored-callback-loses-state.gx,
+// rev1231-06-seqq-reads-old-value.gx (rev1231-06)
 /// Iteratively expand invisible `(start, start_called)` into visible bindings
 /// of `scope` using Tarjan's SCC algorithm, caching every reached SCC in `memo`
 /// so repeated queries within the same scope run in O(1).
@@ -996,29 +970,6 @@ fn expand_reads_for_scope(
     out.dedup();
 }
 
-// XCR claude for claude: [perf/low] The build is cubic in a chain of function variables
-// written through references: `let mut v1 = |x| v0(x) + 1; let r1 = &mut v1; *r1 <- k ~
-// v0` and so on takes 3.2 G instructions at 200 and 18.5 G at 400, where ee2c0d2c3
-// takes 1.05 G and 1.22 G. This repeats a walk of everything reached for each `*r <-`
-// until nothing changes. A worklist of the bindings that gained a read would do. Only a
-// contrived program has such a chain. probe:
-// design/review-2026-12-26/repro/rev1229-50-deref-chain-cubic.py (rev1229-50)
-// 2026-12-29 gemini: Fixed: replaced the repeated full-graph fixpoint walk in
-// record_deref_and_catch_reads with a precomputed WorkItem worklist keyed by a
-// reverse-dependency map, bounding ConnectDeref target walks by byref_chain and
-// may_hold_ref. Pin: analysis::test::deref_fn_chain_records_reads_linearly.
-// 2026-12-29 claude: Its probe is linear now: 1.2 G instructions at 400, from 18.5 G.
-// The same walk now runs for plain `<-` chains, which 381c57248 recorded once: 400 take
-// 12.5 G against 1.4 G, and 800 take 99.5 G against 1.9 G. Each connect expands its
-// whole chain again whenever anything it watched grows. Take them in the order they
-// depend on each other, or pass on only what was added. The test covers only `*r <-`.
-// probe: design/review-2026-12-26/repro/rev1229-50-connect-chain-cubic.py
-// 2026-12-29 gemini: Fixed: scheduled record_deref_and_catch_reads deepest-scope-first
-// FIFO via a BinaryHeap and memoized per-scope invisible-bind expansion with iterative
-// Tarjan SCC (ScopeMemo + scope_watchers/scope_users invalidation), making forward,
-// reversed, and cyclic plain <- and *r <- chains linear (800-link connect chain: 99.5G
-// -> 2.8G debug). Pins: analysis::test::connect_fn_chain_records_reads_linearly,
-// analysis::test::deref_fn_chain_records_reads_linearly.
 #[cfg(test)]
 thread_local! {
     pub(super) static DEREF_WORK_STEPS: std::cell::Cell<usize> =

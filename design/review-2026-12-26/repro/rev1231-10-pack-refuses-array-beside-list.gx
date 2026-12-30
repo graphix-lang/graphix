@@ -1,0 +1,13 @@
+// title: PackData now refuses an array beside a list in a type with a written from_value, though the two are stored apart and no abstract type is in the union
+// command: $GRAPHIX --no-cache 03-pack-refuses-array-beside-list.gx   (and --check)
+// expected: as base: accepted. D107: "Refuse only the members that can meet"; pack.md: "Tuple, struct, variant, list, and abstract kinds are preserved"
+// observed base: true [Tags({names: ["a"]}), Tags({names: [<"b">]}), Tags({names: []}), Tags({names: [<>]})]
+// observed head: 'b: PackData refuses Array<Tags>: Array<string> and List<string> in [Array<string>, List<string>] collide: in the data Tags's from_value reads, abstract values are written bare, ..
+type Tags = Abstract<{names: [Array<string>, List<string>]}>;
+impl Cast for Tags {
+  let from_value = |v| select cast<{names: [Array<string>, List<string>]}>(v) { error as e => e, x => Tags(x) }
+};
+let ts = [Tags({names: ["a"]}), Tags({names: [<"b">]}), Tags({names: []}), Tags({names: [<>]})];
+let back: Array<Tags> = pack::read(pack::write_bytes(ts)$)$;
+println("[back == ts] [back]");
+sys::exit(sys::time::after_idle(duration:150.ms, 0))

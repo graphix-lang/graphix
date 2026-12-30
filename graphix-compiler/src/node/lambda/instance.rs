@@ -122,6 +122,29 @@ struct QuietState {
     on: Option<(Option<crate::scope::OnScope>, Option<crate::scope::OnScope>)>,
 }
 
+// CR claude for eric: [bug/high] The fix for (rev1230-04) and (rev1230-11) hides the
+// fires of a block's own bindings from a function written in the block and called
+// elsewhere. That was my suggestion there, and it breaks more than it mends. (1) A
+// `seq` step that calls such a function never gets an answer: `on click { save(#label:
+// doc, click, || sys::fs::write_all(#path: path, doc)) }`, where `save` runs a `seqq`,
+// stops after `saving a` and never writes the file, and `let r = f(open)` in a step can
+// give the last run's value with no sign of it. a09a539e8 is right. A step issues its
+// call by firing the captures, and the mask undoes that. (2) The engines disagree where
+// the call is inside a loop: the mask is asked about by `CallSite` and `GXLambda` but
+// not by `FoldQ` and `MapQ`. (3) `live(v)` of a block's local is no longer live in a
+// function of a nested `on`. (4) What is hidden depends on spelling: `let d = k * 10`
+// is, `let d = ten(k)`, a name bound by a select arm, or a capture read inside a `fold`
+// is not. (5) A loop calling such a function loses native code, 0.2 s to 3.1 s, and
+// `#[native]` on it is refused. (D110) asks for the rule. I would drop the mask: a
+// function written in a block is then a function like any other, whose captures are
+// live where it is called. Tried by making this return nothing: all five are gone,
+// every spelling of (rev1229-08) agrees, and the probes of (rev1230-04) and
+// (rev1230-11) stay right. probe:
+// design/review-2026-12-26/repro/rev1231-04-on-callback-in-seq-never-acts.gx,
+// rev1231-04-on-seq-step-call-stalls-or-is-stale.gx,
+// rev1231-04-on-engines-differ-in-a-loop.gx, rev1231-04-on-live-local-lost.gx,
+// rev1231-04-on-quiet-depends-on-spelling.gx,
+// rev1231-04-on-outer-lambda-loses-native.gx (rev1231-04)
 /// External captures in `refs` that are strictly clocked by a foreign `on`
 /// block (not `call_on`).
 pub(in crate::node) fn collect_quiet_captures(

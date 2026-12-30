@@ -1,0 +1,10 @@
+// Title: a function parameter named again inside a helper (`let g = f`) makes a pure Display impl refused (older; same on base)
+// Command: $GRAPHIX --check param-alias-refused.gx
+// Expected: accepted, as with `|f, x| f(x)`
+// Head (b02fd936b): refused, "method fmt of trait Display requires #[pure]"
+// Base (a09a539e8): refused, the same
+type W = Abstract<i64>;
+let ho = |f, x| { let g = f; g(x) };
+impl Display for W { let fmt = |w| "W[ho(|y| y + 1, w.0)]" };
+println("[W(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

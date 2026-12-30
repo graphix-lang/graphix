@@ -1,0 +1,18 @@
+// A function of an outer `on` block called in a nested one loses native code
+// command: time gx-head --no-cache FILE; put `#[native]` before `array::fold` for the refusal
+//   ("call quiets foreign on-block captures")
+// head 4.1 s, base 0.3 s, the same answer
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let k = select step { n if n % 10 == 2 => n, _ => never() };
+let j = select step { n if n % 2 == 0 => n, _ => never() };
+let xs = array::init(100000, |i| i);
+let mut tot = 0;
+on k {
+    let scale = k * 3;
+    let f = |x| x * scale + 1;
+    on j { let t = array::fold(xs, 0, |acc, x| acc + f(x)); tot <- tot + t }
+};
+let out = select step { 39 => tot, _ => never() };
+print(out);
+sys::exit(out ~ 0)

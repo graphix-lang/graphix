@@ -1,0 +1,24 @@
+// title: the order a union tries its members in for unmarked data changed: a number of the member's exact width now beats an earlier step of the documented order
+// command: $GRAPHIX --no-cache 02-documented-union-order-changed.gx   (same with --no-fusion)
+// expected: as base, which is the order in design/distinct_composite_forms.md "The whole order for unmarked data" and data.md:
+//   1: "a struct with a field to fill waits behind .. a struct [naming every field]"; 2: a tuple of its length before the arrays; 3, 4, 5: every member holds
+//   the numbers exactly, "then the steps and the canonical order decide"
+// observed base: 1 {id: u32:5, name: "x"} ; 2 (7, u8:7, u8:1) ; 3 (2, u8:1) ; 4 ["7", "2"] ; 5 Tp((1000, 0))
+// observed head: 1 {id: 5, name: "x", note: null} ; 2 [P(7), P(7), P(1)] ; 3 (P(2), 1) ; 4 [<7, 2>] ; 5 [P(1000), P(0)]
+type P = Abstract<i64>;
+impl Cast for P {};
+type Tp = Abstract<(i64, i64)>;
+impl Cast for Tp {};
+type V1 = {id: u32, name: string};
+type V2 = {id: i64, name: string, note: [string, null]};
+let d: Any = [["id", 5], ["name", "x"]];
+println("1 [cast<[V1, V2]>(d)$]");
+let t: Any = [7, 7, 1];
+println("2 [cast<[(i64, u8, u8), Array<P>]>(t)$]");
+let u: Any = [2, 1];
+println("3 [cast<[(i64, u8), (P, i64)]>(u)$]");
+let s: Any = ["7", 2];
+println("4 [cast<[Array<string>, List<i64>]>(s)$]");
+let w: Any = [1000, 0];
+println("5 [cast<[Tp, Array<P>]>(w)$]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

@@ -1655,7 +1655,7 @@ fn event(rng: &mut Rng, end: usize) -> String {
     format!("select c {{ {arms}_ => never() }}")
 }
 
-// XCR claude for claude: [test-gap/low] `on_twin` now finds (rev1229-07) to (rev1229-10)
+// CR claude for claude: [test-gap/low] `on_twin` now finds (rev1229-07) to (rev1229-10)
 // on the commit that had them, but draws none of the shapes that go wrong now: a lambda
 // called outside its block, a live reference in an outer block's lambda, a `&rows[i]`
 // in an arm that wakes, a call with no argument as an arm's value, and a `seq` inside
@@ -1668,6 +1668,11 @@ fn event(rng: &mut Rng, end: usize) -> String {
 // Pinned by on_twin_shapes_are_drawn,
 // on_twin_independent_oracle_covers_wakes_and_nested_clocks, and a 300-seed
 // on_twin_soak_300_seeds soak (0 divergences).
+// 2026-12-29 claude: The five shapes are drawn. The faults of this round are not: a
+// function of the block called in a `seq` step, `|| x` and `|_| x` over a block's local,
+// a fold or map callback that reads one, `live(local)` in a nested `on`'s lambda, a
+// local made by a call, and a call with no argument in a guard. See (rev1231-04) and
+// (rev1229-07).
 pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     let end = 20 + rng.below(20);
     let k = event(rng, end);

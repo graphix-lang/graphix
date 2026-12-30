@@ -1,0 +1,13 @@
+// Two selects in a function that look at a state and write it, one through &mut: refused as a type inference cycle
+// command: $GRAPHIX --no-cache solve-02-two-selects-write-state-cycle.gx
+// expected: accepted, prints 0 then 5
+// head b02fd936b: refused at the call, "type inference cycle"
+// base a09a539e8: prints 0, 5, 5
+let f = |ev| {
+  let mut s = 0;
+  select (ev, s, &mut s) { (`Go(v), 0, r) => *r <- v, _ => never() };
+  select (ev, s) { (`Go(v), 0) => s <- v, _ => never() };
+  s
+};
+println("[f(`Go(5))]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

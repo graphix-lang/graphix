@@ -1,0 +1,8 @@
+// title: the same with a widget tree typed by its message
+// run: $GRAPHIX --check F      UNDER A MEMORY LIMIT
+// expected: checks
+// observed on b02fd936b and a09a539e8: killed at the memory limit; checks on 2026-12-28
+type W<'m> = [`Text(string), `Row(Array<W<'m>>), `Opt([null, W<'m>]), `Btn('m)];
+let row = |xs| -> W<'m> `Row(xs);
+println(row([`Text("a"), `Opt(null)]));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

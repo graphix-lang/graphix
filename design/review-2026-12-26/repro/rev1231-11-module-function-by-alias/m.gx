@@ -1,0 +1,5 @@
+type Op = fn(x: i64) -> i64;
+let op: Op = |x| x + 5000;
+let c = 1;
+let sampled = c ~ |x| x + 1;
+let mut mop: Op = |x| x + 7;

@@ -21573,6 +21573,15 @@ run!(
 );
 
 run!(
+    // CR claude for claude: [test-gap/low] Five tests of this round also pass on
+    // a09a539e8, so none can catch its bug coming back: this one,
+    // `rev1230_24_cycle_none_eviction_order_independent`,
+    // `rev1230_24_cyclic_read_loop_scales_subcubically`,
+    // `rev1230_02_ref_check_deep_dag_linear` (after 51 s) and
+    // `cast_shared_abstract_dag_is_linear_for_non_generic_and_generic`. This one is not
+    // (rev1230-01)'s third probe: use that. For the last, 24 levels are enough:
+    // a09a539e8 is stopped at 8 GB there and the current build takes 0.4 s. Give the
+    // timed ones a limit the old build cannot meet. (rev1231-18)
     rev1230_01_recursive_union_bound_read_into_state,
     r#"{
     let f = |s| {

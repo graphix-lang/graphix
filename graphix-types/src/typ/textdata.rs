@@ -914,23 +914,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    // XCR claude for claude: [structure/medium] The walk for bare abstracts is about 890
-    // lines beside the 330 of `wire_meet` and repeats it arm by arm, where (D107) chose
-    // this for being less code. (rev1230-08) and (rev1230-09) are both arms where the
-    // two differ. Give `wire_meet` a mode that takes an abstract as its representation.
-    // Much of the rest, `BareMode::Convert` and the map, bytes and struct conversions,
-    // follows one habit of the reader: a part of a marked composite is judged
-    // `Form::Held`, which refuses a bare abstract, so the cast falls to converting. If
-    // `in_own_class` took an abstract's representation there, none of it would be
-    // needed. Neither was tried. (rev1230-20)
-    // 2026-12-29 gemini: Deleted BareMode, BareMeet, BarePairKey, and the ~890-line
-    // duplicate bare_meet walk, unifying bare-abstract checks into wire_meet(..., bare:
-    // true); added Form::HeldLoose and dropped the rep::kind(v).is_some() rejection on
-    // bare abstracts in in_own_class (plus exact-type tie-breaking in NumReads::rank)
-    // so marked-composite bare-abstract unions round-trip directly. Regression pins:
-    // typ::textdata::test::{bare_abstract_pack_refusal_admits_disjoint_and_refuses_colliding,pack_refusal_tracks_bare_abstract_mode_for_custom_from_value,bare_abstract_stored_values_read_back_when_pack_admits}
-    // and
-    // lang::cast_trait::{pack_admits_bare_abstract_tuple_with_string_round_trip,pack_admits_bare_abstract_map_vs_array_of_marked_state}.
     fn wire_meet(
         &self,
         cx: &mut WireCx,
@@ -1015,32 +998,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    // XCR claude for claude: [bug/high] `PackData` now refuses an optional field of a
-    // type that writes itself. With `Day` written as text by its own `to_value` and
-    // `User = Abstract<{joined: [Day, null], name: string}>` reading through
-    // `from_value`, packing a `User` says `null and Day in [null, Day] collide`.
-    // 381c57248 packs and reads both values back, and json accepts the type: json.md
-    // allows an abstract beside `null`. A `to_value` counts as `Any` here, and `Any`
-    // meets `null`. Take `null` beside such a type as apart. Tried: the probe
-    // round-trips. Keep refusing `[AOpt, null]` where `AOpt = Abstract<[i64, null]>`,
-    // which really misreads. probe:
-    // design/review-2026-12-26/repro/rev1230-09-pack-optional-to-value-refused.gx
-    // (rev1230-09)
-    // 2026-12-29 gemini: Treated custom-to_value abstracts
-    // (!written_as_representation_type) as Disjoint from null-only Type::Primitive in
-    // wire_meet_bare_abstract while keeping written_as_representation_type abstracts
-    // (e.g. AOpt) unwrapped so they still collide with null, and matched in_own_class
-    // with !matches!(v, Value::Null). Regression pins:
-    // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits,
-    // lang::cast_trait::pack_admits_optional_custom_to_value_inside_from_value, and
-    // lang::cast_trait::pack_refuses_optional_nullable_rep_abstract_inside_from_value.
-    // 2026-12-29 gemini: Follow-up: dropped && !matches!(v, Value::Null) from
-    // in_own_class for custom to_value so a custom to_value emitting null stays in its
-    // enclosing composite class ([Array<(string, Opt)>, Map<string, Opt>], [(Opt,
-    // Array<..>), (Opt, Map<..>)], [(Opt, `Tag), (Opt, string)]) while [Day, null] and
-    // [(Day, Port), (null, Port)] still read null first; pinned by
-    // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits and
-    // lang::cast_trait::pack_admits_bare_abstract_custom_to_value_emitting_null_round_trip.
     fn wire_meet_bare_abstract(
         &self,
         cx: &mut WireCx,
@@ -1445,32 +1402,6 @@ impl<'a> Walk<'a> {
         if any_req { req_acc.or(opt_acc) } else { opt_acc }
     }
 
-    // XCR claude for claude: [bug/high] `PackData` now accepts unions that read back as
-    // another member. A type with its own `from_value` over `[List<Port>, Array<Port>]`
-    // writes a list and reads an array; over `[Array<Port>, (Port, Port)]` an array of
-    // two reads as the pair; over `[Map<string, State>, Array<(string, State)>]` a map
-    // reads as an array of pairs. 381c57248 refuses all three. Of 7,200 random unions
-    // 77 are accepted and misread. The arms that pair an array with a list, tuple,
-    // struct, payload variant or map keep `Overlap` where the elements are the same
-    // type, and only `Collide` refuses. Any meeting there is a collision: take it
-    // `as_collide()`. Tried: the probes are refused. ``[Array<f64>, (f64, f64),
-    // `Named(Port)]`` misreads too, since `pack_union` passes over a pair with no
-    // abstract in it; under (D107) those two members can meet, so they should be
-    // refused as well. probe:
-    // design/review-2026-12-26/repro/rev1230-08-pack-list-becomes-array.gx,
-    // rev1230-08-pack-array-becomes-tuple.gx,
-    // rev1230-08-pack-array-becomes-tuple-no-abstract.gx (rev1230-08)
-    // 2026-12-29 gemini: Unified bare-abstract collision checks into wire_meet(...,
-    // bare: true) with as_bare_collide on array vs list/tuple/struct/payload-variant
-    // (and Typ::Array / concrete Any arms), checked all union pairs in pack_union under
-    // bare mode, and split CLASS_HELD ahead of CLASS_DATA in cast_member so empty
-    // arrays beside Type::Ref-aliased List stay arrays. Regression pins:
-    // typ::textdata::test::bare_abstract_stored_values_read_back_when_pack_admits
-    // (4,000 random unions + targeted cases) and
-    // lang::cast_trait::pack_refuses_bare_abstract_{list_vs_array,array_vs_tuple,array_vs_tuple_no_abstract,array_vs_tuple_beside_variant_abstract}.
-    // 2026-12-29 gemini: Integration test name correction:
-    // lang::cast_trait::pack_refuses_bare_abstract_{list_vs_array_and_array_vs_tuple,array_vs_tuple_same_abstract,array_vs_tuple_without_abstract,array_vs_tuple_beside_variant_abstract}
-    // and lang::cast_trait::pack_admits_bare_abstract_map_vs_array_of_marked_state.
     fn wire_meet_inner(
         &self,
         cx: &mut WireCx,
@@ -1638,6 +1569,18 @@ impl<'a> Walk<'a> {
             (Type::Array(e0), Type::Array(e1)) | (Type::List(e0), Type::List(e1)) => {
                 self.wire_meet(cx, e0, lb, e1, rb, bare).container()
             }
+            // CR claude for claude: [bug/medium] `pack` refuses a union that reads back
+            // right: `[Array<string>, List<string>]` in a type with a `from_value` is
+            // said to collide, though an array and a list are stored apart and no
+            // abstract type is in the union. a09a539e8 accepts it and gets every value
+            // back. (D107) refuses only members that can meet. Take the two as
+            // disjoint, as `pack.md` says kinds are kept;
+            // `pack_refuses_bare_abstract_list_vs_array_and_array_vs_tuple` pins the
+            // refusal and its first half should go. On the other side, `[Dn, null]` is
+            // now accepted where `Dn(0)` writes a null, which reads back as null; a
+            // line in `pack.md` would do for that one. probe:
+            // design/review-2026-12-26/repro/rev1231-10-pack-refuses-array-beside-list.gx,
+            // rev1231-10-pack-null-from-to-value.gx (rev1231-10)
             (Type::Array(e0), Type::List(e1)) | (Type::List(e0), Type::Array(e1))
                 if bare =>
             {

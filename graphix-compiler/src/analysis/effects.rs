@@ -140,6 +140,16 @@ fn match_scheme_args(
     match_scheme_args_in(formal, actual, env, out, &mut seen_slots);
 }
 
+// CR claude for claude: [bug/critical] The build runs out of memory on a program the
+// check accepts: a function with an optional recursive record as a parameter or a
+// result, `let get = |t: [null, Node<'b>], d| opt::or_default(t, d)`. ee2c0d2c3 builds
+// it. `match_scheme_args_in` opens an alias on whichever side is not a name, and the
+// opened body meets the same pair again; `seen_slots` only watches slots. Tried: keep
+// each pair of `formal` and `actual` where either is a `Type::Ref`, and stop at one
+// already met. The whole sweep of (rev1231-02) then builds. Pin it under a memory
+// limit, with `--expand`. probe:
+// design/review-2026-12-26/repro/rev1231-03-build-eats-memory-optional-recursive-record.gx
+// (rev1231-03)
 fn match_scheme_args_in(
     formal: &Type,
     actual: &Type,
@@ -658,25 +668,6 @@ impl<'a> Called<'a> {
         }
     }
 
-    // XCR claude for claude: [bug/high] An `impl Display` that calls a pure helper of a
-    // sibling module is refused as impure where the argument's type is open or a
-    // variable. `impl Display for W { let fmt = |w| "W[array::map(w.0, |x| b::id(x))]"
-    // }` with `b::id = |x| "[x]"` is refused; 381c57248 prints `W["1"]`. So are `let h
-    // = |x| b::id(x)`, `b::id(w.0)` in an `impl<'a>`, and a helper with an `Any`
-    // payload. Of 151 random pure programs split over modules, 64 are refused that
-    // 381c57248 accepts. The fix for (rev1229-14) made `Unsaid` ask `may_be_function`,
-    // which is true of every open type, so the argument counts as a function the body
-    // calls. Ask `asked_function(typ, env) && may_be_function(typ, env)`: an opaque
-    // abstract fails the second and an open type the first. Tried: the probes and those
-    // of (rev1229-14) are right, and so are 200 random programs over sibling modules.
-    // probe: design/review-2026-12-26/repro/rev1230-03-sibling-helper-refused,
-    // rev1230-03-sibling-helper-in-callback-refused,
-    // rev1230-03-sibling-helper-in-generic-impl-refused (rev1230-03)
-    // 2026-12-29 gemini: Changed Called::Unsaid in effects.rs to require
-    // asked_function(typ, env) && may_be_function(typ, env) so open types, generic
-    // vars, and Any arguments to sibling helpers are accepted while rev1229-14 opaque
-    // fn-holding abstracts stay accepted and destructuring callers stay refused. Pinned
-    // by lang::traits::rev1230_03_* alongside rev1229_14_*.
     fn includes(&self, key: &ArgKey, typ: &Type, env: &Env) -> bool {
         match self {
             Self::Typed(ft) => formal_type_of_key(ft, key)
@@ -1412,7 +1403,7 @@ fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Typ
     }))
 }
 
-// XCR claude for claude: [bug/low] Three pure shapes are still refused as impure in a
+// CR claude for claude: [bug/low] Three pure shapes are still refused as impure in a
 // core trait's method; all are older than 4429f6c87. A method variable named only in
 // another variable's bound, `fn<'b: S, 'c: Array<'b>>(self, x: 'c)`, stays unknown here
 // (what (rev1228g-34) left): use the call's instantiated copies, as `Used::called`
@@ -1439,6 +1430,11 @@ fn call_key_for_member(ft: &FnType, self_pos: Option<usize>, recv: &Type) -> Typ
 // Module::proxy_lambda_defs. Pinned by
 // lang::traits::rev1229_16_sibling_alias_used_in_same_module_* (top-level, chained,
 // fn-body, nested-lambda, array::map, generic, impure and let-mut refusals).
+// 2026-12-29 claude: The probe passes. Two pure shapes are still refused: `let s =
+// m0::h0` in a module nested in the sibling (`a::c`), with its type in the `.gxi`; and
+// `let g = f` of a parameter `f`, inside a helper. probe:
+// design/review-2026-12-26/repro/rev1229-16-nested-module-alias-refused.sh,
+// rev1229-16-parameter-alias-refused.gx
 /// Populate `out` by matching `md.sig()` against `recv_whole` at `self_pos`
 /// and against all remaining parameters of `call_ft` (plus `rtype` when the
 /// call was not split across union members).
@@ -1636,31 +1632,6 @@ fn calls_handed(d: &LambdaDef) -> bool {
     d.is_collection() || !d.param_calls.lock().own.is_empty()
 }
 
-// XCR claude for claude: [bug/high] The usual generic `Eq` impl is refused. ``type
-// Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>; impl<'a: Discernible> Eq for
-// Opt<'a> { let eq = |a, b| a.0 == b.0 }`` gives `method eq of trait Eq requires
-// #[pure]`; 381c57248 accepts it. (D100) names `Discernible` among the bounds such an
-// impl may have, and with no bound the check itself says to add `Discernible`. The
-// refusal does not say that `Ordered` passes, and an abstract with its own `Eq` and no
-// `Ord` cannot meet that. Also refused: `!=`, `d.0 == null` over `['a, null]`,
-// `impl<'a: Eq> Display` using `Eq::eq`, and `x == y` under a select. The fix for
-// (rev1229-17) did this by asking a declared variable to prove it holds no reference,
-// and changed six existing tests from `Discernible` to `Ordered` to pass; the repros of
-// (rev1228g-08) are refused again. It also takes time doubling with each level of a
-// type that names its part twice: 3.7 s at 22 levels, against 0.1 s. Put back the rule
-// for `Rigid` and `Scheme` that `compares_refs_open` had, drop this function, and
-// restore the six tests. Tried: every program above passes, 320 random purity programs
-// are judged right, and only the probe of (rev1229-17) is accepted again. probe:
-// design/review-2026-12-26/repro/rev1230-02-generic-eq-refused.gx,
-// rev1230-02-generic-eq-no-ord.gx, rev1230-02-eq-bounded-display-refused.gx,
-// rev1230-02-ref-check-doubles.gx (rev1230-02)
-// 2026-12-29 gemini: Dropped type_excludes_refs and restored compares_refs_open
-// Rigid/Scheme non-Any bound checks (keeping Fn/Eq-Abstract skip and memoized
-// seen_refs/seen_abs for linear DAG traversal), restored the 6 Discernible tests in
-// lang/traits.rs and lang/cr_w2a.rs, and removed the two reverted rev1229_17
-// Discernible refusal tests. Pinned by lang::traits::rev1230_02_* (generic Eq over
-// Discernible, != / null / select, Eq-only abstract, Eq-bounded Display, explicit &i64
-// bound refusal, and T24 DAG linear scaling).
 /// Whether comparing values of `t` meets a reference, including through an
 /// explicit non-`Any` bound on a declared or scheme variable.
 fn compares_refs_open(t: &Type, env: &Env) -> bool {

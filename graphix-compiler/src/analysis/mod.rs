@@ -342,7 +342,7 @@ pub fn build_only_refusal(msg: &str) -> bool {
 }
 
 impl CompileCtx {
-    // XCR claude for claude: [bug/medium] A callback that comes back out of the
+    // CR claude for claude: [bug/medium] A callback that comes back out of the
     // function's own closure is taken for a recursion, and loses its state when it is
     // hidden. With `let get = || body; select open { true => get()(x), false => -1 }`,
     // a `panel` nested in itself prints `1 2 -1 -1 1 2`; it should be `1 2 -1 -1 3 4`.
@@ -379,6 +379,13 @@ impl CompileCtx {
     // (plain & struct), and setter closures while keeping direct-callee search O(1). Pin:
     // lang::functions::nested_callback_through_getter_and_setter_closures_preserves_state
     // (all 4 modes).
+    // 2026-12-29 claude: All its probes keep their state. One of the class is left, on
+    // a09a539e8 too: a component whose handler is made by the function it was handed,
+    // `cur = page(0)` with `page: fn(i64) -> {show: fn(i64) -> i64}`, prints `1 2 3`
+    // again after it is hidden where it should go on with `4 5 6`. `Calls::is_handed`
+    // looks at what is passed, not at what a passed function returns. (rev1231-06) is
+    // what this fix broke. probe:
+    // design/review-2026-12-26/repro/rev1229-48-made-by-handed-function-loses-state.gx
     /// Whether the binding `id` has a type that may hold a function returning
     /// something that may hold a function.
     pub(crate) fn bind_may_produce_fn(&self, id: BindId) -> bool {
@@ -682,15 +689,6 @@ fn formal_type_of_key<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
     }
 }
 
-// XCR claude for claude: [bug/low] `NoFun` is missing here, so the purity check takes a
-// `'a: NoFun` value for a function that may be called; `Data` or `Discernible` in its
-// place passes. It shows as a false refusal only until (rev1230-03) is fixed. Add it
-// beside `Data`. probe:
-// design/review-2026-12-26/repro/rev1230-21-nofun-counts-as-function (rev1230-21)
-// 2026-12-29 gemini: Fixed: added Bound::NoFun beside Bound::Data in
-// analysis::rules_out_function so may_be_function returns false for NoFun-bounded type
-// variables while may_hold_fn remains true. Pin:
-// analysis::test::may_be_function_excludes_nofun_bound.
 fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
     t.with_deref(|inner| match inner {
         Some(

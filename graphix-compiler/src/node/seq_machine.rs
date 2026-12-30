@@ -172,18 +172,6 @@ fn pc_id(pc: &Node) -> Result<BindId> {
     }
 }
 
-// XCR claude for claude: [doc-drift/low] `seq.md` and design/seq_blocks.md now say an
-// untaken arm of a step's select does not spend an event. It is true under `live`,
-// which is what (D108) was about, and not of a plain name: `let a = select go { 1 => 7,
-// _ => ev }; let b = await(ev)` waits for the next `ev`, since a step takes every plain
-// name it holds at its entry. Say `under live` in both. probe:
-// design/review-2026-12-26/repro/rev1230-25-untaken-plain-name-spends.gx (rev1230-25)
-// 2026-12-29 gemini: Updated ide/skills/graphix-lang/seq.md and design/seq_blocks.md to
-// specify that an untaken arm does not spend an event read under live (or through a
-// call it would make) while a plain name in an untaken arm is still taken at step
-// entry. Pinned by
-// lang::seq_await::rev1230_25_untaken_plain_name_spends_while_live_does_not and
-// graphix-shell examples_compile (incl. skill_fences_check).
 impl SeqMachine {
     fn with(
         spec: Arc<Expr>,
