@@ -1509,6 +1509,111 @@ impl TypeSeen {
     }
 }
 
+/// Visited `(Type, Type)` pair set compared by [`strictly_identical`], using
+/// an inline linear scan for small sets and upgrading to a pooled memoized
+/// structural hash index past [`Self::HASH_THRESHOLD`] entries.
+pub struct TypePairSeen {
+    items: SmallVec<[(Type, Type); 4]>,
+    index: Option<LPooled<AHashMap<u64, SmallVec<[usize; 2]>>>>,
+    memo: Option<LPooled<AHashMap<NodeKey, (u64, Type)>>>,
+    unhashed: SmallVec<[usize; 2]>,
+    epoch: u64,
+}
+
+impl Default for TypePairSeen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypePairSeen {
+    const HASH_THRESHOLD: usize = 4;
+
+    pub fn new() -> Self {
+        TypePairSeen {
+            items: SmallVec::new(),
+            index: None,
+            memo: None,
+            unhashed: SmallVec::new(),
+            epoch: 0,
+        }
+    }
+
+    fn pair_hash(
+        a: &Type,
+        b: &Type,
+        memo: &mut AHashMap<NodeKey, (u64, Type)>,
+        active: &mut SmallVec<[usize; 4]>,
+    ) -> Option<u64> {
+        let ha = strict_hash_with(a, memo, active)?;
+        let hb = strict_hash_with(b, memo, active)?;
+        let mut h = AHasher::default();
+        (ha, hb).hash(&mut h);
+        Some(h.finish())
+    }
+
+    fn rebuild_index(&mut self, epoch: u64) {
+        let map = self.index.get_or_insert_with(LPooled::take);
+        map.clear();
+        let memo = self.memo.get_or_insert_with(LPooled::take);
+        memo.clear();
+        self.unhashed.clear();
+        self.epoch = epoch;
+        let mut active = SmallVec::new();
+        for (i, (a, b)) in self.items.iter().enumerate() {
+            match Self::pair_hash(a, b, memo, &mut active) {
+                Some(h) => map.entry(h).or_default().push(i),
+                None => self.unhashed.push(i),
+            }
+        }
+    }
+
+    fn ensure_epoch(&mut self) {
+        let epoch = bind_epoch();
+        if self.epoch != epoch {
+            self.rebuild_index(epoch);
+        }
+    }
+
+    pub fn insert(&mut self, a: Type, b: Type) -> bool {
+        let eq = |(sa, sb): &(Type, Type)| {
+            strictly_identical(sa, &a) && strictly_identical(sb, &b)
+        };
+        if self.index.is_none() {
+            if self.items.iter().any(eq) {
+                return false;
+            }
+            self.items.push((a, b));
+            if self.items.len() > Self::HASH_THRESHOLD {
+                self.rebuild_index(bind_epoch());
+            }
+            return true;
+        }
+        self.ensure_epoch();
+        let hash =
+            Self::pair_hash(&a, &b, self.memo.as_mut().unwrap(), &mut SmallVec::new());
+        let map = self.index.as_mut().unwrap();
+        let dup = match hash {
+            Some(h) => {
+                map.get(&h)
+                    .is_some_and(|bucket| bucket.iter().any(|&i| eq(&self.items[i])))
+                    || self.unhashed.iter().any(|&i| eq(&self.items[i]))
+            }
+            None => self.items.iter().any(eq),
+        };
+        if dup {
+            return false;
+        }
+        let idx = self.items.len();
+        match hash {
+            Some(h) => map.entry(h).or_default().push(idx),
+            None => self.unhashed.push(idx),
+        }
+        self.items.push((a, b));
+        true
+    }
+}
+
 fn is_predicate(env: &Env, c: &Type) -> bool {
     matches!(c, Type::Bound(_)) || c.is_trait_ref(env)
 }

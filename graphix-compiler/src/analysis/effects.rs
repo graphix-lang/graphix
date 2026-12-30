@@ -10,7 +10,7 @@ use crate::{
     dbgenv::gxdbg_effect,
     effects::LambdaFacts,
     env::{Env, TraitMethodDef, TraitMethodRef, scope_is_under},
-    expr::{Expr, ExprKind, ModPath},
+    expr::{Expr, ExprKind},
     fusion,
     node::{
         callsite::{ArgKey, ArgStage, CallSite, static_builtin},
@@ -20,7 +20,7 @@ use crate::{
     tracked::TrackedMap,
     typ::{
         AbstractId, Bound, CoreTrait, FnArgKind, FnArgType, FnType, PinnedNodeSet, Type,
-        TypeDefId, strictly_identical,
+        TypeDefId, bounds::TypePairSeen, strictly_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -130,8 +130,6 @@ fn record_scheme_arg(out: &mut AHashMap<usize, Type>, slot: usize, actual: &Type
     }
 }
 
-type SeenRefPairs = LPooled<AHashMap<(bool, ModPath), SmallVec<[(Type, Type); 2]>>>;
-
 fn match_scheme_args(
     formal: &Type,
     actual: &Type,
@@ -139,7 +137,7 @@ fn match_scheme_args(
     out: &mut AHashMap<usize, Type>,
 ) {
     let mut seen_slots = SmallVec::<[usize; 8]>::new();
-    let mut seen_refs: SeenRefPairs = LPooled::take();
+    let mut seen_refs = TypePairSeen::new();
     match_scheme_args_in(formal, actual, env, out, &mut seen_slots, &mut seen_refs);
 }
 
@@ -156,14 +154,21 @@ fn match_scheme_args(
 // 2026-12-29 gemini: Memoized visited (formal, actual) pairs involving Type::Ref via
 // strictly_identical in match_scheme_args_in / match_signature_in (effects.rs). Pinned by
 // lang::types::rev1231_03_optional_recursive_record_in_generic_call_builds.
+// 2026-12-29 gemini: Replaced the name-bucket linear scan with TypePairSeen (memoized
+// structural hashing via strict_hash_with, matching TypeSeen) and an early
+// !formal.has_scheme() return so deeply nested typedefs like
+// type-seen-nested-ref-dec2026/01_nested_typedef_fold.gx stay linear.
 fn match_scheme_args_in(
     formal: &Type,
     actual: &Type,
     env: &Env,
     out: &mut AHashMap<usize, Type>,
     seen_slots: &mut SmallVec<[usize; 8]>,
-    seen_refs: &mut SeenRefPairs,
+    seen_refs: &mut TypePairSeen,
 ) {
+    if !formal.has_scheme() {
+        return;
+    }
     crate::stack::ensure_sufficient(|| {
         let Some(actual_d) = actual.deref_cloned() else {
             if let Type::Scheme(sr) = formal {
@@ -172,19 +177,10 @@ fn match_scheme_args_in(
             return;
         };
         let mut actual = &actual_d;
-        let ref_key = match (formal, actual) {
-            (Type::Ref(fr), _) => Some((true, fr.name.clone())),
-            (_, Type::Ref(ar)) => Some((false, ar.name.clone())),
-            _ => None,
-        };
-        if let Some(rk) = ref_key {
-            let bucket = seen_refs.entry(rk).or_default();
-            if bucket.iter().any(|(f, a)| {
-                strictly_identical(f, formal) && strictly_identical(a, actual)
-            }) {
-                return;
-            }
-            bucket.push((formal.clone(), actual.clone()));
+        if (matches!(formal, Type::Ref(_)) || matches!(actual, Type::Ref(_)))
+            && !seen_refs.insert(formal.clone(), actual.clone())
+        {
+            return;
         }
         let expanded;
         if let Type::Ref(_) = actual
@@ -379,7 +375,7 @@ fn match_signature(
     out: &mut AHashMap<usize, Type>,
 ) {
     let mut seen_slots = SmallVec::<[usize; 8]>::new();
-    let mut seen_refs: SeenRefPairs = LPooled::take();
+    let mut seen_refs = TypePairSeen::new();
     match_signature_in(formal, actual, env, out, &mut seen_slots, &mut seen_refs);
 }
 
@@ -389,7 +385,7 @@ fn match_signature_in(
     env: &Env,
     out: &mut AHashMap<usize, Type>,
     seen_slots: &mut SmallVec<[usize; 8]>,
-    seen_refs: &mut SeenRefPairs,
+    seen_refs: &mut TypePairSeen,
 ) {
     for (f, a) in formal.args.iter().zip(actual.args.iter()) {
         match_scheme_args_in(&f.typ, &a.typ, env, out, seen_slots, seen_refs);
