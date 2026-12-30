@@ -1017,14 +1017,6 @@ impl CallSite {
             return Err(fusion::blocker(&self.spec, "call has a clocked default".into()));
         }
         if let Some(f) = self.callee.apply() {
-            if let ApplyView::Lambda(g) = f.view()
-                && g.has_quiet_captures()
-            {
-                return Err(fusion::blocker(
-                    &self.spec,
-                    "call quiets foreign on-block captures".into(),
-                ));
-            }
             if let Some(cv) = f.emit_clif(self, cx)? {
                 return Ok(cv);
             }

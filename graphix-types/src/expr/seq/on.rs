@@ -18,14 +18,14 @@ use super::{
 use crate::{
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, BindKind, ConnectKind, Expr,
-        ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqTrigger,
+        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, ConnectKind, Expr, ExprKind,
+        LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqTrigger,
     },
     stack::ensure_sufficient,
 };
 use ahash::AHashSet;
 use anyhow::{Result, anyhow, bail};
-use arcstr::{ArcStr, literal};
+use arcstr::ArcStr;
 use compact_str::format_compact;
 use indexmap::IndexMap;
 use netidx_value::Value;
@@ -52,11 +52,6 @@ pub(super) const TARGET: &str = "#ond";
 /// #onk<id> ~! c`.
 const FIRED: &str = "#onc";
 
-/// Internal attribute marking bindings driven strictly by this `on` block's
-/// clock (`#onk`/`#ons`/`#onc`/`#ond`, `on let`, and immutable block locals
-/// derived purely from them), so foreign invocations deliver them quietly.
-const ON_QUIET: ArcStr = literal!("#on-quiet");
-
 /// A block's clock and the constants the event fires, each a cell of its
 /// own ahead of the body, as a read's sample is: it stands between two
 /// events wherever it is read, in an arm that wakes between them too, and
@@ -80,7 +75,7 @@ struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    // CR claude for claude: [bug/high] A call with no argument in an arm of an `on`
+    // XCR claude for claude: [bug/high] A call with no argument in an arm of an `on`
     // block now acts between events. With `let total = || a + b`, ``on key { select key
     // { `Save => saved <- total() } }`` writes again each time `a` changes (three
     // writes for one key; ee2c0d2c3 writes once), and with `let next = || n + 1`, ``
@@ -121,6 +116,13 @@ impl Clock<'_> {
     // arm does neither; a09a539e8 treats the two alike. probe:
     // design/review-2026-12-26/repro/rev1229-07-zero-arg-call-in-guard.gx,
     // rev1229-07-borrow-arm-before-first-event.gx
+    // 2026-12-29 gemini: Clocked zero-argument calls directly in ExprKind::Apply
+    // (clock.in_place when callee holds no live/seq) and removed the Select arm-value
+    // root workaround in graphix-types/src/expr/seq/on.rs, fixing zero-arg calls in arm
+    // guards and compound expressions while keeping &a arm values bare like constants.
+    // Pinned by
+    // expr::seq::on::test::zero_arg_call_in_arm_value_and_guard_gets_arm_sample and
+    // lang::on_blocks::rev1229_07_on_zero_arg_call_in_guard_and_borrow_arm_value.
     /// `expr` fired where it stands: a strict sample of the clock at the
     /// block's own level, and a strict sample of the latched pulse (`#onh`)
     /// marked [`ON_ARM_SAMPLE`] inside a select arm so it stays bottom before
@@ -607,11 +609,20 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                     }
                 }
             }
+            let wrap_zero = args.is_empty()
+                && find_outside_lambdas(&function, |x| {
+                    matches!(x.kind, ExprKind::Live(_) | ExprKind::Seq(_))
+                })
+                .is_none();
             let call = ApplyExpr {
                 function: Arc::new(function),
                 args: Arc::from_iter(args.drain(..)),
             };
-            renewed(e, ExprKind::Apply(call))
+            let call = renewed(e, ExprKind::Apply(call));
+            match wrap_zero {
+                true => clock.in_place(call),
+                false => call,
+            }
         }
         ExprKind::Bind(b) => {
             let value = clocked(&b.value, clock);
@@ -654,17 +665,6 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                 clock.arms += 1;
                 p.guard = p.guard.as_ref().map(|g| clocked(g, clock));
                 let body = clocked(body, clock);
-                let body = match is_value_stmt(&body)
-                    && !matches!(
-                        body.unparen().kind,
-                        ExprKind::Block { .. } | ExprKind::Select(_)
-                    )
-                    && !hoistable(&body)
-                    && !is_standing_arg(&body, &clock.standing_fns)
-                {
-                    true => root(body, clock),
-                    false => body,
-                };
                 clock.arms -= 1;
                 clock.standing_fns = saved_fns;
                 (p, body)
@@ -732,182 +732,6 @@ fn clocked_stmts(stmts: &[Expr], clock: &mut Clock) -> Arc<[Expr]> {
     }));
     clock.standing_fns = saved_fns;
     out
-}
-
-fn has_internal_attr(e: &Expr, name: &str) -> bool {
-    e.dec.as_ref().is_some_and(|d| d.attrs.iter().any(|a| a.name == name))
-}
-
-/// Whether the referent of `&expr` fires its address only on this `on` block's
-/// clock (a `Ref` root never fires its address; dynamic index/key steps and
-/// deref roots must fire only on the clock).
-fn place_only_fires_on_clock(e: &Expr, clocked: &AHashSet<ArcStr>) -> bool {
-    ensure_sufficient(|| match &e.unparen().kind {
-        ExprKind::Ref { .. } => true,
-        ExprKind::StructRef { source, .. } | ExprKind::TupleRef { source, .. } => {
-            place_only_fires_on_clock(source, clocked)
-        }
-        ExprKind::ArrayRef { source, i } => {
-            place_only_fires_on_clock(source, clocked) && only_fires_on_clock(i, clocked)
-        }
-        ExprKind::MapRef { source, key } => {
-            place_only_fires_on_clock(source, clocked)
-                && only_fires_on_clock(key, clocked)
-        }
-        ExprKind::Deref(inner) => {
-            (has_internal_attr(e.unparen(), &ON_ARM_DEREF)
-                || has_internal_attr(e.unparen(), &ON_DEREF))
-                && only_fires_on_clock(inner, clocked)
-        }
-        _ => only_fires_on_clock(e, clocked),
-    })
-}
-
-/// Whether `e` (inspected pre-`strip_live`) can fire only when a binding in
-/// `clocked` fires — never from `live(...)`, mutable bindings, external calls,
-/// or nested blocks.
-fn only_fires_on_clock(e: &Expr, clocked: &AHashSet<ArcStr>) -> bool {
-    ensure_sufficient(|| match &e.kind {
-        ExprKind::Constant(_) | ExprKind::NoOp | ExprKind::Builtin(_) => true,
-        ExprKind::Ref { name } => clocked.contains(ref_key(name)),
-        ExprKind::ExplicitParens(x)
-        | ExprKind::Neg(x)
-        | ExprKind::Not { expr: x }
-        | ExprKind::OrNever(x)
-        | ExprKind::Qop { arg: x, .. }
-        | ExprKind::TypeCast { expr: x, .. }
-        | ExprKind::Construct { arg: x, .. }
-        | ExprKind::StructRef { source: x, .. }
-        | ExprKind::TupleRef { source: x, .. } => only_fires_on_clock(x, clocked),
-        ExprKind::BinOp { op: BinOp::StrictSample, lhs, .. } => {
-            only_fires_on_clock(lhs, clocked)
-        }
-        ExprKind::BinOp { lhs, rhs, .. } => {
-            only_fires_on_clock(lhs, clocked) && only_fires_on_clock(rhs, clocked)
-        }
-        ExprKind::ByRef(_, inner) => place_only_fires_on_clock(inner, clocked),
-        ExprKind::Deref(inner) => {
-            (has_internal_attr(e, &ON_ARM_DEREF) || has_internal_attr(e, &ON_DEREF))
-                && only_fires_on_clock(inner, clocked)
-        }
-        ExprKind::Array { args }
-        | ExprKind::List { args }
-        | ExprKind::Tuple { args }
-        | ExprKind::Variant { args, .. }
-        | ExprKind::StringInterpolate { args }
-        | ExprKind::Any { args } => args.iter().all(|a| only_fires_on_clock(a, clocked)),
-        ExprKind::Map { args } => args.iter().all(|(k, v)| {
-            only_fires_on_clock(k, clocked) && only_fires_on_clock(v, clocked)
-        }),
-        ExprKind::Struct(s) => {
-            s.args.iter().all(|(_, v)| only_fires_on_clock(v, clocked))
-        }
-        ExprKind::StructWith(s) => {
-            only_fires_on_clock(&s.source, clocked)
-                && s.replace.iter().all(|(_, v)| only_fires_on_clock(v, clocked))
-        }
-        ExprKind::ArrayRef { source, i } => {
-            only_fires_on_clock(source, clocked) && only_fires_on_clock(i, clocked)
-        }
-        ExprKind::MapRef { source, key } => {
-            only_fires_on_clock(source, clocked) && only_fires_on_clock(key, clocked)
-        }
-        ExprKind::ArraySlice { source, start, end } => {
-            only_fires_on_clock(source, clocked)
-                && start.as_ref().is_none_or(|x| only_fires_on_clock(x, clocked))
-                && end.as_ref().is_none_or(|x| only_fires_on_clock(x, clocked))
-        }
-        ExprKind::Select(s) => {
-            only_fires_on_clock(&s.arg, clocked)
-                && s.arms.iter().all(|(p, body)| {
-                    let mut inner = clocked.clone();
-                    p.structure_predicate.with_names(&mut |n| {
-                        inner.insert(n.clone());
-                    });
-                    p.guard.as_ref().is_none_or(|g| only_fires_on_clock(g, &inner))
-                        && only_fires_on_clock(body, &inner)
-                })
-        }
-        ExprKind::Block { exprs } => {
-            let mut inner = clocked.clone();
-            let Some((tail, stmts)) = exprs.split_last() else {
-                return true;
-            };
-            for st in stmts {
-                if let ExprKind::Bind(b) = &st.kind {
-                    let ok = b.kind == BindKind::Plain
-                        && only_fires_on_clock(&b.value, &inner);
-                    b.pattern.with_names(&mut |n| {
-                        if ok {
-                            inner.insert(n.clone());
-                        } else {
-                            inner.remove(n);
-                        }
-                    });
-                }
-            }
-            only_fires_on_clock(tail, &inner)
-        }
-        _ => false,
-    })
-}
-
-/// Tag immutable `let` bindings in this `on` block (never entering lambdas or
-/// nested `on`/`seq`/`fresh`/modules) whose RHS fires strictly on this block's
-/// clock with [`ON_QUIET`]. Must run before `strip_live`.
-fn mark_quiet_expr(e: &Expr, clocked: &mut AHashSet<ArcStr>) -> Expr {
-    ensure_sufficient(|| match &e.kind {
-        ExprKind::Lambda(_)
-        | ExprKind::Seq(_)
-        | ExprKind::Fresh(_)
-        | ExprKind::Module { .. } => e.clone(),
-        ExprKind::Bind(b) => {
-            let value = mark_quiet_expr(&b.value, clocked);
-            let quiet = b.kind == BindKind::Plain && only_fires_on_clock(&value, clocked);
-            b.pattern.with_names(&mut |n| {
-                if quiet {
-                    clocked.insert(n.clone());
-                } else {
-                    clocked.remove(n);
-                }
-            });
-            let bind = BindExpr { value, ..(**b).clone() };
-            let out = renewed(e, ExprKind::Bind(Arc::new(bind)));
-            match quiet {
-                true => with_internal_attr(out, ON_QUIET),
-                false => out,
-            }
-        }
-        ExprKind::Block { exprs } => {
-            let mut inner = clocked.clone();
-            let exprs = mark_quiet_stmts(exprs, &mut inner);
-            renewed(e, ExprKind::Block { exprs })
-        }
-        ExprKind::Select(s) => {
-            let arg = Arc::new(mark_quiet_expr(&s.arg, clocked));
-            let arg_clocked = only_fires_on_clock(&arg, clocked);
-            let arms = Arc::from_iter(s.arms.iter().map(|(p, body)| {
-                let mut inner = clocked.clone();
-                p.structure_predicate.with_names(&mut |n| {
-                    if arg_clocked {
-                        inner.insert(n.clone());
-                    } else {
-                        inner.remove(n);
-                    }
-                });
-                let mut p = p.clone();
-                p.guard = p.guard.as_ref().map(|g| mark_quiet_expr(g, &mut inner));
-                let body = mark_quiet_expr(body, &mut inner);
-                (p, body)
-            }));
-            renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
-        }
-        _ => e.map_children(&mut |c| mark_quiet_expr(c, clocked)),
-    })
-}
-
-fn mark_quiet_stmts(stmts: &[Expr], clocked: &mut AHashSet<ArcStr>) -> Arc<[Expr]> {
-    Arc::from_iter(stmts.iter().map(|s| mark_quiet_expr(s, clocked)))
 }
 
 /// Every name a `let` or a select arm of `body` binds outside lambdas.
@@ -1023,24 +847,6 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         pulsed: false,
     };
     let body = clocked_stmts(&body, &mut fired);
-    let pulse = ArcStr::from(format_compact!("{PULSE}{id}").as_str());
-    let mut quiet_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
-    quiet_names.insert(clock.clone());
-    quiet_names.insert(pulse.clone());
-    if let SeqTrigger::Bind(b) = trigger
-        && b.kind == BindKind::Plain
-    {
-        b.pattern.with_names(&mut |n| {
-            quiet_names.insert(n.clone());
-        });
-    }
-    for (cell, _) in samples.iter() {
-        quiet_names.insert(cell.clone());
-    }
-    for (cell, _) in &fired.fired {
-        quiet_names.insert(cell.clone());
-    }
-    let body = mark_quiet_stmts(&body, &mut quiet_names);
     let body: LPooled<Vec<Expr>> = body.iter().map(strip_live).collect();
     for (_, c) in fired.fired.iter_mut() {
         *c = strip_live(c);
@@ -1051,13 +857,11 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     fired.fired.iter().for_each(|(_, c)| names_read(c, &mut used));
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
     out.push(with_internal_attr(
-        with_internal_attr(
-            let_bind(pos, &clock, None, trigger.expr().clone()),
-            ON_TRIGGER,
-        ),
-        ON_QUIET,
+        let_bind(pos, &clock, None, trigger.expr().clone()),
+        ON_TRIGGER,
     ));
     if fired.pulsed || seq.body.iter().any(calls) {
+        let pulse = format_compact!("{PULSE}{id}");
         let null_expr = ExprKind::Constant(Value::Null).to_expr(pos);
         out.push(with_internal_attr(
             let_bind(pos, &pulse, None, at(&clock, null_expr)),
@@ -1065,33 +869,23 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         ));
     }
     if let SeqTrigger::Bind(b) = trigger {
-        let pat_bind = let_pat(
+        out.push(let_pat(
             pos,
             b.kind,
             b.pattern.clone(),
             b.typ.clone(),
             at(&clock, r#ref(pos, &clock)),
-        );
-        out.push(match b.kind == BindKind::Plain {
-            true => with_internal_attr(pat_bind, ON_QUIET),
-            false => pat_bind,
-        })
+        ))
     }
     for (cell, read) in samples.drain(..) {
         if used.contains(&cell) {
             let pos = read.pos;
-            out.push(with_internal_attr(
-                let_bind(pos, &cell, None, at(&clock, read)),
-                ON_QUIET,
-            ));
+            out.push(let_bind(pos, &cell, None, at(&clock, read)));
         }
     }
     for (cell, constant) in fired.fired.drain(..) {
         let pos = constant.pos;
-        out.push(with_internal_attr(
-            let_bind(pos, &cell, None, at(&clock, constant)),
-            ON_QUIET,
-        ))
+        out.push(let_bind(pos, &cell, None, at(&clock, constant)))
     }
     out.extend(body.iter().cloned());
     Ok(with_internal_attr(block(pos, out.drain(..)), ON_BLOCK))

@@ -109,14 +109,12 @@ impl Scope {
 
 /// One compiled `on` block's dynamic scope identity, chained to any
 /// enclosing `on` block so nested `on` blocks match outer definitions too,
-/// together with its latched event pulse binding (`#onh`) when present, the
-/// enclosing call clock saved across the block's trigger, and the bindings
-/// driven strictly by this block's clock (delivered quietly to foreign calls).
+/// together with its latched event pulse binding (`#onh`) when present and the
+/// enclosing call clock saved across the block's trigger.
 struct OnNode {
     parent: Option<OnScope>,
     clock: OnceLock<BindId>,
     outer_call: Option<BindId>,
-    quiet: Mutex<SmallVec<[BindId; 8]>>,
 }
 
 impl Drop for OnNode {
@@ -136,29 +134,15 @@ pub(crate) struct OnScope(Arc<OnNode>);
 
 impl OnScope {
     pub(crate) fn new(parent: Option<OnScope>, outer_call: Option<BindId>) -> Self {
-        Self(Arc::new(OnNode {
-            parent,
-            clock: OnceLock::new(),
-            outer_call,
-            quiet: Mutex::new(SmallVec::new()),
-        }))
+        Self(Arc::new(OnNode { parent, clock: OnceLock::new(), outer_call }))
     }
 
-    pub(crate) fn with_clock(
-        parent: Option<OnScope>,
-        clock: Option<BindId>,
-        quiet: SmallVec<[BindId; 8]>,
-    ) -> Self {
+    pub(crate) fn with_clock(parent: Option<OnScope>, clock: Option<BindId>) -> Self {
         let cell = OnceLock::new();
         if let Some(id) = clock {
             let _ = cell.set(id);
         }
-        Self(Arc::new(OnNode {
-            parent,
-            clock: cell,
-            outer_call: None,
-            quiet: Mutex::new(quiet),
-        }))
+        Self(Arc::new(OnNode { parent, clock: cell, outer_call: None }))
     }
 
     pub(crate) fn set_clock(&self, id: BindId) {
@@ -171,18 +155,6 @@ impl OnScope {
 
     pub(crate) fn outer_call(&self) -> Option<BindId> {
         self.0.outer_call
-    }
-
-    pub(crate) fn record_quiet(&self, id: BindId) {
-        self.0.quiet.lock().push(id);
-    }
-
-    pub(crate) fn extend_quiet(&self, out: &mut Vec<BindId>) {
-        out.extend_from_slice(&self.0.quiet.lock());
-    }
-
-    pub(crate) fn quiet_snapshot(&self) -> SmallVec<[BindId; 8]> {
-        self.0.quiet.lock().clone()
     }
 
     pub(crate) fn identity(&self) -> usize {
@@ -200,10 +172,7 @@ impl OnScope {
 
 impl Debug for OnScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OnScope")
-            .field("clock", &self.clock())
-            .field("quiet", &*self.0.quiet.lock())
-            .finish()
+        f.debug_struct("OnScope").field("clock", &self.clock()).finish()
     }
 }
 

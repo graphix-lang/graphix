@@ -134,10 +134,10 @@ fn fallible_and_stateful_expressions_are_not_hoisted_out_of_arms() {
     assert_eq!(count_attr(&d, &ON_CLOCK), 1);
 }
 
-/// Zero-arg calls written directly as an arm's value get `#on-arm-sample`,
-/// while bare constants in arm-value position remain bare.
+/// Zero-arg calls in arm values and arm guards get `#on-arm-sample`,
+/// while bare constants and `&a` arm values remain bare.
 #[test]
-fn zero_arg_call_as_arm_value_gets_arm_sample() {
+fn zero_arg_call_in_arm_value_and_guard_gets_arm_sample() {
     let l = lowered("on key { b <- select key { `Inc => nb(), `Dec => pb(), _ => 0 } }");
     assert!(l.contains("`Inc => #onh ~! nb()"), "{l}");
     assert!(l.contains("`Dec => #onh ~! pb()"), "{l}");
@@ -148,6 +148,20 @@ fn zero_arg_call_as_arm_value_gets_arm_sample() {
     let d = crate::expr::seq::desugar(&e, &Env::default(), &ModPath::root()).unwrap();
     assert_eq!(count_attr(&d, &ON_ARM_SAMPLE), 2);
     assert_eq!(count_attr(&d, &ON_CLOCK), 1);
+
+    let g = lowered("on key { select key { _ if more() => `Stop, _ => `Continue } }");
+    assert!(g.contains("_ if #onh ~! more() =>"), "{g}");
+    let ge = parse_one("on key { select key { _ if more() => `Stop, _ => `Continue } }")
+        .unwrap();
+    let gd = crate::expr::seq::desugar(&ge, &Env::default(), &ModPath::root()).unwrap();
+    assert_eq!(count_attr(&gd, &ON_ARM_SAMPLE), 1);
+    assert_eq!(count_attr(&gd, &ON_CLOCK), 1);
+
+    let br = lowered("on k { select live(show) { true => &a, false => &b } }");
+    assert!(br.contains("true => &a, false => &b"), "{br}");
+    let be = parse_one("on k { select live(show) { true => &a, false => &b } }").unwrap();
+    let bd = crate::expr::seq::desugar(&be, &Env::default(), &ModPath::root()).unwrap();
+    assert_eq!(count_attr(&bd, &ON_ARM_SAMPLE), 0);
 }
 
 /// A call none of whose arguments fires is issued by the event: each
@@ -434,55 +448,5 @@ fn deref_marks_carry_no_args_and_emit_pulse() {
         });
         let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
         assert!(!text.contains("#on-"), "a mark is printed: {text}");
-    }
-}
-
-/// Only bindings driven strictly by the `on` block's clock get `#on-quiet`;
-/// `live(...)`, `let mut`-derived, call-derived, and nested-lambda bindings do not.
-#[test]
-fn on_quiet_marks_only_clock_driven_bindings() {
-    let mut env = Env::default();
-    let root = ModPath::root();
-    let ori = Arc::new(Origin::default());
-    for name in ["k", "r", "p", "v", "rows", "idx"] {
-        env.bind_variable(&root, name, Type::Bottom, Default::default(), ori.clone());
-    }
-    let src = r#"on k {
-        let qr = r;
-        let qv = &v;
-        let rp = &rows[idx];
-        let q_live = live(p);
-        let a_live = live(v) + 1;
-        let mut st = 0;
-        st <- live(v);
-        let y_mut = st + 1;
-        let make = |arg: &i64| { let local_y = *arg + 1; |b: i64| local_y + b };
-        let from_call = make(live(&v));
-        (qr, qv, rp, q_live, a_live, y_mut, from_call)
-    }"#;
-    let e = parse_one(src).unwrap();
-    let l = crate::expr::seq::desugar(&e, &env, &root).unwrap();
-    let mut quiet = Vec::new();
-    let mut non_quiet = Vec::new();
-    l.fold((), &mut |(), x| {
-        if let ExprKind::Bind(b) = &x.kind {
-            let is_q = has_attr(x, &ON_QUIET);
-            b.pattern.with_names(&mut |n| {
-                if is_q {
-                    quiet.push(n.to_string());
-                } else {
-                    non_quiet.push(n.to_string());
-                }
-            });
-        }
-    });
-    for name in ["qr", "qv", "rp"] {
-        assert!(quiet.iter().any(|n| n == name), "{name} should be #on-quiet: {quiet:?}");
-    }
-    for name in ["q_live", "a_live", "st", "y_mut", "make", "local_y", "from_call"] {
-        assert!(
-            !quiet.iter().any(|n| n == name) && non_quiet.iter().any(|n| n == name),
-            "{name} must not be #on-quiet (quiet={quiet:?}, non_quiet={non_quiet:?})"
-        );
     }
 }

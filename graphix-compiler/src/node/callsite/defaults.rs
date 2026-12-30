@@ -8,20 +8,16 @@ use crate::{
         emit::{BodyCx, CompiledExpr},
     },
     image::{
-        self, ImageBuf,
+        ImageBuf,
         nodes::{NodeTag, decode_node, put_tag},
     },
     node::{
         VarRead, WakeBit,
         compiler::compile,
         delivered_view,
-        lambda::{
-            DefOrigin, InstanceTypes, LambdaDef, call_clocked, collect_quiet_captures,
-            keeps_call_clock, with_quiet_captures,
-        },
+        lambda::{DefOrigin, InstanceTypes, LambdaDef, call_clocked, keeps_call_clock},
         read_var_by,
     },
-    scope::OnScope,
     typ::{FnType, Type, bounds, tvar::Level},
     wrap,
 };
@@ -40,8 +36,6 @@ pub(crate) struct ClockedDefault {
     clock: Option<BindId>,
     outer: Option<(BindId, ExprId)>,
     outer_reader: Option<crate::prune::Reader>,
-    quiet_captures: Box<[BindId]>,
-    quiet_on: Option<(Option<OnScope>, Option<OnScope>)>,
     slept: WakeBit,
     inner: Node,
 }
@@ -51,8 +45,6 @@ impl ClockedDefault {
         ctx: &mut CompileCtx,
         clock: Option<BindId>,
         outer: Option<(BindId, ExprId)>,
-        quiet_captures: Box<[BindId]>,
-        quiet_on: Option<(Option<OnScope>, Option<OnScope>)>,
         inner: Node,
     ) -> Node {
         let outer_reader = outer.map(|(outer_id, tid)| {
@@ -60,19 +52,11 @@ impl ClockedDefault {
             ctx.record_reader(outer_id, reader.clone());
             reader
         });
-        Node::new(Self {
-            clock,
-            outer,
-            outer_reader,
-            quiet_captures,
-            quiet_on,
-            slept: WakeBit::default(),
-            inner,
-        })
+        Node::new(Self { clock, outer, outer_reader, slept: WakeBit::default(), inner })
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        self.clock.is_some() || !self.quiet_captures.is_empty()
+        self.clock.is_some()
     }
 
     pub(crate) fn image_decode(
@@ -81,7 +65,6 @@ impl ClockedDefault {
     ) -> Result<Node, PackError> {
         let clock = Option::<BindId>::decode(buf)?;
         let outer = Option::<(BindId, ExprId)>::decode(buf)?;
-        let quiet_captures = Vec::<BindId>::decode(buf)?.into_boxed_slice();
         let inner = decode_node(ctx, buf)?;
         let outer_reader = outer.map(|(outer_id, tid)| {
             let reader = ctx.late_reader(tid);
@@ -92,8 +75,6 @@ impl ClockedDefault {
             clock,
             outer,
             outer_reader,
-            quiet_captures,
-            quiet_on: None,
             slept: WakeBit::default(),
             inner,
         }))
@@ -146,7 +127,7 @@ impl ClockedDefault {
 
 impl Update for ClockedDefault {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        with_quiet_captures(ctx, &self.quiet_captures, |ctx| self.inner.update(ctx))
+        self.inner.update(ctx)
     }
 
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
@@ -202,12 +183,6 @@ impl Update for ClockedDefault {
                 ctx.discard_reader(outer_id, reader);
             }
         }
-        if let Some((def_on, call_on)) = self.quiet_on.take() {
-            let mut refs = Refs::default();
-            self.inner.refs(&mut refs);
-            self.quiet_captures =
-                collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
-        }
         Ok(())
     }
 
@@ -256,7 +231,6 @@ impl Update for ClockedDefault {
         put_tag(NodeTag::ClockedDefault, buf);
         self.clock.encode(buf)?;
         self.outer.encode(buf)?;
-        image::slice_encode(&self.quiet_captures, buf)?;
         self.inner.image_encode(buf)
     }
 
@@ -348,12 +322,10 @@ pub(super) fn checked_default(
     let restored = f.restore_captures(&mut ctx.env);
     let mut env = f.env.called_in(&scope.load);
     kept.apply(ctx, &mut env);
-    let def_on_scope = f.scope.dynamic.on_scope();
-    let in_on = match def_on_scope {
+    let in_on = match f.scope.dynamic.on_scope() {
         Some(os) => scope.dynamic.has_on_scope(os),
         None => scope.dynamic.on_scope().is_some(),
     };
-    let call_on_scope = in_on.then(|| scope.dynamic.on_scope()).flatten();
     let (own_clock, outer_clock, dynamic) = match in_on {
         true => {
             let has_call = call_clocked(expr);
@@ -434,28 +406,10 @@ pub(super) fn checked_default(
                         );
                     }
                 }
-                let kept_clock =
-                    own_clock.filter(|&clock| keeps_call_clock(&ctx.env, &node, clock));
-                let mut refs = Refs::default();
-                node.refs(&mut refs);
-                let quiet_captures =
-                    collect_quiet_captures(def_on_scope, call_on_scope, &refs);
-                let foreign_on = def_on_scope
-                    .is_some_and(|os| !call_on_scope.is_some_and(|c| c.same(os)));
-                if kept_clock.is_some()
-                    || !quiet_captures.is_empty()
-                    || (foreign_on && call_clocked(expr))
+                if let Some(clock) = own_clock
+                    && keeps_call_clock(&ctx.env, &node, clock)
                 {
-                    let outer = kept_clock.and(outer_clock);
-                    let quiet_on = Some((def_on_scope.cloned(), call_on_scope.cloned()));
-                    return Ok(ClockedDefault::new(
-                        ctx,
-                        kept_clock,
-                        outer,
-                        quiet_captures,
-                        quiet_on,
-                        node,
-                    ));
+                    return Ok(ClockedDefault::new(ctx, Some(clock), outer_clock, node));
                 }
                 Ok(node)
             }

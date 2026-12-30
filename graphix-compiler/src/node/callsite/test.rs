@@ -191,7 +191,6 @@ fn materialize_arity_mismatch_drops_decoder_lock_before_delete() -> Result<()> {
         image::lexical_encode(&crate::env::Lexical::default(), &mut buf)?;
         Option::<crate::BindId>::None.encode(&mut buf)?;
         Option::<(crate::BindId, ExprId)>::None.encode(&mut buf)?;
-        image::slice_encode::<crate::BindId>(&[], &mut buf)?;
         Ok(at)
     })
     .expect("encode instance");

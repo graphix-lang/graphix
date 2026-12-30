@@ -110,19 +110,9 @@ pub struct GXLambda {
     /// top id, forwarded into `on_call` so nested constant-arg lambdas also
     /// fire on their enclosing lambda's calls.
     outer_on_call: Option<(BindId, ExprId)>,
-    /// Foreign `on`-block captures masked to `Tag::MOVED` during updates.
-    quiet: Option<Box<QuietState>>,
 }
 
-/// Foreign `on`-block captures masked to `Tag::MOVED` during body updates,
-/// boxed on [`GXLambda`] so lambdas outside `on` blocks pay one null pointer.
-#[derive(Debug)]
-struct QuietState {
-    captures: Box<[BindId]>,
-    on: Option<(Option<crate::scope::OnScope>, Option<crate::scope::OnScope>)>,
-}
-
-// CR claude for claude: [bug/high] The fix for (rev1230-04) and (rev1230-11) hides the
+// XCR claude for claude: [bug/high] The fix for (rev1230-04) and (rev1230-11) hides the
 // fires of a block's own bindings from a function written in the block and called
 // elsewhere. That was my suggestion there, and it breaks more than it mends. (1) A
 // `seq` step that calls such a function never gets an answer: `on click { save(#label:
@@ -148,112 +138,13 @@ struct QuietState {
 // 2026-12-29 gemini: Eric ruled (2026-12-29, D110): (a) hide nothing; drop the
 // quiet-capture mask so a function written in an on block behaves like any other
 // function whose captures are live where it is called.
-/// External captures in `refs` that are strictly clocked by a foreign `on`
-/// block (not `call_on`).
-pub(in crate::node) fn collect_quiet_captures(
-    def_on: Option<&crate::scope::OnScope>,
-    call_on: Option<&crate::scope::OnScope>,
-    refs: &Refs,
-) -> Box<[BindId]> {
-    let mut foreign: LPooled<Vec<BindId>> = LPooled::take();
-    let mut cur = def_on.cloned();
-    while let Some(os) = cur {
-        if !call_on.is_some_and(|a| a.same(&os)) {
-            os.extend_quiet(&mut foreign);
-        }
-        cur = os.parent();
-    }
-    if foreign.is_empty() {
-        return Box::default();
-    }
-    foreign.sort_unstable();
-    foreign.dedup();
-    let mut out: LPooled<Vec<BindId>> = LPooled::take();
-    refs.with_refs(|id| {
-        if !refs.bound.contains(&id) && foreign.binary_search(&id).is_ok() {
-            out.push(id);
-        }
-    });
-    out.sort_unstable();
-    out.dedup();
-    out.drain(..).collect()
-}
-
-fn quiet_moved(tv: &TagValue) -> TagValue {
-    match tv.tag().is_bottom() {
-        true => TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true)),
-        false => TagValue::tagged(tv.value_cloned(), Tag::MOVED),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn mask_quiet_captures(
-    ctx: &mut ExecCtx<'_>,
-    ids: &[BindId],
-) -> LPooled<Vec<(BindId, crate::branch::Prior<TagValue>)>> {
-    let cycle = ctx.rt.cycle();
-    let mut saved: LPooled<Vec<(BindId, crate::branch::Prior<TagValue>)>> =
-        LPooled::take();
-    for &id in ids {
-        let quiet = if let Some(tv) = ctx.event.variables.get(&id) {
-            tv.tag().triggers().then(|| quiet_moved(tv))
-        } else {
-            let var = ctx.event.variables.var_of(id);
-            let same_cycle = ctx.rt.store_get_var(var).and_then(|(tv, stamp)| {
-                (stamp.delivered_in(cycle) && tv.tag().triggers())
-                    .then(|| quiet_moved(tv))
-            });
-            same_cycle.or_else(|| {
-                let late = ctx.event.late.as_ref()?;
-                let _ = late.get(&var.id())?;
-                let (tv, _) = ctx.rt.store_get_var(var)?;
-                Some(quiet_moved(tv))
-            })
-        };
-        if let Some(qtv) = quiet {
-            let prior = ctx.event.variables.put(id, qtv);
-            saved.push((id, prior));
-        }
-    }
-    saved
-}
-
-#[cold]
-#[inline(never)]
-fn restore_quiet_captures(
-    ctx: &mut ExecCtx<'_>,
-    mut saved: LPooled<Vec<(BindId, crate::branch::Prior<TagValue>)>>,
-) {
-    for (id, prior) in saved.drain(..).rev() {
-        ctx.event.variables.put_back(id, prior);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn with_quiet_captures_slow<R>(
-    ctx: &mut ExecCtx<'_>,
-    ids: &[BindId],
-    f: impl FnOnce(&mut ExecCtx<'_>) -> R,
-) -> R {
-    let saved = mask_quiet_captures(ctx, ids);
-    let res = f(ctx);
-    restore_quiet_captures(ctx, saved);
-    res
-}
-
-/// Run `f` with any triggering deliveries of `ids` masked to `Tag::MOVED`
-/// in `ctx.event.variables`, restoring the overlay afterward.
-#[inline]
-pub(in crate::node) fn with_quiet_captures<R>(
-    ctx: &mut ExecCtx<'_>,
-    ids: &[BindId],
-    f: impl FnOnce(&mut ExecCtx<'_>) -> R,
-) -> R {
-    if ids.is_empty() { f(ctx) } else { with_quiet_captures_slow(ctx, ids, f) }
-}
-
+// 2026-12-29 gemini: Dropped the quiet-capture mask (#on-quiet, QuietState,
+// OnScope::quiet, collect_quiet_captures/with_quiet_captures) per Eric D110(a) so
+// lambdas written in an on block keep their captures live where called; updated on_twin
+// Hand oracle, design/on_blocks.md, and existing on_blocks expectations. Pinned by
+// lang::on_blocks::rev1231_04_on_lambda_captures_stay_live_in_seq_loops_and_native,
+// on_callback_program_image_round_trips, and on_twin_soak_300_seeds (0/300
+// divergences).
 /// Whether `e`, a lambda's body (or default), may run a clocked deref on a
 /// call clock: a marked deref directly, a call (which may invoke a helper or
 /// callback that reads through a reference), or a nested block whose trigger
@@ -455,15 +346,6 @@ impl GXLambda {
         loop_callback(&self.body)
     }
 
-    fn quiet_captures(&self) -> &[BindId] {
-        self.quiet.as_deref().map_or(&[], |q| &q.captures)
-    }
-
-    /// Whether this instance masks foreign `on`-block captures during updates.
-    pub(crate) fn has_quiet_captures(&self) -> bool {
-        !self.quiet_captures().is_empty()
-    }
-
     /// Argument-binding patterns, parallel to `self.typ().args`.
     pub fn args(&self) -> &[StructPatternNode] {
         &self.args
@@ -580,8 +462,7 @@ impl Apply for GXLambda {
         self.self_call.lock().encode(buf)?;
         lexical_encode(&self.env, buf)?;
         self.on_call.encode(buf)?;
-        self.outer_on_call.encode(buf)?;
-        image::slice_encode(self.quiet_captures(), buf)
+        self.outer_on_call.encode(buf)
     }
 
     fn view(&self) -> ApplyView<'_> {
@@ -678,14 +559,7 @@ impl Apply for GXLambda {
             NodeView::MapQ(_) | NodeView::FoldQ(_) => ctx.fork,
             _ => ctx.fork.body(),
         };
-        let res = ctx.with_fork_flags(flags, |ctx| match self.quiet.as_deref() {
-            Some(q) if !q.captures.is_empty() => {
-                with_quiet_captures_slow(ctx, &q.captures, |ctx| {
-                    self.body.update(ctx).clone()
-                })
-            }
-            _ => self.body.update(ctx).clone(),
-        });
+        let res = ctx.with_fork_flags(flags, |ctx| self.body.update(ctx).clone());
         self.resident.set(res)
     }
 
@@ -759,28 +633,15 @@ impl Apply for GXLambda {
         let body = &mut self.body;
         let res = ctx.with_restored(env, |ctx| wrap!(body, body.typecheck1(ctx)));
         elab_audit::leave(ctx.def_gate_depth, "typecheck1", self.body.spec(), &res);
-        if res.is_ok() {
-            if let Some(clock) = self.on_call
-                && !keeps_call_clock(&ctx.env, &self.body, clock)
-            {
-                if let Some((id, reader)) = self.outer_clock_reader() {
-                    ctx.discard_reader(id, reader);
-                }
-                self.on_call = None;
-                self.outer_on_call = None;
+        if res.is_ok()
+            && let Some(clock) = self.on_call
+            && !keeps_call_clock(&ctx.env, &self.body, clock)
+        {
+            if let Some((id, reader)) = self.outer_clock_reader() {
+                ctx.discard_reader(id, reader);
             }
-            if let Some((def_on, call_on)) = self.quiet.as_mut().and_then(|q| q.on.take())
-            {
-                let mut refs = Refs::default();
-                self.refs(&mut refs);
-                let captures =
-                    collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
-                if captures.is_empty() {
-                    self.quiet = None;
-                } else if let Some(q) = self.quiet.as_mut() {
-                    q.captures = captures;
-                }
-            }
+            self.on_call = None;
+            self.outer_on_call = None;
         }
         res
     }
@@ -790,12 +651,6 @@ impl Apply for GXLambda {
         callsite: &CallSite,
         cx: &mut BodyCx,
     ) -> Result<Option<CompiledExpr>> {
-        if self.inline_callback().is_some_and(GXLambda::has_quiet_captures) {
-            return Err(fusion::blocker(
-                callsite.spec(),
-                "collection callback quiets foreign on-block captures".into(),
-            ));
-        }
         let recursion =
             callsite.recursion_callback().or_else(|| callsite.shared_loop_callback(self));
         let res = match self.body.view() {
@@ -887,7 +742,6 @@ impl GXLambda {
         charged: ActivationCharge,
         on_call: Option<BindId>,
         outer_on_call: Option<(BindId, ExprId)>,
-        quiet_captures: Box<[BindId]>,
     ) -> Self {
         Self {
             slept: WakeBit::default(),
@@ -904,8 +758,6 @@ impl GXLambda {
             charged,
             on_call,
             outer_on_call,
-            quiet: (!quiet_captures.is_empty())
-                .then(|| Box::new(QuietState { captures: quiet_captures, on: None })),
         }
     }
 
@@ -1038,15 +890,6 @@ impl GXLambda {
         }
         if let Some((id, reader)) = instance.outer_clock_reader() {
             ctx.record_reader(id, reader);
-        }
-        if !is_def && def_on.is_some() {
-            let call_on = in_on.then(|| scope.dynamic.on_scope().cloned()).flatten();
-            let mut refs = Refs::default();
-            instance.refs(&mut refs);
-            let captures =
-                collect_quiet_captures(def_on.as_ref(), call_on.as_ref(), &refs);
-            instance.quiet =
-                Some(Box::new(QuietState { captures, on: Some((def_on, call_on)) }));
         }
         if let Some(types) = types
             && matches!(instance.typing, Typing::Substituted(..))
@@ -1190,7 +1033,6 @@ impl GXLambda {
             ActivationCharge::born(),
             on_call,
             outer_on_call,
-            Box::default(),
         ))
     }
 
@@ -1210,7 +1052,6 @@ impl GXLambda {
         let env = lexical_decode(buf)?;
         let on_call = Option::<BindId>::decode(buf)?;
         let outer_on_call = Option::<(BindId, ExprId)>::decode(buf)?;
-        let quiet_captures = Vec::<BindId>::decode(buf)?.into_boxed_slice();
         // an image holds compile-time instances, which no cycle charged
         let instance = Self::with(
             id,
@@ -1224,7 +1065,6 @@ impl GXLambda {
             ActivationCharge::none(),
             on_call,
             outer_on_call,
-            quiet_captures,
         );
         if let Some((id, reader)) = instance.outer_clock_reader() {
             ctx.record_reader(id, reader);

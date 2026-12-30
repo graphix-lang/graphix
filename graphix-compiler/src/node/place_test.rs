@@ -268,10 +268,9 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         assert_eq!(count_readers(&state, id), 1);
     }
 
-    // 2. GXLambda::image_decode with outer_on_call and quiet_captures
+    // 2. GXLambda::image_decode with outer_on_call
     let outer_id = BindId::new();
     let on_call_id = BindId::new();
-    let quiet_id = BindId::new();
     let ftype = TypArc::new(crate::typ::FnType::default());
     let mut enc = ImageEncoder::new();
     let mut buf = ImageBuf::default();
@@ -287,8 +286,7 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
         Option::<crate::node::lambda::SelfCall>::None.encode(&mut buf)?;
         crate::image::lexical_encode(&crate::env::Lexical::default(), &mut buf)?;
         Some(on_call_id).encode(&mut buf)?;
-        Some((outer_id, ExprId::new())).encode(&mut buf)?;
-        crate::image::slice_encode::<BindId>(&[quiet_id], &mut buf)
+        Some((outer_id, ExprId::new())).encode(&mut buf)
     })
     .unwrap();
     let body_len = buf.len();
@@ -309,7 +307,6 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
             let mut slice = &bytes[..body_len];
             GXLambda::image_decode(&mut ctx, &mut slice).unwrap()
         });
-        assert!(gxl.has_quiet_captures());
         ctx.drop_deferred();
         let mut refs = crate::Refs::default();
         gxl.refs(&mut refs);
@@ -327,7 +324,6 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
             let mut slice = &bytes[..body_len];
             GXLambda::image_decode(&mut ctx, &mut slice).unwrap()
         });
-        assert!(gxl.has_quiet_captures());
         let mut refs = crate::Refs::default();
         gxl.refs(&mut refs);
         let id = first_ref(&refs);
@@ -340,13 +336,11 @@ fn image_decode_records_on_clock_readers_for_rollback() -> Result<()> {
     // 3. ClockedDefault::image_decode with outer reader rollback & active flag
     let cd_clock = BindId::new();
     let cd_outer = BindId::new();
-    let cd_quiet = BindId::new();
     let mut enc = ImageEncoder::new();
     let mut buf = ImageBuf::default();
     EncodeImage::with(&mut enc, || -> Result<(), PackError> {
         Some(cd_clock).encode(&mut buf)?;
         Some((cd_outer, ExprId::new())).encode(&mut buf)?;
-        crate::image::slice_encode::<BindId>(&[cd_quiet], &mut buf)?;
         Nop::new(Type::Bottom).image_encode(&mut buf)
     })
     .unwrap();
