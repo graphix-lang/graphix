@@ -10,7 +10,7 @@ use crate::{
     dbgenv::gxdbg_effect,
     effects::LambdaFacts,
     env::{Env, TraitMethodDef, TraitMethodRef, scope_is_under},
-    expr::{Expr, ExprKind},
+    expr::{Expr, ExprKind, ModPath},
     fusion,
     node::{
         callsite::{ArgKey, ArgStage, CallSite, static_builtin},
@@ -130,6 +130,8 @@ fn record_scheme_arg(out: &mut AHashMap<usize, Type>, slot: usize, actual: &Type
     }
 }
 
+type SeenRefPairs = LPooled<AHashMap<(bool, ModPath), SmallVec<[(Type, Type); 2]>>>;
+
 fn match_scheme_args(
     formal: &Type,
     actual: &Type,
@@ -137,10 +139,11 @@ fn match_scheme_args(
     out: &mut AHashMap<usize, Type>,
 ) {
     let mut seen_slots = SmallVec::<[usize; 8]>::new();
-    match_scheme_args_in(formal, actual, env, out, &mut seen_slots);
+    let mut seen_refs: SeenRefPairs = LPooled::take();
+    match_scheme_args_in(formal, actual, env, out, &mut seen_slots, &mut seen_refs);
 }
 
-// CR claude for claude: [bug/critical] The build runs out of memory on a program the
+// XCR claude for claude: [bug/critical] The build runs out of memory on a program the
 // check accepts: a function with an optional recursive record as a parameter or a
 // result, `let get = |t: [null, Node<'b>], d| opt::or_default(t, d)`. ee2c0d2c3 builds
 // it. `match_scheme_args_in` opens an alias on whichever side is not a name, and the
@@ -150,12 +153,16 @@ fn match_scheme_args(
 // limit, with `--expand`. probe:
 // design/review-2026-12-26/repro/rev1231-03-build-eats-memory-optional-recursive-record.gx
 // (rev1231-03)
+// 2026-12-29 gemini: Memoized visited (formal, actual) pairs involving Type::Ref via
+// strictly_identical in match_scheme_args_in / match_signature_in (effects.rs). Pinned by
+// lang::types::rev1231_03_optional_recursive_record_in_generic_call_builds.
 fn match_scheme_args_in(
     formal: &Type,
     actual: &Type,
     env: &Env,
     out: &mut AHashMap<usize, Type>,
     seen_slots: &mut SmallVec<[usize; 8]>,
+    seen_refs: &mut SeenRefPairs,
 ) {
     crate::stack::ensure_sufficient(|| {
         let Some(actual_d) = actual.deref_cloned() else {
@@ -165,6 +172,20 @@ fn match_scheme_args_in(
             return;
         };
         let mut actual = &actual_d;
+        let ref_key = match (formal, actual) {
+            (Type::Ref(fr), _) => Some((true, fr.name.clone())),
+            (_, Type::Ref(ar)) => Some((false, ar.name.clone())),
+            _ => None,
+        };
+        if let Some(rk) = ref_key {
+            let bucket = seen_refs.entry(rk).or_default();
+            if bucket.iter().any(|(f, a)| {
+                strictly_identical(f, formal) && strictly_identical(a, actual)
+            }) {
+                return;
+            }
+            bucket.push((formal.clone(), actual.clone()));
+        }
         let expanded;
         if let Type::Ref(_) = actual
             && !matches!(formal, Type::Scheme(_) | Type::App(..) | Type::Ref(_))
@@ -177,7 +198,7 @@ fn match_scheme_args_in(
             && !matches!(formal, Type::Scheme(_))
         {
             for m in ms.iter() {
-                match_scheme_args_in(formal, m, env, out, seen_slots);
+                match_scheme_args_in(formal, m, env, out, seen_slots, seen_refs);
             }
             return;
         }
@@ -189,7 +210,9 @@ fn match_scheme_args_in(
                     seen_slots.push(addr);
                     for b in sr.bounds().iter() {
                         if b.has_scheme() {
-                            match_scheme_args_in(b, actual, env, out, seen_slots);
+                            match_scheme_args_in(
+                                b, actual, env, out, seen_slots, seen_refs,
+                            );
                         }
                     }
                     seen_slots.pop();
@@ -204,48 +227,56 @@ fn match_scheme_args_in(
                         {
                             matched_concrete = true;
                         } else if f.has_scheme() {
-                            match_scheme_args_in(f, actual, env, out, seen_slots);
+                            match_scheme_args_in(
+                                f, actual, env, out, seen_slots, seen_refs,
+                            );
                         }
                     }
                 }
                 if !matched_concrete {
                     for f in fs.iter() {
                         if matches!(f, Type::Scheme(_)) {
-                            match_scheme_args_in(f, actual, env, out, seen_slots);
+                            match_scheme_args_in(
+                                f, actual, env, out, seen_slots, seen_refs,
+                            );
                         }
                     }
                 }
             }
             Type::App(fc, fa) => {
                 if let Ok(Some((ac, aa))) = Type::app_split(actual, env) {
-                    match_scheme_args_in(fc, &ac, env, out, seen_slots);
-                    match_scheme_args_in(fa, &aa, env, out, seen_slots);
+                    match_scheme_args_in(fc, &ac, env, out, seen_slots, seen_refs);
+                    match_scheme_args_in(fa, &aa, env, out, seen_slots, seen_refs);
                 }
             }
             Type::Array(f) => {
                 if let Type::Array(a) = actual {
-                    match_scheme_args_in(f, a, env, out, seen_slots);
+                    match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                 }
             }
             Type::List(f) => {
                 if let Type::List(a) = actual {
-                    match_scheme_args_in(f, a, env, out, seen_slots);
+                    match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                 }
             }
             Type::Error(f) => {
                 if let Type::Error(a) = actual {
-                    match_scheme_args_in(f, a, env, out, seen_slots);
+                    match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                 }
             }
             Type::ByRef(_, f) => {
                 if let Type::ByRef(_, a) = actual {
-                    match_scheme_args_in(f, a, env, out, seen_slots);
+                    match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                 }
             }
             Type::Map(fm) => {
                 if let Type::Map(am) = actual {
-                    match_scheme_args_in(&fm.key, &am.key, env, out, seen_slots);
-                    match_scheme_args_in(&fm.value, &am.value, env, out, seen_slots);
+                    match_scheme_args_in(
+                        &fm.key, &am.key, env, out, seen_slots, seen_refs,
+                    );
+                    match_scheme_args_in(
+                        &fm.value, &am.value, env, out, seen_slots, seen_refs,
+                    );
                 }
             }
             Type::Tuple(fs) => {
@@ -253,7 +284,7 @@ fn match_scheme_args_in(
                     && fs.len() == as_.len()
                 {
                     for (f, a) in fs.iter().zip(as_.iter()) {
-                        match_scheme_args_in(f, a, env, out, seen_slots);
+                        match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                     }
                 }
             }
@@ -263,7 +294,7 @@ fn match_scheme_args_in(
                 {
                     for ((fnm, ft, _), (anm, at, _)) in fs.iter().zip(as_.iter()) {
                         if fnm == anm {
-                            match_scheme_args_in(ft, at, env, out, seen_slots);
+                            match_scheme_args_in(ft, at, env, out, seen_slots, seen_refs);
                         }
                     }
                 }
@@ -274,13 +305,13 @@ fn match_scheme_args_in(
                     && fs.len() == as_.len()
                 {
                     for (f, a) in fs.iter().zip(as_.iter()) {
-                        match_scheme_args_in(f, a, env, out, seen_slots);
+                        match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                     }
                 }
             }
             Type::Fn(f) => {
                 if let Type::Fn(a) = actual {
-                    match_signature_in(f, a, env, out, seen_slots);
+                    match_signature_in(f, a, env, out, seen_slots, seen_refs);
                 }
             }
             Type::Abstract { id: fid, params: fp } => {
@@ -289,7 +320,7 @@ fn match_scheme_args_in(
                     && fp.len() == ap.len()
                 {
                     for (f, a) in fp.iter().zip(ap.iter()) {
-                        match_scheme_args_in(f, a, env, out, seen_slots);
+                        match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                     }
                 }
             }
@@ -301,13 +332,13 @@ fn match_scheme_args_in(
                     };
                     if same && fr.params.len() == ar.params.len() {
                         for (f, a) in fr.params.iter().zip(ar.params.iter()) {
-                            match_scheme_args_in(f, a, env, out, seen_slots);
+                            match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
                         }
                     }
                 }
                 _ => {
                     if let Ok(f) = formal.lookup_ref(env) {
-                        match_scheme_args_in(&f, actual, env, out, seen_slots)
+                        match_scheme_args_in(&f, actual, env, out, seen_slots, seen_refs)
                     }
                 }
             },
@@ -348,7 +379,8 @@ fn match_signature(
     out: &mut AHashMap<usize, Type>,
 ) {
     let mut seen_slots = SmallVec::<[usize; 8]>::new();
-    match_signature_in(formal, actual, env, out, &mut seen_slots);
+    let mut seen_refs: SeenRefPairs = LPooled::take();
+    match_signature_in(formal, actual, env, out, &mut seen_slots, &mut seen_refs);
 }
 
 fn match_signature_in(
@@ -357,14 +389,15 @@ fn match_signature_in(
     env: &Env,
     out: &mut AHashMap<usize, Type>,
     seen_slots: &mut SmallVec<[usize; 8]>,
+    seen_refs: &mut SeenRefPairs,
 ) {
     for (f, a) in formal.args.iter().zip(actual.args.iter()) {
-        match_scheme_args_in(&f.typ, &a.typ, env, out, seen_slots);
+        match_scheme_args_in(&f.typ, &a.typ, env, out, seen_slots, seen_refs);
         if let (Some(f), Some(a)) = (f.kind.own_default(), a.kind.own_default()) {
-            match_scheme_args_in(f, a, env, out, seen_slots);
+            match_scheme_args_in(f, a, env, out, seen_slots, seen_refs);
         }
     }
-    match_scheme_args_in(&formal.rtype, &actual.rtype, env, out, seen_slots);
+    match_scheme_args_in(&formal.rtype, &actual.rtype, env, out, seen_slots, seen_refs);
 }
 
 /// Canonical snapshot of [`Used`] for memoization and cycle detection.

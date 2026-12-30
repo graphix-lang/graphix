@@ -323,7 +323,7 @@ impl Read {
     }
 }
 
-// CR claude for claude: [bug/critical] The check runs out of memory on ordinary
+// XCR claude for claude: [bug/critical] The check runs out of memory on ordinary
 // recursive types. `type Node<'a> = {next: [null, Node<'a>], v: 'a}; let push = |l, v|
 // -> Node<'a> {next: l, v: v}` takes 8 GB in 3 s, with or without a call; the fix round
 // of 12-28 (ee2c0d2c3) checks it in 0.2 s. So does a widget tree typed by its message
@@ -338,6 +338,10 @@ impl Read {
 // Pin both under a memory limit. probe:
 // design/review-2026-12-26/repro/rev1231-02-check-eats-memory-nullable-recursive-record.gx,
 // rev1231-02-check-eats-memory-message-tree.gx (rev1231-02)
+// 2026-12-29 gemini: Tracked opened union-flattening Type::Ref aliases in seen_refs inside
+// has_ambiguous_union_cell (contract.rs) and skipped recursing into members expanded from
+// an already-seen alias while still checking open_members_overlap. Pinned by
+// lang::types::rev1231_02_nullable_recursive_records_and_trees_check_in_bounds.
 /// Whether `t` contains a union whose open-cell routing is ambiguous: two or
 /// more open flattened union members can hold one value (overlapping heads or
 /// a bare variable that may hold the other member), or a parameterized trait /
@@ -463,44 +467,52 @@ fn has_ambiguous_union_cell(env: &Env, t: &Type) -> bool {
             }
             match &s {
                 Type::Set(ms) => {
-                    let mut flat: SmallVec<[Type; 4]> = SmallVec::new();
-                    let mut stack: SmallVec<[Type; 4]> =
-                        ms.iter().rev().cloned().collect();
+                    let mut flat: SmallVec<[(Type, bool); 4]> = SmallVec::new();
+                    let mut stack: SmallVec<[(Type, bool); 4]> =
+                        ms.iter().rev().map(|m| (m.clone(), false)).collect();
                     let mut flat_refs = TypeSeen::new();
-                    while let Some(cur) = stack.pop() {
+                    while let Some((cur, from_seen)) = stack.pop() {
                         let cur = shallow(&cur);
                         match &cur {
                             Type::Set(inner) => {
-                                stack.extend(inner.iter().rev().cloned());
+                                stack.extend(
+                                    inner.iter().rev().map(|m| (m.clone(), from_seen)),
+                                );
                             }
-                            Type::Settled(st) => stack.push(st.typ.clone()),
+                            Type::Settled(st) => stack.push((st.typ.clone(), from_seen)),
                             Type::Ref(r) => {
                                 if cur.is_trait_ref(env) {
                                     if !r.params.is_empty() {
                                         return true;
                                     }
-                                    flat.push(cur);
+                                    flat.push((cur, from_seen));
                                 } else if flat_refs.insert(cur.clone()) {
+                                    let child_seen =
+                                        from_seen || !seen_refs.insert(cur.clone());
                                     match cur.lookup_ref_probe(env) {
-                                        Some((_, body)) => stack.push(body),
+                                        Some((_, body)) => stack.push((body, child_seen)),
                                         None if !r.params.is_empty() => return true,
-                                        None => flat.push(cur),
+                                        None => flat.push((cur, child_seen)),
                                     }
                                 }
                             }
                             Type::App(c, x) => match Type::app_filled(c, x) {
-                                Some(filled) => stack.push(filled),
-                                None => flat.push(cur),
+                                Some(filled) => stack.push((filled, from_seen)),
+                                None => flat.push((cur, from_seen)),
                             },
-                            _ => flat.push(cur),
+                            _ => flat.push((cur, from_seen)),
                         }
                     }
-                    let open: SmallVec<[Type; 4]> =
-                        flat.into_iter().filter(|m| !m.is_tvar_free()).collect();
-                    if open_members_overlap(env, &open) {
+                    let open: SmallVec<[(Type, bool); 4]> =
+                        flat.into_iter().filter(|(m, _)| !m.is_tvar_free()).collect();
+                    let open_types: SmallVec<[Type; 4]> =
+                        open.iter().map(|(m, _)| m.clone()).collect();
+                    if open_members_overlap(env, &open_types) {
                         return true;
                     }
-                    open.iter().any(|m| go(env, m, seen, seen_refs))
+                    open.iter()
+                        .filter(|(_, from_seen)| !*from_seen)
+                        .any(|(m, _)| go(env, m, seen, seen_refs))
                 }
                 Type::Ref(r) => {
                     if s.is_trait_ref(env) {

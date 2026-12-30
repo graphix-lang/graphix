@@ -1,5 +1,5 @@
 use super::super::{
-    ScopeMark, Solving, TypeSeen, alike, deep,
+    ScopeMark, Solving, TypeSeen, Use, alike, cells_of, deep,
     fix::{negative_open_vars_in, positive_open_cells},
     flowing, known, map_cells, open, outflow_cells, quantified, rep, shallow,
     strict_hash_in, union_of, uses,
@@ -2689,7 +2689,7 @@ impl Solving {
         });
     }
 
-    // CR claude for claude: [bug/critical] The check accepts programs that then hold a
+    // XCR claude for claude: [bug/critical] The check accepts programs that then hold a
     // value of the wrong type. In a function with no annotation, ``let g = |p| { let
     // mut x = 0; select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() }; (x,
     // select x { null as _ => 0, v => v }) }; let z: i64 = g(`Go("z")).1`` checks,
@@ -2716,10 +2716,144 @@ impl Solving {
     // rev1231-01-two-selects-write-state-cycle.gx,
     // rev1231-01-catch-all-not-narrowed.gx, rev1231-01-rev1228g-04-first-program.gx,
     // rev1231-01-rev1228g-04-second-program.gx (rev1231-01)
+    // 2026-12-29 gemini: Guarded bind_untouched_select_parts in route.rs so a &mut
+    // pattern binder is only bound in the definition when its source holds nothing
+    // undecided (src_has_undecided) and nothing written through it depends on undecided
+    // cells or other binders of the select (writes_depend_on_undecided), and restored
+    // the original rev1228g_04 test programs. Pinned by lang::types::rev1231_01_* and
+    // restored rev1228g_04_waiting_select_mut_ref_*.
+    /// Whether `src` holds any open cell undecided in the closing definition
+    /// (or an uninstantiated scheme).
+    fn src_has_undecided(
+        &self,
+        src: &Type,
+        unfixable: &dyn Fn(&Self, &TVar) -> bool,
+    ) -> bool {
+        if src.has_scheme() {
+            return true;
+        }
+        let mut cs = SmallVec::new();
+        cells_of(src, false, &mut cs);
+        cs.iter().any(|u| unfixable(self, u))
+    }
+
+    /// Whether any write made through `v` (or any pending opaque use of `v`)
+    /// depends on an undecided cell or another binder of the same waiting
+    /// select.
+    fn writes_depend_on_undecided(
+        &self,
+        v: &TVar,
+        other_binders: &AHashSet<usize>,
+        unfixable: &dyn Fn(&Self, &TVar) -> bool,
+    ) -> bool {
+        let value_undecided = |val: &Type| -> bool {
+            if val.has_scheme() {
+                return true;
+            }
+            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut work: LPooled<Vec<TVar>> = LPooled::take();
+            let mut init = SmallVec::new();
+            cells_of(val, false, &mut init);
+            for c in init {
+                if seen.insert(c.cell_addr()) {
+                    work.push(c);
+                }
+            }
+            while let Some(c) = work.pop() {
+                if !c.is_open() {
+                    continue;
+                }
+                if unfixable(self, &c)
+                    || other_binders.contains(&c.cell_addr())
+                    || c.cell_lower().is_empty()
+                {
+                    return true;
+                }
+                let mut next = SmallVec::new();
+                for l in c.cell_lower() {
+                    if l.has_scheme() {
+                        return true;
+                    }
+                    cells_of(&l, false, &mut next);
+                }
+                known(&c, |k| {
+                    for f in &k.feeders {
+                        if f.is_open() {
+                            next.push(f.clone());
+                        }
+                    }
+                    for f in &k.from {
+                        if f.is_open() {
+                            next.push(f.clone());
+                        }
+                    }
+                });
+                for n in next {
+                    if seen.insert(n.cell_addr()) {
+                        work.push(n);
+                    }
+                }
+            }
+            false
+        };
+
+        let mut seen_ref: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work_ref: LPooled<Vec<TVar>> = LPooled::take();
+        seen_ref.insert(v.cell_addr());
+        work_ref.push(v.clone());
+        while let Some(u) = work_ref.pop() {
+            for ub in u.cell_upper() {
+                if let Type::TVar(w) = &shallow(&ub)
+                    && w.is_open()
+                    && seen_ref.insert(w.cell_addr())
+                {
+                    work_ref.push(w.clone());
+                }
+            }
+            let (sinks, u_uses) = known(&u, |k| (k.sinks.clone(), k.uses.clone()));
+            for s in sinks {
+                if s.is_open() && seen_ref.insert(s.cell_addr()) {
+                    work_ref.push(s);
+                }
+            }
+            for (use_item, met, _) in u_uses {
+                match &use_item {
+                    Use::Write { value } => {
+                        if value_undecided(value) {
+                            return true;
+                        }
+                    }
+                    Use::Field { out, .. }
+                    | Use::Index { out, .. }
+                    | Use::Element { out } => {
+                        let mut out_cells = SmallVec::new();
+                        cells_of(out, false, &mut out_cells);
+                        for oc in out_cells {
+                            if seen_ref.insert(oc.cell_addr()) {
+                                work_ref.push(oc);
+                            }
+                        }
+                    }
+                    Use::Call { .. }
+                    | Use::Method { .. }
+                    | Use::Select(_)
+                    | Use::Routed(..)
+                        if !met =>
+                    {
+                        return true;
+                    }
+                    _ => (),
+                }
+            }
+        }
+        false
+    }
+
     /// For waiting selects whose scrutinee waits on an unfixable cell in the
-    /// closing definition, bind `&mut`-carrying pattern positions untouched by
-    /// the undecided part so writes through those references count in the
-    /// definition. Returns true if any new constraint was added.
+    /// closing definition, bind `&mut`-carrying pattern positions whose source
+    /// holds nothing undecided and whose writes do not depend on the waited
+    /// part, so writes through those references count in the definition.
+    /// Returns true if any new constraint was added.
     pub(in crate::typ::bounds) fn bind_untouched_select_parts(
         &mut self,
         env: &Env,
@@ -2763,11 +2897,25 @@ impl Solving {
                     );
                 }
             }
+            if binds.is_empty() {
+                continue;
+            }
+            let all_binders: LPooled<AHashSet<usize>> =
+                self.select_cells(id).into_iter().map(|c| c.cell_addr()).collect();
             for (v, src) in binds {
                 if !v.is_open() {
                     continue;
                 }
                 if v.cell_lower().iter().any(|l| strictly_identical(l, &src)) {
+                    continue;
+                }
+                if self.src_has_undecided(&src, unfixable) {
+                    continue;
+                }
+                let mut other_binders: LPooled<AHashSet<usize>> =
+                    all_binders.iter().copied().collect();
+                other_binders.remove(&v.cell_addr());
+                if self.writes_depend_on_undecided(&v, &other_binders, unfixable) {
                     continue;
                 }
                 let before = v.cell_lower().len();

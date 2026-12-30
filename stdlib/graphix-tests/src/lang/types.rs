@@ -20819,8 +20819,8 @@ run!(
     let mid = |t| {
         let mut m = 0;
         let _ = select (t, &mut m) {
-            w@ (`A, _) => { let q = w.1; *q <- q ~ 1; 0 },
-            w@ (`B, _) => { let q = w.1; *q <- q ~ "s"; 1 }
+            (`A, q) => { *q <- q ~ 1; 0 },
+            (`B, q) => { *q <- q ~ "s"; 1 }
         };
         m
     };
@@ -20841,8 +20841,8 @@ run!(
     let mid = |t| {
         let mut m = 0;
         let _ = select (t, &mut m) {
-            w@ (`A, _) => { let q = w.1; *q <- q ~ 1; 0 },
-            w@ (`B, _) => { let q = w.1; *q <- q ~ "s"; 1 }
+            (`A, q) => { *q <- q ~ 1; 0 },
+            (`B, q) => { *q <- q ~ "s"; 1 }
         };
         m
     };
@@ -22014,4 +22014,115 @@ run!(
         (run_a, run_b)
     }"#,
     prints("[[i64:7, i64:8], [i64:7, i64:8]]")
+);
+
+run!(
+    rev1231_01_mut_ref_select_payload_write_tracks_view_and_narrowing,
+    r#"{
+        let latch = |ev, r| select (ev, r) { (`Set(v), r) => *r <- v, _ => never() };
+        let field = |ev| {
+            let mut value = null;
+            latch(ev, &mut value);
+            let shown = select value { null as _ => "(unset)", v => "[v]" };
+            {value, shown}
+        };
+        let f_view = |p| {
+            let mut x = 0;
+            select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() };
+            (x, select x { null as _ => "none", v => "[v]" })
+        };
+        let f_two = |ev| {
+            let mut s = 0;
+            select (ev, s, &mut s) { (`Go(v), 0, r) => *r <- v, _ => never() };
+            select (ev, s) { (`Go(v), 0) => s <- v, _ => never() };
+            s
+        };
+        let f_catch = |x| {
+            let mut s = 0;
+            select (x, &mut s) { (null, _) => 0, w => w.0 + 1 }
+        };
+        let e: [i64, null] = 3;
+        let a = array::group(field(`Set("bob")), |n, _| n == 2);
+        let b = array::group(f_view(`Go("z")), |n, _| n == 2);
+        let c = array::group(f_two(`Go(5)), |n, _| n == 2);
+        (a, b, c, f_catch(e))
+    }"#,
+    prints(
+        r#"[[[["shown", "(unset)"], ["value", null]], [["shown", "bob"], ["value", "bob"]]], [[i64:0, "0"], ["z", "z"]], [i64:0, i64:5], i64:4]"#
+    )
+);
+
+run!(
+    rev1231_01_mut_ref_select_payload_string_as_i64_refused,
+    r#"{
+        let g = |p| {
+            let mut x = 0;
+            select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() };
+            (x, select x { null as _ => 0, v => v })
+        };
+        let z: i64 = g(`Go("z")).1;
+        z
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    rev1231_01_mut_ref_select_unreturned_state_payload_string_as_i64_refused,
+    r#"{
+        let g = |p| {
+            let mut x = 0;
+            select (p, &mut x) { (`Go(v), r) => *r <- v, _ => never() };
+            select x { null as _ => 0, v => v }
+        };
+        let z: i64 = g(`Go("z"));
+        z
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    rev1231_01_mut_ref_select_wrong_union_refused,
+    r#"{
+        let f = |ev| {
+            let mut s = null;
+            select (ev, &mut s) { (`Go(v), r) => *r <- v, _ => never() };
+            let a = select s { null as _ => `None, v => `Some(v) };
+            (s, a)
+        };
+        let r = f(`Go(5));
+        let q: [`None, `Some(string)] = r.1;
+        q
+    }"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    rev1231_02_nullable_recursive_records_and_trees_check_in_bounds,
+    r#"{
+        type Node<'a> = {next: [null, Node<'a>], v: 'a};
+        type W<'m> = [`Text(string), `Row(Array<W<'m>>), `Opt([null, W<'m>]), `Btn('m)];
+        type A<'x> = {b: [null, B<'x>], v: 'x};
+        type B<'x> = {a: [null, A<'x>]};
+        type SelfFn<'x> = {v: 'x, next: [null, fn() -> SelfFn<'x>]};
+        let push = |l, v| -> Node<'a> {next: l, v: v};
+        let row = |xs| -> W<'m> `Row(xs);
+        let mk_a = |v| -> A<'x> {b: {a: null}, v};
+        let mk_sf = |v| -> SelfFn<'x> {v, next: null};
+        (push(null, 1).v, row([`Text("a"), `Opt(null)]), mk_a(2).v, mk_sf(3).v)
+    }"#,
+    prints(r#"[i64:1, ["Row", [["Text", "a"], ["Opt", null]]], i64:2, i64:3]"#)
+);
+
+run!(
+    rev1231_03_optional_recursive_record_in_generic_call_builds,
+    r#"{
+        type Node<'a> = {next: [null, Node<'a>], v: 'a};
+        let get = |t: [null, Node<'b>], d| opt::or_default(t, d);
+        let r = get({next: null, v: 1}, {next: null, v: 2});
+        r.v
+    }"#,
+    prints("i64:1")
 );
