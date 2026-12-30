@@ -542,6 +542,7 @@ pub(super) fn record_bind_reads<'a>(
                     id,
                     BindReads {
                         untraced,
+                        makes_fn: !cap_ids.is_empty(),
                         captures: cap_ids,
                         fn_captures: fn_cap_ids,
                         ..Default::default()
@@ -659,6 +660,7 @@ pub(super) fn record_bind_reads<'a>(
                     dyn_export: false,
                     untraced,
                     calls_fn,
+                    makes_fn: !cap_ids.is_empty(),
                     ids: dep_ids.drain(..).collect(),
                     captures: cap_ids,
                     fn_captures: fn_cap_ids,
@@ -1499,11 +1501,13 @@ fn record_deref_and_catch_reads<'a>(
                 || !self.t_fn_caps.is_empty()
             {
                 let before = touched.len();
+                let makes_fn = raw_caps.iter().any(|c| *c != target);
                 let next = if as_qop {
                     BindReads {
                         impure: true,
                         untraced,
                         calls_fn: t_calls,
+                        makes_fn,
                         ids: self.t_writes.drain(..).collect(),
                         captures: self.t_caps.drain(..).collect(),
                         fn_captures: self.t_fn_caps.drain(..).collect(),
@@ -1513,6 +1517,7 @@ fn record_deref_and_catch_reads<'a>(
                     BindReads {
                         untraced,
                         calls_fn: t_calls,
+                        makes_fn,
                         captures: self.t_caps.drain(..).collect(),
                         fn_captures: self.t_fn_caps.drain(..).collect(),
                         writes: self.t_writes.drain(..).collect(),

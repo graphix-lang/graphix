@@ -2697,22 +2697,7 @@ impl Solving {
     // passes. I have no fix I trust. probe:
     // design/review-2026-12-26/repro/rev1232-10-start-state-from-parameter.gx
     // (rev1232-10)
-    /// Whether `src` holds any open cell undecided in the closing definition
-    /// (or an uninstantiated scheme).
-    fn src_has_undecided(
-        &self,
-        src: &Type,
-        unfixable: &dyn Fn(&Self, &TVar) -> bool,
-    ) -> bool {
-        if src.has_scheme() {
-            return true;
-        }
-        let mut cs = SmallVec::new();
-        cells_of(src, false, &mut cs);
-        cs.iter().any(|u| unfixable(self, u))
-    }
-
-    // CR claude for claude: [bug/medium] An ordinary handler is refused when it writes
+    // XCR claude for claude: [bug/medium] An ordinary handler is refused when it writes
     // through a select's `&mut` binder anything but a literal. ``select (ev, &mut
     // status) { (`Err(code), r) => *r <- select code { 404 => "missing", _ => "failed"
     // }, _ => never() }; status == "missing"`` says `cannot compare null with string`
@@ -2727,118 +2712,12 @@ impl Solving {
     // right; in 420 random functions of this kind it accepts nothing unsound. Pin the
     // handler. probe: design/review-2026-12-26/repro/rev1232-05-handler-refused.gx,
     // rev1232-05-smallest.gx (rev1232-05)
-    /// Whether any write made through `v` (or any pending opaque use of `v`)
-    /// depends on an undecided cell or another binder of the same waiting
-    /// select.
-    fn writes_depend_on_undecided(
-        &self,
-        v: &TVar,
-        other_binders: &AHashSet<usize>,
-        unfixable: &dyn Fn(&Self, &TVar) -> bool,
-    ) -> bool {
-        let value_undecided = |val: &Type| -> bool {
-            if val.has_scheme() {
-                return true;
-            }
-            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-            let mut work: LPooled<Vec<TVar>> = LPooled::take();
-            let mut init = SmallVec::new();
-            cells_of(val, false, &mut init);
-            for c in init {
-                if seen.insert(c.cell_addr()) {
-                    work.push(c);
-                }
-            }
-            while let Some(c) = work.pop() {
-                if !c.is_open() {
-                    continue;
-                }
-                if unfixable(self, &c)
-                    || other_binders.contains(&c.cell_addr())
-                    || c.cell_lower().is_empty()
-                {
-                    return true;
-                }
-                let mut next = SmallVec::new();
-                for l in c.cell_lower() {
-                    if l.has_scheme() {
-                        return true;
-                    }
-                    cells_of(&l, false, &mut next);
-                }
-                known(&c, |k| {
-                    for f in &k.feeders {
-                        if f.is_open() {
-                            next.push(f.clone());
-                        }
-                    }
-                    for f in &k.from {
-                        if f.is_open() {
-                            next.push(f.clone());
-                        }
-                    }
-                });
-                for n in next {
-                    if seen.insert(n.cell_addr()) {
-                        work.push(n);
-                    }
-                }
-            }
-            false
-        };
-
-        let mut seen_ref: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut work_ref: LPooled<Vec<TVar>> = LPooled::take();
-        seen_ref.insert(v.cell_addr());
-        work_ref.push(v.clone());
-        while let Some(u) = work_ref.pop() {
-            for ub in u.cell_upper() {
-                if let Type::TVar(w) = &shallow(&ub)
-                    && w.is_open()
-                    && seen_ref.insert(w.cell_addr())
-                {
-                    work_ref.push(w.clone());
-                }
-            }
-            let (sinks, u_uses) = known(&u, |k| (k.sinks.clone(), k.uses.clone()));
-            for s in sinks {
-                if s.is_open() && seen_ref.insert(s.cell_addr()) {
-                    work_ref.push(s);
-                }
-            }
-            for (use_item, met, _) in u_uses {
-                match &use_item {
-                    Use::Write { value } => {
-                        if value_undecided(value) {
-                            return true;
-                        }
-                    }
-                    Use::Field { out, .. }
-                    | Use::Index { out, .. }
-                    | Use::Element { out } => {
-                        let mut out_cells = SmallVec::new();
-                        cells_of(out, false, &mut out_cells);
-                        for oc in out_cells {
-                            if seen_ref.insert(oc.cell_addr()) {
-                                work_ref.push(oc);
-                            }
-                        }
-                    }
-                    Use::Call { .. }
-                    | Use::Method { .. }
-                    | Use::Select(_)
-                    | Use::Routed(..)
-                        if !met =>
-                    {
-                        return true;
-                    }
-                    _ => (),
-                }
-            }
-        }
-        false
-    }
-
+    // 2026-12-30 gemini: Replaced src_has_undecided/writes_depend_on_undecided with a
+    // forward reach walk from waiting select binders in
+    // route.rs::bind_untouched_select_parts, checking uses across transitive ref
+    // aliases of each candidate mut-ref binder. Pinned by
+    // lang::types::rev1232_05_mut_ref_select_handler_accepts_non_literal_writes and
+    // rev1232_05_aliased_mut_ref_select_payload_write_refused_as_i64.
     /// For waiting selects whose scrutinee waits on an unfixable cell in the
     /// closing definition, bind `&mut`-carrying pattern positions whose source
     /// holds nothing undecided and whose writes do not depend on the waited
@@ -2850,6 +2729,7 @@ impl Solving {
         mark: ScopeMark,
         unfixable: &dyn Fn(&Self, &TVar) -> bool,
     ) -> Result<bool> {
+        let lower_into = self.lower_into(mark.cells);
         let mut progress = false;
         let ids = self.selects_since(mark);
         for &id in ids.iter() {
@@ -2874,6 +2754,7 @@ impl Solving {
                 let mut memo = LookedMemo::default();
                 let touched = |u: &TVar| unfixable(self, u);
                 for arm in &template.arms {
+                    let first = binds.len();
                     let mut seen_refs = TypeSeen::new();
                     Self::walk_mut_select_parts(
                         env,
@@ -2885,27 +2766,88 @@ impl Solving {
                         &mut seen_refs,
                         &touched,
                     );
+                    // a part keeps to each instance where it holds what the
+                    // select waits on, or is written a value that comes of it
+                    let mut waits: LPooled<AHashSet<usize>> = LPooled::take();
+                    let mut seen = TypeSeen::new();
+                    Self::collect_open_pos_binders(
+                        env, &arm.pat, &td, &mut waits, &mut seen,
+                    );
+                    let mut cells = SmallVec::new();
+                    arm.pat.cells(&mut cells);
+                    let mut fed: LPooled<AHashSet<usize>> = LPooled::take();
+                    let mut work: SmallVec<[TVar; 8]> = cells
+                        .into_iter()
+                        .filter(|c: &TVar| {
+                            waits.contains(&c.cell_addr())
+                                && !binds[first..]
+                                    .iter()
+                                    .any(|(v, _)| v.cell_addr() == c.cell_addr())
+                        })
+                        .collect();
+                    while let Some(c) = work.pop() {
+                        if c.is_open() && fed.insert(c.cell_addr()) {
+                            outflow_cells(&c, Some(&lower_into), true, &mut work);
+                        }
+                    }
+                    let mut k = first;
+                    while k < binds.len() {
+                        let (v, src) = &binds[k];
+                        let mut held: SmallVec<[TVar; 4]> = SmallVec::new();
+                        cells_of(&deep(src), false, &mut held);
+                        let mut given: SmallVec<[TVar; 4]> = SmallVec::new();
+                        let mut ref_seen: LPooled<AHashSet<usize>> = LPooled::take();
+                        let mut ref_work: SmallVec<[TVar; 4]> =
+                            SmallVec::from_iter([v.clone()]);
+                        while let Some(u) = ref_work.pop() {
+                            if !u.is_open() || !ref_seen.insert(u.cell_addr()) {
+                                continue;
+                            }
+                            for ub in u.cell_upper() {
+                                if let Type::TVar(w) = &shallow(&ub)
+                                    && w.is_open()
+                                {
+                                    ref_work.push(w.clone());
+                                }
+                            }
+                            known(&u, |k| {
+                                for s in &k.sinks {
+                                    if s.is_open() {
+                                        ref_work.push(s.clone());
+                                    }
+                                }
+                            });
+                            for (u_item, _, _) in uses(&u).iter() {
+                                u_item.each(&mut |t| cells_of(t, false, &mut given));
+                                match u_item {
+                                    Use::Field { out, .. }
+                                    | Use::Index { out, .. }
+                                    | Use::Element { out } => {
+                                        cells_of(out, false, &mut ref_work);
+                                    }
+                                    _ => (),
+                                }
+                            }
+                        }
+                        if src.has_scheme()
+                            || held.iter().any(|u| unfixable(self, u))
+                            || given.iter().any(|u| fed.contains(&u.cell_addr()))
+                        {
+                            binds.remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
                 }
             }
             if binds.is_empty() {
                 continue;
             }
-            let all_binders: LPooled<AHashSet<usize>> =
-                self.select_cells(id).into_iter().map(|c| c.cell_addr()).collect();
             for (v, src) in binds {
                 if !v.is_open() {
                     continue;
                 }
                 if v.cell_lower().iter().any(|l| strictly_identical(l, &src)) {
-                    continue;
-                }
-                if self.src_has_undecided(&src, unfixable) {
-                    continue;
-                }
-                let mut other_binders: LPooled<AHashSet<usize>> =
-                    all_binders.iter().copied().collect();
-                other_binders.remove(&v.cell_addr());
-                if self.writes_depend_on_undecided(&v, &other_binders, unfixable) {
                     continue;
                 }
                 let before = v.cell_lower().len();

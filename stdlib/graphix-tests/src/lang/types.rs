@@ -22161,3 +22161,48 @@ run!(
     }"#,
     prints("i64:1")
 );
+
+run!(
+    rev1232_05_mut_ref_select_handler_accepts_non_literal_writes,
+    r#"{
+        let f = |ev| {
+            let mut status = null;
+            select (ev, &mut status) {
+                (`Err(code), r) => *r <- select code { 404 => "missing", _ => "failed" },
+                _ => never()
+            };
+            status == "missing"
+        };
+        let g = |ev| {
+            let mut n = null;
+            let k = 1;
+            select (ev, &mut n) {
+                (`Go(b), r) => *r <- b ~ k,
+                _ => never()
+            };
+            n == 1
+        };
+        let a = array::group(f(`Err(404)), |len, _| len == 2);
+        let b = f(`Stop);
+        let c = array::group(g(`Go(0)), |len, _| len == 2);
+        let d = g(`Stop);
+        (a, b, c, d)
+    }"#,
+    prints("[[false, true], false, [false, true], false]");
+    FuseExpect::Jit
+);
+
+run!(
+    rev1232_05_aliased_mut_ref_select_payload_write_refused_as_i64,
+    r#"{
+        let g = |p| {
+            let mut x = 0;
+            select (p, &mut x) { (`Go(v), r) => { let r2 = r; *r2 <- v }, _ => never() };
+            select x { null as _ => 0, v => v }
+        };
+        let z: i64 = g(`Go("z"));
+        z
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);

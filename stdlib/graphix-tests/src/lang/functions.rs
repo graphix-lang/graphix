@@ -9086,3 +9086,25 @@ run!(
     prints("[[i64:101, i64:201, i64:301], [i64:102, i64:202, i64:302], [i64:103, i64:203, i64:303]]");
     FuseExpect::Jit
 );
+
+run!(
+    rev1232_06_nested_panel_stored_through_local_closure_keeps_state,
+    r#"{
+        type F = fn(x: i64) -> i64;
+        let mut step = 0;
+        step <- select step { n if n < 12 => n + 1, _ => never() };
+        let ev = select step { n if n > 0 && n <= 10 => n, _ => never() };
+        let panel = |open: bool, page: fn(i: i64) -> F, x: i64| -> i64 {
+            let mut content: [F, null] = null;
+            on x { let get = || page(0); content <- get() };
+            select open { true => content$(x), false => -1 }
+        };
+        let open = select ev { 5 | 6 => false, _ => true };
+        let out = panel(open, |i| |x| panel(true, |i| |x| count(x), x), ev);
+        let mut log = [];
+        log <- out ~ array::push(log, out);
+        select step { 12 => log, _ => never() }
+    }"#,
+    prints("[i64:1, i64:2, i64:-1, i64:-1, i64:3, i64:4, i64:5, i64:6]");
+    FuseExpect::Jit
+);

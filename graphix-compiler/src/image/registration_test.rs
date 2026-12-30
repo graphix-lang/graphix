@@ -232,22 +232,22 @@ fn lazy_spec_try_get_arc_and_oob_ordinal_return_pack_error() {
 #[test]
 fn registration_format_rejects_previous_version() {
     assert!(
-        REGISTRATION_FORMAT >= 141,
-        "REGISTRATION_FORMAT must be bumped past 140, got {REGISTRATION_FORMAT}"
+        REGISTRATION_FORMAT >= 142,
+        "REGISTRATION_FORMAT must be bumped past 141, got {REGISTRATION_FORMAT}"
     );
     let state = GXRt::new_state().expect("new_state");
     let image =
         state.write_registration(&[], &Scope::root(), None).expect("write_registration");
     let mut old = image.to_vec();
     assert_eq!(old[MAGIC.len()], REGISTRATION_FORMAT);
-    old[MAGIC.len()] = 140;
+    old[MAGIC.len()] = 141;
     image::seal(&mut old, MAGIC.len() + 1);
     let mut target = GXRt::new_state().expect("target new_state");
     let err = target
         .view()
         .read_registration(Bytes::from(old))
         .err()
-        .expect("format 140 image must be rejected");
+        .expect("format 141 image must be rejected");
     assert!(
         matches!(err, PackError::InvalidFormat),
         "expected InvalidFormat for old version, got {err:?}"

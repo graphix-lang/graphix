@@ -118,6 +118,8 @@ pub(crate) struct BindReads {
     dyn_export: bool,
     untraced: bool,
     calls_fn: bool,
+    /// Its own right side writes a lambda that captures.
+    makes_fn: bool,
     ids: Box<[BindId]>,
     captures: Box<[BindId]>,
     fn_captures: Box<[BindId]>,
@@ -134,6 +136,7 @@ impl PartialEq for BindReads {
             && self.dyn_export == other.dyn_export
             && self.untraced == other.untraced
             && self.calls_fn == other.calls_fn
+            && self.makes_fn == other.makes_fn
             && self.ids == other.ids
             && self.captures == other.captures
             && self.fn_captures == other.fn_captures
@@ -170,6 +173,7 @@ impl BindReads {
             dyn_export: self.dyn_export || other.dyn_export,
             untraced: self.untraced || other.untraced,
             calls_fn: self.calls_fn || other.calls_fn,
+            makes_fn: self.makes_fn || other.makes_fn,
             ids: merge_id_slices(&self.ids, &other.ids),
             captures: merge_id_slices(&self.captures, &other.captures),
             fn_captures: merge_id_slices(&self.fn_captures, &other.fn_captures),
@@ -208,7 +212,7 @@ impl Pack for BindReads {
                 + s.iter().map(|id| id.encoded_len()).sum::<usize>()
         };
         let opt_len = |s: &[BindId]| if s.is_empty() { 0 } else { slice_len(s) };
-        1 + slice_len(&self.ids)
+        2 + slice_len(&self.ids)
             + slice_len(&self.captures)
             + opt_len(&self.fn_captures)
             + opt_len(&self.writes)
@@ -224,6 +228,7 @@ impl Pack for BindReads {
             | ((!self.fn_captures.is_empty()) as u8) << 6
             | ((!self.writes.is_empty()) as u8) << 7;
         buf.put_u8(bits);
+        buf.put_u8(self.makes_fn as u8);
         encode_bind_ids(&self.ids, buf)?;
         encode_bind_ids(&self.captures, buf)?;
         if !self.fn_captures.is_empty() {
@@ -237,6 +242,7 @@ impl Pack for BindReads {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let bits = u8::decode(buf)?;
+        let makes_fn = u8::decode(buf)? != 0;
         let ids = decode_bind_ids(buf)?;
         let captures = decode_bind_ids(buf)?;
         let fn_captures =
@@ -249,6 +255,7 @@ impl Pack for BindReads {
             dyn_export: bits & 8 != 0,
             untraced: bits & 16 != 0,
             calls_fn: bits & 32 != 0,
+            makes_fn,
             ids,
             captures,
             fn_captures,
@@ -405,7 +412,7 @@ impl CompileCtx {
             .is_none_or(|b| b.typ.may_hold_fn_producer_in(&self.env, prod, fn_memo))
     }
 
-    // CR claude for claude: [bug/medium] A component nested in itself starts over when
+    // XCR claude for claude: [bug/medium] A component nested in itself starts over when
     // it is shown again, if what its page function made is stored through a local
     // closure: `on x { let get = || page(0); content <- get() }` prints `1 2 3 -1 -1 1
     // 2 3 4 4`, where 3d48d1413 goes on with `4 5 6 7 8 8`. A tabs component written so
@@ -419,6 +426,11 @@ impl CompileCtx {
     // on every build, so more of (rev1229-48) is open than its text says. probe:
     // design/review-2026-12-26/repro/rev1232-06-nested-panel-starts-over.gx,
     // rev1232-06-nested-tabs-start-over.gx (rev1232-06)
+    // 2026-12-30 gemini: Added dedicated BindReads::makes_fn flag (with Pack codec and
+    // REGISTRATION_FORMAT 141 -> 142 bump) used by CompileCtx::each_value_read instead
+    // of !captures.is_empty(). Pinned by
+    // lang::functions::rev1232_06_nested_panel_stored_through_local_closure_keeps_state
+    // and image::registration_test::registration_format_rejects_previous_version.
     /// Each binding the value of `id` may be read from, paired with whether it
     /// may be invoked to produce a callee, and whether `id` may also be a
     /// function made where `id` is bound or written.
@@ -441,7 +453,7 @@ impl CompileCtx {
                 f(dep, dep_called);
             }
         }
-        reads.untraced || !reads.captures.is_empty()
+        reads.untraced || reads.makes_fn
     }
 }
 
