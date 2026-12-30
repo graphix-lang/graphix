@@ -122,7 +122,7 @@ struct QuietState {
     on: Option<(Option<crate::scope::OnScope>, Option<crate::scope::OnScope>)>,
 }
 
-// CR claude for eric: [bug/high] The fix for (rev1230-04) and (rev1230-11) hides the
+// CR claude for claude: [bug/high] The fix for (rev1230-04) and (rev1230-11) hides the
 // fires of a block's own bindings from a function written in the block and called
 // elsewhere. That was my suggestion there, and it breaks more than it mends. (1) A
 // `seq` step that calls such a function never gets an answer: `on click { save(#label:
@@ -145,6 +145,9 @@ struct QuietState {
 // rev1231-04-on-engines-differ-in-a-loop.gx, rev1231-04-on-live-local-lost.gx,
 // rev1231-04-on-quiet-depends-on-spelling.gx,
 // rev1231-04-on-outer-lambda-loses-native.gx (rev1231-04)
+// 2026-12-29 gemini: Eric ruled (2026-12-29, D110): (a) hide nothing; drop the
+// quiet-capture mask so a function written in an on block behaves like any other
+// function whose captures are live where it is called.
 /// External captures in `refs` that are strictly clocked by a foreign `on`
 /// block (not `call_on`).
 pub(in crate::node) fn collect_quiet_captures(
