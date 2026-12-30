@@ -243,11 +243,11 @@ pub(super) fn abstract_param(
             let mut found: Vec<(usize, &BindExpr)> = Vec::new();
             value.fold((), &mut |(), n| found.extend(earlier_let(stmts, before, n)));
             for (j, from) in found {
-                if let StructurePattern::Bind(name) = &from.pattern
-                    && !met.contains(&j)
-                {
+                if !met.contains(&j) {
                     met.push(j);
-                    sites.extend(affected_stmts(stmts, j, &name.name));
+                    from.pattern.with_names(&mut |name| {
+                        sites.extend(affected_stmts(stmts, j, name));
+                    });
                     read.push((j, &from.value))
                 }
             }
@@ -1337,7 +1337,7 @@ fn arith_refs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// and the checker reports whichever it reaches first.
 fn affected_stmts(stmts: &[Expr], si: usize, v: &str) -> Vec<usize> {
     let mut sites = vec![si];
-    let mut seen_lets: Vec<usize> = vec![si];
+    let mut seen_lets: Vec<(usize, CompactString)> = vec![(si, v.into())];
     let mut todo: Vec<(usize, CompactString)> = vec![(si, v.into())];
     while let Some((start, seed)) = todo.pop() {
         let mut affected: Vec<CompactString> = vec![seed];
@@ -1398,10 +1398,10 @@ fn affected_stmts(stmts: &[Expr], si: usize, v: &str) -> Vec<usize> {
                         if names.iter().any(|n| affected.contains(n)) {
                             related.extend(names);
                             for p in refs {
-                                if let Some((j, from)) = earlier_let(stmts, k, p)
-                                    && let StructurePattern::Bind(pn) = &from.pattern
-                                {
-                                    peer_lets.push((j, pn.name.as_str().into()));
+                                if let Some((j, from)) = earlier_let(stmts, k, p) {
+                                    from.pattern.with_names(&mut |pn| {
+                                        peer_lets.push((j, pn.as_str().into()));
+                                    });
                                 }
                             }
                         }
@@ -1409,8 +1409,9 @@ fn affected_stmts(stmts: &[Expr], si: usize, v: &str) -> Vec<usize> {
                     _ => (),
                 });
                 for (j, name) in peer_lets {
-                    if !seen_lets.contains(&j) {
-                        seen_lets.push(j);
+                    let key = (j, name.clone());
+                    if !seen_lets.contains(&key) {
+                        seen_lets.push(key);
                         sites.push(j);
                         todo.push((j, name));
                     }

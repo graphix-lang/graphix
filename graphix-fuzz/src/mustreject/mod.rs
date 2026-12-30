@@ -118,7 +118,14 @@ impl Family {
                 "but the declared variable",
             ],
             // a variable a select tests takes what the select's arms do
-            Family::SharedVar => &["does not contain", "missing match cases"],
+            Family::SharedVar => &[
+                "does not contain",
+                "missing match cases",
+                "has no field",
+                "expected struct not",
+                "is not a struct",
+                "the members' fields differ",
+            ],
             Family::AbstractParam => &["does not contain"],
             // a call of a function value the check types says "no argument"
             Family::LabelUnknown => &["unknown labeled argument", "no argument #"],
@@ -709,6 +716,41 @@ mod test {
         );
         for p in &hits {
             assert!(p.verdict.is_none(), "trait-union-nofun probe failed: {p:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_var_accepts_struct_field_refusal() {
+        let per = Duration::from_secs(60);
+        let prog = "{ let h = |s| { let f = |x: i64| s.a; f(s) } + s.b; let g = |x: i64| h(never()); g(3) }";
+        let rep = typemorph_subject(prog, per, 8).await.unwrap();
+        assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
+        let hits: Vec<_> =
+            rep.rejects.iter().filter(|p| p.id.starts_with("shared-var#")).collect();
+        assert!(!hits.is_empty(), "expected shared-var probe on {prog}");
+        for p in &hits {
+            assert!(p.verdict.is_none(), "shared-var probe failed: {p:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abstract_param_tracks_destructured_earlier_let() {
+        let per = Duration::from_secs(60);
+        let prog = concat!(
+            "{ let mut { n: v6 } = select (cast<i64>(i32:-1)$ + 0, -1) ",
+            "{ (0, v) => { n: v }, (a, b) => { n: a * b } }; ",
+            "let v8 = m0::mkb(v6); let v9 = v6 * 42; (v8, v9) }\n",
+            "// file-v1: m0.gx\n",
+            "type B<'a: Ordered> = Abstract<'a>;\n",
+            "let mkb = |x| B(x)\n"
+        );
+        let rep = typemorph_subject(prog, per, 8).await.unwrap();
+        assert_eq!(rep.base, TmVerdict::Accept, "{prog}");
+        let hits: Vec<_> =
+            rep.rejects.iter().filter(|p| p.id.starts_with("abstract-param#")).collect();
+        assert!(!hits.is_empty(), "expected abstract-param probe on {prog}");
+        for p in &hits {
+            assert!(p.verdict.is_none(), "abstract-param probe failed: {p:?}");
         }
     }
 }

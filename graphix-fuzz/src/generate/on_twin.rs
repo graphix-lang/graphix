@@ -759,14 +759,17 @@ impl Gen<'_> {
             c_live: parent.map_or(true, |p| p.c_live),
             has_rq: parent.is_none(),
         };
-        // the names of the block around it are its samples, and its functions
-        // are still functions
-        sc.moving.retain(|m| {
-            sc.lams.contains(m)
-                || sc.lams0.contains(m)
-                || sc.lamdefs.contains(m)
-                || sc.writers.contains(m)
-        });
+        // the names of the block around it are its samples, while its
+        // functions still fire on the outer block's clock
+        sc.moving.clear();
+        sc.moving.extend(
+            sc.lams
+                .iter()
+                .chain(&sc.lams0)
+                .chain(&sc.lamdefs)
+                .chain(&sc.writers)
+                .cloned(),
+        );
         let mut body = Vec::new();
         if parent.is_none() && chance(self.rng, 0.4) {
             let (g, q) = (self.fresh("g"), self.fresh("q"));
@@ -1229,7 +1232,7 @@ impl Hand<'_> {
                         } else {
                             let t = ctx.trigger();
                             format!(
-                                "(({cp}, any({t}, uniq((({cp}, any({t}, {rs})) ~! (c % 2))))) ~! (*{rs}).v)"
+                                "(({cp}, any({t}, uniq((({rs}, any({t}, {rs})) ~! (c % 2))))) ~! (*{rs}).v)"
                             )
                         }
                     }
