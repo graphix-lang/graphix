@@ -50,15 +50,16 @@ the clock's pulse. `on x { y <- z }` is `y <- x ~! z`.
    of the latched event pulse (`#onh ~! e`, marked `#on-arm-sample`)
    that stays bottom before the first event, fires at each event, rides
    between events, and re-reads quietly when an arm wakes. Zero-argument
-   calls of a local function whose body reads what the block took (or a
-   `live`/`seq`) fire directly with those reads so late async answers and
-   live updates flow through; other zero-argument calls (whose callee
-   holds no `live` or `seq`) are clocked by the event — hoisted to a
-   `#onc` cell ahead of the body for outside functions at the block's own
-   level, and sampled in place otherwise — while bare constants and
-   borrows in arm-value position stay bare. A function an argument is
-   stands as written; it is fired, in place, only where the call has
-   nothing else to be issued by.
+   calls of a local function whose answer comes of what the block took
+   (or of a `live`/`seq`) fire directly with it, so late async answers
+   and live updates flow through; one that only writes or performs an
+   effect with those reads and answers a constant, and all other
+   zero-argument calls (whose callee holds no `live` or `seq`) are
+   clocked by the event — hoisted to a `#onc` cell ahead of the body for
+   outside functions at the block's own level, and sampled in place
+   otherwise — while bare constants and borrows in arm-value position
+   stay bare. A function an argument is stands as written; it is fired,
+   in place, only where the call has nothing else to be issued by.
 3. **What the block makes is left alone.** A `let` in the block, a
    pattern bind and the result of an async call the block starts derive
    from 1 and 2, or arrive later, off the clock.

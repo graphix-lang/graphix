@@ -30,7 +30,6 @@ use compact_str::format_compact;
 use indexmap::IndexMap;
 use netidx_value::Value;
 use poolshark::local::LPooled;
-use smallvec::SmallVec;
 use triomphe::Arc;
 
 /// The prefix of a block's clock, `let #onk<id> = e`.
@@ -400,7 +399,7 @@ fn fires(e: &Expr, standing_fns: &StandingFns) -> bool {
 /// call of each that takes no argument.
 type StandingFns = AHashMap<ArcStr, bool>;
 
-// CR claude for claude: [bug/high] A function with no parameters, written in an `on`
+// XCR claude for claude: [bug/high] A function with no parameters, written in an `on`
 // block, answers once when the program starts and never at an event, if its answer is a
 // constant. ``on click { let save = || { msg <- "bye [click]"; `Stop }; save() }``
 // gives `` `Stop `` before any click and nothing at the clicks; the write inside it
@@ -419,130 +418,113 @@ type StandingFns = AHashMap<ArcStr, bool>;
 // of 144 do. It does not follow a function held in a struct field, which is sampled as
 // before. probe: design/review-2026-12-26/repro/rev1233-01-constant-answer-once.gx
 // (rev1233-01)
+// 2026-12-30 gemini: Replaced by_event's whole-body reads walk with
+// answers/place_answers in on.rs, checking whether the lambda's answer (last block
+// expr, tracked per let and inner lambda, writes non-firing, Catch non-firing) comes of
+// a firing read, and updated design/on_blocks.md, book/src/core/on.md (rebuilt
+// docs/book), and ide/skills/graphix-lang/SKILL.md. Pinned by
+// expr::seq::on::test::what_names_a_binding_of_the_block_is_fired_where_it_is_written
+// and
+// lang::on_blocks::rev1233_01_local_zero_arg_lambda_answering_a_constant_answers_at_each_event.
 
-/// Whether the event issues a call of `f` that takes no argument: a function
-/// the block writes that reads what the block took at the event, or a `live`.
-fn by_event(f: &Expr, standing_fns: &StandingFns) -> bool {
-    fn place_reads(e: &Expr, own: &mut AHashSet<ArcStr>, fns: &StandingFns) -> bool {
-        ensure_sufficient(|| match &e.kind {
-            ExprKind::ExplicitParens(inner)
-            | ExprKind::TupleRef { source: inner, .. }
-            | ExprKind::StructRef { source: inner, .. } => place_reads(inner, own, fns),
-            ExprKind::ArrayRef { source, i } => {
-                place_reads(source, own, fns) || reads(i, own, fns)
-            }
-            ExprKind::MapRef { source, key } => {
-                place_reads(source, own, fns) || reads(key, own, fns)
-            }
-            ExprKind::Deref(inner) => reads(inner, own, fns),
-            _ => false,
-        })
-    }
-    fn reads(e: &Expr, own: &mut AHashSet<ArcStr>, fns: &StandingFns) -> bool {
-        ensure_sufficient(|| match &e.kind {
-            ExprKind::Ref { name } => match simple_name(name) {
-                Some(n) => !own.contains(n) && fns.get(n).copied().unwrap_or(true),
-                None => true,
-            },
-            ExprKind::Seq(_) | ExprKind::Live(_) => true,
-            ExprKind::Lambda(_) => false,
-            ExprKind::ByRef(_, x) if x.place().is_some() => place_reads(x, own, fns),
-            ExprKind::Block { exprs } => {
-                let mut added: SmallVec<[ArcStr; 4]> = SmallVec::new();
-                let mut found = false;
-                for stmt in exprs.iter() {
-                    if let ExprKind::Bind(b) = &stmt.kind {
-                        if reads(&b.value, own, fns) {
-                            found = true;
-                            break;
-                        }
-                        b.pattern.with_names(&mut |n| {
-                            if own.insert(n.clone()) {
-                                added.push(n.clone());
-                            }
-                        });
-                    } else if reads(stmt, own, fns) {
-                        found = true;
-                        break;
-                    }
-                }
-                for n in added {
-                    own.remove(&n);
-                }
-                found
-            }
-            ExprKind::Select(s) => {
-                if reads(&s.arg, own, fns) {
-                    return true;
-                }
-                for (p, body) in s.arms.iter() {
-                    let mut added: SmallVec<[ArcStr; 4]> = SmallVec::new();
-                    p.structure_predicate.with_names(&mut |n| {
-                        if own.insert(n.clone()) {
-                            added.push(n.clone());
-                        }
-                    });
-                    let hit = p.guard.as_ref().is_some_and(|g| reads(g, own, fns))
-                        || reads(body, own, fns);
-                    for n in added {
-                        own.remove(&n);
-                    }
-                    if hit {
-                        return true;
-                    }
-                }
-                false
-            }
-            ExprKind::Catch(c) => {
-                let inserted = own.insert(c.bind.name.clone());
-                let hit = reads(&c.handler, own, fns);
-                if inserted {
-                    own.remove(&c.bind.name);
-                }
-                hit
-            }
-            _ => {
-                let callee = callee_ref(e);
-                let mut found = false;
-                e.for_each_child(&mut |c| {
-                    if found {
-                        return;
-                    }
-                    found = match callee.is_some_and(|k| std::ptr::eq(k, c)) {
-                        false => reads(c, own, fns),
-                        true => matches!(&c.kind, ExprKind::Ref { name }
-                            if simple_name(name).is_some_and(|n|
-                                !own.contains(n) && fns.get(n) == Some(&true))),
-                    };
-                });
-                found
-            }
-        })
-    }
+/// Whether what `f`, a function the block writes, answers fires by itself:
+/// it comes of what the block took at the event, or of a `live`. A call of any
+/// other that takes no argument is issued by the event.
+fn by_event(f: &Expr, stands: &StandingFns) -> bool {
     let f = f.unparen();
     match &f.kind {
         ExprKind::Ref { name } => {
-            simple_name(name).is_some_and(|n| standing_fns.get(n) == Some(&true))
+            simple_name(name).is_some_and(|n| stands.get(n) == Some(&true))
         }
         ExprKind::Lambda(l) => {
-            let mut own: LPooled<AHashSet<ArcStr>> = LPooled::take();
+            let mut stands = stands.clone();
             for a in l.args.iter() {
-                a.pattern.with_names(&mut |n| {
-                    own.insert(n.clone());
-                });
+                let fires =
+                    matches!(&a.kind, ArgKind::Defaulted(d) if answers(d, &stands));
+                a.pattern.with_names(&mut |n| bind_name(n, fires, &mut stands));
             }
-            let default_reads = l.args.iter().any(|a| match &a.kind {
-                ArgKind::Defaulted(d) => reads(d, &mut own, standing_fns),
-                _ => false,
-            });
-            default_reads
-                || match &l.body {
-                    LambdaBody::Expr(body) => reads(body, &mut own, standing_fns),
-                    LambdaBody::Builtin(_) => false,
-                }
+            match &l.body {
+                LambdaBody::Expr(body) => answers(body, &stands),
+                LambdaBody::Builtin(_) => false,
+            }
         }
         _ => false,
     }
+}
+
+fn bind_name(n: &ArcStr, fires: bool, stands: &mut StandingFns) {
+    match fires {
+        true => stands.remove(n),
+        false => stands.insert(n.clone(), false),
+    };
+}
+
+fn place_answers(e: &Expr, stands: &StandingFns) -> bool {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::ExplicitParens(inner)
+        | ExprKind::TupleRef { source: inner, .. }
+        | ExprKind::StructRef { source: inner, .. } => place_answers(inner, stands),
+        ExprKind::ArrayRef { source, i } => {
+            place_answers(source, stands) || answers(i, stands)
+        }
+        ExprKind::MapRef { source, key } => {
+            place_answers(source, stands) || answers(key, stands)
+        }
+        ExprKind::Ref { .. } => false,
+        ExprKind::Deref(inner) => clocked_in_place(e) || answers(inner, stands),
+        _ => answers(e, stands),
+    })
+}
+
+/// Whether the value of `e`, in the body of a function the block writes, fires
+/// by itself; `stands` are the names that do not.
+fn answers(e: &Expr, stands: &StandingFns) -> bool {
+    ensure_sufficient(|| match &e.kind {
+        ExprKind::Lambda(_)
+        | ExprKind::Bind(_)
+        | ExprKind::Connect { .. }
+        | ExprKind::Catch(_) => false,
+        ExprKind::Block { exprs } => {
+            let mut stands = stands.clone();
+            for x in exprs.iter() {
+                let ExprKind::Bind(b) = &x.kind else { continue };
+                match b.pattern.single_bind() {
+                    Some(n) if !b.kind.is_mut() && inline_lambda(&b.value) => {
+                        let at_event = by_event(&b.value, &stands);
+                        stands.insert(n.clone(), at_event);
+                    }
+                    _ => {
+                        let fires = b.kind.is_mut() || answers(&b.value, &stands);
+                        b.pattern.with_names(&mut |n| bind_name(n, fires, &mut stands));
+                    }
+                }
+            }
+            exprs.last().is_some_and(|x| answers(x, &stands))
+        }
+        ExprKind::Select(s) => {
+            answers(&s.arg, stands)
+                || s.arms.iter().any(|(p, body)| {
+                    let mut stands = stands.clone();
+                    p.structure_predicate
+                        .with_names(&mut |n| bind_name(n, false, &mut stands));
+                    p.guard.as_ref().is_some_and(|g| answers(g, &stands))
+                        || answers(body, &stands)
+                })
+        }
+        ExprKind::Apply(a) => {
+            a.args.iter().any(|(_, x)| answers(x, stands) || by_event(x, stands))
+                || by_event(&a.function, stands)
+                || (callee_ref(e).is_none() && answers(&a.function, stands))
+        }
+        ExprKind::ByRef(_, x) => x.place().is_some() && place_answers(x, stands),
+        ExprKind::Ref { .. } | ExprKind::Seq(_) | ExprKind::Live(_) => fires(e, stands),
+        ExprKind::Deref(_) if clocked_in_place(e) => true,
+        _ => {
+            let mut found = false;
+            e.for_each_child(&mut |c| found = found || answers(c, stands));
+            found
+        }
+    })
 }
 
 /// A call argument that stands beside a firing sibling (never, an inline
@@ -734,7 +716,7 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
                     }
                 }
             }
-            // CR claude for claude: [bug/high] A function with no parameters, written
+            // XCR claude for claude: [bug/high] A function with no parameters, written
             // in an `on` block, loses its late answer when it is called inside a larger
             // expression. With `let save = || sys::fs::write_all(..)`, `"saved [click]:
             // [save()]"` says nothing at the first click, and at the second gives the
@@ -769,6 +751,15 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             // The cause is the same line as (rev1233-01), and rev1233-trial-fixes.diff fixes both,
             // with a test. probe:
             // design/review-2026-12-26/repro/rev1232-01-late-answer-through-callback.gx
+            // 2026-12-30 gemini: Follow-up: answers/place_answers now inspects inner lambdas and
+            // callback arguments (including non-place ByRef) so local 0-arg lambdas answering
+            // through array::map/opt::map/inner helpers fire directly without #onk sampling. Pinned
+            // by
+            // lang::on_blocks::rev1232_01_local_zero_arg_lambda_delivers_late_answer_of_a_callback.
+            // 2026-12-30 gemini: Correction: non-place ByRef (&expr) only fires its RefId at birth
+            // so answers treats it as non-firing (pinned by valref in rev1233_01), while place ByRef
+            // (&rows[idx]) uses place_answers (pinned by idx_ref in
+            // rev1232_01_local_zero_arg_lambda_delivers_late_answer_of_a_callback).
             let wrap_zero = args.is_empty()
                 && !by_event(&function, &clock.standing_fns)
                 && find_outside_lambdas(&function, |x| {

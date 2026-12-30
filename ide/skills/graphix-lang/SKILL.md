@@ -802,8 +802,9 @@ on let (x, y) = click { cursor <- (x, y) }
   its own clock.
 - A `catch` goes around the block (a `?` inside raises to it); `until`
   and `try .. with` are a seq's. A zero-argument call is clocked to the
-  event (a local `|| ..` reading the block's values fires with them; an
-  outside `g()` is sampled at the event). `on` is a reserved word.
+  event (a local `|| ..` whose answer comes of the block's values fires
+  with them; one that answers a constant, or an outside `g()`, is sampled
+  at the event). `on` is a reserved word.
 - Converting a handler by hand, two things change meaning silently. A
   sample left inside the block no longer banks (`b <- k ~ late` reads
   `late` at the event; write `k ~ live(late)` to bank). And a constant is

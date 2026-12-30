@@ -86,15 +86,18 @@ fn what_names_a_binding_of_the_block_is_fired_where_it_is_written() {
     assert!(l.contains("b <- #onk ~! z()"), "{l}");
     assert!(l.contains("c <- #onc_0"), "{l}");
     assert!(l.ends_with("d <- #onc_1 }"), "{l}");
-    // a local zero-arg lambda that reads a block binding or live() fires with
-    // the event directly (not sampled on #onk), while one whose only block
-    // read sits inside an uncalled nested closure still samples at the event
+    // a local zero-arg lambda whose answer comes of a block binding or live()
+    // (including via a callback) fires directly without #onk sampling, while one
+    // that only writes a block binding and answers a constant samples at #onk
     let l = lowered(
-        "on k { let save = || h(k); let nest = || { let _ = |z| z + k; 1 }; a <- save(); b <- nest() }",
+        "on k { let save = || h(k); let map_save = || array::map([1], |x| h(k + x)); let c_save = || { msg <- k; 7 }; let nest = || { let _ = |z| z + k; 1 }; a <- save(); b <- map_save(); c <- c_save(); d <- nest() }",
     );
     assert!(l.contains("a <- save()"), "{l}");
     assert!(!l.contains("#onk ~! save()"), "{l}");
-    assert!(l.contains("b <- #onk ~! nest()"), "{l}");
+    assert!(l.contains("b <- map_save()"), "{l}");
+    assert!(!l.contains("#onk ~! map_save()"), "{l}");
+    assert!(l.contains("c <- #onk ~! c_save()"), "{l}");
+    assert!(l.contains("d <- #onk ~! nest()"), "{l}");
     // declarations inside an on block outside lambdas are refused; inside a lambda they are allowed
     let e =
         refused("on k { select k { 1 => { use m; a <- (1, |y| h(y)) }, _ => a <- 2 } }");

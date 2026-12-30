@@ -122,6 +122,7 @@ released values. `live(e)` reads `e` where it stands. A nested `on` or
 A `catch` goes around the block, not in it: its handler runs when an
 error is raised, not at the event, and a `?` inside the block raises to
 it. A call that takes no argument is clocked to the event: a local
-zero-argument function reading the block's values fires with them (and
-delivers late async replies off the clock), while an outside
-zero-argument call is sampled at each event.
+zero-argument function whose answer comes of the block's values fires
+with them (and delivers late async replies off the clock), while an
+outside zero-argument call, or a local one that answers a constant, is
+sampled at each event.

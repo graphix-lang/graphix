@@ -3235,6 +3235,46 @@ run!(
 );
 
 run!(
+    rev1233_01_local_zero_arg_lambda_answering_a_constant_answers_at_each_event,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let click = select step { 5 => 1, 15 => 2, _ => never() };
+    let mut msg = "";
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let stmt = log(on click { let save = || { msg <- "saved [click]"; 7 }; save() });
+    let let_ = log(on click { let save = || { msg <- "saved [click]"; 7 }; let r = save(); r });
+    let text = log(on click { let save = || { let _ = click; 7 }; "r[save()]" });
+    let inner = log(on click { let save = || { let f = |x| x + click; 7 }; save() });
+    let valref = log(on click { let save = || &(click + 1); let r = save(); *r });
+    select step { 29 => (stmt, let_, text, inner, valref), _ => never() }
+}"#,
+    prints(
+        "[[[i64:5, i64:7], [i64:15, i64:7]], [[i64:5, i64:7], [i64:15, i64:7]], [[i64:5, \"r7\"], [i64:15, \"r7\"]], [[i64:5, i64:7], [i64:15, i64:7]], [[i64:5, i64:2], [i64:15, i64:3]]]"
+    )
+);
+
+run!(
+    rev1232_01_local_zero_arg_lambda_delivers_late_answer_of_a_callback,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let click = select step { 5 => 1, 15 => 2, _ => never() };
+    let late = |x: i64| -> i64 { let mut d = never(); d <- x; d };
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+    let map = log(on click { let save = || array::map([1, 2], |x| late(click * x)); (click, save()) });
+    let inner = log(on click { let save = || { let f = |x| late(click * x); f(3) }; "[click]:[save()]" });
+    let zero = log(on click { let save = || { let f = || late(click * 10); f() }; "[click]:[save()]" });
+    let held = log(on click { let save = || { let o: [i64, null] = 1; opt::map(o, |x| x + late(click)) }; "[click]:[save()$]" });
+    let idx_ref = log(on click { let rows = [0, 10, 20]; let save = || { let r = &rows[late(click)]; *r }; (click, save()) });
+    select step { 29 => (map, inner, zero, held, idx_ref), _ => never() }
+}"#,
+    prints(
+        "[[[i64:6, [i64:1, [i64:1, i64:2]]], [i64:15, [i64:2, [i64:1, i64:2]]], [i64:16, [i64:2, [i64:2, i64:4]]]], [[i64:6, \"1:3\"], [i64:15, \"2:3\"], [i64:16, \"2:6\"]], [[i64:6, \"1:10\"], [i64:15, \"2:10\"], [i64:16, \"2:20\"]], [[i64:6, \"1:2\"], [i64:15, \"2:2\"], [i64:16, \"2:3\"]], [[i64:6, [i64:1, i64:10]], [i64:15, [i64:2, i64:10]], [i64:16, [i64:2, i64:20]]]]"
+    )
+);
+
+run!(
     rev1232_04_native_over_zero_arg_call_in_on_block,
     r#"{
     let mut step = 0;
