@@ -463,3 +463,67 @@ fn deref_marks_carry_no_args_and_emit_pulse() {
         assert!(!text.contains("#on-"), "a mark is printed: {text}");
     }
 }
+
+#[test]
+fn outer_static_fn_stands_while_dynamic_fn_stays_sampled() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let xs_id =
+        env.bind_variable(&root, "xs", Type::Bottom, Default::default(), ori.clone()).id;
+    let f_id =
+        env.bind_variable(&root, "f", Type::Bottom, Default::default(), ori.clone()).id;
+    env.static_fns.insert(f_id);
+    let dyn_g_id = env
+        .bind_variable(&root, "dyn_g", Type::Bottom, Default::default(), ori.clone())
+        .id;
+    let m = ModPath::from(["m"]);
+    env.lexical.modules.insert_cow(m.clone());
+    let mf_id =
+        env.bind_variable(&m, "f", Type::Bottom, Default::default(), ori.clone()).id;
+    env.static_fns.insert(mf_id);
+    let _ = (xs_id, dyn_g_id);
+
+    let lower_with_env = |src: &str| {
+        let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let l = crate::expr::seq::desugar(&e, &env, &root)
+            .unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let clock = format_compact!("{CLOCK}{}", e.id.inner());
+        let pulse = format_compact!("{PULSE}{}", e.id.inner());
+        let fired = format_compact!("{FIRED}{}", e.id.inner());
+        crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
+            .replace(clock.as_str(), CLOCK)
+            .replace(pulse.as_str(), PULSE)
+            .replace(fired.as_str(), FIRED)
+    };
+
+    // Static outer fn (unqualified and qualified) stands beside a firing arg.
+    let l = lower_with_env("on k { o <- array::map(xs, f) }");
+    assert!(!l.contains("_f"), "static fn must not be sampled: {l}");
+    assert!(l.contains("array::map(#ons"), "{l}");
+    assert!(l.contains(", f)"), "{l}");
+
+    let l = lower_with_env("on k { o <- array::map(xs, m::f) }");
+    assert!(!l.contains("_m~f"), "qualified static fn must not be sampled: {l}");
+    assert!(l.contains(", m::f)"), "{l}");
+
+    // Local alias of a static outer fn stands too.
+    let l = lower_with_env("on k { let a = f; o <- array::map(xs, a) }");
+    assert!(l.contains("let a = f; o <- array::map("), "{l}");
+    assert!(l.contains(", a)"), "{l}");
+
+    // Sole-arg call and bare value position still clock a static outer fn on the event.
+    let l = lower_with_env("on k { only_fn(f); o <- f }");
+    assert!(!l.contains("_f ="), "{l}");
+    assert!(l.contains("only_fn(#onk ~! f)"), "{l}");
+    assert!(l.contains("o <- #onk ~! f"), "{l}");
+
+    // A 0-arg local lambda calling hof(f, 1) has no firing answer and stays clocked.
+    let l = lower_with_env("on k { let z = || hof(f, 1); o <- z() }");
+    assert!(l.contains("o <- #onk ~! z()"), "{l}");
+
+    // A dynamic function binding (not in static_fns) stays sampled.
+    let l = lower_with_env("on k { o <- array::map(xs, dyn_g) }");
+    assert!(l.contains("_dyn_g = #onk ~! dyn_g"), "{l}");
+    assert!(l.contains("_dyn_g)"), "{l}");
+}

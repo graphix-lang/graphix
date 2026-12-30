@@ -3289,3 +3289,102 @@ run!(
 }"#,
     prints("[i64:103, i64:4, i64:109]")
 );
+
+run!(
+    t_seq_03_on_named_static_callback_fuses_and_dynamic_stays_sampled,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let mut dm_src = "let inc = |x: i64| x + 10";
+    dm_src <- select step { 6 => "let inc = |x: i64| x + 20", _ => never() };
+    let dm_status = mod dm dynamic {
+        sig { val inc: fn(x: i64) -> i64 };
+        source dm_src
+    };
+    trait Bump { val bump: fn(self) -> i64 };
+    impl Bump for i64 { let bump = |self| self + 2 };
+    let k = select step { 4 => step, 10 => step, _ => never() };
+    let mut y = 0;
+    y <- select step { 0 => 0, 5 => 4, 12 => 8, _ => never() };
+    let xs = [1, 2, 3];
+    let f = |x: i64| x + 1;
+    let f_alias = f;
+    let rec fact = |n: i64| select n <= 1 { true => 1, false => n * fact(n - 1) };
+    let hof = |cb: fn(i64) -> i64, q: i64| cb(q);
+    let only_fn = |cb: fn(i64) -> i64| cb(10);
+    let log = |x| { let mut l = []; l <- x ~ array::push(l, (step, x)); l };
+
+    // Static outer functions fuse under #[native] inside `on`, including aliases,
+    // stdlib .gxi vals, and trait dispatchers.
+    let nat_fn = on k { #[native] array::map(xs, f) };
+    let nat_alias = on k { #[native] array::map(xs, f_alias) };
+    let nat_local_alias = on k { let a = f; #[native] array::map(xs, a) };
+    let nat_gxi = on k { #[native] array::map(["", "bb", ""], str::is_empty) };
+    let nat_trait = on k { #[native] array::map(xs, Bump::bump) };
+    let nat_rec = on k { array::map(xs, fact) };
+
+    // Passing a static outer function to a HOF beside `live(y)` or inside a nested `on`
+    // matches direct and eta-expanded calls (fires on early `y`, no spurious fire on `k`).
+    let f_live = |q: i64| q * 2 + y;
+    let direct_top = log(on k { f_live(live(y)) });
+    let eta_top = log(on k { hof(|z| f_live(z), live(y)) });
+    let named_top = log(on k { hof(f_live, live(y)) });
+    let mut nested_eta = [];
+    let mut nested_named = [];
+    let outer_ev = select step { 2 => step, 8 => step, _ => never() };
+    on outer_ev {
+        let g1 = |q: i64| q * f_live(q);
+        on k {
+            let g_eta = |q: i64| q + hof(|z| g1(z), 1);
+            let g_named = |q: i64| q + hof(g1, 1);
+            let ve = g_eta(live(y));
+            let vn = g_named(live(y));
+            nested_eta <- ve ~ array::push(live(nested_eta), (live(step), ve));
+            nested_named <- vn ~ array::push(live(nested_named), (live(step), vn));
+            0
+        }
+    };
+
+    // A call whose only argument is a static function is still issued at every event.
+    let sole = log(on k { only_fn(f) });
+
+    // Dynamic, mutable, sampled, and dynamic-module functions MUST stay sampled so
+    // changes between events do not leak into the `on` block.
+    let mut sel_flag = false;
+    sel_flag <- select step { 6 => true, _ => never() };
+    let f1 = |x: i64| x + 10;
+    let f2 = |x: i64| x + 100;
+    let dyn_sel = select sel_flag { false => f1, true => f2 };
+    let mut mut_fn: fn(i64) -> i64 = f1;
+    mut_fn <- select step { 6 => f2, _ => never() };
+    let samp_ev = select step { 6 => null, _ => never() };
+    let samp_fn = samp_ev ~ f2;
+    let dyn_log = log(on k { array::map([1], dyn_sel) });
+    let mut_log = log(on k { array::map([1], mut_fn) });
+    let samp_log = log(on k { array::map([1], samp_fn) });
+    let dm_log = log(on k { array::map([1], dm::inc) });
+
+    select step {
+        15 => (
+            dm_status,
+            nat_fn,
+            nat_alias,
+            nat_local_alias,
+            nat_gxi,
+            nat_trait,
+            nat_rec,
+            named_top == direct_top && named_top == eta_top,
+            nested_named == nested_eta,
+            sole,
+            dyn_log,
+            mut_log,
+            samp_log,
+            dm_log
+        ),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[null, [i64:2, i64:3, i64:4], [i64:2, i64:3, i64:4], [i64:2, i64:3, i64:4], [true, false, true], [i64:3, i64:4, i64:5], [i64:1, i64:2, i64:6], true, true, [[i64:4, i64:11], [i64:10, i64:11]], [[i64:4, [i64:11]], [i64:10, [i64:101]]], [[i64:4, [i64:11]], [i64:10, [i64:101]]], [[i64:10, [i64:101]]], [[i64:4, [i64:11]], [i64:10, [i64:21]]]]"
+    )
+);

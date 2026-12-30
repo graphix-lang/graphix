@@ -222,6 +222,12 @@ pub struct Env {
     /// data literal) whose signatures a value occurrence instantiates
     /// afresh. A lambda parameter is never here. Global.
     pub poly_binds: TrackedSet<BindId>,
+    /// Bindings whose value is a static function definition (an immutable
+    /// `let`/`let rec` of a lambda or builtin, an immutable bare alias of one,
+    /// a trait dispatcher, or a static module `val` implemented by one). Never
+    /// fires after birth and never changes; `on` leaves reads of these
+    /// unsampled when passed as arguments. Global.
+    pub static_fns: TrackedSet<BindId>,
     /// Registered package names, usable as module path roots from
     /// anywhere. Global.
     pub package_roots: TrackedSet<ArcStr>,
@@ -297,6 +303,7 @@ impl Env {
             kept_traits: self.kept_traits.fork(),
             kept_impls: self.kept_impls.fork(),
             poly_binds: self.poly_binds.fork(),
+            static_fns: self.static_fns.fork(),
             package_roots: self.package_roots.fork(),
             package_overrides: self.package_overrides.clone(),
             block_types: self.block_types.clone(),
@@ -326,6 +333,7 @@ impl Env {
             kept_traits,
             kept_impls,
             poly_binds,
+            static_fns,
             package_roots,
             package_overrides: _,
             block_types: _,
@@ -350,6 +358,7 @@ impl Env {
         self.kept_traits.join(kept_traits);
         self.kept_impls.join(kept_impls);
         self.poly_binds.join(poly_binds);
+        self.static_fns.join(static_fns);
         self.package_roots.join(package_roots);
         self.ide.join(ide, &self.recorded);
     }
@@ -536,6 +545,7 @@ impl Env {
             kept_traits,
             kept_impls,
             poly_binds,
+            static_fns,
             // a package stays registered across its recheck
             package_roots: _,
             package_overrides: _,
@@ -563,6 +573,7 @@ impl Env {
         kept_traits.remove_many(binds.iter().copied());
         kept_impls.remove_many(binds.iter().copied());
         poly_binds.remove_many(binds.iter().copied());
+        static_fns.remove_many(binds.iter().copied());
         byref_chain.remove_many(binds.iter().copied());
         abstract_reps.retain(|_, r| !under(&r.scope));
         let traits: LPooled<Vec<TraitId>> = (&*trait_defs)
@@ -728,6 +739,7 @@ impl Env {
     pub fn unbind_variable(&mut self, id: BindId) {
         self.unbind_name(id);
         self.poly_binds.remove(&id);
+        self.static_fns.remove(&id);
         self.by_id.remove(&id);
     }
 

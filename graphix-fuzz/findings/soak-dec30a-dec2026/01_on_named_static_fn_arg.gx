@@ -1,0 +1,46 @@
+// Outer static function passed as a HOF argument inside an `on` block must
+// stand as written (design/on_blocks.md rule 2, CR t-seq-03), not be sampled
+// on the block's clock. Previously `hof(g1, 1)` sampled `g1` as `#ons_g1 = j ~! g1`,
+// dropping early `live(y)` fires before `j` and spuriously re-firing on every `j`.
+// schedule-v1: cap=32 events=4096
+{
+  let mut c = 0;
+  c <- select c < 12 { true => c + 1, false => never() };
+  let k = select c { 2 => c, 6 => c, _ => never() };
+  let j = select c { 4 => c, 9 => c, _ => never() };
+  let mut y = 0;
+  y <- select c % 4 { 0 => c, _ => never() };
+  let h = |q: i64| q * 2 + y;
+  let hof_a = |cb: fn(i64) -> i64, q: i64| cb(q);
+  let hof_b = |cp: null, cb: fn(null, i64) -> i64, q: i64| cb((q, cp) ~! null, q);
+  let mut a0 = 0;
+  let mut b0 = 0;
+  on k {
+    let g1 = |q: i64| q * h(q);
+    on j {
+      let g12 = |q: i64| q + hof_a(g1, 1);
+      a0 <- g12(live(y));
+      0
+    };
+    0
+  };
+  {
+    let g1 = |cp_g1: null, q: i64| q * h(q);
+    {
+      let ev2 = j;
+      let p_at2 = ev2 ~! null;
+      let g12 = |cp_g12: null, q: i64| q + hof_b(((q, cp_g12) ~! null), g1, 1);
+      b0 <- g12(p_at2, y);
+      0
+    };
+    0
+  };
+  let mut ta0 = 0;
+  ta0 <- a0 ~ (ta0 * 31 + c * 7 + a0);
+  let mut tb0 = 0;
+  tb0 <- b0 ~ (tb0 * 31 + c * 7 + b0);
+  select c {
+    12 => select ta0 == tb0 { true => `Held, false => `TwinDiverged },
+    _ => never()
+  }
+}

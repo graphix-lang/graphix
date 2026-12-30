@@ -16,6 +16,7 @@ use super::{
     simple_name, simple_ref_name, strip_live, with_internal_attr, written_cell,
 };
 use crate::{
+    BindId,
     env::Env,
     expr::{
         ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, ConnectKind, Expr, ExprKind,
@@ -370,9 +371,7 @@ fn place_fires(e: &Expr, standing_fns: &StandingFns) -> bool {
 /// standing values, and a `&place` fires only if its pointer/index/key does.
 fn fires(e: &Expr, standing_fns: &StandingFns) -> bool {
     ensure_sufficient(|| match &e.kind {
-        ExprKind::Ref { name } => {
-            !simple_name(name).is_some_and(|n| standing_fns.contains_key(n))
-        }
+        ExprKind::Ref { name } => !standing_fns.contains_key(ref_key(name)),
         ExprKind::Seq(_) | ExprKind::Live(_) => true,
         ExprKind::Deref(_) if clocked_in_place(e) => true,
         ExprKind::Lambda(_) => false,
@@ -395,9 +394,23 @@ fn fires(e: &Expr, standing_fns: &StandingFns) -> bool {
     })
 }
 
-/// The block's local inline lambda bindings, and whether the event issues a
-/// call of each that takes no argument.
+/// Standing function bindings in scope (outer static function definitions and
+/// local inline lambda bindings or aliases of them), and whether the event
+/// issues a call of each that takes no argument.
 type StandingFns = AHashMap<ArcStr, bool>;
+
+/// Whether `e` is an inline lambda or a reference to a standing function.
+fn standing_fn(e: &Expr, stands: &StandingFns) -> bool {
+    inline_lambda(e)
+        || matches!(&e.unparen().kind, ExprKind::Ref { name }
+            if stands.contains_key(ref_key(name)))
+}
+
+/// Whether `id` is a static function definition that never changes or fires
+/// after birth.
+fn is_static_fn(env: &Env, id: BindId) -> bool {
+    env.static_fns.contains(&id) || env.trait_methods.contains_key(&id)
+}
 
 // XCR claude for claude: [bug/high] A function with no parameters, written in an `on`
 // block, answers once when the program starts and never at an event, if its answer is a
@@ -433,9 +446,7 @@ type StandingFns = AHashMap<ArcStr, bool>;
 fn by_event(f: &Expr, stands: &StandingFns) -> bool {
     let f = f.unparen();
     match &f.kind {
-        ExprKind::Ref { name } => {
-            simple_name(name).is_some_and(|n| stands.get(n) == Some(&true))
-        }
+        ExprKind::Ref { name } => stands.get(ref_key(name)) == Some(&true),
         ExprKind::Lambda(l) => {
             let mut stands = stands.clone();
             for a in l.args.iter() {
@@ -489,7 +500,7 @@ fn answers(e: &Expr, stands: &StandingFns) -> bool {
             for x in exprs.iter() {
                 let ExprKind::Bind(b) = &x.kind else { continue };
                 match b.pattern.single_bind() {
-                    Some(n) if !b.kind.is_mut() && inline_lambda(&b.value) => {
+                    Some(n) if !b.kind.is_mut() && standing_fn(&b.value, &stands) => {
                         let at_event = by_event(&b.value, &stands);
                         stands.insert(n.clone(), at_event);
                     }
@@ -528,14 +539,11 @@ fn answers(e: &Expr, stands: &StandingFns) -> bool {
 }
 
 /// A call argument that stands beside a firing sibling (never, an inline
-/// lambda, or a local inline lambda binding), fired in place only when the
+/// lambda, or a standing function binding), fired in place only when the
 /// call has no firing argument at all.
 fn is_standing_arg(e: &Expr, standing_fns: &StandingFns) -> bool {
     let inner = e.unparen();
-    matches!(inner.kind, ExprKind::Never { .. })
-        || inline_lambda(inner)
-        || matches!(&inner.kind, ExprKind::Ref { name }
-            if simple_name(name).is_some_and(|n| standing_fns.contains_key(n)))
+    matches!(inner.kind, ExprKind::Never { .. }) || standing_fn(inner, standing_fns)
 }
 
 /// `e` fired by `clock` where nothing in it fires.
@@ -779,7 +787,9 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
         ExprKind::Bind(b) => {
             let value = clocked(&b.value, clock);
             let value = match b.pattern.single_bind() {
-                Some(n) if !b.kind.is_mut() && inline_lambda(&b.value) => {
+                Some(n)
+                    if !b.kind.is_mut() && standing_fn(&value, &clock.standing_fns) =>
+                {
                     let at_event = by_event(&value, &clock.standing_fns);
                     clock.standing_fns.insert(n.clone(), at_event);
                     value
@@ -949,6 +959,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         });
     }
     let mut vars: LPooled<IndexMap<ArcStr, Expr>> = LPooled::take();
+    let mut outer_fns: LPooled<AHashSet<ArcStr>> = LPooled::take();
     let imports = imported_reads(seq.body, Resolve::new(env, scope));
     for stmt in seq.body.iter().chain(imports.iter()) {
         captured(stmt, false, &mut |r| {
@@ -960,7 +971,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
                 _ => return,
             };
             let key = ref_key(name);
-            // CR claude for claude: [perf/medium] This samples a function passed by
+            // XCR claude for claude: [perf/medium] This samples a function passed by
             // name along with the values, so in `on k { o <- array::map(xs, f) }` the
             // callback is a run-time value: the loop does not fuse, and `#[native]` on
             // it is refused. Measured over 20000 elements, an event costs about 10
@@ -976,10 +987,26 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
             // or `on k { o <- array::map(xs, g) }` writes `o` when `g` changes, between
             // two events. Pin both. probe:
             // design/review-2026-12-26/repro/t-seq-on-named-callback.sh (t-seq-03)
-            let outer = !own.contains(key)
-                && !vars.contains_key(key)
-                && matches!(env.lookup_bind(scope, name), Ok(Some(_)));
-            if outer {
+            // 2026-12-30 gemini: Added Env::static_fns (serialized in Env images;
+            // bumped REGISTRATION_FORMAT 142 -> 143) tracking immutable static function
+            // definitions (let/let rec of lambdas/builtins, bare aliases of them, trait
+            // dispatchers, and static module vals implemented by them, excluding let
+            // mut, dynamic selects, sampled fns, and dynamic modules). on::desugar now
+            // leaves outer static functions unsampled and seeds Clock::standing_fns
+            // keyed by ref_key, while keeping sole-arg calls, 0-arg calls, and bare
+            // value positions clocked by the event. Pinned by
+            // expr::seq::on::test::outer_static_fn_stands_while_dynamic_fn_stays_sampled,
+            // lang::on_blocks::t_seq_03_on_named_static_callback_fuses_and_dynamic_stays_sampled,
+            // and
+            // graphix-fuzz/findings/soak-dec30a-dec2026/01_on_named_static_fn_arg.gx.
+            if own.contains(key) || vars.contains_key(key) {
+                return;
+            }
+            if let Ok(Some((_, bind))) = env.lookup_bind(scope, name) {
+                if is_static_fn(env, bind.id) {
+                    outer_fns.insert(ArcStr::from(key));
+                    return;
+                }
                 let mut read = r.clone();
                 read.pos = at_pos;
                 read.kind = ExprKind::Ref { name: name.clone() };
@@ -997,12 +1024,16 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve::new(env, scope));
     let mut bound = bound_in(seq.body);
     bound.extend(own.iter().cloned());
+    let mut standing_fns: LPooled<StandingFns> = LPooled::take();
+    for f in outer_fns.drain() {
+        standing_fns.insert(f, false);
+    }
     let mut fired = Clock {
         name: &clock,
         id,
         fired: Vec::new(),
         bound: &bound,
-        standing_fns: LPooled::take(),
+        standing_fns,
         arms: 0,
         pulsed: false,
     };

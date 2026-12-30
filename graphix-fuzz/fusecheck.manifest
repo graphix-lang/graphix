@@ -647,6 +647,7 @@
 1	soak-dec24a/00_http_handler_dynmod_lexical_binds_leak.gx
 0	soak-dec24a/01_seq_unnamed_poly_lambda_parens.gx
 1	soak-dec29a-dec2026/01_block_wrapped_strip_over_unannotated_index.gx
+8	soak-dec30a-dec2026/01_on_named_static_fn_arg.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

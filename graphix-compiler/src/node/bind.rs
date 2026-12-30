@@ -759,7 +759,10 @@ impl Bind {
                 } else {
                     crate::env::Binder::Rec
                 };
-                pattern.ids(&mut |id| ctx.env.mark_binder(id, binder.clone()));
+                pattern.ids(&mut |id| {
+                    ctx.env.mark_binder(id, binder.clone());
+                    ctx.env.static_fns.insert(id);
+                });
                 let node = compile(ctx, flags, value.clone(), &scope, top_id)?;
                 let typ = match annotated {
                     true => typ,
@@ -838,6 +841,22 @@ impl Bind {
                     ctx.env.mark_binder(id, crate::env::Binder::SeqTrigger);
                 }
             });
+        }
+        if !mutable && let Some(id) = pattern.single_bind_id() {
+            let static_fn = match &value.unparen().kind {
+                ExprKind::Lambda(_) | ExprKind::Builtin(_) => true,
+                ExprKind::Ref { .. } => {
+                    let mut v = &node;
+                    while let NodeView::ExplicitParens(p) = v.view() {
+                        v = &p.n;
+                    }
+                    matches!(v.view(), NodeView::Ref(r) if ctx.env.static_fns.contains(&r.id))
+                }
+                _ => false,
+            };
+            if static_fn {
+                ctx.env.static_fns.insert(id);
+            }
         }
         // an immutable single name over a builtin, or over a name of one, names
         // that one; an instance of the binding the table names writes nothing new

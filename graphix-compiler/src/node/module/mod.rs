@@ -12,8 +12,8 @@ pub(crate) use uses::{
 
 use sig::{
     Proxy, SigDecls, bind_sig, check_sig, check_sig_decls, check_val_variables,
-    export_sig, interface_env, join_implemented_vals, seed_module_body_refs,
-    shadowed_declared_val_note, sig_binds,
+    export_sig, interface_env, join_implemented_vals, propagate_static_fns,
+    seed_module_body_refs, shadowed_declared_val_note, sig_binds,
 };
 use uses::bare_package_use;
 
@@ -754,6 +754,9 @@ impl Module {
                     crate::zonk_ctx(ctx, since, since_lambda, &mut memo);
                 }
             }
+        }
+        if matches!(self.body, Body::Static { .. }) {
+            propagate_static_fns(&mut ctx.env, &self.sig_binds, &self.loaded.nodes);
         }
         export_sig(&mut ctx.env, &self.loaded.env, &self.scope, &self.sig);
         Ok(())

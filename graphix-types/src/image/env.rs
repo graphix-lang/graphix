@@ -525,6 +525,7 @@ impl Pack for Env {
             kept_traits: _,
             kept_impls: _,
             poly_binds,
+            static_fns,
             package_roots,
             package_overrides: _,
             block_types,
@@ -544,6 +545,7 @@ impl Pack for Env {
             + RelocatedMap((**trait_anchors).clone()).encoded_len()
             + SharedMap((**impls).clone()).encoded_len()
             + shared_map::relocated_set_len(poly_binds.len(), poly_binds.iter())
+            + shared_map::relocated_set_len(static_fns.len(), static_fns.iter())
             + shared_map::set_map_len(package_roots.as_map())
             + block_types.encoded_len()
     }
@@ -564,6 +566,7 @@ impl Pack for Env {
             kept_traits: _,
             kept_impls: _,
             poly_binds,
+            static_fns,
             package_roots,
             package_overrides: _,
             block_types,
@@ -583,6 +586,7 @@ impl Pack for Env {
         RelocatedMap((**trait_anchors).clone()).encode(buf)?;
         SharedMap((**impls).clone()).encode(buf)?;
         shared_map::relocated_set_encode(poly_binds.len(), poly_binds.iter(), buf)?;
+        shared_map::relocated_set_encode(static_fns.len(), static_fns.iter(), buf)?;
         shared_map::set_map_encode(package_roots.as_map(), buf)?;
         block_types.encode(buf)
     }
@@ -625,6 +629,7 @@ impl Pack for Env {
             trait_anchors: RelocatedMap::decode(buf)?.0.into(),
             impls: SharedMap::decode(buf)?.0.into(),
             poly_binds: RelocatedSet::decode(buf)?.0.into(),
+            static_fns: RelocatedSet::decode(buf)?.0.into(),
             package_roots: SharedSet::decode(buf)?.0.into(),
             block_types: BlockTypes::decode(buf)?,
             lexical,

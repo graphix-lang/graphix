@@ -593,6 +593,7 @@ fn unbind_scope_drops_what_the_lexical_maps_lost() {
     let local = at(&mut env, &body, "y");
     env.lexical.binds.remove_cow(&body);
     env.poly_binds.insert(local);
+    env.static_fns.insert(local);
     let other = at(&mut env, &ModPath::from(["other"]), "z");
     let ori = Arc::new(Origin::default());
     let pos = SourcePosition::default();
@@ -642,6 +643,7 @@ fn unbind_scope_drops_what_the_lexical_maps_lost() {
         assert!(env.by_id.get(&id).is_none(), "{id:?}");
     }
     assert!(!env.poly_binds.contains(&local));
+    assert!(!env.static_fns.contains(&local));
     assert!(env.by_id.get(&other).is_some());
     assert!(env.trait_defs.get(&own.id).is_none());
     assert!(env.trait_defs.get(&outside.id).is_some());

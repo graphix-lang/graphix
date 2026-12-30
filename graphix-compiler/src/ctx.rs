@@ -2085,6 +2085,7 @@ impl<'a> ExecCtx<'a> {
             this.cx.env.byref_chain.remove(&id);
             this.cx.env.by_id.remove(&id);
             this.cx.env.poly_binds.remove(&id);
+            this.cx.env.static_fns.remove(&id);
             this.cx.bind_reads.lock().remove(&id);
             this.cx.env.release_dispatcher(id);
             this.rt.clear_ref_path(&id);

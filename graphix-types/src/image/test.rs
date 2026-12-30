@@ -659,6 +659,7 @@ mod decode_tests {
         let mut env = crate::env::Env::default();
         env.package_roots.insert(literal!("pkg"));
         env.poly_binds.insert(crate::BindId::new());
+        env.static_fns.insert(crate::BindId::new());
         let mut enc = ImageEncoder::new();
         // burn ordinals 0..127 so the next new ordinal crosses 127 -> 128
         EncodeImage::with(&mut enc, || {
@@ -684,6 +685,7 @@ mod decode_tests {
         .unwrap();
         assert!(back.package_roots.contains("pkg"));
         assert_eq!(back.poly_binds.len(), 1);
+        assert_eq!(back.static_fns.len(), 1);
     }
 
     /// `decode_at` bounds each definition's slice to its own byte extent, so

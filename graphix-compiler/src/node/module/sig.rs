@@ -1606,6 +1606,20 @@ fn implementation_type<'a>(bind: &'a Bind, inner: &'a crate::env::Bind) -> &'a T
     }
 }
 
+/// Propagate [`Env::static_fns`] from each implementing `let` of a static
+/// module body to its exported interface `val` binding.
+pub(super) fn propagate_static_fns(
+    env: &mut Env,
+    sig_binds: &Map<CompactString, BindId>,
+    nodes: &[Node],
+) {
+    for (_, inner, outer) in implemented_vals(env, sig_binds, nodes).drain(..) {
+        if env.static_fns.contains(&inner) {
+            env.static_fns.insert(outer);
+        }
+    }
+}
+
 /// Join each implemented `val` with the binding implementing it before
 /// the body's check resolves a call through either: a `<-` compiled
 /// before the module's check, the root's or the body's own, is a write

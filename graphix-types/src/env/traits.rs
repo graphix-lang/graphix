@@ -377,6 +377,7 @@ impl Env {
             let index = defs.len();
             self.trait_methods.insert(dispatcher, TraitMethodRef { trait_id: id, index });
             self.poly_binds.insert(dispatcher);
+            self.static_fns.insert(dispatcher);
             defs.push(TraitMethodDef {
                 name: mname,
                 typ,
