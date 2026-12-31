@@ -2822,3 +2822,95 @@ async fn rev1230_18_trait_dispatch_warm_image() -> Result<()> {
     )
     .await
 }
+
+const FUSED_KERNEL_EXTRA_REFS_PROGRAM: &str = r#"{
+    let mut step = 0;
+    step <- select step { s if s < 60 => s + 1, _ => never() };
+    let rstream = {
+        let mut f: fn(i64) -> i64 = never();
+        f <- select step { 5 => |v: i64| v + 100, 30 => |v: i64| v + 200, _ => never() };
+        f
+    };
+    let x1 = 100;
+    let x2 = 200;
+    let refstream = {
+        let mut r: &i64 = never();
+        r <- select step { 5 => &x1, 30 => &x2, _ => never() };
+        r
+    };
+    let static_fn = |v: i64| v + 100;
+    let go_once = select step { 10 => 1, _ => never() };
+
+    let r_default = seq go_once {
+        let a = {
+            let tm_f = |#tm_d = (select go_once { 2 => live(rstream), _ => |v: i64| v }), tm_x: i64| tm_x;
+            #[native] tm_f(0)
+        };
+        let b = live(once(rstream));
+        b(1)
+    };
+    let r_pos_arg = seq go_once {
+        let a = {
+            let tm_f = |tm_d: fn(i64) -> i64, tm_x: i64| tm_x;
+            #[native] tm_f(live(rstream), 0)
+        };
+        let b = live(once(rstream));
+        b(1)
+    };
+    let r_dead_fn = seq go_once {
+        let a = #[native] (0 + { let u = live(rstream); 0 });
+        let b = live(once(rstream));
+        b(1)
+    };
+    let r_dead_ref = seq go_once {
+        let a = #[native] (0 + { let u = live(refstream); 0 });
+        let b = live(once(refstream));
+        *b + 1
+    };
+    let r_static_call = seq go_once {
+        let a = #[native] static_fn(0);
+        let b = live(once(static_fn));
+        b(1)
+    };
+    let mut static_call_hit = 0;
+    static_call_hit <- r_static_call ~ 1;
+    let r_static_none = seq go_once {
+        let a = 0;
+        let b = live(once(static_fn));
+        b(1)
+    };
+    let r_select_warm = seq go_once {
+        until select go_once {
+            2 => #[native] (static_fn(go_once) > 0),
+            _ => array::len(array::sort([go_once, 2])) > 0
+        };
+        let b = live(once(static_fn));
+        b(1)
+    };
+    let mut select_warm_hit = 0;
+    select_warm_hit <- r_select_warm ~ 1;
+
+    select step {
+        59 => (r_default, r_pos_arg, r_dead_fn, r_dead_ref, static_call_hit, r_static_none, select_warm_hit),
+        _ => never()
+    }
+}"#;
+
+const FUSED_KERNEL_EXTRA_REFS_EXPECTED: &str =
+    "[i64:201, i64:201, i64:201, i64:201, i64:0, i64:101, i64:0]";
+
+run!(
+    fused_kernel_preserves_extra_refs_in_seq,
+    FUSED_KERNEL_EXTRA_REFS_PROGRAM,
+    prints(FUSED_KERNEL_EXTRA_REFS_EXPECTED);
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn fused_kernel_preserves_extra_refs_in_seq_warm_image() -> Result<()> {
+    assert_warm_image_matches(
+        FUSED_KERNEL_EXTRA_REFS_PROGRAM,
+        FUSED_KERNEL_EXTRA_REFS_EXPECTED,
+    )
+    .await
+}

@@ -2739,6 +2739,18 @@ pub(crate) fn kernel_node(
     let mut callees = region.take_inlined_callees();
     callees.sort_unstable();
     callees.dedup();
+    let mut extra_refs: LPooled<Vec<BindId>> = LPooled::take();
+    region.with_external_refs(|id| {
+        if !inputs.iter().any(|fv| fv.bind_id == id) {
+            extra_refs.push(id);
+        }
+    });
+    extra_refs.sort_unstable();
+    extra_refs.dedup();
+    for &id in extra_refs.iter() {
+        let reader = ctx.late_reader(top);
+        ctx.record_reader(id, reader);
+    }
     FusedKernel::new(
         node.spec().clone(),
         node.typ().clone(),
@@ -2747,6 +2759,8 @@ pub(crate) fn kernel_node(
         jit,
         feeders,
         callees.into_boxed_slice(),
+        extra_refs.drain(..).collect::<Vec<_>>().into_boxed_slice(),
+        top,
     )
 }
 

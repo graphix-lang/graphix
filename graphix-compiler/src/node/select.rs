@@ -468,21 +468,19 @@ impl Select {
         self.flags.contains(CFlag::Dispatch)
     }
 
-    fn new(
-        env: &Env,
-        builtin_effect: impl Fn(&str) -> Effect,
+    fn with_live_arms(
         arg: Held,
         arms: Vec<(PatternNode, Node)>,
         typ: Type,
         spec: Arc<Expr>,
         flags: BitFlags<CFlag>,
+        live_arms: bool,
     ) -> Node {
         if !seq_world(flags) {
             for arm in &arms {
                 set_arm_dormant(arm, true);
             }
         }
-        let live_arms = arms_read_live(env, builtin_effect, flags, &arms);
         Node::new(Self {
             selected: None,
             arg,
@@ -497,6 +495,19 @@ impl Select {
             discriminants: None,
             flags,
         })
+    }
+
+    fn new(
+        env: &Env,
+        builtin_effect: impl Fn(&str) -> Effect,
+        arg: Held,
+        arms: Vec<(PatternNode, Node)>,
+        typ: Type,
+        spec: Arc<Expr>,
+        flags: BitFlags<CFlag>,
+    ) -> Node {
+        let live_arms = arms_read_live(env, builtin_effect, flags, &arms);
+        Self::with_live_arms(arg, arms, typ, spec, flags, live_arms)
     }
 
     pub(crate) fn image_decode(
@@ -523,15 +534,8 @@ impl Select {
         if bool::decode(buf)? {
             flags |= CFlag::Dispatch
         }
-        Ok(Self::new(
-            &ctx.env,
-            |name| ctx.builtin_effect(name),
-            arg,
-            arms,
-            typ,
-            spec,
-            flags,
-        ))
+        let live_arms = bool::decode(buf)?;
+        Ok(Self::with_live_arms(arg, arms, typ, spec, flags, live_arms))
     }
 
     pub(crate) fn compile(
@@ -1176,7 +1180,8 @@ impl Update for Select {
         self.spec.encode(buf)?;
         self.flags.contains(CFlag::RunEvent).encode(buf)?;
         self.flags.contains(CFlag::SeqStep).encode(buf)?;
-        self.flags.contains(CFlag::Dispatch).encode(buf)
+        self.flags.contains(CFlag::Dispatch).encode(buf)?;
+        self.live_arms.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {

@@ -11,7 +11,7 @@ use crate::{
     analysis::RegionFacts,
     cost::ForkSite,
     explain::{self, Because, Explain, Note},
-    expr::Expr,
+    expr::{Expr, ExprId},
     fusion::{
         emit::{KernelType, WrappedKernel, pack_value_to_u64, prim_to_value_disc},
         emit_helpers::{
@@ -90,6 +90,14 @@ pub struct FusedKernel {
     /// What the region it replaced resolved statically, its callees'
     /// instances' included, so the debugger's `why` reaches through it.
     inlined_callees: Box<[BindId]>,
+    /// External bindings read by the replaced region that have no kernel-input
+    /// feeder (e.g. `fn` or `&T` bindings elided by dead-statement or
+    /// skipped-formal codegen), kept so `refs` and `TrackedFires` match the
+    /// node-walk identically.
+    extra_refs: Box<[BindId]>,
+    /// Enclosing statement's top id for registering/unregistering `extra_refs`
+    /// readers.
+    top_id: ExprId,
 }
 
 impl Drop for FusedKernel {
@@ -123,6 +131,7 @@ impl FusedKernel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         spec: Expr,
         typ: Type,
@@ -131,6 +140,8 @@ impl FusedKernel {
         jit: WrappedKernel,
         feeders: Box<[Node]>,
         inlined_callees: Box<[BindId]>,
+        extra_refs: Box<[BindId]>,
+        top_id: ExprId,
     ) -> Node {
         Self::with_fork(
             spec,
@@ -141,6 +152,8 @@ impl FusedKernel {
             feeders,
             ForkSite::default(),
             inlined_callees,
+            extra_refs,
+            top_id,
         )
     }
 
@@ -154,6 +167,8 @@ impl FusedKernel {
         feeders: Box<[Node]>,
         fork: ForkSite,
         inlined_callees: Box<[BindId]>,
+        extra_refs: Box<[BindId]>,
+        top_id: ExprId,
     ) -> Node {
         debug_assert_eq!(feeders.len(), kernel.params.len(), "one feeder per param");
         let state = vec![0u64; jit.state_words].into_boxed_slice();
@@ -176,6 +191,8 @@ impl FusedKernel {
             run_gen: 0,
             redirects: Box::default(),
             inlined_callees,
+            extra_refs,
+            top_id,
         })
     }
 
@@ -255,7 +272,24 @@ impl FusedKernel {
             return Err(PackError::InvalidFormat);
         }
         let inlined_callees = Vec::<BindId>::decode(buf)?.into_boxed_slice();
-        Ok(Self::with_fork(spec, typ, facts, kernel, jit, feeders, fork, inlined_callees))
+        let extra_refs = Vec::<BindId>::decode(buf)?.into_boxed_slice();
+        let top_id = ExprId::decode(buf)?;
+        for &id in extra_refs.iter() {
+            let reader = ctx.late_reader(top_id);
+            ctx.record_reader(id, reader);
+        }
+        Ok(Self::with_fork(
+            spec,
+            typ,
+            facts,
+            kernel,
+            jit,
+            feeders,
+            fork,
+            inlined_callees,
+            extra_refs,
+            top_id,
+        ))
     }
 
     /// Nothing ran yet: every word the image does not carry is initial.
@@ -374,11 +408,16 @@ impl Update for FusedKernel {
             })
         }
         refs.inlined_callees(&self.inlined_callees);
-        self.feeders.iter().for_each(|n| n.refs(refs))
+        self.feeders.iter().for_each(|n| n.refs(refs));
+        self.extra_refs.iter().for_each(|&id| refs.read(id));
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         crate::stack::with_control(&ctx.control, || self.free_state());
+        for &id in self.extra_refs.iter() {
+            let reader = ctx.late_reader(self.top_id);
+            ctx.unref_reader(id, reader);
+        }
         self.for_each_child_mut(&mut |node| node.delete(ctx));
     }
 
@@ -394,7 +433,9 @@ impl Update for FusedKernel {
         encode_nodes(&self.feeders, buf)?;
         self.fork.image_encode(buf)?;
         w.image_encode(buf)?;
-        image::slice_encode(&self.inlined_callees, buf)
+        image::slice_encode(&self.inlined_callees, buf)?;
+        image::slice_encode(&self.extra_refs, buf)?;
+        self.top_id.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
