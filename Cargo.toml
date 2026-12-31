@@ -131,7 +131,7 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 winit = { version = "0.30", features = ["rwh_06"] }
 tree-sitter = "0.27"
 tree-sitter-language = "0.1"
-tree-sitter-graphix = { version = "0.9.0", path = "ide/tree-sitter-graphix" }
+tree-sitter-graphix = { version = "1.0.0", path = "ide/tree-sitter-graphix" }
 cc = "1"
 cranelift-codegen = "0.139"
 cranelift-frontend = "0.139"

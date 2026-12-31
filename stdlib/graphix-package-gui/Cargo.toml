@@ -1,6 +1,6 @@
 [package]
 name = "graphix-package-gui"
-version = "0.9.0"
+version = "1.0.0"
 authors = ["Eric Stokes <letaris@gmail.com>"]
 edition = "2024"
 homepage = "https://graphix-lang.github.io/graphix"
@@ -31,12 +31,12 @@ futures = { workspace = true }
 nohash = { workspace = true }
 ahash = { workspace = true }
 indexmap = { workspace = true }
-graphix-compiler = { version = "0.9.0", path = "../../graphix-compiler" }
-graphix-derive = { version = "0.9.0", path = "../../graphix-derive" }
-graphix-package = { version = "0.9.0", path = "../../graphix-package" }
-graphix-package-core = { version = "0.9.0", path = "../graphix-package-core" }
-graphix-package-str = { version = "0.9.0", path = "../graphix-package-str" }
-graphix-types = { version = "0.9.0", path = "../../graphix-types" }
+graphix-compiler = { version = "1.0.0", path = "../../graphix-compiler" }
+graphix-derive = { version = "1.0.0", path = "../../graphix-derive" }
+graphix-package = { version = "1.0.0", path = "../../graphix-package" }
+graphix-package-core = { version = "1.0.0", path = "../graphix-package-core" }
+graphix-package-str = { version = "1.0.0", path = "../graphix-package-str" }
+graphix-types = { version = "1.0.0", path = "../../graphix-types" }
 image = { workspace = true }
 iced_core = { workspace = true }
 iced_renderer = { workspace = true }
@@ -59,7 +59,7 @@ tokio = { workspace = true }
 triomphe = { workspace = true }
 winit = { workspace = true }
 
-graphix-package-sys = { version = "0.9.0", path = "../graphix-package-sys" }
+graphix-package-sys = { version = "1.0.0", path = "../graphix-package-sys" }
 
 [dev-dependencies]
 env_logger = { workspace = true }

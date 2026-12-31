@@ -9,24 +9,24 @@ publish = false
 slow-tests = []
 
 [dependencies]
-graphix-package = { version = "0.9.0", path = "../../graphix-package" }
-graphix-package-args = { version = "0.9.0", path = "../graphix-package-args" }
-graphix-package-core = { version = "0.9.0", path = "../graphix-package-core" }
-graphix-package-array = { version = "0.9.0", path = "../graphix-package-array" }
-graphix-package-http = { version = "0.9.0", path = "../graphix-package-http" }
-graphix-package-json = { version = "0.9.0", path = "../graphix-package-json" }
-graphix-package-toml = { version = "0.9.0", path = "../graphix-package-toml" }
-graphix-package-map = { version = "0.9.0", path = "../graphix-package-map" }
-graphix-package-rand = { version = "0.9.0", path = "../graphix-package-rand" }
-graphix-package-re = { version = "0.9.0", path = "../graphix-package-re" }
-graphix-package-str = { version = "0.9.0", path = "../graphix-package-str" }
-graphix-package-db = { version = "0.9.0", path = "../graphix-package-db" }
-graphix-package-sys = { version = "0.9.0", path = "../graphix-package-sys" }
-graphix-package-xls = { version = "0.9.0", path = "../graphix-package-xls" }
-graphix-package-pack = { version = "0.9.0", path = "../graphix-package-pack" }
-graphix-package-list = { version = "0.9.0", path = "../graphix-package-list" }
-graphix-package-sqlite = { version = "0.9.0", path = "../graphix-package-sqlite" }
-graphix-package-hbs = { version = "0.9.0", path = "../graphix-package-hbs" }
+graphix-package = { version = "1.0.0", path = "../../graphix-package" }
+graphix-package-args = { version = "1.0.0", path = "../graphix-package-args" }
+graphix-package-core = { version = "1.0.0", path = "../graphix-package-core" }
+graphix-package-array = { version = "1.0.0", path = "../graphix-package-array" }
+graphix-package-http = { version = "1.0.0", path = "../graphix-package-http" }
+graphix-package-json = { version = "1.0.0", path = "../graphix-package-json" }
+graphix-package-toml = { version = "1.0.0", path = "../graphix-package-toml" }
+graphix-package-map = { version = "1.0.0", path = "../graphix-package-map" }
+graphix-package-rand = { version = "1.0.0", path = "../graphix-package-rand" }
+graphix-package-re = { version = "1.0.0", path = "../graphix-package-re" }
+graphix-package-str = { version = "1.0.0", path = "../graphix-package-str" }
+graphix-package-db = { version = "1.0.0", path = "../graphix-package-db" }
+graphix-package-sys = { version = "1.0.0", path = "../graphix-package-sys" }
+graphix-package-xls = { version = "1.0.0", path = "../graphix-package-xls" }
+graphix-package-pack = { version = "1.0.0", path = "../graphix-package-pack" }
+graphix-package-list = { version = "1.0.0", path = "../graphix-package-list" }
+graphix-package-sqlite = { version = "1.0.0", path = "../graphix-package-sqlite" }
+graphix-package-hbs = { version = "1.0.0", path = "../graphix-package-hbs" }
 
 [dev-dependencies]
 ahash = { workspace = true }

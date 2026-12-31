@@ -1,6 +1,6 @@
 [package]
 name = "graphix-package"
-version = "0.9.0"
+version = "1.0.0"
 authors = ["Eric Stokes <eestokes@pm.me>"]
 edition = "2024"
 homepage = "https://graphix-lang.github.io/graphix"
@@ -26,8 +26,8 @@ cp_r = { workspace = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
 fd-lock = { workspace = true }
-graphix-compiler = { version = "0.9.0", path = "../graphix-compiler" }
-graphix-derive = { version = "0.9.0", path = "../graphix-derive" }
+graphix-compiler = { version = "1.0.0", path = "../graphix-compiler" }
+graphix-derive = { version = "1.0.0", path = "../graphix-derive" }
 anyhow = { workspace = true }
 netidx-core = { workspace = true }
 netidx-value = { workspace = true }
