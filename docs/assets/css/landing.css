@@ -328,6 +328,19 @@ code {
     transform: translateY(-1px);
 }
 
+.btn-accent {
+    background: rgba(0, 212, 180, 0.1);
+    color: var(--teal);
+    border-color: rgba(0, 212, 180, 0.42);
+}
+
+.btn-accent:hover {
+    background: rgba(0, 212, 180, 0.2);
+    border-color: var(--teal);
+    color: var(--text-primary);
+    transform: translateY(-1px);
+}
+
 .hero-install {
     display: inline-flex;
     align-items: center;
