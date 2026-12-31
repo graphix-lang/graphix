@@ -91,7 +91,7 @@ let probe = |host: string| -> Box {
     // the trigger, throttled so a fast-failing connection (bad DNS, auth)
     // retries at most every 5s; a host that is genuinely down paces
     // itself on ConnectTimeout anyway.
-    let attempt = 0;
+    let mut attempt = 0;
     let child = sys::process::spawn(
         attempt ~
         sys::process::options(
@@ -121,10 +121,10 @@ let probe = |host: string| -> Box {
     // dashboard. That box stops producing lines until its ssh exits and
     // the respawn brings a fresh stream.
     let line = select Lines::lines(sout)$ { `Eof => never(), string as l => l };
-    let camp = "-";
-    let lanes = {};
-    let running = false;
-    let age = "0";
+    let mut camp = "-";
+    let mut lanes = {};
+    let mut running = false;
+    let mut age = "0";
     select str::split(#pat: " ", line) {
         [k, c, src, runs, div, crash, corp, novel, cpu] if k == "LANE" => {
             camp <- uniq(c);
@@ -148,7 +148,7 @@ let probe = |host: string| -> Box {
     // A fresh child flips it back as soon as the spawn lands.
     // Up means BOTH: this connection is answering AND the campaign it
     // reports on is actually running.
-    let connected = false;
+    let mut connected = false;
     connected <- child ~ true;
     let exited = sys::process::wait(child.proc)$;
     connected <- exited ~ false;

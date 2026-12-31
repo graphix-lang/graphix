@@ -1401,19 +1401,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e71406cd8807725f7ac2f999a4cdd32e98f829fdf65f528343cebf945e41df1e"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-epoch",
- "crossbeam-queue",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5212,7 +5199,6 @@ dependencies = [
  "bytes",
  "chrono",
  "compact_str 0.10.0",
- "crossbeam",
  "digest 0.11.3",
  "enumflags2",
  "escaping",
@@ -5220,10 +5206,8 @@ dependencies = [
  "immutable-chunkmap",
  "indexmap",
  "nohash",
- "parking_lot 0.13.0",
  "pin-project-lite",
  "poolshark",
- "rand 0.10.5",
  "rust_decimal",
  "serde",
  "serde_derive",
@@ -5256,7 +5240,6 @@ dependencies = [
  "netidx-value",
  "nohash",
  "poolshark",
- "seq-macro",
  "serde",
  "serde_derive",
  "smallvec",
@@ -5316,7 +5299,6 @@ dependencies = [
  "immutable-chunkmap",
  "indexmap",
  "netidx-core",
- "netidx-derive",
  "parking_lot 0.13.0",
  "poolshark",
  "rust_decimal",
@@ -7617,12 +7599,6 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
-
-[[package]]
-name = "seq-macro"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
