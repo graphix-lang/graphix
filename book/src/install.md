@@ -1,12 +1,5 @@
 # Installing Graphix
 
-## Prebuilt Binaries
-
-Tagged releases publish prebuilt `graphix` archives on
-[GitHub Releases](https://github.com/graphix-lang/graphix/releases) for Linux
-(`x86_64`) and macOS (`aarch64`). These can be extracted directly onto your
-`PATH` or installed via tools such as `mise` without building from source.
-
 ## Building From Source
 
 To install the Graphix shell from source you need a Rust build environment

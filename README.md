@@ -43,11 +43,7 @@ cargo install graphix-shell
 Building from source requires Rust, `clang`, OpenSSL, Kerberos, and
 `pkg-config` / `pkgconf` development packages (see the
 [installation guide](https://graphix-lang.github.io/graphix/book/install.html)
-for Linux and macOS package commands).
-
-Tagged releases also publish prebuilt `graphix` binaries on GitHub Releases.
-These archives are intended to make Graphix installable by tools such as
-`mise` without requiring every user to build from source.
+for Linux, macOS, and Windows prerequisites).
 
 ## Learn More
 
