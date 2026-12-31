@@ -550,48 +550,6 @@
                     </div>
 
                     <div class="dataflow-panel bracketed">
-                        <div class="dataflow-toolbar">
-                            <div class="dataflow-controls">
-                                <button type="button" class="df-btn df-btn-primary" id="df-tick">
-                                    &#9654; Tick Timer
-                                </button>
-                                <button
-                                    type="button"
-                                    class="df-btn"
-                                    id="df-auto"
-                                    aria-pressed="false"
-                                >
-                                    Auto-Tick: Off
-                                </button>
-                                <button type="button" class="df-btn" id="df-reset">Reset</button>
-                                <button
-                                    type="button"
-                                    class="df-btn active"
-                                    id="df-fuse"
-                                    aria-pressed="true"
-                                >
-                                    Cranelift JIT: Fused
-                                </button>
-                            </div>
-                            <div class="dataflow-telemetry">
-                                <span class="telemetry-item"
-                                    >Cycle: <strong class="val-teal" id="df-cycle">1</strong></span
-                                >
-                                <span class="telemetry-item"
-                                    >Output:
-                                    <strong class="val-teal" id="df-output"
-                                        >"20°C -> 68°F"</strong
-                                    ></span
-                                >
-                                <span class="telemetry-item"
-                                    >Walked:
-                                    <strong class="val-amber" id="df-mode"
-                                        >3 nodes (1 native kernel)</strong
-                                    ></span
-                                >
-                            </div>
-                        </div>
-
                         <div class="dataflow-source">
                             <div class="dataflow-source-header">
                                 <div class="code-header-left">
@@ -599,7 +557,7 @@
                                         <span></span><span></span><span></span>
                                     </div>
                                     <span class="code-title">celsius.gx</span>
-                                    <span class="code-badge">compiles to the graph below</span>
+                                    <span class="code-badge">1 · source</span>
                                 </div>
                                 <div class="dataflow-source-right">
                                     <span class="df-legend" aria-hidden="true">
@@ -614,166 +572,268 @@
                                     <button
                                         type="button"
                                         class="copy-btn"
-                                        data-copy="use tui::text::text;&#10;&#10;let tick = sys::time::timer(duration:1.s, true);&#10;let mut c = 20;&#10;c &lt;- tick ~ c + 2;&#10;let f = #[native] ((c * 9) / 5 + 32);&#10;text(&amp;&quot;[c]°C -> [f]°F&quot;)"
+                                        data-copy="use tui::text::text;&#10;&#10;let tick = sys::time::timer(duration:1.s, true);&#10;let mut c = 20;&#10;c &lt;- tick ~ select c { 32 =&gt; 20, n =&gt; n + 2 };&#10;let f = #[native] ((c * 9) / 5 + 32);&#10;text(&amp;&quot;[c]°C -> [f]°F&quot;)"
                                     >
                                         Copy
                                     </button>
                                 </div>
                             </div>
-                            <pre class="df-code"><code><span class="df-line"><span class="kw">use</span> tui::text::text;</span><span class="df-line" id="df-line-timer"><span class="kw">let</span> tick = sys::time::<span class="fn">timer</span>(duration:<span class="num">1.s</span>, <span class="bool">true</span>);</span><span class="df-line" id="df-line-count"><span class="kw">let mut</span> c = <span class="num">20</span>;</span><span class="df-line" id="df-line-connect">c <span class="op">&lt;-</span> tick <span class="op">~</span> c + <span class="num">2</span>;</span><span class="df-line" id="df-line-kernel"><span class="kw">let</span> f = <span class="attr">#[native]</span> ((c * <span class="num">9</span>) / <span class="num">5</span> + <span class="num">32</span>);</span><span class="df-line" id="df-line-text"><span class="fn">text</span>(<span class="op">&amp;</span><span class="str">"[c]°C -&gt; [f]°F"</span>)</span></code></pre>
+                            <pre class="df-code"><code><span class="df-line"><span class="kw">use</span> tui::text::text;</span><span class="df-line" id="df-line-timer"><span class="kw">let</span> tick = sys::time::<span class="fn">timer</span>(duration:<span class="num">1.s</span>, <span class="bool">true</span>);</span><span class="df-line" id="df-line-count"><span class="kw">let mut</span> c = <span class="num">20</span>;</span><span class="df-line" id="df-line-connect">c <span class="op">&lt;-</span> tick <span class="op">~</span> <span class="kw">select</span> c { <span class="num">32</span> <span class="op">=&gt;</span> <span class="num">20</span>, n <span class="op">=&gt;</span> n + <span class="num">2</span> };</span><span class="df-line" id="df-line-kernel"><span class="kw">let</span> f = <span class="attr">#[native]</span> ((c * <span class="num">9</span>) / <span class="num">5</span> + <span class="num">32</span>);</span><span class="df-line" id="df-line-text"><span class="fn">text</span>(<span class="op">&amp;</span><span class="str">"[c]°C -&gt; [f]°F"</span>)</span></code></pre>
                         </div>
 
                         <div class="dataflow-bridge" aria-hidden="true">
-                            <span>&darr; live dataflow graph</span>
+                            <span>&darr; 2 · compiles to live dataflow graph</span>
                         </div>
 
-                        <div class="dataflow-stage fused" id="df-stage">
-                            <svg
-                                class="dataflow-svg"
-                                viewBox="0 0 936 225"
-                                role="img"
-                                aria-label="Interactive reactive dataflow graph showing timer, count state, arithmetic nodes or fused native kernel, and text widget output"
-                            >
-                                <defs>
-                                    <marker
-                                        id="arrow"
-                                        viewBox="0 0 10 10"
-                                        refX="8"
-                                        refY="5"
-                                        markerWidth="6"
-                                        markerHeight="6"
-                                        orient="auto-start-reverse"
+                        <div class="dataflow-graph-box">
+                            <div class="dataflow-toolbar">
+                                <div class="dataflow-controls">
+                                    <button
+                                        type="button"
+                                        class="df-btn df-btn-primary"
+                                        id="df-tick"
                                     >
-                                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2c5373" />
-                                    </marker>
-                                    <marker
-                                        id="arrow-hot"
-                                        viewBox="0 0 10 10"
-                                        refX="8"
-                                        refY="5"
-                                        markerWidth="6"
-                                        markerHeight="6"
-                                        orient="auto-start-reverse"
+                                        &#9654; Tick Timer
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="df-btn"
+                                        id="df-auto"
+                                        aria-pressed="false"
                                     >
-                                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#00d4b4" />
-                                    </marker>
-                                    <marker
-                                        id="arrow-fb-hot"
-                                        viewBox="0 0 10 10"
-                                        refX="8"
-                                        refY="5"
-                                        markerWidth="6"
-                                        markerHeight="6"
-                                        orient="auto-start-reverse"
+                                        Auto-Tick: Off
+                                    </button>
+                                    <button type="button" class="df-btn" id="df-reset">
+                                        Reset
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="df-btn active"
+                                        id="df-fuse"
+                                        aria-pressed="true"
                                     >
-                                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#00b4d8" />
-                                    </marker>
-                                </defs>
+                                        Cranelift JIT: Fused
+                                    </button>
+                                </div>
+                                <div class="dataflow-telemetry">
+                                    <span class="telemetry-item"
+                                        >Cycle:
+                                        <strong class="val-teal" id="df-cycle">1</strong></span
+                                    >
+                                    <span class="telemetry-item"
+                                        >Walked:
+                                        <strong class="val-amber" id="df-mode"
+                                            >3 nodes (1 native kernel)</strong
+                                        ></span
+                                    >
+                                </div>
+                            </div>
 
-                                <!-- Fused Kernel Envelope -->
-                                <rect
-                                    class="df-kernel-box"
-                                    x="338"
-                                    y="22"
-                                    width="380"
-                                    height="136"
-                                    rx="10"
-                                />
-                                <text class="df-kernel-label" x="352" y="42">
-                                    #[native] FusedKernel — Cranelift machine code
-                                </text>
+                            <div class="dataflow-stage fused" id="df-stage">
+                                <svg
+                                    class="dataflow-svg"
+                                    viewBox="0 0 936 225"
+                                    role="img"
+                                    aria-label="Interactive reactive dataflow graph showing timer, count state, arithmetic nodes or fused native kernel, and text widget output"
+                                >
+                                    <defs>
+                                        <marker
+                                            id="arrow"
+                                            viewBox="0 0 10 10"
+                                            refX="8"
+                                            refY="5"
+                                            markerWidth="6"
+                                            markerHeight="6"
+                                            orient="auto-start-reverse"
+                                        >
+                                            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2c5373" />
+                                        </marker>
+                                        <marker
+                                            id="arrow-hot"
+                                            viewBox="0 0 10 10"
+                                            refX="8"
+                                            refY="5"
+                                            markerWidth="6"
+                                            markerHeight="6"
+                                            orient="auto-start-reverse"
+                                        >
+                                            <path d="M 0 1 L 10 5 L 0 9 z" fill="#00d4b4" />
+                                        </marker>
+                                        <marker
+                                            id="arrow-fb-hot"
+                                            viewBox="0 0 10 10"
+                                            refX="8"
+                                            refY="5"
+                                            markerWidth="6"
+                                            markerHeight="6"
+                                            orient="auto-start-reverse"
+                                        >
+                                            <path d="M 0 1 L 10 5 L 0 9 z" fill="#00b4d8" />
+                                        </marker>
+                                    </defs>
 
-                                <!-- Edges -->
-                                <path
-                                    id="edge-1"
-                                    class="df-edge"
-                                    d="M 148 98 L 182 98"
-                                    marker-end="url(#arrow)"
-                                />
-                                <path
-                                    id="edge-2"
-                                    class="df-edge"
-                                    d="M 314 98 L 352 98"
-                                    marker-end="url(#arrow)"
-                                />
-                                <path
-                                    id="edge-3"
-                                    class="df-edge"
-                                    d="M 454 98 L 478 98"
-                                    marker-end="url(#arrow)"
-                                />
-                                <path
-                                    id="edge-4"
-                                    class="df-edge"
-                                    d="M 578 98 L 602 98"
-                                    marker-end="url(#arrow)"
-                                />
-                                <path
-                                    id="edge-5"
-                                    class="df-edge"
-                                    d="M 704 98 L 748 98"
-                                    marker-end="url(#arrow)"
-                                />
+                                    <!-- Fused Kernel Envelope -->
+                                    <rect
+                                        class="df-kernel-box"
+                                        x="338"
+                                        y="22"
+                                        width="380"
+                                        height="136"
+                                        rx="10"
+                                    />
+                                    <text class="df-kernel-label" x="352" y="42">
+                                        #[native] FusedKernel — Cranelift machine code
+                                    </text>
 
-                                <!-- Next-cycle connect feedback edge -->
-                                <path
-                                    id="edge-fb"
-                                    class="df-edge-feedback"
-                                    d="M 278 134 C 278 186, 218 186, 218 136"
-                                    marker-end="url(#arrow)"
-                                />
-                                <text class="df-edge-label" x="249" y="203" text-anchor="middle">
-                                    c &lt;- tick ~ c + 2 (next cycle)
-                                </text>
+                                    <!-- Edges -->
+                                    <path
+                                        id="edge-1"
+                                        class="df-edge"
+                                        d="M 148 98 L 182 98"
+                                        marker-end="url(#arrow)"
+                                    />
+                                    <path
+                                        id="edge-2"
+                                        class="df-edge"
+                                        d="M 314 98 L 352 98"
+                                        marker-end="url(#arrow)"
+                                    />
+                                    <path
+                                        id="edge-3"
+                                        class="df-edge"
+                                        d="M 454 98 L 478 98"
+                                        marker-end="url(#arrow)"
+                                    />
+                                    <path
+                                        id="edge-4"
+                                        class="df-edge"
+                                        d="M 578 98 L 602 98"
+                                        marker-end="url(#arrow)"
+                                    />
+                                    <path
+                                        id="edge-5"
+                                        class="df-edge"
+                                        d="M 704 98 L 748 98"
+                                        marker-end="url(#arrow)"
+                                    />
 
-                                <!-- Node 1: Timer -->
-                                <g class="df-node" id="node-timer" transform="translate(18, 62)">
-                                    <rect width="130" height="72" rx="8" />
-                                    <text class="df-title" x="14" y="24">sys::time</text>
-                                    <text class="df-sub" x="14" y="40">timer(1.s)</text>
-                                    <text class="df-val" id="val-timer" x="14" y="59">tick #1</text>
-                                </g>
+                                    <!-- Next-cycle connect feedback edge -->
+                                    <path
+                                        id="edge-fb"
+                                        class="df-edge-feedback"
+                                        d="M 278 134 C 278 186, 218 186, 218 136"
+                                        marker-end="url(#arrow)"
+                                    />
+                                    <text
+                                        class="df-edge-label"
+                                        x="249"
+                                        y="203"
+                                        text-anchor="middle"
+                                    >
+                                        select c { 32 =&gt; 20, n =&gt; n + 2 } (next cycle)
+                                    </text>
 
-                                <!-- Node 2: State binding -->
-                                <g class="df-node" id="node-count" transform="translate(184, 62)">
-                                    <rect width="130" height="72" rx="8" />
-                                    <text class="df-title" x="14" y="24">let mut c</text>
-                                    <text class="df-sub" x="14" y="40">i64 state</text>
-                                    <text class="df-val" id="val-count" x="14" y="59">20°C</text>
-                                </g>
+                                    <!-- Node 1: Timer -->
+                                    <g class="df-node" id="node-timer" transform="translate(18, 62)">
+                                        <rect width="130" height="72" rx="8" />
+                                        <text class="df-title" x="14" y="24">sys::time</text>
+                                        <text class="df-sub" x="14" y="40">timer(1.s)</text>
+                                        <text class="df-val" id="val-timer" x="14" y="59"
+                                            >tick #1</text
+                                        >
+                                    </g>
 
-                                <!-- Node 3: * 9 -->
-                                <g class="df-node fused-child" id="node-mul" transform="translate(354, 62)">
-                                    <rect width="100" height="72" rx="8" />
-                                    <text class="df-title" x="14" y="24">c * 9</text>
-                                    <text class="df-sub" x="14" y="40">i64 mul</text>
-                                    <text class="df-val" id="val-mul" x="14" y="59">180</text>
-                                </g>
+                                    <!-- Node 2: State binding -->
+                                    <g
+                                        class="df-node"
+                                        id="node-count"
+                                        transform="translate(184, 62)"
+                                    >
+                                        <rect width="130" height="72" rx="8" />
+                                        <text class="df-title" x="14" y="24">let mut c</text>
+                                        <text class="df-sub" x="14" y="40">i64 state</text>
+                                        <text class="df-val" id="val-count" x="14" y="59"
+                                            >20°C</text
+                                        >
+                                    </g>
 
-                                <!-- Node 4: / 5 -->
-                                <g class="df-node fused-child" id="node-div" transform="translate(480, 62)">
-                                    <rect width="98" height="72" rx="8" />
-                                    <text class="df-title" x="14" y="24">/ 5</text>
-                                    <text class="df-sub" x="14" y="40">i64 div</text>
-                                    <text class="df-val" id="val-div" x="14" y="59">36</text>
-                                </g>
+                                    <!-- Node 3: * 9 -->
+                                    <g
+                                        class="df-node fused-child"
+                                        id="node-mul"
+                                        transform="translate(354, 62)"
+                                    >
+                                        <rect width="100" height="72" rx="8" />
+                                        <text class="df-title" x="14" y="24">c * 9</text>
+                                        <text class="df-sub" x="14" y="40">i64 mul</text>
+                                        <text class="df-val" id="val-mul" x="14" y="59">180</text>
+                                    </g>
 
-                                <!-- Node 5: + 32 -->
-                                <g class="df-node fused-child" id="node-add" transform="translate(604, 62)">
-                                    <rect width="100" height="72" rx="8" />
-                                    <text class="df-title" x="14" y="24">+ 32</text>
-                                    <text class="df-sub" x="14" y="40">i64 add</text>
-                                    <text class="df-val" id="val-add" x="14" y="59">68°F</text>
-                                </g>
+                                    <!-- Node 4: / 5 -->
+                                    <g
+                                        class="df-node fused-child"
+                                        id="node-div"
+                                        transform="translate(480, 62)"
+                                    >
+                                        <rect width="98" height="72" rx="8" />
+                                        <text class="df-title" x="14" y="24">/ 5</text>
+                                        <text class="df-sub" x="14" y="40">i64 div</text>
+                                        <text class="df-val" id="val-div" x="14" y="59">36</text>
+                                    </g>
 
-                                <!-- Node 6: UI Output -->
-                                <g class="df-node" id="node-text" transform="translate(750, 62)">
-                                    <rect width="168" height="72" rx="8" />
-                                    <text class="df-title" x="14" y="24">tui::text</text>
-                                    <text class="df-sub" x="14" y="40">reactive view</text>
-                                    <text class="df-val" id="val-text" x="14" y="59">"20°C -> 68°F"</text>
-                                </g>
-                            </svg>
+                                    <!-- Node 5: + 32 -->
+                                    <g
+                                        class="df-node fused-child"
+                                        id="node-add"
+                                        transform="translate(604, 62)"
+                                    >
+                                        <rect width="100" height="72" rx="8" />
+                                        <text class="df-title" x="14" y="24">+ 32</text>
+                                        <text class="df-sub" x="14" y="40">i64 add</text>
+                                        <text class="df-val" id="val-add" x="14" y="59">68°F</text>
+                                    </g>
+
+                                    <!-- Node 6: UI Output -->
+                                    <g
+                                        class="df-node"
+                                        id="node-text"
+                                        transform="translate(750, 62)"
+                                    >
+                                        <rect width="168" height="72" rx="8" />
+                                        <text class="df-title" x="14" y="24">tui::text</text>
+                                        <text class="df-sub" x="14" y="40">reactive view</text>
+                                        <text class="df-val" id="val-text" x="14" y="59"
+                                            >"20°C -> 68°F"</text
+                                        >
+                                    </g>
+                                </svg>
+                            </div>
+                        </div>
+
+                        <div class="dataflow-bridge" aria-hidden="true">
+                            <span>&darr; 3 · renders live to terminal</span>
+                        </div>
+
+                        <div class="dataflow-terminal" id="df-terminal">
+                            <div class="dataflow-terminal-header">
+                                <div class="code-header-left">
+                                    <div class="code-dots" aria-hidden="true">
+                                        <span></span><span></span><span></span>
+                                    </div>
+                                    <span class="code-title">terminal — graphix celsius.gx</span>
+                                    <span class="code-badge">3 · output</span>
+                                </div>
+                                <div class="df-term-status">
+                                    <span class="df-live-dot" aria-hidden="true"></span>
+                                    <span id="df-term-cycle">cycle 1</span>
+                                </div>
+                            </div>
+                            <div class="dataflow-terminal-screen" aria-live="polite">
+                                <div class="df-term-output" id="df-output">20°C -&gt; 68°F</div>
+                                <div class="df-term-meta" id="df-term-meta">
+                                    tui::text · waiting for next tick
+                                </div>
+                            </div>
                         </div>
 
                         <div class="dataflow-caption">

@@ -564,14 +564,21 @@ code {
     backdrop-filter: blur(16px);
 }
 
+.dataflow-graph-box {
+    background: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
 .dataflow-toolbar {
     display: flex;
     justify-content: space-between;
     align-items: center;
     flex-wrap: wrap;
-    gap: 1rem;
-    padding-bottom: 1.25rem;
-    margin-bottom: 1.25rem;
+    gap: 0.85rem;
+    padding: 0.75rem 1rem;
+    background: rgba(13, 26, 38, 0.92);
     border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -726,7 +733,7 @@ code {
 .dataflow-bridge {
     display: flex;
     justify-content: center;
-    padding: 0.45rem 0;
+    padding: 0.55rem 0;
     font-family: var(--font-mono);
     font-size: 0.74rem;
     letter-spacing: 0.05em;
@@ -734,11 +741,80 @@ code {
 }
 
 .dataflow-stage {
-    background: var(--bg-code);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
     padding: 1rem;
     overflow-x: auto;
+}
+
+.dataflow-terminal {
+    background: #04090e;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.dataflow-terminal.hot {
+    border-color: var(--teal);
+    box-shadow: 0 0 22px rgba(0, 212, 180, 0.2);
+}
+
+.dataflow-terminal-header {
+    background: rgba(13, 26, 38, 0.92);
+    padding: 0.55rem 0.95rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.df-term-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    color: var(--text-secondary);
+}
+
+.df-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #22c55e;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
+}
+
+.dataflow-terminal-screen {
+    padding: 1.1rem 1.35rem;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.5rem;
+    font-family: var(--font-mono);
+    background:
+        radial-gradient(ellipse 60% 100% at 12% 50%, rgba(0, 212, 180, 0.06), transparent 70%),
+        #04090e;
+}
+
+.df-term-output {
+    font-size: 1.18rem;
+    font-weight: 600;
+    color: #4ade80;
+    letter-spacing: 0.01em;
+    transition: color 0.2s ease, text-shadow 0.2s ease;
+}
+
+.dataflow-terminal.hot .df-term-output {
+    color: #86efac;
+    text-shadow: 0 0 12px rgba(74, 222, 128, 0.55);
+}
+
+.df-term-meta {
+    font-size: 0.76rem;
+    color: var(--text-muted);
 }
 
 .dataflow-svg {
