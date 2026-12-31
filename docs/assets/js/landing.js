@@ -150,7 +150,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (captionEl) {
                 captionEl.innerHTML = fused
-                    ? 'Cranelift collapses pure arithmetic <code>(c * 9) / 5 + 32</code> into one <code>#[native]</code> kernel — same cycle, zero intermediate node overhead.'
+                    ? 'Cranelift automatically collapses pure arithmetic <code>(c * 9) / 5 + 32</code> into one native kernel — no annotations needed, same cycle, zero intermediate node overhead.'
                     : 'Every operator runs as its own graph node in the canonical node-walk evaluator — identical results, one cycle at a time.';
             }
             ['mul', 'div', 'add'].forEach((k) => {
