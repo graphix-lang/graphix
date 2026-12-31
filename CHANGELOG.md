@@ -1,69 +1,97 @@
-# 0.10.0
+# 1.0.0
+
+Graphix 1.0 is a ground-up milestone — over 6,500 commits since 0.9.0 across a
+rebuilt type checker, a native Cranelift JIT, parallel compilation and
+evaluation, structured reactivity, traits, nominal types, a live debugger, and a
+reorganized standard library, hardened by ~38,800 tests, 896 regression pins,
+and continuous multi-host differential fuzzing.
 
 ## Language and type system
 
-- **Traits and nominal abstract types** — `trait` / `impl` declarations (including
-  default methods and higher-kinded traits), built-in `Eq`, `Ord`, `Display`,
-  `Cast`, and `Collection` traits, and nominal `type T = Abstract<rep>` with
-  module-scoped representation visibility and `Data` / `Concrete` bounds
-- **Structured reactivity** — `seq` / `seqq` sequential step blocks (with `await`,
-  `until`, and `try ... with`), `on e { ... }` event-clocked blocks, and
+- **Traits and nominal abstract types** — `trait` / `impl` declarations
+  (including default methods and higher-kinded traits), core `Eq`, `Ord`,
+  `Display`, `Cast`, and `Collection` traits, and nominal
+  `type T = Abstract<rep>` with module-scoped visibility
+- **Structured reactivity** — `seq` / `seqq` sequential step blocks (`await`,
+  `until`, `live`, `try ... with`), `on e { ... }` event-clocked blocks, and
   `fresh e { ... }` resettable live blocks
-- **References and patterns** — read-only (`&T`) vs. writable (`&mut T`) references,
-  place references (`&s.f`, `&a[i]`, `&t.0`, `&m{k}`), native `List` literals and
-  patterns (`[<...>]`), or-patterns (`p1 | p2`), `name@` captures, and `select`
-  exhaustiveness checking
-- **Bounds-based type inference and modules** — rebuilt constraint-based type
-  checker with DAG-scaled type operations, Rust-2018-style `use` (`self`, `super`,
-  `package`), `catch(e) expr` error handlers, and `#[parallel]`, `#[serial]`,
-  `#[native]`, and `#[pure]` attributes
+- **Explicit mutability and references** — bindings are immutable by default
+  (`let mut` required for `<-` and `&mut`); references split into read-only
+  `&T` and writable `&mut T` with place references (`&s.f`, `&a[i]`, `&t.0`,
+  `&m{k}`)
+- **Bounds-based type checker** — rebuilt constraint solver with DAG-scaled type
+  operations, `NoError` / `NoFun` / `Data` / `PackData` / `Concrete` /
+  `Ordered` / `Discernible` / `Singleton` bounds, exact `select` exhaustiveness
+  and narrowing, native `List` literals/patterns (`[<...>]`), or-patterns
+  (`p1 | p2`), and `name@` captures
+- **Modules, errors, and attributes** — Rust-2018-style `use` (`self`, `super`,
+  `package`), dynamic modules with clean reload retirement, `catch(e) expr`
+  error handlers, and `#[parallel]`, `#[serial]`, `#[native]`, and `#[pure]`
+  attributes
 
 ## Compiler, JIT, and runtime
 
 - **Cranelift JIT fusion** — compiles pure expression graphs, native lists, and
-  inline collection and tail-recursive loops to native code with automatic kernel
-  eviction and memory relocation
+  inline collection and tail-recursive loops to native code across Linux, macOS,
+  and Windows, with automatic kernel eviction and live memory relocation
 - **Parallel compilation and evaluation** — parallel module checking and code
-  generation, plus automatic serial-equivalent parallel subtree evaluation
+  generation, plus automatic serial-equivalent parallel subtree and loop
+  evaluation
 - **Session image caching** — caches compiled startup images on disk (`--no-cache`
-  to bypass) for fast cold starts
-- **Refined runtime semantics** — exact firing/bottom delivery algebra, boundary
-  walk pruning, pause-resume sleep/wake semantics, unbounded recursion with
-  activation and stack containment budgets, and a network-free core runtime
-  (`netidx` networking isolated to `sys::net`)
+  to bypass) with validated decoders for fast cold starts
+- **Formalized runtime semantics** — exact fired/bottom delivery algebra,
+  boundary walk pruning, pause/resume sleep-wake semantics, unbounded recursion
+  with activation and stack containment budgets, and a network-free core runtime
+  (`netidx` isolated to `sys::net`)
+- **Distinct composite forms** — tuples, structs, variants, lists, and marked
+  abstracts carry distinct kind markers at runtime and compact 1-byte framing in
+  `pack` / `db`, preserving exact union discrimination and round-trips without
+  changing the netidx wire protocol
 
-## Tooling
+## Tooling and documentation
 
-- **Live debugger** — `graphix --debug FILE` and `graphix debug` attach to a
-  running program for `print`, `list`, `watch`, `set`, `why`, `pause`, `step`,
-  and live Graphix evaluation
-- **Formatter and CLI** — `graphix fmt` canonical formatter (`--check`,
+- **Live debugger** — `graphix --debug FILE` and `graphix debug` attach to
+  running programs for `print`, `list`, `watch`, `set`, `why`, `pause`, `step`,
+  breakpoints, and live Graphix evaluation
+- **Formatter, CLI, and LSP** — `graphix fmt` canonical formatter (`--check`,
   `--stdout`), `--check` and `--expand` modes, and unified checker/LSP query
   resolution in `graphix lsp`
+- **Book and verification** — updated Graphix Book with every example and code
+  fence tested in CI, plus `graphix-fuzz` differential verification across
+  interpreter, JIT, parallel, pruned, and warm-image execution
 
 ## Standard library
 
-- **`sys::process`** — subprocess spawning, stdio redirection, `wait`, `pid`, and
-  `kill`
+- **`sys::process` and `sys` helpers** — subprocess spawning, stdio redirection,
+  `wait`, `pid`, and `kill`, plus `sys::cwd`, `sys::env`, and `sys::exit`
 - **Trait-based `sys::io`** — `Read`, `BufRead`, `Lines`, `Write`, and `Close`
-  traits across files, TCP, TLS, stdio, processes, and new in-memory `Cursor`,
+  traits across files, TCP, TLS, stdio, processes, and in-memory `Cursor`,
   `CursorMut`, and `Buffered` types with structured `IOErrorKind`
-- **`tui` additions** — new `tui::overlay`, `tui::line_edit`, and `tui::form`
-  modules, plus `tui::suspend` and `tui::exit`
-- **`core` updates** — `Collection` for arrays and lists, `core::range`, and
-  `#flush` / `#flush_before` options on `queue`
+- **`tui` and `gui` updates** — new `tui::overlay`, `tui::line_edit`, and
+  `tui::form` modules, `tui::suspend` / `tui::exit`, and hardened `gui` /
+  `data_table` widgets tested headlessly across all examples
+- **`core` and package polish** — `Collection` for arrays and lists,
+  `core::range`, `#flush` / `#flush_before` options on `queue`, and uniform
+  stdlib conventions (subject-first arguments, `*Error` tags, `.gxi`-derived
+  builtin signatures)
 
 ## Breaking changes
 
-- `core::seq` renamed to `core::range` (`seq` is now a keyword); `queuefn`
-  `#trigger` renamed to `#clock`; `catch` syntax changed to `catch(e) expr`
-- References split into `&T` and `&mut T` (writable props such as
-  `gui::window(#size)` and `tui::mouse` now require `&mut`)
-- `sys::io` replaces `Stream<...>` with concrete types implementing the I/O
-  traits; `Result<'r: NoError, 'e>` constrains its ok branch; `print` / `println`
-  / `log` return `null`
-- Rust embedder crates: `graphix-rt` merged into `graphix-compiler`, and static
-  syntax/types extracted into `graphix-types`
+- **Explicit `let mut` and `&mut`** — bindings written with `<-` or borrowed
+  with `&mut` must be declared `let mut`; writable props (`gui::window(#size)`,
+  `tui::mouse`, `queuefn(#count)`, etc.) require `&mut`
+- **Syntax and `core` changes** — `core::seq` renamed to `core::range` (`seq` is
+  now a keyword); `catch` changed to `catch(e) expr`; `queuefn` `#trigger`
+  renamed to `#clock`; `print` / `println` / `log` return `null`;
+  `Result<'r: NoError, 'e>` constrains its ok branch; unnamed lambdas cannot
+  declare type variables and generic arithmetic/bitwise functions require
+  `Singleton`
+- **Standard library APIs** — `sys::io` replaces `Stream<...>` with concrete
+  types implementing the I/O traits; `xls` operates on `bytes` returning `Cell`
+  / `XlsError`; error tags standardized to `*Error`
+- **Rust embedder crates** — `graphix-rt` merged into `graphix-compiler`
+  (`GXExt` / `NoExt` removed), static syntax/types extracted into
+  `graphix-types`, and builtins read arguments by name from `.gxi` signatures
 
 # 0.9.0
 
