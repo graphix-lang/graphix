@@ -27,7 +27,7 @@ ahash = { workspace = true }
 enumflags2 = { workspace = true }
 immutable-chunkmap = { workspace = true }
 graphix-compiler = { version = "1.0.0", path = "../../graphix-compiler" }
-graphix-derive = { version = "1.0.0", path = "../../graphix-derive" }
+graphix-derive = { version = "1.0.1", path = "../../graphix-derive" }
 graphix-package = { version = "1.0.0", path = "../../graphix-package" }
 netidx-core = { workspace = true }
 netidx-derive = { workspace = true }

@@ -229,8 +229,20 @@ fn check_invariants(c: &Crate) {
     }
     // the package is named for its crate everywhere: here, in the packed
     // sources graphix-ast-pack keys by the package name, and in the crate
-    // paths package_crate_ident builds
-    if c.doc.get("lib").and_then(|l| l.get("name")).is_some() {
+    // paths package_crate_ident builds. `cargo package` normalizes
+    // Cargo.toml by writing `[lib] name = "<pkg_name_with_underscores>"`,
+    // so reject `[lib].name` only when it differs from the default.
+    let pkg_lib = c
+        .doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(|n| n.replace('-', "_"));
+    if c.doc
+        .get("lib")
+        .and_then(|l| l.get("name"))
+        .is_some_and(|n| n.as_str() != pkg_lib.as_deref())
+    {
         panic!("graphix package crates may not rename their lib target")
     }
     if !c.graphix_src().is_dir() {

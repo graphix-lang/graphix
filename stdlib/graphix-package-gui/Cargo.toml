@@ -32,7 +32,7 @@ nohash = { workspace = true }
 ahash = { workspace = true }
 indexmap = { workspace = true }
 graphix-compiler = { version = "1.0.0", path = "../../graphix-compiler" }
-graphix-derive = { version = "1.0.0", path = "../../graphix-derive" }
+graphix-derive = { version = "1.0.1", path = "../../graphix-derive" }
 graphix-package = { version = "1.0.0", path = "../../graphix-package" }
 graphix-package-core = { version = "1.0.0", path = "../graphix-package-core" }
 graphix-package-str = { version = "1.0.0", path = "../graphix-package-str" }

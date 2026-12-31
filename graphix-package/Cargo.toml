@@ -27,7 +27,7 @@ dirs = { workspace = true }
 dunce = { workspace = true }
 fd-lock = { workspace = true }
 graphix-compiler = { version = "1.0.0", path = "../graphix-compiler" }
-graphix-derive = { version = "1.0.0", path = "../graphix-derive" }
+graphix-derive = { version = "1.0.1", path = "../graphix-derive" }
 anyhow = { workspace = true }
 netidx-core = { workspace = true }
 netidx-value = { workspace = true }
