@@ -87,6 +87,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const stage = document.getElementById('df-stage');
     const tickBtn = document.getElementById('df-tick');
     const autoBtn = document.getElementById('df-auto');
+    const resetBtn = document.getElementById('df-reset');
     const fuseBtn = document.getElementById('df-fuse');
     const cycleEl = document.getElementById('df-cycle');
     const outputEl = document.getElementById('df-output');
@@ -98,6 +99,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let celsius = 20;
         let fused = true;
         let autoTimer = null;
+        let autoTicks = 0;
         let waveTimers = [];
 
         const vals = {
@@ -127,6 +129,14 @@ document.addEventListener('DOMContentLoaded', () => {
             fb: document.getElementById('edge-fb'),
         };
 
+        const lines = {
+            timer: document.getElementById('df-line-timer'),
+            count: document.getElementById('df-line-count'),
+            connect: document.getElementById('df-line-connect'),
+            kernel: document.getElementById('df-line-kernel'),
+            text: document.getElementById('df-line-text'),
+        };
+
         const updateModeUI = () => {
             stage.classList.toggle('fused', fused);
             fuseBtn.classList.toggle('active', fused);
@@ -151,6 +161,7 @@ document.addEventListener('DOMContentLoaded', () => {
             waveTimers = [];
             Object.values(nodes).forEach((n) => n && n.classList.remove('hot'));
             Object.values(edges).forEach((e) => e && e.classList.remove('hot'));
+            Object.values(lines).forEach((l) => l && l.classList.remove('hot', 'hot-amber'));
             stage.classList.remove('kernel-hot');
         };
 
@@ -180,17 +191,20 @@ document.addEventListener('DOMContentLoaded', () => {
         const stepCycle = () => {
             clearHot();
             cycle += 1;
-            celsius = celsius >= 32 ? 18 : celsius + 2;
+            celsius += 2;
             renderValues();
 
             pulseStep(0, () => {
                 nodes.timer?.classList.add('hot');
                 edges.e1?.classList.add('hot');
+                lines.timer?.classList.add('hot');
             });
             pulseStep(110, () => {
                 nodes.count?.classList.add('hot');
                 edges.fb?.classList.add('hot');
                 edges.e2?.classList.add('hot');
+                lines.count?.classList.add('hot');
+                lines.connect?.classList.add('hot');
             });
 
             if (fused) {
@@ -202,15 +216,18 @@ document.addEventListener('DOMContentLoaded', () => {
                     edges.e3?.classList.add('hot');
                     edges.e4?.classList.add('hot');
                     edges.e5?.classList.add('hot');
+                    lines.kernel?.classList.add('hot-amber');
                 });
                 pulseStep(380, () => {
                     nodes.text?.classList.add('hot');
+                    lines.text?.classList.add('hot');
                 });
                 pulseStep(880, clearHot);
             } else {
                 pulseStep(220, () => {
                     nodes.mul?.classList.add('hot');
                     edges.e3?.classList.add('hot');
+                    lines.kernel?.classList.add('hot');
                 });
                 pulseStep(330, () => {
                     nodes.div?.classList.add('hot');
@@ -222,8 +239,27 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 pulseStep(560, () => {
                     nodes.text?.classList.add('hot');
+                    lines.text?.classList.add('hot');
                 });
                 pulseStep(1050, clearHot);
+            }
+        };
+
+        const setAuto = (on) => {
+            if (autoTimer) {
+                clearInterval(autoTimer);
+                autoTimer = null;
+            }
+            autoTicks = 0;
+            autoBtn.classList.toggle('active-teal', on);
+            autoBtn.setAttribute('aria-pressed', String(on));
+            autoBtn.textContent = on ? 'Auto-Tick: On' : 'Auto-Tick: Off';
+            if (on) {
+                autoTimer = setInterval(() => {
+                    stepCycle();
+                    autoTicks += 1;
+                    if (autoTicks >= 40) setAuto(false);
+                }, 1600);
             }
         };
 
@@ -234,20 +270,15 @@ document.addEventListener('DOMContentLoaded', () => {
             updateModeUI();
         });
 
-        const setAuto = (on) => {
-            if (autoTimer) {
-                clearInterval(autoTimer);
-                autoTimer = null;
-            }
-            autoBtn.classList.toggle('active-teal', on);
-            autoBtn.setAttribute('aria-pressed', String(on));
-            autoBtn.textContent = on ? 'Auto-Tick: On' : 'Auto-Tick: Off';
-            if (on) {
-                autoTimer = setInterval(stepCycle, 1600);
-            }
-        };
-
         autoBtn.addEventListener('click', () => setAuto(!autoTimer));
+
+        resetBtn?.addEventListener('click', () => {
+            setAuto(false);
+            clearHot();
+            cycle = 1;
+            celsius = 20;
+            renderValues();
+        });
 
         renderValues();
         updateModeUI();
