@@ -33,6 +33,7 @@
 *.patch
 *.pdb
 *.pdf
+!/docs/papers/*.pdf
 *.pg
 *.pot
 *.pyc

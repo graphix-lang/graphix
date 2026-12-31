@@ -230,8 +230,10 @@ the call's own function type on the parameter as an upper bound (the second call
 of Figure~\ref{fig:gen}), which is how \gx{|f, g| |x| g(f(x))} gets its type with
 no use at all. The postfix \gx{?} and \gx{$} wait on a list of their own until their
 operand is decided enough to say whether it holds an error or a null; that is a
-decision the compiler acts on, so over a generic definition's own variable they are
-refused, with advice to annotate.
+decision the compiler acts on, so over a bare generic variable---or any variable that
+could itself hold what is stripped---they are refused with advice to annotate, while a
+known error or null beside a variable (such as \gx{opt::or(a, b)$} or
+\gx{|xs| xs[0]$}) is stripped by shape when the definition closes.
 
 \subsection{A union on the right, and held choices}
 \label{sec:held}
@@ -281,8 +283,10 @@ present bounds refute stays refuted.
 \subsection{Predicates}
 
 Some bounds are not types. \gx{Singleton} says a cell ends as one type and not a
-union; \gx{Ordered} and \gx{NoError} and the names of traits say what its type must
-support; \gx{Concrete} marks the result of a type-directed operation. A predicate
+union; \gx{Ordered}, \gx{Discernible}, \gx{NoError}, \gx{NoFun} (for union trait
+dispatch), the serialisation bounds (\gx{Data}, \gx{PackData}, \gx{JsonData},
+\gx{TomlData}), and the names of traits say what its type must support; \gx{Concrete}
+marks the result of a type-directed operation. A predicate
 sits among a cell's upper bounds and is judged against the type the cell is fixed
 to, or at once where it reaches a decided type; on a scheme's variable it is copied to each instance, and on a declared
 variable it must follow from the bounds the author wrote. These are qualified types
@@ -295,9 +299,12 @@ variable it must follow from the bounds the author wrote. These are qualified ty
 keeps a note for fixing. The state is the one described; the cost is that a bound
 across a level needs handling of its own wherever a definition is closed or copied.
 \item There are two more kinds of use: for a method call and the form a \gx{select}
-takes once it is on a cell. An update takes several fields at once, and
-$\mathit{element}$ also takes \gx{bytes}. Comparisons keep a record that is judged
-when both operand types are known.
+takes once it is on a cell. Field and element uses carry a write flag for invariant
+\gx{&mut} place references (\gx{&mut x.f}, \gx{&mut (*r)[i]}), tuple-index uses also
+read \gx{.0} on \gx{Error} and visible abstract payloads, an update takes several
+fields at once (collapsing large chains of updates per record kind so union growth
+stays bounded), and $\mathit{element}$ also takes \gx{bytes}. Comparisons keep a
+record that is judged when both operand types are known.
 \item Where a trial of the keeping form is put to several candidates, the first
 that fits is taken, and some refusals are not made inside a trial.
 \item The second call row applies only when every argument is positional and the
@@ -313,8 +320,9 @@ abstract type as well as under \gx{\&mut}.
 a cell (it takes what the others do not) and for base types (each is taken by the
 member that holds it).
 \item Closing a definition checks the open-capture gate first (settling decided
-immutable captures when possible), then fixes inner cells and seals the scheme's
-variables and deferred checks into an immutable graph.
-\item The solver asks trial questions at about thirty places, mostly in the code for
-unions and for fixing.
+immutable captures when possible), then fixes inner cells, contracts equivalent scheme
+cells (collapsing flow cycles, chains and twin reads in \file{contract.rs}), and seals
+the scheme's variables and deferred checks into an immutable graph.
+\item The solver asks trial questions at about thirty-five places, mostly in the code
+for unions and for fixing.
 \end{itemize}

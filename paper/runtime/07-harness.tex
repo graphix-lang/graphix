@@ -18,10 +18,10 @@ audited. A fixture may also assert whether its build fuses anything at all
 (\sym{FuseExpect}, in the native mode), and in a debug build each walker mode fails if
 any native code ran. Fixtures run with a stack budget of 1~GiB.
 
-The repository holds 7,440 fixtures. Seven run in the two native modes only: six
-whose native build refuses (\gx{#[native]}, \gx{#[tail_recursive]}), and one tail
-recursion deeper than that budget lets the walker's activations go (cases \texttt{F11}
-and \texttt{F12}).
+The repository holds 8,236 fixtures. Fourteen run in the two native modes only: twelve
+whose native build refuses (\gx{#[native]}, \gx{#[tail_recursive]}), one
+\gx{#[native]} \gx{seq}-step fixture, and one tail recursion deeper than that budget
+lets the walker's activations go (cases \texttt{F11} and \texttt{F12}).
 
 \subsection{The fuzzer's pairs}
 
@@ -87,11 +87,11 @@ and not the other is contained too. When both runs time out, the pair is scored 
 \subsection{The findings corpus}
 
 Every divergence the fuzzer finds is kept, once fixed, as a \emph{pin}: the program,
-minimised, under the directory of its finding. The corpus holds 891 pins in
-327 directories. Two manifests record, for each pin, its verdict and how many regions
-its build fuses. Of the 891 pins, 720 run to a trace that both engines must match, 146
-must be refused, 9 are contained, 14 are excluded, and 2 are recorded as unsure; 655
-of them fuse at least one region, 1,873 regions in all. The command
+minimised, under the directory of its finding. The corpus holds 896 pins in
+331 directories. Two manifests record, for each pin, its verdict and how many regions
+its build fuses. Of the 896 pins, 725 run to a trace that both engines must match, 146
+must be refused, 9 are contained, 14 are excluded, and 2 are recorded as unsure; 660
+of them fuse at least one region, 1,993 regions in all. The command
 \texttt{graphix-fuzz regress} runs every pin and compares both counts with the manifests, so a change that
 loses a region or moves a verdict fails it, and a change that means to must rewrite the
 manifests in a diff that is reviewed. \texttt{regress} is the gate every fuzzing campaign
@@ -140,7 +140,10 @@ headless harness (\sym{TuiTestHarness}) as its test \sym{milestone_latency} driv
 Down and Up in its role menu, under \gx{GRAPHIX_PRUNE=off} and \gx{on}; the row gives
 the median time from a key's dispatch to the last update the key produced
 (\sym{TuiTestHarness::dispatch_event_timed}), and the boundaries walked and skipped per
-key (\sym{Control::boundaries}). For the third row, each
-program runs eleven times serially and under \gx{GRAPHIX_PAR=auto} on four and on
-twelve cores, and the row gives the median; \file{bench/par.sh} runs these programs in
-these modes.
+key (\sym{Control::boundaries}). For the third row, each program runs eleven times serially and under
+\gx{GRAPHIX_PAR=auto} on four and on twelve cores, and the row gives the median
+(\file{par_mandel.gx} and \file{par_symbolic.gx} fork inside fused kernels via
+\sym{par_loop::run}, while \file{par_wide.gx} runs with \texttt{--no-fusion} because
+fused it finishes in a few milliseconds); \file{bench/par.sh} runs these programs in
+these modes (both \file{bench/run.sh} and \file{bench/par.sh} default to the best of
+three runs for quick checks rather than the median of eleven).

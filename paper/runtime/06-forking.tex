@@ -11,8 +11,8 @@ A \emph{fork point} is a node whose children the walk visits one after another a
 whose children's order the model fixes only through what they read and write. The fork
 points are the statements of a block, a call's arguments, the fields of a constructor
 (a struct, tuple, variant, array, list or map literal, or an interpolated string), the
-two operands of a binary operator, a kernel's feeders, the slots of a traversal, and
-the handler instances of a server. A \gx{select} is not one, since its
+two operands of a binary operator, a kernel's feeders, the slots of a traversal,
+the handler instances of a server, and outlined map-family loops inside fused kernels. A \gx{select} is not one, since its
 scrutinee decides which arm runs, and neither is a fold, whose steps depend on each
 other, or a \gx{seq} machine.
 
@@ -41,6 +41,13 @@ readers registered and dropped.
 The cycle's event is layered the same way. The branch marks boundaries in the shared
 records of Section~\ref{sec:pruning}, which need no lock.
 
+Outlined map-family loops inside a fused kernel fork without leaving native code
+(\sym{par_loop::run}). Under \gx{auto} the kernel probes a prefix of slots to decide
+whether to split; under \gx{force} or \gx{#[parallel(grain)]} it splits directly into
+chunks across the evaluation pool, and \sym{par_loop::finish} merges the output
+buffers, tag accumulators, deferred \sym{Io} calls and raises, panics and activation
+counts in slot order.
+
 At the join, \sym{merge_in_order} takes the branches from left to right and appends
 each one's changes and log after the last. If a branch delivered to a binding an
 earlier branch had already delivered to in this cycle, its delivery is queued first
@@ -65,9 +72,9 @@ histogram, and forks where the measured work is above a calibrated threshold, in
 pieces weighted by the measurements (\sym{ForkSite::plan}). Forks nest at
 most 16 deep (\sym{MAX_FORK_DEPTH}). The compiler never pins threads to cores.
 
-\gx{#[parallel]} on an expression asserts that it has a fork point with independent
-children, and the build is refused if it does not; \gx{#[serial]} keeps an expression
-from forking. This program, case \texttt{K1}, computes two products of the clock in a
+\gx{#[parallel]} (or \gx{#[parallel(grain)]} for an outlined loop's chunk size) on an
+expression asserts that it has a fork point with independent children, and the build is
+refused if it does not; \gx{#[serial]} keeps an expression from forking. This program, case \texttt{K1}, computes two products of the clock in a
 block marked \gx{#[parallel]}:
 
 \begin{lstlisting}[name=parallel]
@@ -120,7 +127,7 @@ same order, and the same fires are owed to the same readers in the next cycle. T
 effects that leave the program are the same, in an order that may differ.
 
 \paragraph{The check.} Every test fixture runs forked as well as serial, with every
-fork point forced, in native code and, all but seven, in the walker too, and its
+fork point forced, in native code and, all but fourteen, in the walker too, and its
 predicate must hold in every mode it runs in. The fuzzer compares the serial walker with the forced walker and
 with native code forked in \gx{auto} mode, and the serial native run with the forked
 one where the walker could not finish, on per-cycle traces. These compare results. The fork audit checks the analysis itself, at every join of

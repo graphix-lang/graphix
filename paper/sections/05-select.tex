@@ -267,7 +267,11 @@ undecided counts an arm that looks into that part as reached.
 \item A written test stands only at the top of an arm; the equation for
 \gx{T as p} is never used inside a pattern or an alternative.
 \item A remainder that still holds undecided cells is not refused at once: the type
-waits and is routed again after fixing. A member of the arriving type that has no
+waits and is routed again after fixing. Rust-backed parameterised abstract types are
+treated as untestable run-time forms like references, while Graphix-defined abstract
+types narrow by their parameters. When closing a generic definition, untouched
+\gx{&mut}-carrying pattern positions of a waiting select are pre-bound so writes
+through them count in the definition. A member of the arriving type that has no
 values, a product holding $\bot$, is not routed.
 \item The bound the arms put on an undecided scrutinee is put on any scrutinee that
 is a bare undecided cell, a binding as well as a parameter.
@@ -277,7 +281,7 @@ that another member holds.
 not; the dead-arm rule is what keeps an unreachable body's type out of a program.
 \end{itemize}
 
-\noindent The algorithm above is perhaps 150 lines. The select code is about 5,700,
+\noindent The algorithm above is perhaps 150 lines. The select code is about 7,700,
 and the largest part of it is a table of cases, a pattern form against a type form. It should
 be read as one algorithm for the regular part of the type language and a rule for
 each irregular part.

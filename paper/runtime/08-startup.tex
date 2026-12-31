@@ -22,7 +22,9 @@ module search path.
 
 There is no partial image. A node kind without a codec fails the write
 (\sym{NOT_IMAGED}), and so does a session that holds state an image cannot
-carry, such as state a cycle made (\sym{NOT_QUIESCENT}); in either case nothing is written and the next start compiles.
+carry, such as state a cycle made (\sym{NOT_QUIESCENT}), or an exhausted native-code
+arena (\sym{JIT_ARENA_OOM}); in either case nothing is written and the next start
+compiles.
 A call site whose instance fails to decode resolves it afresh, with a warning.
 
 An image must start the program in the state a compile would. Two fuzzer pairs test

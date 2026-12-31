@@ -17,11 +17,13 @@ third is a second layer built on the core, which the model does not formalise.
 \inferrule*[right=On]{k\ \text{fresh} \\ \J{a}{\mathtt{let}\ k = e;\ B[\,k \mathbin{\sim!} {*(k \mathbin{\sim!} y)}\,/\,{*y},\ k \mathbin{\sim!} y\,/\,y,\ k \mathbin{\sim!} c\,/\,c\,]}{p}}
   {\J{a}{\mathtt{on}\ e\ \{B\}}{p}}
 \end{mathpar}
-\caption{\texttt{on}. $k$ is a name used nowhere else; $y$ ranges over the reads in
-$B$ of names bound outside $B$, and $c$ over the largest parts of $B$ that read no
-name. A read through an outside reference, $*y$, is sampled whole as well as its
-reference, so it does not follow its referent between events (case \texttt{N7}). A name
-in function position and the target of a connect are left alone.}
+\caption{\texttt{on} (flat fragment, without inner arms, lambdas, or borrows). $k$ is
+a name used nowhere else; $y$ ranges over the reads in $B$ of names bound outside $B$,
+and $c$ over the largest parts of $B$ that read no name. A read through an outside
+reference, $*y$, is sampled whole as well as its reference, so it does not follow its
+referent between events (case \texttt{N7}). A name in function position, the root of
+\texttt{\&x}/\texttt{\&mut x}, and the target of a plain connect \texttt{x <- e} are
+left alone (while \texttt{*p <- e} samples \texttt{p}).}
 \label{fig:on}
 \end{figure}
 
@@ -66,7 +68,7 @@ would let the read fire with \gx{x}, and prints a third line in cycle~3
 \inferrule*[right=Fresh-Start]{\J{a.0}{e}{p_e} \\ \ev(p_e) \\ \delete(a.\#N(a)) \\ N(a) := n'\ \text{new} \\ \bindf(a.\#n'.x, p_e) \\ \rho[x \mapsto a.\#n'.x] \vdash^{\born}_{a.\#n'} B \Downarrow p}
   {\J{a}{\mathtt{fresh\ let}\ x = e\ \{B\}}{p}}
 \and
-\inferrule*[right=Fresh-Live]{\J{a.0}{e}{p_e} \\ \neg\ev(p_e) \\ N(a) = n \\ \bindf(a.\#n.x, p_e) \\ \rho[x \mapsto a.\#n.x] \vdash^\beta_{a.\#n} B \Downarrow p}
+\inferrule*[right=Fresh-Live]{\J{a.0}{e}{p_e} \\ \neg\ev(p_e) \\ N(a) = n \\ \rho[x \mapsto a.\#n.x] \vdash^\beta_{a.\#n} B \Downarrow p}
   {\J{a}{\mathtt{fresh\ let}\ x = e\ \{B\}}{p}}
 \and
 \inferrule*[right=Fresh-Wait]{\J{a.0}{e}{p_e} \\ \neg\ev(p_e) \\ N(a) = \none}
@@ -79,10 +81,11 @@ $\none$ before the first event.}
 
 A \gx{fresh} block is bottom until its event first fires (\rname{Fresh-Wait}). Each
 event deletes the block's instance and builds a new one, born
-(\rname{Fresh-Start}); between events the instance runs live
-(\rname{Fresh-Live}). This is the one place after the first cycle where the mode of
-the judgement is $\born$: the block's constants fire, and what it reads fires with the
-value that stands.
+(\rname{Fresh-Start}); between events the instance runs live (\rname{Fresh-Live}),
+with its binder \gx{x} latching the value of the event that started the current
+incarnation across bottom cycles and arm wakes. This is the one place after the first
+cycle where the mode of the judgement is $\born$: the block's constants fire, and what
+it reads fires with the value that stands.
 
 \begin{lstlisting}
 let mut t = never();
@@ -154,7 +157,8 @@ pc <- go ~ 0;
 tt <- go;
 machine pc {
   `S0 => {
-    let v0 = tt * 10;
+    let s0 = any(pc, once((pc, tt))) ~! (pc, tt);
+    let v0 = s0.1 * 10;
     let a = any(pc ~! v0, v0)
   } -> `S1,
   `S1 => {
@@ -193,14 +197,16 @@ each run, while user writes and \gx{&mut} to it are refused unless the author wr
 step's value is \gx{any(pc ~! v, v)}: at the step's entry \gx{pc} fires, and the value
 as it stands completes the step; if it has none, its first event does, and a fired
 bottom does not (\texttt{Q4}). A step whose value never has an event stalls the run.
-\item \emph{A step sees the world as it stood at its entry.} The outer bindings a
-step's own text reads are sampled together when it enters, or in the first cycle all
-of them have values (\gx{s1} and \gx{s2} in the figure; \texttt{Q7}). The snapshot
-does not change while the step runs, so a step that waits on it for a later value
-stalls (\texttt{Q6}). A step that must follow a binding after its entry reads it under
-\gx{live(e)}; \gx{until live(ready)} is a step that waits for \gx{ready} to be true
-(\texttt{Q5}). A function the step calls is not sampled: it reads its captures as they
-stand in each cycle it runs (\texttt{Q8}).
+\item \emph{A step sees the world as it stood at its entry.} The outer bindings,
+trigger cell and completed step bindings a step's own text reads are sampled together
+when it enters, or in the first cycle all of them have values (\gx{s0}, \gx{s1} and
+\gx{s2} in the figure; \texttt{Q7}). The snapshot does not change while the step runs,
+so a step that waits on it for a later value stalls (\texttt{Q6}). A step that must
+follow a binding after its entry reads it under \gx{live(e)}; \gx{until live(ready)} is
+a step that waits for \gx{ready} to be true (\texttt{Q5}), and \gx{await(e)} waits for
+a new event after step entry (ignoring standing values and older replies while
+accepting a born constant). A function the step calls is not sampled: it reads its
+captures as they stand in each cycle it runs (\texttt{Q8}).
 \item \emph{A step starts in the first cycle its predecessor's effect can be seen.} A
 \gx{let}'s effect is its binding, seen by dataflow at once, so \gx{S1} enters in the
 cycle \gx{S0} completes. A connect's effect is its write, which lands in the next
@@ -215,8 +221,9 @@ error on to the handler around the \gx{seq} (\texttt{Q10}).
 
 \noindent \gx{seqq} differs in that it queues its triggers instead of dropping
 them. Each trigger is stored with the values of the outer bindings the body only
-reads, sampled when the trigger comes, and one request is released each time a run
-completes or is ended by an error (\texttt{Q11}, \texttt{Q13}). So a \gx{seqq} run sees
+reads (leaving bindings lent by \gx{&} or \gx{&mut} live), sampled when the trigger
+comes, and one request is released each time a run completes or is ended by an error
+(\texttt{Q11}, \texttt{Q13}). So a \gx{seqq} run sees
 the world as it was when it was requested, and a \gx{seq} run sees it as it is when
 each step starts. A \gx{seqq} run that finds the machine idle starts two cycles after
 its trigger, not one (\texttt{Q12}).
@@ -243,6 +250,14 @@ handler that ends one on an error, and strict samples that take each step's snap
 \subsection{Where the implementation differs}
 
 Within what this section states, the cases show no difference (\texttt{N1} to
-\texttt{N8}, \texttt{Z1} to \texttt{Z9}, \texttt{Q1} to \texttt{Q17}). The compiler
-lowers \gx{on} by \rname{On}, builds \gx{fresh} as a call whose instance is made again
-at each event, and builds the machine of Figure~\ref{fig:seq} as a node of its own.
+\texttt{N8}, \texttt{Z1} to \texttt{Z9}, \texttt{Q1} to \texttt{Q17}). For \gx{on},
+the compiler goes beyond flat \rname{On}: it hoists outside reads and constants ahead
+of the body so waking arms find them standing, uses wake-aware arm samples and clocked
+dereferences (in arms and defaults, and in lambdas where a dereference runs live if
+the closure escapes the block), leaves constants inside nested lambdas and outer
+static functions passed beside firing arguments unwrapped, and leaves zero-argument
+calls to local lambdas driven by clocked reads, \gx{live} or \gx{seq} unwrapped so
+late replies flow through. The compiler builds \gx{fresh} as a call whose instance is
+made again at each event (detaching any enclosing \gx{on} clock from its body), and
+builds the machine of Figure~\ref{fig:seq} as a node of its own, tracking nested
+\gx{seq} handoff and live-reading arms of selects inside a step.

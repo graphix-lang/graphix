@@ -46,8 +46,8 @@ and an entry walks everything in the body.
 \subsection{Skipping}
 
 \sym{Prune::update} skips its subtree when four things hold: pruning is on, the
-boundary has been walked at least once, the cycle is an ordinary one (not a birth, a
-wake or a step of a \gx{seq}, which read the world again and walk everything), and the
+boundary has been walked at least once, the cycle is an ordinary one (not a birth, a wake, a rebirth or a step of a \gx{seq},
+which read the world again and walk everything), and the
 boundary is not marked in this cycle. A skipped boundary rides its resident, as a node
 does in Section~\ref{sec:standing}. A walked one walks its child, which rides or
 computes node by node.

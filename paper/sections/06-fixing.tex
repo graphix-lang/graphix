@@ -166,16 +166,18 @@ says less about the schedule than about any other part of the design.
 \item The function that applies the definition to one cell handles a handful of
 extra cases beyond the three in the definition, among them a cell demanded as
 exactly one declared variable (it \emph{is} that variable), \gx{NoError} narrowing,
-a type-directed cell under a \gx{Singleton} one, and a cell met again inside its own
-cycle.
+a type-directed cell under a \gx{Singleton} one, a non-singleton cell fed by an open
+type-directed cell (which waits rather than fixing prematurely to $\bot$), and a cell
+met again inside its own cycle (with upper-demand memoisation tracking active cycle
+dependencies so demand computation stays linear).
 \item A scheme's variables are never fixed, but a definition's close may still
 decide part of what they carry, and an instance has a small solve of its own, over
 the function's signature alone, where the check did not already fix every cell a
 read copied. That solve also runs at run time when a function value is first
 called somewhere the check could not trace.
 \item Waiting items that feed each other in a directed cycle cannot be ordered by
-data flow and are refused at input end with ``type inference cycle: annotate one of
-the bindings or expressions in this cycle''.
+data flow and are refused at input end with ``type inference cycle: each of these
+waits for the type of another \ldots; annotate a binding one of them reads''.
 \item Predicates other than \gx{Singleton} are judged after all cells are fixed, or
 left to each instance. A second predicate, on cells that must be functions, makes a
 cell type-directed as \gx{Concrete} does.

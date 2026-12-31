@@ -4,9 +4,9 @@
 The model of Sections~\ref{sec:types} to~\ref{sec:fixing} is small: a figure of
 rules for the relation, eight rules for the solver, a page of equations for
 routing, and a definition with three cases. The implementation is not. The solver in
-\file{bounds/} is about 19,300 lines of Rust (about 5,700 of them in
-\file{select/}), the unified subtype relation in \file{sub.rs} about 2,500, and the
-supporting cell, rigid-variable, scheme and zonking layer about 14,900 more. Each
+\file{bounds/} is about 28,100 lines of Rust (about 7,700 of them in
+\file{select/}), the unified subtype relation in \file{sub.rs} about 3,100, and the
+supporting cell, rigid-variable, scheme and zonking layer about 15,200 more. Each
 section above ends with a list of where the code does more than the model; this
 section says why, since the reasons are consequences of the combination and would
 meet anyone who built it.
@@ -39,7 +39,8 @@ argument that the answer cannot change later.
 \paragraph{A generic definition carries unfinished work.}
 In Simple-sub a scheme is a type and its variables' bounds. Here a variable also
 carries uses and checks that only an instance can finish, so closing a definition
-checks that no undecided outer binding is captured, fixes inner cells, and seals the
+checks that no undecided outer binding is captured, fixes inner cells, contracts
+equivalent scheme cells so layered helpers do not blow up scheme size, and seals the
 quantified variables into an immutable, acyclic scheme graph; copying a scheme
 instantiates that graph cleanly. Keeping inference cells in owned slots and zonking
 every checked type to an immutable representation at input end keeps lifetimes clear

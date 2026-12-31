@@ -8,11 +8,13 @@ that a wake fires nothing, or that the implementation computes what the rules sa
 \paragraph{A fragment.} The model covers the constructs of Figure~\ref{fig:syntax}.
 Most cases test those constructs. The rest back what the text says of \gx{seq} and
 \gx{seqq}, \gx{catch} and \gx{?}, and places, which have no rules: there a case shows
-that one program prints what the text says, and no rule predicts it. No case tests
-timers and asynchronous calls, the stateful builtins other than \gx{count}, writes
-that replace the one waiting, dynamic-callee wake and replacement interactions inside
-\gx{seq}, chainless \gx{&mut} cells over unnamed expressions, or modules loaded while
-the program runs. What the
+that one program prints what the text says, and no rule predicts it. No case tests timers and asynchronous calls, the stateful builtins other than
+\gx{count}, writes that replace the one waiting, \gx{await(e)}, nested \gx{seq}
+handoff and \gx{select} live-arm tracking inside \gx{seq}, \gx{on} blocks containing
+arms, lambdas or escaped closures over references, nested higher-order calls beside
+recursion, dynamic-callee wake and replacement interactions inside \gx{seq}, chainless
+\gx{&mut} cells over unnamed expressions, or modules loaded and retired while the
+program runs. What the
 paper says of those comes from the implementation's design and its own tests. Within the fragment, \rname{Deref} and
 \rname{Ref-Write} say nothing of a bottom reference, and the model has no log. The
 model is untyped, but for \rname{Dollar}, which reads whether its operand's type

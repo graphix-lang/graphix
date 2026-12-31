@@ -88,11 +88,12 @@ reference can come first. The cases with late fires, \texttt{W4}, \texttt{W6} an
 \texttt{X3}, each read through one.
 
 \conjecture{\texttt{on} is a desugaring}\label{conj:on}
-An \gx{on} block and its expansion by \rname{On} give the same output in the
-implementation.
+A flat \gx{on} block (without inner arms, lambdas, or borrows) and its expansion by
+\rname{On} give the same output in the implementation.
 
 In the model it holds by definition. The implementation lowers \gx{on} by its own
-route, and \texttt{N1} and its expansion by hand, \texttt{N5}, print the same.
+route (Section~\ref{sec:blocks}), and \texttt{N1} and its expansion by hand,
+\texttt{N5}, print the same.
 
 \conjecture{\texttt{fresh} is a rebirth}\label{conj:fresh}
 At an event, \gx!fresh e { B }! produces what \gx{B} would produce at the program's

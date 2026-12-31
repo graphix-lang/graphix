@@ -34,7 +34,7 @@ chain of arms does not consult in this cycle sleeps.
   {\J{a}{\mathtt{select}\ e_0\ \{\ldots\}}{(\phi_0 \lor \textstyle\bigvee_{j \le i}\phi_j,\ \bot)}}
 \and
 \inferrule*[right=Sleep]{c \succeq b \\ N(c) = (o, u)\ \text{is a}\ {\sim}\ \text{node}}
-  {\sleepf(b)\ \text{sets}\ N(c) := (\mathit{false}, u)\ \text{and runs}\ \shrink(b)}
+  {\sleepf(b)\ \text{sets}\ N(c) := (\mathit{false}, u)\ \text{and, when }b\text{ is a deselected arm, runs}\ \shrink(b)}
 \end{mathpar}
 \caption{Select. $N(a)$ is the arm the select holds, or $\none$; $\sleepf(\none)$ does
 nothing. \rname{Shrink} is in Figure~\ref{fig:shrink}.}
@@ -183,7 +183,8 @@ bottom while its arm sleeps keeps what it holds as well (\texttt{L8}).
 \item The values a woken arm recomputes carry a mark, \emph{moved}, which tells a
 consumer to recompute without being an event to it. The model needs no such mark,
 since it recomputes everything. No mark is made by comparing values: a \gx{let}
-that stands quiet in a birth is marked whenever its binding already held something.
-\item Sleep also aborts an asynchronous call in flight and abandons the run of a
-\gx{seq} (Section~\ref{sec:seq}); neither is in the model.
+that stands quiet in a birth or rebirth is marked whenever its binding already held
+something.
+\item Sleep also aborts (or discards the reply of) an asynchronous call in flight and
+abandons the run of a \gx{seq} (Section~\ref{sec:seq}); neither is in the model.
 \end{itemize}

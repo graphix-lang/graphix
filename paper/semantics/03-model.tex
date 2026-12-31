@@ -58,8 +58,9 @@ the old one still reads and writes it. A \emph{location} $\ell$ is the address o
 binder: a \gx{let}, a parameter, or a name in a pattern. $b\succeq a$ when $b$
 extends $a$, and $\defs(a)$ is the set of definitions $d$ with an $\act{d}{n}$ in
 $a$: the functions active on the path from the root to $a$. An environment $\rho$
-maps names to locations, except that in a recursive closure's own environment its
-\gx{let rec} name is the closure.
+maps names to locations; for a \gx{let rec} binding at $a$, its closure closes over
+$\rho[f \mapsto a]$ and is stored at $a$, so recursive calls read $f$ through
+\rname{Read} like any other binding.
 
 \subsection{State}
 

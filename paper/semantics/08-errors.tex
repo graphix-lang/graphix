@@ -39,7 +39,7 @@ println("[i]:[v]")
 (\texttt{X1}): in cycle~2 the index is out of range, and the line is bottom.
 
 \gx{e?} strips errors in the same way, and when \gx{e} fires with an error it raises
-the error to a handler; on a null it raises \gx{`NullError} (\texttt{X8}). A handler
+the error to a handler; on a null it raises \gx{`NullError} naming the operand (\texttt{X8}). A handler
 is installed by \gx{catch(x) h}, a statement that covers the statements after it in
 its block and everything they call. A raise goes to the nearest handler on the chain
 of calls, not to the nearest in the text, so a function's raise is heard by the
@@ -48,8 +48,8 @@ expression like any other, awake while its block runs, and the name \gx{x} fires
 in each cycle a raise is taken. A handler takes at most one raise a cycle, so several
 raises to one handler in one cycle reach it in successive cycles, as writes do
 (\texttt{X5}). A standing error raises nothing (\texttt{X6}); a handler's own \gx{?}
-raises to the handler installed before it (\texttt{X7}). Inside \gx{seq},
-\gx{try .. with} is the form, and an error ends the run (Section~\ref{sec:seq}).
+raises to the handler installed before it (\texttt{X7}). Inside \gx{seq}, \gx{try .. with} is the form, and an unhandled error ends the run
+(Section~\ref{sec:seq}).
 
 The model leaves \gx{catch} and \gx{?} out. A rule for them needs the chain of
 handlers of the calls in progress as a parameter of the judgement, which no other rule

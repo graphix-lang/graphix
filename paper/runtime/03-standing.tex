@@ -13,8 +13,8 @@ pointer to shared data. The discriminant uses its low bits only. A \sym{TagValue
 the same two words with a \emph{tag} in the top byte of the discriminant word.
 Five bits of the tag are used:
 
-\begin{center}\small
-\begin{tabular}{@{}lllllll@{}}
+\begin{center}\footnotesize\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lcccccl@{}}
 \toprule
 \sym{Tag} & bottom (62) & stale (61) & unmoved (60) & not genuine (59) & constant (58) & the model's production \\
 \midrule
@@ -63,7 +63,7 @@ readers the walk has already passed (the model's \rname{Late}). A quiet producti
 is stored, under the stamp of the binding's last fire, and put in the event too; it
 owes nothing.
 
-\subsection{Why a third bit}
+\subsection{Why the moved mark}
 
 Riding is right exactly when the value the node would compute is the value it holds.
 That is so if every change to an input reaches the node as a fire. In the model a
@@ -72,7 +72,8 @@ again, recomputes from the world as it stands; its values may differ from the on
 held when it slept, and the model, which recomputes everything, passes the new values
 on, standing. Nothing fired, so a reader that rides would keep the old value. The
 moved bit closes this gap: a node computed at a wake reads standing values under the
-view \sym{View::Wake} (or \sym{View::Step}, at a \gx{seq} step's run), which marks
+view \sym{View::Wake} (or \sym{View::Reborn} in a reborn body, or \sym{View::Step} at
+a \gx{seq} step's run), which marks
 them moved, and its result carries the bit to its readers. A reader recomputes from a
 moved input. A moved production triggers nothing (\sym{Tag::triggers} is false for
 it): a stateful node does not count it, a sample does not take it, and a write is not

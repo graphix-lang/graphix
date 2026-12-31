@@ -339,7 +339,8 @@ CLOSE = {'(': ')', '{': '}', '[': ']'}
 def macro_fixtures(src):
     """The fixtures a file's own `macro_rules!` helpers make beyond the
     one `run!` each body holds: a helper is expanded once an invocation,
-    or once an entry (`name => ..`) where its body repeats (`$(..)*`)."""
+    or once an entry (`name => ..` or `name: ..`) where its body repeats
+    (`$(..)*`)."""
     extra = 0
     for m in re.finditer(r'macro_rules!\s*(\w+)\s*\{', src):
         body = bracketed(src, m.end() - 1, '{', '}')
@@ -350,8 +351,8 @@ def macro_fixtures(src):
         for inv in re.finditer(rf'^\s*{m.group(1)}!\s*([({{\[])', src, re.M):
             o = inv.group(1)
             args = bracketed(src, inv.start(1), o, CLOSE[o])
-            made += (len(re.findall(r'^\s*\w+\s*=>', args, re.M)) if '$(' in body
-                     else 1)
+            made += (len(re.findall(r'^\s*\w+\s*(?:=>|:)', args, re.M))
+                     if '$(' in body else 1)
         extra += runs * made - runs
     return extra
 

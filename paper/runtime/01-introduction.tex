@@ -28,9 +28,8 @@ does so in four steps, each a section:
 \item \emph{Standing values are kept} (Section~\ref{sec:standing}). Each node holds
 its last production and delivers it again when nothing it consumes has changed. The
 production's tag is kept in the top byte of the value's discriminant, so the walker
-and native code read one encoding. A third bit beside \emph{fired} and \emph{bottom},
-\emph{moved}, marks a value that a wake recomputed: its readers must recompute, and it
-is an event to none of them.
+and native code read one encoding. Beside \emph{fired} and \emph{bottom}, a \emph{moved} mark flags a value that a wake
+recomputed: its readers must recompute, and it is an event to none of them.
 \item \emph{Pruning} (Section~\ref{sec:pruning}). Statements, arm bodies, guards and
 function bodies are boundaries. A delivery to a binding marks the boundaries of
 its readers, and a boundary nothing marked is not walked: it delivers its last

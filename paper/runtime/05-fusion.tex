@@ -49,12 +49,12 @@ code. An \sym{Io} builtin with an entry (\gx{print}, \gx{println}, \gx{dbg} and
 queues its arguments when the trigger argument fires, and the kernel's wrapper
 performs the call after the kernel returns (\sym{BuiltIn::perform}).
 
-Node kinds are admitted the same way, by what they are. Of the 64 kinds of node, the
+Node kinds are admitted the same way, by what they are. Of the 65 kinds of node, the
 discovery that opens every attempt refuses 10 wherever they stand: the two kinds of
 connect, an error handler, the four kinds of node that implement \gx{seq}, a node
 that runs its child under fork flags of its own, and the module and \gx{impl}
 statements. It refuses 5 more at a region's root, where they would be all the region
-computes: a sample, \gx{any}, \gx{never}, taking a reference and reading through one. A mutable binding (\gx{let mut}) is refused too, whether or not anything writes it, because its value is state that a wake keeps. The rest must emit code: each node
+computes: a sample, \gx{any}, \gx{never}, taking a reference and reading through one. A mutable binding (\gx{let mut}) is refused too, whether or not anything writes it, because its value is state that a wake keeps. Three more kinds are refused conditionally: a \gx{fresh} block, a module block, and a \gx{seq} step's \gx{select} whose arms read \gx{live} inputs (so a kernel does not spend an untaken arm's event). The rest must emit code: each node
 kind that can be in a kernel implements \sym{Update::emit_clif}, and the default
 implementation refuses (``the node-walk computes \ldots'').
 
@@ -79,10 +79,13 @@ Then each node of the region emits its own Cranelift code into one function, and
 function is linked. The result is a \sym{FusedKernel} node (\sym{kernel_node}) with one
 \emph{feeder} per input: a reference node that the walker runs and whose production
 the kernel reads. An argument left outside by \sym{try_fuse_feeding_args}, such as a
-stateful builtin's call, becomes a feeder the same way.
+stateful builtin's call, becomes a feeder the same way. Any external binding the
+replaced region read without needing an ABI feeder (such as an elided function or
+reference binding) is still kept on the kernel (\sym{extra_refs}) so reader
+registration and fire tracking match the walker.
 
 A kernel's calling convention is two pointers, to its arguments and to its result.
-The arguments are four context words (whether the cycle is a birth or a wake and a
+The arguments are four context words (flags for birth, wake and caught-up birth, and a
 run counter; the kernel's state; a block for a call site's callee; a pointer to the
 inputs), then two words per input, which are the input's \sym{TagValue} as the walker
 holds it, with a bottom's placeholder payload set to an empty value of the input's
@@ -98,7 +101,7 @@ cycle is a birth, a wake or a step, when the kernel itself woke, or when the set
 feeders that stand bottom has changed, which it has before the first run.
 Otherwise it rides its resident, as any node does. Inside, the native code computes
 the tags as the walker's nodes do: where the walker joins tags it ORs the bottom bit
-and ANDs the other three, as \sym{Tag::join} does.
+and ANDs the other four, as \sym{Tag::join} does.
 
 What the region's nodes would hold, the kernel holds in an array of words that starts
 at zero: the length an array or list traversal saw last, the map a map traversal saw
@@ -182,8 +185,8 @@ new arguments, rebinds the parameters and jumps to the loop's head
 pure and \sym{lowering::tail_loop_blocker} finds none of five blockers: the body does
 not call itself, the function takes a variable number of arguments, a parameter that
 changes from one pass to the next has no native representation, no self-call is in
-tail position, or the body holds per-call-site memory (a traversal's words, a
-recursion that is not a tail, a call back into a function on the path) that
+tail position, or the body holds per-call-site memory (a traversal's words, a recursion that is not a tail, a call back into a function on
+the path, or a deferred collection call) that
 activations would hold apart and passes of a loop would share. The loop polls for an
 interrupt every 64 passes. The walker never loops: a recursion of depth $n$ is $n$
 activations there.
@@ -230,7 +233,7 @@ Under \gx{GRAPHIX_ACTIVATION_BUDGET=1000}, the program above stops with fusion o
 containment, not part of a program's meaning, so we state the exception and do not
 count the loop's passes against it.
 
-\paragraph{The check.} Every test fixture but seven runs in the walker and with
+\paragraph{The check.} Every test fixture but fourteen runs in the walker and with
 fusion, and its predicate must hold in both (Section~\ref{sec:harness}); a fixture can
 also assert whether its build fuses anything. The fuzzer's first pair runs every program in
 the walker and with fusion and compares the per-cycle traces, the printed output and

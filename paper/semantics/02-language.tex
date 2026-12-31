@@ -14,8 +14,8 @@ value is a stream: a node has a value in each cycle, or none.
   \mid \texttt{[}c\texttt{,}\ldots\texttt{]} \mid \texttt{\{}c\texttt{ => }c\texttt{,}\ldots\texttt{\}} \\[0.3em]
 \textit{Expressions} \quad e & ::= & c \mid x \mid e \oplus e
   \mid \texttt{count(}e\texttt{)} \mid \texttt{println(}e\texttt{)} \mid \texttt{never(}e\texttt{)}
-  \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{let mut }x\texttt{ = }e\texttt{; }e \mid \texttt{\{}e\texttt{; }e\texttt{\}} \\
- & \mid & x\texttt{ <- }e \mid e\texttt{ \textasciitilde{} }e \mid e\texttt{ \textasciitilde! }e
+  \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{let mut }x\texttt{ = }e\texttt{; }e \\
+ & \mid & \texttt{\{}e\texttt{; }e\texttt{\}} \mid x\texttt{ <- }e \mid e\texttt{ \textasciitilde{} }e \mid e\texttt{ \textasciitilde! }e
   \mid \texttt{select }e\texttt{ \{}r\texttt{,}\ldots\texttt{,}r\texttt{\}} \\
  & \mid & \texttt{|}x\texttt{|}\;e \mid \texttt{let rec }f\texttt{ = |}x\texttt{| }e\texttt{; }e \mid e\texttt{(}e\texttt{)}
   \mid \texttt{array::map(}e\texttt{, }e\texttt{)} \mid \texttt{map::map(}e\texttt{, }e\texttt{)} \\
@@ -73,7 +73,7 @@ it, modules loaded while the program runs, and every stateful builtin but
 
 \paragraph{The programs in this paper.} Each program below, but the one in
 Figure~\ref{fig:seq}, which shows a lowering, is a case that was run
-(Appendix~\ref{sec:repro}). All but a few, which have no clock, begin with the same two lines and end with the
+(Appendix~\ref{sec:repro}). All but a few begin with the same two lines and end with the
 same one:
 
 \begin{lstlisting}

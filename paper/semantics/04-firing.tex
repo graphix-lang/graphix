@@ -120,8 +120,10 @@ fires again.
 \inferrule*[right=Read]{\rho(x) = \ell \\ R := R \cup \{(\ell, a)\}}
   {\J{a}{x}{\mbox{$\begin{cases}\Delta(\ell) & \text{if defined}\\ L(\ell, a) & \text{if defined}\\ (\phi_\beta, \sigma(\ell)) & \sigma(\ell) \neq \bot\\ \St\bot & \text{otherwise}\end{cases}$}}}
 \end{mathpar}
-\caption{Bindings and reads. The location of a \texttt{let} or \texttt{let mut} is its
-own address; $a \in \Mut$ iff the binding is declared \texttt{let mut}.}
+\caption{Bindings and reads. The location of a \texttt{let}, \texttt{let mut} or
+\texttt{let rec} is its own address; $a \in \Mut$ iff the binding is declared
+\texttt{let mut}. \texttt{let rec} $f = |x|\,e_1;\ e_2$ follows \rname{Let-Fire} and
+\rname{Let-Stand} with its closure formed under $\rho[f \mapsto a]$.}
 \label{fig:let}
 \end{figure}
 
@@ -300,12 +302,13 @@ the walk and merges their values in program order, but performs effects when the
 run, so the lines of one cycle may come in another order
 (Conjecture~\ref{conj:det}).
 \item \emph{Printing.} \gx{println} writes when its node runs, not at the end of the
-cycle. A failed operator also logs once; the model has no log.
+cycle. A failed operator also logs each fired failure; the model has no log.
 \item \emph{Stateful builtins.} \gx{count} stands for all of them. \gx{uniq},
 \gx{once}, \gx{hold} and \gx{filter} each have a rule of their own and are not
 modelled, and neither are the node \gx{any} and the traversal \gx{fold}.
-\item \emph{Writes that replace.} A queued call's write replaces the one waiting
-instead of queueing behind it. The model has only writes that queue.
+\item \emph{Writes that replace.} The queue-depth (\gx{#count}) write of \gx{queue_fn}
+replaces a waiting depth write instead of queueing behind it. The model has only
+writes that queue.
 \item \emph{Samples.} The queue of requests behind \gx{seqq} is a third sample, one
 that banks every trigger. It is not modelled.
 \end{itemize}

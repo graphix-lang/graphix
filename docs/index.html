@@ -49,6 +49,7 @@
                         <a href="#features" class="nav-link">Features</a>
                         <a href="#showcase" class="nav-link">Showcase</a>
                         <a href="#examples" class="nav-link">Examples</a>
+                        <a href="#papers" class="nav-link">Papers</a>
                         <a href="book/" class="nav-link">The Book</a>
                         <a
                             href="https://github.com/graphix-lang/graphix"
@@ -192,7 +193,7 @@
                             </div>
                         </div>
                         <div class="stat-card">
-                            <div class="stat-value">18+ Packages</div>
+                            <div class="stat-value">19 Packages</div>
                             <div class="stat-label">
                                 TUI, GPU GUI, HTTP, JSON/TOML/Pack, SQLite, embedded ACID DB &amp;
                                 Netidx
@@ -1122,6 +1123,115 @@ running</code></pre>
                 </div>
             </section>
 
+            <!-- Technical Papers -->
+            <section class="papers" id="papers">
+                <div class="container">
+                    <div class="section-header">
+                        <div class="section-eyebrow">Design &amp; Formalization</div>
+                        <h2 class="section-title">The Graphix Technical Papers</h2>
+                        <p class="section-subtitle">
+                            Three companion papers specifying the type checker, operational
+                            semantics, and native runtime — each backed by runnable case suites in
+                            the repository.
+                        </p>
+                    </div>
+
+                    <div class="papers-grid">
+                        <article class="paper-card bracketed">
+                            <div class="paper-top">
+                                <span class="paper-kicker">Paper I · Type Checker</span>
+                                <span class="paper-meta">33 pp. · PDF</span>
+                            </div>
+                            <h3 class="paper-title">
+                                Inference by Bounds with Exact Unions and Types That Are Not Erased
+                            </h3>
+                            <p class="paper-summary">
+                                Graphix's bounds-based constraint solver, exact unions without
+                                negation types, bidirectional <code>select</code> routing and
+                                narrowing, fixing schedules, and scheme graphs — checked by 151 rule
+                                cases and a 900-select oracle.
+                            </p>
+                            <div class="paper-actions">
+                                <a href="papers/bounds.pdf" class="paper-btn-primary">Read PDF</a>
+                                <a
+                                    href="https://github.com/graphix-lang/graphix/blob/main/paper/bounds.tex"
+                                    class="paper-btn-link"
+                                    target="_blank"
+                                    rel="noopener"
+                                    >TeX &amp; Cases &rarr;</a
+                                >
+                            </div>
+                        </article>
+
+                        <article class="paper-card bracketed">
+                            <div class="paper-top">
+                                <span class="paper-kicker">Paper II · Semantics</span>
+                                <span class="paper-meta">38 pp. · PDF</span>
+                            </div>
+                            <h3 class="paper-title">
+                                A Synchronous Core over a Dynamic Graph: The Semantics of Graphix
+                            </h3>
+                            <p class="paper-summary">
+                                38 named big-step rules for reactive firing, standing values,
+                                <code>let mut</code> state, <code>select</code> sleep and wake,
+                                recursive activation shrinking, traversal slots,
+                                <code>on</code>/<code>fresh</code>, and <code>seq</code> lowering —
+                                verified across 150 multi-mode cases.
+                            </p>
+                            <div class="paper-actions">
+                                <a href="papers/semantics.pdf" class="paper-btn-primary"
+                                    >Read PDF</a
+                                >
+                                <a
+                                    href="https://github.com/graphix-lang/graphix/blob/main/paper/semantics.tex"
+                                    class="paper-btn-link"
+                                    target="_blank"
+                                    rel="noopener"
+                                    >TeX &amp; Cases &rarr;</a
+                                >
+                            </div>
+                        </article>
+
+                        <article class="paper-card bracketed">
+                            <div class="paper-top">
+                                <span class="paper-kicker">Paper III · Runtime &amp; JIT</span>
+                                <span class="paper-meta">27 pp. · PDF</span>
+                            </div>
+                            <h3 class="paper-title">
+                                Running a Dynamic Dataflow Graph Fast: Pruning and Native Fusion
+                            </h3>
+                            <p class="paper-summary">
+                                Five-bit <code>TagValue</code> riding, lock-free boundary pruning,
+                                Cranelift native fusion and tail loops, fork/merge parallelism, warm
+                                session images, and differential verification over 8,236 fixtures
+                                and 896 fuzz pins.
+                            </p>
+                            <div class="paper-actions">
+                                <a href="papers/runtime.pdf" class="paper-btn-primary">Read PDF</a>
+                                <a
+                                    href="https://github.com/graphix-lang/graphix/blob/main/paper/runtime.tex"
+                                    class="paper-btn-link"
+                                    target="_blank"
+                                    rel="noopener"
+                                    >TeX &amp; Cases &rarr;</a
+                                >
+                            </div>
+                        </article>
+                    </div>
+
+                    <p class="papers-footnote">
+                        By Eric Stokes, Claude, and Gemini · Sources and runnable reproduction
+                        suites live in
+                        <a
+                            href="https://github.com/graphix-lang/graphix/tree/main/paper"
+                            target="_blank"
+                            rel="noopener"
+                            ><code>paper/</code></a
+                        >.
+                    </p>
+                </div>
+            </section>
+
             <!-- Getting Started -->
             <section class="getting-started" id="getting-started">
                 <div class="container">
@@ -1227,6 +1337,7 @@ running</code></pre>
                     </a>
                     <nav class="footer-links" aria-label="Footer">
                         <a href="book/">The Book</a>
+                        <a href="#papers">Papers</a>
                         <a href="book/ui/overview.html">UI Examples</a>
                         <a href="book/editor.html">Editor Setup</a>
                         <a href="book/debugger.html">Debugger</a>

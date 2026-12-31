@@ -29,9 +29,13 @@ rt-cases:
 rt-counts:
 	python3 tools/rt_counts.py
 
+publish: bounds.pdf semantics.pdf runtime.pdf
+	mkdir -p ../docs/papers
+	cp bounds.pdf semantics.pdf runtime.pdf ../docs/papers/
+
 clean:
 	latexmk -C bounds.tex
 	latexmk -C semantics.tex
 	latexmk -C runtime.tex
 
-.PHONY: cases select-oracle sem-cases rt-cases rt-counts clean
+.PHONY: cases select-oracle sem-cases rt-cases rt-counts publish clean

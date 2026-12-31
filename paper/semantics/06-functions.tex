@@ -231,15 +231,20 @@ function value fires only in a birth, when the body is born too, so no case can 
 difference, and Conjecture~\ref{conj:static} says no program can.
 \item A tail recursion with no state runs as one native loop, held to the answers its
 activations would give (\texttt{R4}); the companion paper describes it.
-\item The implementation deletes an activation when its call site is in an arm that
-sleeps and the call is recursive, where \rname{Shrink} asks which definitions are
-active above. A call is recursive when the compiler finds it on a cycle of the
-program's calls, or when a walk has found it on one: a call the compiler could not
-resolve that enters a definition already among the calls in progress marks every call
-site between the two, until the site is bound to another function. The two agree for
-recursion through a name, an argument, an inner closure, a traversal's callback and
-a mutable function variable (\texttt{R1}, \texttt{R8}, \texttt{R7}, \texttt{R6},
-\texttt{R9}, \texttt{R10}).
+\item The implementation deletes an activation when its call site is in an arm or
+\gx{seq} step that sleeps and the call is recursive, where \rname{Shrink} asks which
+definitions are active above. Sleeping a bottom callee (\rname{Call-Bot}), a bottom
+traversal source (\rname{Map-Bot}), an unconsulted guard, or the body of a
+non-recursive callee pauses without shrinking. A call is recursive when the compiler
+finds it on a cycle of the program's calls (compile-time static resolution falls back
+to dynamic dispatch past its depth, fan-out and per-statement instance caps), or when
+a walk has found it on one: a dynamic re-entry into a definition already among the
+calls in progress distinguishes recursion from a nested higher-order use (a callback
+handed to an outer call invoking the same helper again, which pauses rather than
+deletes) and marks every call site on the recursive cycle until the site is bound to
+another function. The two agree for recursion through a name, an argument, an inner
+closure, a traversal's callback and a mutable function variable (\texttt{R1},
+\texttt{R8}, \texttt{R7}, \texttt{R6}, \texttt{R9}, \texttt{R10}).
 \item A callback with no state runs as one runner over all the elements, not a slot
 each; the productions are the same.
 \end{itemize}
