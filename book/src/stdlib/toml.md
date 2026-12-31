@@ -3,9 +3,9 @@
 The `toml` module provides TOML serialization and deserialization.
 Like `json::read`, `toml::read` uses type-directed deserialization, and
 the writers write a value as its type says, as `json::write_str` does: a
-document is a struct or a map keyed by strings; any other known root type
-(including scalars, arrays such as `Array<(string, T)>`, tuples, variants,
-and non-string maps) is refused statically by its type.
+document is a struct, a map keyed by strings, or an abstract type; any
+other known root type (including scalars, arrays such as `Array<(string, T)>`,
+tuples, variants, and non-string maps) is refused statically by its type.
 As with json, only a value whose type says nothing (`Any`) is written by
 its contents, where an array of `(string, _)` pairs in key order is a
 table.

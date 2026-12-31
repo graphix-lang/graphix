@@ -12,8 +12,8 @@ The `browser` widget provides a specialized interface for browsing and interacti
 
 - **path** - The netidx path whose children are listed. The listing refreshes when `path` changes and about once a second, so rows published later appear on the next refresh
 - **cursor** - Programmatic cursor movement: `Left(n)`, `Right(n)`, `Up(n)`, `Down(n)`
-- **selected_row** (output) - Full path of the selected row (e.g. `/t/r1`), null while the listing is empty
-- **selected_path** (output) - Full path of the selected cell: the row in a list, the row and column in a table; null while the listing is empty
+- **selected_row** (output) - Full path of the selected row (e.g. `/t/r1`), null while the listing is empty; pass `&mut selected_row` where `selected_row: [string, null]`
+- **selected_path** (output) - Full path of the selected cell: the row in a list, the row and column in a table; null while the listing is empty; pass `&mut selected_path` where `selected_path: [string, null]`
 - **size** (input) - The area the browser is drawn in, which sizes its viewport; pass the enclosing block's `#size` output
 - **rate** - The most often a cell's subscription updates the display (default `duration:0.5s`)
 - **flex** - How the columns share leftover width (default `` `SpaceBetween ``)

@@ -41,7 +41,7 @@ A vertical slider -- identical to `slider` but oriented top-to-bottom. Note the 
 Same as `slider` except:
 
 - **`#width`** -- Width of the slider track in pixels, or `null` for the default width. This is `&[f64, null]`, not `&Length`.
-- **`#height`** -- Height of the slider track. Accepts `Length` values (`` `Fill ``, `` `Shrink ``, `` `Fixed(f64) ``). This is `&Length`, not `&[f64, null]`.
+- **`#height`** -- Height of the slider track. Accepts `Length` values (`` `Fill ``, `` `Shrink ``, `` `Fixed(f64) ``, `` `FillPortion(i64) ``). Defaults to `` `Fill ``. This is `&Length`, not `&[f64, null]`.
 
 ## Progress Bar
 

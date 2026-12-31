@@ -164,6 +164,8 @@ files.</p>
 separate <code>graphix-lsp</code> executable to install. Editors launch it by
 running:</p>
 <pre><code class="language-bash">graphix lsp
+# mount local pure-Graphix source packages (repeatable):
+graphix lsp --package [NAME=]DIR
 </code></pre>
 <p>It speaks LSP over stdin/stdout, so make sure <code>graphix</code> is on the <code>PATH</code>
 that your editor sees.</p>
@@ -250,14 +252,18 @@ tree-sitter grammar is not installed.</li>
 <li><code>graphix-ts-mode</code> — tree-sitter mode for Emacs 29+. Selected
 automatically when the grammar is available.</li>
 </ul>
-<p>Drop the file on your <code>load-path</code> and require it:</p>
+<p>Drop the file on your <code>load-path</code> and require it. <code>graphix-mode.el</code>
+automatically registers <code>graphix lsp</code> with both <code>eglot</code> (for
+<code>graphix-mode</code> and <code>graphix-ts-mode</code>) and <code>lsp-mode</code>:</p>
 <pre><code class="language-elisp">(require 'graphix-mode)
 
 ;; Eglot (built-in, Emacs 29+):
-(add-to-list 'eglot-server-programs
-             '(graphix-mode . ("graphix" "lsp")))
 (add-hook 'graphix-mode-hook #'eglot-ensure)
 (add-hook 'graphix-ts-mode-hook #'eglot-ensure)
+
+;; Or lsp-mode:
+;; (add-hook 'graphix-mode-hook #'lsp-deferred)
+;; (add-hook 'graphix-ts-mode-hook #'lsp-deferred)
 </code></pre>
 <p>To install the tree-sitter grammar:</p>
 <pre><code class="language-text">M-x graphix-ts-mode-install-grammar
@@ -265,8 +271,6 @@ automatically when the grammar is available.</li>
 <p>This compiles the grammar from the GitHub repo via
 <code>treesit-install-language-grammar</code>. Once it succeeds, opening a <code>.gx</code>
 file will route to <code>graphix-ts-mode</code> automatically.</p>
-<p><code>lsp-mode</code> users can replace the <code>eglot-*</code> lines with the equivalent
-<code>lsp-mode</code> registration; the LSP command is the same.</p>
 <h2 id="helix"><a class="header" href="#helix">Helix</a></h2>
 <p>Helix has no plugin system, so language support has to be added by
 putting queries into your runtime path and appending blocks to
@@ -294,15 +298,16 @@ checkout.</p>
 <code>:lsp-restart</code>. Note that <code>helix --health graphix</code> only checks that the
 query files exist; if coloring is missing entirely, the reason is in
 <code>~/.cache/helix/helix.log</code>.</p>
-<p>If you're hacking on the grammar locally, edit the <code>[[grammar]]</code> block
-in your <code>languages.toml</code> to point at your checkout instead of the git
-URL. See <code>ide/editors/helix/README.md</code> for the exact form.</p>
+<p>By default <code>install.sh</code> points <code>[[grammar]]</code> at the local checkout's
+<code>ide/tree-sitter-graphix</code> directory via a <code>path</code> source; pass <code>--copy</code>
+to write a commit-pinned git URL instead (for a checkout you won't
+keep). See <code>ide/editors/helix/README.md</code> for details.</p>
 <h2 id="zed"><a class="header" href="#zed">Zed</a></h2>
-<p>The Zed extension lives in <code>ide/editors/zed/</code>. For development:</p>
-<pre><code class="language-bash">ln -s "$PWD/ide/editors/zed" ~/.config/zed/extensions/installed/graphix
-</code></pre>
-<p>Restart Zed. The extension auto-detects <code>.gx</code> and <code>.gxi</code> files and
-launches <code>graphix lsp</code>.</p>
+<p>The Zed extension lives in <code>ide/editors/zed/</code> and compiles a small Rust
+WASM crate, so install it through Zed's command palette with
+<code>zed: install dev extension</code> and select the <code>ide/editors/zed</code> directory.
+The extension auto-detects <code>.gx</code> and <code>.gxi</code> files and launches
+<code>graphix lsp</code>.</p>
 <p>The query files under <code>languages/graphix/</code> are symlinks to the
 canonical ones in <code>ide/tree-sitter-graphix/queries/</code>, so a development
 extension always reads the current queries. Zed packages a published
@@ -393,7 +398,8 @@ from the last version that did. Completion offers the names in scope
 its parentheses, and inside a <code>use</code> what the module under the cursor
 exports, however deep the tree.</p>
 <p>Warnings (an error no <code>catch</code> will see, for instance) are shown beside
-errors, and stay while a buffer does not compile.</p>
+errors. While a buffer does not compile, stale warnings on the modified
+file are pruned while warnings on unmodified workspace files stay.</p>
 <p>A package that defines its own builtins (an external <code>graphix-package-*</code>
 crate) can be edited with the stock <code>graphix</code>: each builtin it declares
 that this binary was not built with is a warning on its <code>'name</code>, calls to

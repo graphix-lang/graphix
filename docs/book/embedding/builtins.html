@@ -171,8 +171,9 @@ two traits,
 and
 <a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/trait.Apply.html"><code>graphix_compiler::Apply</code></a>.
 See the rustdoc for details. These two traits give you more control
-than the <code>CachedArgs</code> method we covered in the overview. Lets look at
-the simplest possible example.</p>
+than <code>#[builtin]</code> in the overview or <code>EvalCached</code>/<code>CachedArgs</code> in
+<a href="../packages/creating.html#keeping-state-evalcached">Creating Packages</a>.
+Let's look at the simplest possible example.</p>
 <h2 id="understanding-the-once-function"><a class="header" href="#understanding-the-once-function">Understanding The Once Function</a></h2>
 <p>The <code>once</code> function evaluates its argument every cycle and passes
 through one and only one update. The <code>update</code> method is the most
@@ -190,9 +191,9 @@ println(once(clock))
 clock created by <code>sys::time::timer</code> ticks once per second forever: the
 built-in asks the
 <a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXRt.html"><code>GXRt</code></a>
-for a timer (<code>ctx.rt.set_timer</code>), which schedules a cycle a second
-from now and records that the toplevel node (<code>let clock = ...</code>)
-depends on the timer's event.
+for a timer (<code>ctx.ref_var</code> records that the toplevel node
+<code>let clock = ...</code> depends on the timer's event, and <code>ctx.rt.set_timer</code>
+schedules a cycle a second from now).
 When the timer fires, the approximate sequence of events is,</p>
 <ul>
 <li><code>let clock = ..</code>: the toplevel <code>Bind</code> updates its right side
@@ -269,15 +270,18 @@ impl Apply for Once {
     ) -&gt; &amp;TagValue {
         let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
         let x = v.update(ctx);
+        if self.done {
+            return self.out.ride();
+        }
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
         }
         match seam_tick(x) {
-            Some(tv) if !self.done =&gt; {
+            Some(tv) =&gt; {
                 self.done = true;
                 self.out.set(tv.clone())
             }
-            _ =&gt; self.out.ride(),
+            None =&gt; self.out.ride(),
         }
     }
 
@@ -320,11 +324,13 @@ invocations), and <code>image_encode</code>/<code>image_decode</code> write and 
 state <code>init</code> built when the session is cached as an image.</p>
 <p>The most important method of <code>Apply</code> is <code>update</code>. <code>once</code> reads its
 argument through the seam helpers of <code>graphix_package_core</code>, the raw
-<code>Apply</code> author's API. <code>bottom_of</code> takes the tags of the values the
-builtin consumes and, when any is bottom, gives the bottom to return in
-place of a ride: a bottom input makes the result bottom, before the
-latch and after it, and the latched value shows again once the input
-returns. <code>seam_tick</code> is <code>Some</code> only for a <code>Fired</code> delivery, the event
+<code>Apply</code> author's API. <code>bottom_of</code> takes the tags of the values the builtin consumes and,
+when any is bottom before the latch, gives the bottom to return in place
+of a ride; once <code>once</code> has latched (<code>self.done</code>), it rides its latched
+value even if the input later goes bottom. (A builtin whose output <em>can</em>
+be eclipsed by bottom after holding a value should wrap its output slot
+in <code>graphix_package_core::Resident</code> so recovery emits <code>Tag::MOVED</code>.)
+<code>seam_tick</code> is <code>Some</code> only for a <code>Fired</code> delivery, the event
 that advances a builtin's state; <code>seam_value</code> is <code>Some</code> for any
 delivery holding a value, fired or stale, for an argument read as
 configuration; <code>seam_arg</code> updates an argument node and returns its
@@ -410,9 +416,12 @@ element type, a cast target.</p>
 <h4 id="type-directed-builtins"><a class="header" href="#type-directed-builtins">Type-directed builtins</a></h4>
 <p>A builtin whose behaviour depends on a type the program chooses, such as
 <code>str::parse</code> or <code>json::read</code> choosing what to decode, declares that type
-<code>Concrete</code> in its signature, in the <code>.gx</code> and the <code>.gxi</code> alike:</p>
-<pre><code class="language-graphix ignore">let parse = 'b: Concrete |s: string| -&gt; Result&lt;'b, `ParseError(string)&gt; 'str_parse
+<code>Concrete</code> in its <code>.gxi</code> <code>val</code> signature (written once; the <code>.gx</code> binding
+just names the builtin):</p>
+<pre><code class="language-graphix ignore">// mod.gxi
 val parse: fn&lt;'b: Concrete&gt;(s: string) -&gt; Result&lt;'b, `ParseError(string)&gt;;
+// mod.gx
+let parse = 'str_parse
 </code></pre>
 <p>The type checker then refuses every program in which <code>'b</code> is not fully
 known where it settles, at the call or inside a function that is never
@@ -422,9 +431,11 @@ the type with <code>data_target(&amp;ctx.env, Some(resolved))</code>. It never r
 program that type checked has a known type there.</p>
 <h4 id="builtins-that-wrap-a-function"><a class="header" href="#builtins-that-wrap-a-function">Builtins that wrap a function</a></h4>
 <p>A builtin that takes any function and reads its signature, such as
-<code>queuefn</code>, declares that parameter's type <code>Function</code>:</p>
-<pre><code class="language-graphix ignore">let queuefn = 'a: Function |#count: [&amp;mut i64, null] = null, #clock: Any, f: 'a| -&gt; 'a 'core_queuefn;
-val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #clock:Any, f: 'a) -&gt; 'a;
+<code>queuefn</code>, declares that parameter's type <code>Function</code> in its <code>.gxi</code> <code>val</code>:</p>
+<pre><code class="language-graphix ignore">// mod.gxi
+val queuefn: fn&lt;'a: Function&gt;(?#count: [&amp;mut i64, null], #clock: Any, f: 'a) -&gt; 'a;
+// mod.gx
+let queuefn = |#count = null, #clock, f| 'core_queuefn;
 </code></pre>
 <p>The type checker refuses every program that passes something else
 there: a value that is not a function, a function with a variadic

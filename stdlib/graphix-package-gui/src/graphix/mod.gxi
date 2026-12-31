@@ -59,10 +59,13 @@ type HAlign = [`Left, `Center, `Right];
 type VAlign = [`Top, `Center, `Bottom];
 
 // ANCHOR_END: align
+// ANCHOR: color
 type Color;
 
 /// Create a color with components in [0, 1]
 val color: fn(?#r: f64, ?#g: f64, ?#b: f64, ?#a: f64) -> [Color, Error<`InvalidColor(string)>];
+
+// ANCHOR_END: color
 use self::style::{Palette, StyleSheet};
 
 // ANCHOR: font
@@ -116,8 +119,10 @@ type Theme = [
 ];
 
 // ANCHOR_END: theme
+// ANCHOR: image_source
 type ImageSource = [string, `Bytes(bytes), `Svg(string), `Rgba({width: u32, height: u32, pixels: bytes})];
 
+// ANCHOR_END: image_source
 // ANCHOR: window
 /// A window description
 type Window = {

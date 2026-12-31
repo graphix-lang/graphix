@@ -126,7 +126,7 @@ and `set` take one, and list the ids to choose from when you name several.
 
 A line that is not a command is Graphix, evaluated in the running program
 exactly as a REPL input is. It can read anything, bind new names, and
-write:
+write to `let mut` bindings:
 
 ```text
 debug> price * 3
@@ -244,7 +244,7 @@ it comes, until the program ends, its output is closed, or the timeout:
 graphix debug -c 'watch tick' --follow | head -5
 ```
 
-A script never waits for ever. A `step` is waited out before the next
+A script never waits forever. A `step` is waited out before the next
 command, and `wait` waits until a break holds the program, but each
 gives up after `--timeout` seconds (30 unless you say otherwise; `wait 5`
 limits one wait) and counts as a refusal. A step that found nothing to

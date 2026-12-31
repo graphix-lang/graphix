@@ -160,7 +160,7 @@
 child stream redirected to <code>`Pipe</code> is the parent's end of the pipe,
 a type per direction: <code>ChildStdin</code> implements the <a href="io.html">sys::io</a>
 <code>Write</code> and <code>Close</code> traits, <code>ChildStdout</code> and <code>ChildStderr</code> implement
-<code>Read</code>, <code>Lines</code> and <code>Close</code>.</p>
+<code>Read</code>, <code>Lines</code>, <code>BufRead</code> and <code>Close</code>.</p>
 <pre><code class="language-graphix">use sys::io::{Read, Lines, BufRead, Write, Close};
 
 /// An opaque handle to a managed child process.
@@ -287,7 +287,6 @@ called after the process has already exited fires immediately, and
 multiple concurrent waiters are fine.</p>
 <p>Example:</p>
 <pre><code class="language-graphix">{
-  use opt;
   let options = sys::process::options(
     #args: ["-c", "printf hello"],
     #stdio: sys::process::stdio(#stdout: `Pipe, #stderr: `Inherit),

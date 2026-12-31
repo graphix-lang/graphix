@@ -31,7 +31,8 @@ mathematical constants. Argument and result conventions match
 and `min`/`max` return the non-NaN operand when one input is NaN.
 
 `abs`, `signum`, `min`, `max`, `clamp` and `pow` take any one numeric
-type (`math::abs(-3)`, `math::pow(2, 10)`); the rest are `f64` only. For
+type (`math::abs(-3)`, `math::pow(2, 10)`); `zero` and `one` produce any
+concrete numeric type; the rest are `f64` only. For
 `min` and `max` over any number of arguments of any ordered type, use
 the top-level functions in `core`. The sum and product of a collection
 are `Collection`'s methods (`array::sum(a)`, `list::product(l)`).
@@ -55,11 +56,12 @@ the first alone, select on it: `select a { null => b, v => v }`.
 without waiting for `x`.
 
 The higher-order combinators (`map`, `flat_map`, `filter`, `or_else`,
-`ok_or_else`, `is_some_and`, `is_none_or`) are deliberately
-fire-and-forget: they never queue inputs. If a callback is slow or
-never produces a value, a new input simply supersedes the pending one
-(latest wins). Use the explicit `core::queue` / `core::hold` operators
-when you need ordered async behavior.
+`ok_or_else`, `is_some_and`, `is_none_or`) are written over `select v`
+and follow `select` arm and sleep semantics: `map`, `flat_map`,
+`is_some_and`, and `is_none_or` pass each non-null input to `f` (and
+sleep the arm when `v` becomes `null`), while `filter` pairs an async
+predicate's verdict with the current `v` and `or_else`/`ok_or_else` take
+a zero-argument fallback — see the per-function notes below.
 
 ```graphix
 {{#include ../../../stdlib/graphix-package-core/src/graphix/opt.gxi}}

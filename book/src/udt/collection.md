@@ -44,8 +44,9 @@ outer loop — about 3.5x the intrinsic, all of it the per-element
 
 A program-defined linear (or tree) structure implements the three
 required methods as natural recursions over its constructors and
-inherits `map`, `filter`, `find`, `find_map` and `len` from the
-defaults:
+inherits `map`, `filter`, `find`, `find_map`, `len`, and the remaining
+defaults (`is_empty`, `contains`, `all`, `exists`, `count`, `sum`,
+`product`, `min`, `max`, `to_array`):
 
 ```graphix
 {{#include ../examples/collection/cons_list.gx}}

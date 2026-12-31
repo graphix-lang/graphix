@@ -72,7 +72,11 @@ container(
 
 ### Color
 
-RGBA color with floating-point components in the range 0.0 to 1.0. Color is an abstract type — use the `color` constructor to create values. Components default to 0.0 except alpha which defaults to 1.0. Out-of-range values return an `InvalidColor` error.
+RGBA color with floating-point components in the range 0.0 to 1.0. Color is an abstract type — use the `color` constructor to create values. Components default to 0.0 except alpha which defaults to 1.0. Out-of-range values return an `` `InvalidColor(string) `` error.
+
+```graphix
+{{#include ../../../../stdlib/graphix-package-gui/src/graphix/mod.gxi:color}}
+```
 
 ```graphix,fragment
 // Solid red ($ swallows errors with a warning)
@@ -127,6 +131,14 @@ Controls how an image or SVG is scaled within its bounds:
 
 ```graphix
 {{#include ../../../../stdlib/graphix-package-gui/src/graphix/mod.gxi:content_fit}}
+```
+
+### ImageSource
+
+Describes an image source for `image` widgets and window `#icon`s:
+
+```graphix
+{{#include ../../../../stdlib/graphix-package-gui/src/graphix/mod.gxi:image_source}}
 ```
 
 ## Widget

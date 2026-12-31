@@ -8,8 +8,10 @@ type Db;
 /// with different key or value types, `tree` returns a `DbError` at
 /// run time.
 ///
-/// Keys are kept in the language's order (as `<` orders them), which
-/// first, last, get_lt, get_gt and cursor::range follow. A key of an
+/// For a key type of one class (a primitive or structural type), keys
+/// are kept in the language's order (as `<` orders them), which first,
+/// last, get_lt, get_gt and cursor::range follow. A tree keyed by `Any`
+/// or a union of different types orders by type tag first. A key of an
 /// abstract type is stored as its `Cast` data, and is matched and ordered
 /// by that data, not by the type's own `Eq` or `Ord`: shape its
 /// `to_value` to store the order you want.
@@ -57,7 +59,7 @@ val remove: fn(t: Tree<'k, 'v>, key: 'k) -> Result<['v, null], `DbError(string)>
 /// Check whether a key exists.
 val contains_key: fn(t: Tree<'k, 'v>, key: 'k) -> Result<bool, `DbError(string)>;
 
-/// Batch get values for an array of keys. Returns values in input order, null for missing.
+/// Batch get values for a collection of keys. Returns values in input order, null for missing.
 val get_many: fn(t: Tree<'k, 'v>, keys: CoreCollection<'k>) -> Result<Array<['v, null]>, `DbError(string)>;
 
 /// Get the first (minimum key) entry, or null if empty.

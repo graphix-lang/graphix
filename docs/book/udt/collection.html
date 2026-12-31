@@ -234,8 +234,9 @@ outer loop — about 3.5x the intrinsic, all of it the per-element
 <h2 id="a-full-implementation-for-your-own-type"><a class="header" href="#a-full-implementation-for-your-own-type">A full implementation for your own type</a></h2>
 <p>A program-defined linear (or tree) structure implements the three
 required methods as natural recursions over its constructors and
-inherits <code>map</code>, <code>filter</code>, <code>find</code>, <code>find_map</code> and <code>len</code> from the
-defaults:</p>
+inherits <code>map</code>, <code>filter</code>, <code>find</code>, <code>find_map</code>, <code>len</code>, and the remaining
+defaults (<code>is_empty</code>, <code>contains</code>, <code>all</code>, <code>exists</code>, <code>count</code>, <code>sum</code>,
+<code>product</code>, <code>min</code>, <code>max</code>, <code>to_array</code>):</p>
 <pre><code class="language-graphix">// A program-defined linear structure with a full Collection
 // implementation: write the three required methods as natural
 // recursions over the constructors and every derived method (map,

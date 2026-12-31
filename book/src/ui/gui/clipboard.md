@@ -29,7 +29,7 @@ The `clipboard` module provides functions for reading from and writing to the sy
 ### Utility
 - **clear** — clears all clipboard contents.
 
-All read functions take an `Any` argument as an event trigger — they execute when the trigger fires. All functions return `Result` types that may contain a `ClipboardError`.
+All read functions and `clear` take an `Any` argument as an event trigger — they execute when the trigger fires. All functions return `Result` types that may contain a `` `ClipboardError(string) ``.
 
 ## Examples
 

@@ -21,7 +21,7 @@ const(2) ──> + <── const(2)
          
 ```
 
-The semantics of simple examples like this aren't noticibly different
+The semantics of simple examples like this aren't noticeably different
 from a normal programming language. However a more complex example
 such as,
 
@@ -63,7 +63,7 @@ transforming data streams.
 
 Besides being a dataflow language Graphix tries hard to be a normal
 functional language that would feel familiar to anyone who knows
-Haskell, OCaml, F# or a similar ML derived language. Some of it's
+Haskell, OCaml, F# or a similar ML derived language. Some of its
 features are,
 
 - lexically scoped
@@ -71,9 +71,12 @@ features are,
 - strongly statically typed
 - type inference
 - structural type discipline with nominal abstract types
+- traits and trait implementations
 - parametric polymorphism
 - algebraic data types
 - pattern matching
 - first class functions, and closures
 - late binding
+- structured reactivity (`seq` / `seqq`, `on`, and `fresh` blocks)
+- native Cranelift JIT compilation and parallel evaluation
 

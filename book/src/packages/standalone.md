@@ -1,9 +1,9 @@
 # Standalone Binaries
 
 If you want to build a self-contained graphix binary with your package
-and all it's dependencies baked in (for deployment, distribution, or
+and all its dependencies baked in (for deployment, distribution, or
 use as a custom application), you can create a `main.gx` program in
-your packages' src/graphix directory, which will enable the package to
+your package's `src/graphix` directory, which will enable the package to
 be built as a standalone binary.
 
 ## Adding a Main Program
@@ -16,7 +16,7 @@ Create `src/graphix/main.gx` in your package with the program to run at startup:
 
 During normal library use (e.g. when loaded via `graphix package
 add`), `main.gx` is excluded from the virtual filesystem and has no
-effect. It only activates the package is building as standalone
+effect. It only activates when the package is built as a standalone
 binary. This is very similar to Python's
 
 ```Python

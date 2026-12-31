@@ -28,7 +28,7 @@ The `image` widget accepts an `ImageSource` union:
 - **string** -- A file path to a PNG, JPEG, BMP, GIF, or other supported image format, or to an `.svg` or `.svgz` file. The path is relative to the working directory.
 - **`` `Svg(string) ``** -- Inline SVG XML.
 - **`` `Bytes(bytes) ``** -- Raw image file bytes (e.g. the contents of a PNG file loaded with `sys::fs::read_all_bin`). Useful when image data comes from a network source or is embedded in the program. Bytes literals use the `bytes:<base64>` syntax.
-- **`` `Rgba({width, height, pixels}) ``** -- A raw RGBA pixel buffer. The `width` and `height` fields specify the image dimensions, and `pixels` is a `bytes` value containing `width * height * 4` bytes (one byte each for red, green, blue, and alpha per pixel, in row-major order).
+- **`` `Rgba({width: u32, height: u32, pixels: bytes}) ``** -- A raw RGBA pixel buffer. The `width` and `height` fields (`u32`) specify the image dimensions, and `pixels` is a `bytes` value containing `width * height * 4` bytes (one byte each for red, green, blue, and alpha per pixel, in row-major order).
 
 An image delivered again with the same source keeps what it has drawn.
 

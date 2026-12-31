@@ -10,13 +10,16 @@ The `scrollbar` widget adds a visual scrollbar indicator to scrollable content, 
 
 ## Parameters
 
+- **orientation** - Where the scrollbar sits: `` `VerticalRight `` (default), `` `VerticalLeft ``, `` `HorizontalBottom ``, or `` `HorizontalTop ``
 - **position** - Current scroll position, typically the Y offset (default: 0)
 - **content_length** - The number of scroll positions in the content; nothing measures the child, so a scrollbar without one draws no bar (default: 0)
 - **viewport_length** - How many positions the view shows at once, which sizes the thumb (default: the bar's own length)
 - **begin_symbol**, **end_symbol** - The arrows at each end; null, the default, draws none
 - **track_symbol** - The track the thumb runs along; null, the default, draws none
 - **thumb_symbol** - The thumb; null, the default, keeps ratatui's own
+- **style**, **begin_style**, **end_style**, **thumb_style**, **track_style** - Optional styles for the scrollbar and each of its parts
 - **size** (output) - Inner area left for the child after the scrollbar's row or column; pass `&mut size` where `size: tui::Size`
+- **child** (positional `&Tui`) - The scrollable child widget
 
 ## Examples
 

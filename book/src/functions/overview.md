@@ -14,12 +14,12 @@ This is often combined with a let bind to make a named function.
 let f = |x, y| x + y + 1
 ```
 
-`f` is now bound to the lambda that adds it's two arguments and 1. You can also
+`f` is now bound to the lambda that adds its two arguments and 1. You can also
 use structure patterns in function arguments as long as the pattern will always
 match.
 
 ```graphix
-let g =|(x, y), z| x + y + z
+let g = |(x, y), z| x + y + z
 ```
 
 Type annotations can be used to constrain the argument types and the return

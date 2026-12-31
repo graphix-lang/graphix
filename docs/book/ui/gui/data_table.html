@@ -380,7 +380,7 @@ val sparkline_column: fn(
 <h2 id="data_table-parameters"><a class="header" href="#data_table-parameters"><code>data_table</code> Parameters</a></h2>
 <ul>
 <li>
-<p><strong><code>#table</code></strong> -- The table shape: <code>{ rows: Array&lt;string&gt;, columns: Array&lt;[string, ColumnSpec]&gt; }</code>. <code>sys::net::list_table(path)</code>
+<p><strong><code>#table</code></strong> -- The table shape: <code>{ rows: Array&lt;string&gt;, columns: Array&lt;[string, ColumnSpec]&gt; }</code>. Unwrapping <code>sys::net::list_table(path)$</code>
 produces a value whose <code>columns: Array&lt;string&gt;</code> unifies with this
 type via the union element. The caller owns the shape: to filter,
 sort, hide, or reorder rows and columns — or to attach custom
@@ -507,8 +507,10 @@ column auto-sizes to its content, with a per-column cap (default
 <li>
 <p><strong><code>on_resize: &amp;[fn(width: f64) -&gt; Any, null]</code></strong> -- Fired while the user
 drags a column header's right edge. The callable receives the new
-pixel width. The reference is a <code>&amp;</code> field so the callable can be
-swapped, nulled, or initialized reactively.</p>
+pixel width. On <code>ColumnSpec</code> this field is a <code>&amp;</code> reference so the
+callable can be swapped, nulled, or initialized reactively; the
+<code>*_column</code> builder helpers take <code>#on_resize: [fn(width: f64) -&gt; Any, null]</code>
+directly (without <code>&amp;</code>) and wrap it into the reference for you.</p>
 </li>
 </ul>
 <p>Double-clicking any column's resize handle auto-fits <em>every</em> column
@@ -1330,14 +1332,6 @@ let layout = column(
     &amp;layout
 )]
 </code></pre>
-<h2 id="see-also"><a class="header" href="#see-also">See Also</a></h2>
-<ul>
-<li><a href="table.html">Table</a> -- static row/column layout from graphix
-widgets, no netidx subscriptions.</li>
-<li><a href="chart.html">Chart</a> -- larger-scale line / area / scatter plots.</li>
-<li><a href="../../stdlib/sys/net.html"><code>sys::net</code></a> -- the <code>Table</code> record and
-<code>list_table</code> helper consumed by <code>#table</code>.</li>
-</ul>
 <h2 id="subscription-window"><a class="header" href="#subscription-window">Subscription Window</a></h2>
 <p>Netidx cells are subscribed within the visible rows plus 50 rows on either
 side, and the visible columns plus two columns on either side. Horizontal
@@ -1348,6 +1342,14 @@ so off-screen rows still re-sort, even outside the visible columns.
 window (not off-screen sort-only subscriptions); it does not provide a
 complete stream for every table cell. Sparkline history records only
 updates received while subscribed.</p>
+<h2 id="see-also"><a class="header" href="#see-also">See Also</a></h2>
+<ul>
+<li><a href="table.html">Table</a> -- static row/column layout from graphix
+widgets, no netidx subscriptions.</li>
+<li><a href="chart.html">Chart</a> -- larger-scale line / area / scatter plots.</li>
+<li><a href="../../stdlib/sys/net.html"><code>sys::net</code></a> -- the <code>Table</code> record and
+<code>list_table</code> helper consumed by <code>#table</code>.</li>
+</ul>
 
                     </main>
 

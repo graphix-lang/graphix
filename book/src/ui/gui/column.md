@@ -12,9 +12,9 @@ The `column` widget arranges child widgets vertically from top to bottom. It is 
 
 - **spacing** — vertical space between child widgets in pixels
 - **padding** — space around the column's edges (see [Types](types.md) for `Padding` variants)
-- **width** — column width (`Fill`, `Shrink`, `Fixed(px)`, or `FillPortion(n)`)
+- **width** — column width (`` `Fill ``, `` `Shrink ``, `` `Fixed(px) ``, or `` `FillPortion(n) ``)
 - **height** — column height
-- **halign** — horizontal alignment of children within the column (`Left`, `Center`, `Right`)
+- **halign** — horizontal alignment of children within the column (`` `Left ``, `` `Center ``, `` `Right ``)
 
 The positional argument is a reference to an array of child widgets.
 

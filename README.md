@@ -9,23 +9,27 @@ expression is a node in a live graph, and changes propagate through
 automatically.
 
 It feels familiar to anyone who knows Haskell, OCaml, or F#: lexically scoped,
-expression-oriented, with algebraic data types, pattern matching, parametric
-polymorphism, and first-class functions. It's particularly well-suited for
-building UIs and working with streaming network data via
-[netidx](https://netidx.github.io/netidx-book).
+expression-oriented, with structural and nominal abstract types, traits,
+algebraic data types, pattern matching, parametric polymorphism, first-class
+functions, and structured reactivity (`seq`/`seqq`, `on`, `fresh`). Pure
+expression graphs and collection loops JIT-compile to native code via Cranelift
+with automatic parallel evaluation, and the toolchain ships with an interactive
+REPL, live debugger, canonical formatter (`graphix fmt`), LSP (`graphix lsp`),
+TUI and GUI frameworks, and [netidx](https://netidx.github.io/netidx-book)
+networking.
 
 ```rust
-use tui;
-use tui::block;
-use tui::text;
+use tui::{line, style, block::block, text::text};
 
-let counter = count(time::timer(duration:1.s, true));
+let counter = count(sys::time::timer(duration:1.s, true));
+
+let content = text(&"Counter: [counter]");
 
 block(
   #border: &`All,
   #title: &line("My First TUI"),
   #style: &style(#fg: `Green),
-  &text(&"Counter: [counter]")
+  &content
 )
 ```
 ![tui](book/src/ui/tui/media/overview_first.gif)
@@ -36,8 +40,10 @@ block(
 cargo install graphix-shell
 ```
 
-Requires Rust, `clang`, OpenSSL, Kerberos, and `pkg-config` / `pkgconf`
-development packages.
+Building from source requires Rust, `clang`, OpenSSL, Kerberos, and
+`pkg-config` / `pkgconf` development packages (see the
+[installation guide](https://graphix-lang.github.io/graphix/book/install.html)
+for Linux and macOS package commands).
 
 Tagged releases also publish prebuilt `graphix` binaries on GitHub Releases.
 These archives are intended to make Graphix installable by tools such as

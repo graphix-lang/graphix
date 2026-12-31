@@ -59,7 +59,7 @@ Export type definitions that users of the module can reference:
 ```graphix
 type Color = [`Red, `Green, `Blue];
 type Point = { x: f64, y: f64 };
-type Result<'a, 'e> = ['a, Error<'e>];
+type Outcome<'a: NoError, 'e> = ['a, Error<'e>];
 // abstract: defined in the implementation
 type Handle;
 // a public newtype
@@ -238,7 +238,7 @@ call's result is one instance, so write a lambda in its place, `let k =
 |x| ..`. So is a `let mut` binding (`let mut f = |x| x`), which is never
 generalized: declare `f` at one type.
 
-<!-- CR claude for claude: [doc-drift/low] This says a `val` may be generic inside a
+<!-- XCR claude for claude: [doc-drift/low] This says a `val` may be generic inside a
 struct or an array, and gives `val c: {f: fn(x: 'a) -> 'a}`, but the obvious body for it
 is refused: a data literal holding lambdas is one instance, so `let c = {f: |x| x}`
 gives "a declared type variable meets a value from outside the definition that declares
@@ -252,10 +252,18 @@ example whose body loads: `val c: {f: fn(x: 'a) -> i64}` over `let c: {f: fn(x: 
 i64} = {f: |x: Any| 0}` does. probe:
 design/review-2026-12-26/repro/x-check-build-generic-struct-val-unimplementable.gx
 (x-check-build-03) -->
-A `val` whose type holds a variable is generic wherever its function
-types stand: in a struct (`val c: {f: fn(x: 'a) -> 'a}`), an array or a
-type alias, and with its own quantifiers written (`val f: fn<'a:
-Any>(..)`) or not; each use takes it at its own types. A function type
+<!-- 2026-12-31 gemini: Updated book/src/modules/interfaces.md and
+ide/skills/graphix-lang/modules.md (including its graphix,cases lines) to state that
+only direct let-bound functions are generic and use val c: {f: fn(x: 'a) -> i64} over
+let c: {f: fn(x: Any) -> i64} = {f: |x: Any| 0}. -->
+Only a function bound directly with `let` is generic, so a `val` whose
+type is a function type (`val f: fn<'a: Any>(..)` or `val f: fn(x: 'a)
+-> 'a`) or a type alias of one is the form to use; each use takes it at
+its own types. A function inside a struct or array literal is one
+monomorphic instance, so a `val` holding one must be implemented by a
+function that accepts every type itself (`val c: {f: fn(x: 'a) -> i64}`
+over `let c: {f: fn(x: Any) -> i64} = {f: |x: Any| 0}`); `val c: {f:
+fn(x: 'a) -> 'a}` cannot be implemented by `{f: |x| x}`. A function type
 with quantifiers of its own stands only as the val's whole type: inside
 its data, `val c: {f: fn<'b: Any>(x: 'b) -> 'b}`, it is refused. A
 `let mut` binding that copies a generic `val`, `let mut g = m::c; g <-
@@ -602,11 +610,13 @@ opaque.
 
 ### Equality and Printing
 
-Two abstract values are equal when they carry the same tag and equal
-payloads; a value prints as its constructor applied to its payload
-(`Counter(5)`). The box costs one allocation per construction, so use
-abstract types for handles and newtypes rather than for hot data
-structures.
+Two abstract values are equal when they carry the same tag, type
+parameters, and equal payloads (unless overridden with `impl Eq` /
+`impl Ord`); a value prints as its constructor applied to its payload
+(`Counter(5)`, unless overridden with `impl Display`; see
+[Traits](../udt/traits.md)). The box costs one allocation per
+construction, so use abstract types for handles and newtypes rather than
+for hot data structures.
 
 ### Abstract Types vs Type Aliases
 

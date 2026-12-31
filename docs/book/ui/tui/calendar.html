@@ -195,10 +195,12 @@ val calendar: fn(
 <h2 id="parameters"><a class="header" href="#parameters">Parameters</a></h2>
 <h3 id="calendar"><a class="header" href="#calendar">calendar</a></h3>
 <ul>
+<li><strong>default_style</strong> - Base style for dates without an event</li>
 <li><strong>show_month</strong> - Style for the month header</li>
 <li><strong>show_weekday</strong> - Style for weekday headers (Mon, Tue, etc.)</li>
 <li><strong>show_surrounding</strong> - Style for dates from surrounding months</li>
 <li><strong>events</strong> - Array of CalendarEvent objects to highlight dates</li>
+<li><strong>display_date</strong> (positional <code>&amp;Date</code>) - Date whose month is displayed</li>
 </ul>
 <h3 id="calendar_event"><a class="header" href="#calendar_event">calendar_event</a></h3>
 <p>Takes a style and a date to create an event marker.</p>

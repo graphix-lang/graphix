@@ -165,7 +165,7 @@ should not be used.</p>
 <h2 id="the-function-execution-model"><a class="header" href="#the-function-execution-model">The Function Execution Model</a></h2>
 <p>A function call site becomes a graph at compile time, the function's
 arguments are connected to the arguments passed in at the call site,
-and it's output is connected to the call site itself. All the local
+and its output is connected to the call site itself. All the local
 variables are unique and invisible to the outside, and the types are
 resolved at compile time for each call site. Consider,</p>
 <pre><code class="language-graphix">let f = |x, y| x + y + y;
@@ -178,9 +178,9 @@ output of <code>f</code> to the output of the program. Whenever
 <code>"/hev/stats/power"</code> updates, <code>n</code> updates which causes <code>x</code> to update
 which causes <code>x + y + y</code> to update which causes the call site to
 return <code>x + y + y</code>, which causes the program to print <code>x + y + y</code></p>
-<p>Lets transform this program into something closer to the actual graph
+<p>Let's transform this program into something closer to the actual graph
 that is executed,</p>
-<pre><code class="language-graphix">let n: i64 = sys::net::subscribe("/hev/stats/power")?;
+<pre><code class="language-graphix">let n: i64 = sys::net::subscribe("/hev/stats/power")$;
 n + 1 + 1
 </code></pre>
 <p>Here we've essentially inlined out <code>f</code> so that we can see the
@@ -196,7 +196,7 @@ only real events move the graph. The same rule covers an expression that
 loses its value, such as <code>10 / y</code> while <code>y</code> is zero: it updates when it
 has a value again, because <code>y</code> did.</p>
 <h2 id="functions-cycles-and-connect"><a class="header" href="#functions-cycles-and-connect">Functions, Cycles, and Connect</a></h2>
-<p>Lets revisit an earlier example where we used select and connect to find the
+<p>Let's revisit an earlier example where we used select and connect to find the
 length of an array. Suppose we want to generalize that into a function,</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| {
   let mut cur = a;
@@ -213,7 +213,7 @@ length of an array. Suppose we want to generalize that into a function,</p>
 <p>Now this is a very contrived example, meant to illustrate the
 semantics of connect when combined with functions, normally you'd use
 a sequential iterator like <code>array::fold</code> for a job like
-this. Nevertheless, lets carry on</p>
+this. Nevertheless, let's carry on</p>
 <pre><code class="language-graphix fragment">let a = [1, 2, 3, 4, 5];
 len(a)
 </code></pre>
@@ -273,7 +273,7 @@ devices, you want to use the cycle semantics to achieve a particular
 semantics. For these cases there is the <code>queue</code> function (and
 friends), which allows you to control how updates to a variable are
 processed.</p>
-<pre><code class="language-graphix sig">val queue: fn(#clock: Any, v: 'a) -&gt; 'a
+<pre><code class="language-graphix sig">val queue: fn(#clock: Any, ?#flush: Any, ?#flush_before: [i64, null], v: 'a) -&gt; 'a
 </code></pre>
 <p>Every time clock updates queue allows a 'a through. If no 'a is
 queued, it still remembers to allow that many through when they
@@ -286,7 +286,7 @@ counting semaphore: several later calls can run between trigger ticks.
 A wrapper call site releases at most one invocation per runtime cycle,
 so each invocation keeps its own arguments. The optional <code>#count: &amp;mut depth</code>
 reports the number of queued invocations.</p>
-<p>Lets use it to write two different subscription functions with
+<p>Let's use it to write two different subscription functions with
 different but equally valid and useful semantics.</p>
 <pre><code class="language-graphix">let f = |path| -&gt; string sys::net::subscribe(path)$;
 let mut path = "/local/baz0";
@@ -302,7 +302,7 @@ f(path)
 </tbody></table>
 </div>
 <p>This program will always return "baz2"</p>
-<pre><code class="language-text">$ graphix text.gx
+<pre><code class="language-text">$ graphix test.gx
 "baz2"
 </code></pre>
 <p>This is because every time the argument to <code>sys::net::subscribe</code> updates it
@@ -328,7 +328,7 @@ path &lt;- "/local/baz2";
 f(path)
 </code></pre>
 <p>This will sequence the subscriptions and result in,</p>
-<pre><code class="language-text">$ test.gx
+<pre><code class="language-text">$ graphix test.gx
 "baz0"
 "baz1"
 "baz2"
@@ -336,7 +336,7 @@ f(path)
 <h3 id="fixing-our-contrived-len"><a class="header" href="#fixing-our-contrived-len">Fixing Our Contrived Len</a></h3>
 <p>Advice about not using &lt;- in iteration aside, if you understand cycles
 then you can do it if you wish, and maybe in advanced examples there
-is even a reason to. Lets fix our <code>len</code> function to be cycle aware and
+is even a reason to. Let's fix our <code>len</code> function to be cycle aware and
 work in any situation using <code>queue</code>.</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| {
   let mut clock = once(null);

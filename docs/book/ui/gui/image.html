@@ -194,7 +194,7 @@ val image: fn(
 <li><strong>string</strong> -- A file path to a PNG, JPEG, BMP, GIF, or other supported image format, or to an <code>.svg</code> or <code>.svgz</code> file. The path is relative to the working directory.</li>
 <li><strong><code>`Svg(string)</code></strong> -- Inline SVG XML.</li>
 <li><strong><code>`Bytes(bytes)</code></strong> -- Raw image file bytes (e.g. the contents of a PNG file loaded with <code>sys::fs::read_all_bin</code>). Useful when image data comes from a network source or is embedded in the program. Bytes literals use the <code>bytes:&lt;base64&gt;</code> syntax.</li>
-<li><strong><code>`Rgba({width, height, pixels})</code></strong> -- A raw RGBA pixel buffer. The <code>width</code> and <code>height</code> fields specify the image dimensions, and <code>pixels</code> is a <code>bytes</code> value containing <code>width * height * 4</code> bytes (one byte each for red, green, blue, and alpha per pixel, in row-major order).</li>
+<li><strong><code>`Rgba({width: u32, height: u32, pixels: bytes})</code></strong> -- A raw RGBA pixel buffer. The <code>width</code> and <code>height</code> fields (<code>u32</code>) specify the image dimensions, and <code>pixels</code> is a <code>bytes</code> value containing <code>width * height * 4</code> bytes (one byte each for red, green, blue, and alpha per pixel, in row-major order).</li>
 </ul>
 <p>An image delivered again with the same source keeps what it has drawn.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>

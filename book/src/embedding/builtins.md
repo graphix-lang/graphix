@@ -17,8 +17,9 @@ two traits,
 and
 [`graphix_compiler::Apply`](https://docs.rs/graphix-compiler/latest/graphix_compiler/trait.Apply.html).
 See the rustdoc for details. These two traits give you more control
-than the `CachedArgs` method we covered in the overview. Lets look at
-the simplest possible example.
+than `#[builtin]` in the overview or `EvalCached`/`CachedArgs` in
+[Creating Packages](../packages/creating.md#keeping-state-evalcached).
+Let's look at the simplest possible example.
 
 ## Understanding The Once Function
 
@@ -41,9 +42,9 @@ We expect this example to print the datetime exactly one time. The
 clock created by `sys::time::timer` ticks once per second forever: the
 built-in asks the
 [`GXRt`](https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.GXRt.html)
-for a timer (`ctx.rt.set_timer`), which schedules a cycle a second
-from now and records that the toplevel node (`let clock = ...`)
-depends on the timer's event.
+for a timer (`ctx.ref_var` records that the toplevel node
+`let clock = ...` depends on the timer's event, and `ctx.rt.set_timer`
+schedules a cycle a second from now).
 When the timer fires, the approximate sequence of events is,
 
 - `let clock = ..`: the toplevel `Bind` updates its right side
@@ -115,15 +116,18 @@ impl Apply for Once {
     ) -> &TagValue {
         let crate::sig::core_once::Args { v } = crate::sig::core_once::args_mut(from);
         let x = v.update(ctx);
+        if self.done {
+            return self.out.ride();
+        }
         if let Some(bottom) = bottom_of([x.tag()]) {
             return bottom;
         }
         match seam_tick(x) {
-            Some(tv) if !self.done => {
+            Some(tv) => {
                 self.done = true;
                 self.out.set(tv.clone())
             }
-            _ => self.out.ride(),
+            None => self.out.ride(),
         }
     }
 
@@ -177,11 +181,13 @@ state `init` built when the session is cached as an image.
 
 The most important method of `Apply` is `update`. `once` reads its
 argument through the seam helpers of `graphix_package_core`, the raw
-`Apply` author's API. `bottom_of` takes the tags of the values the
-builtin consumes and, when any is bottom, gives the bottom to return in
-place of a ride: a bottom input makes the result bottom, before the
-latch and after it, and the latched value shows again once the input
-returns. `seam_tick` is `Some` only for a `Fired` delivery, the event
+`Apply` author's API. `bottom_of` takes the tags of the values the builtin consumes and,
+when any is bottom before the latch, gives the bottom to return in place
+of a ride; once `once` has latched (`self.done`), it rides its latched
+value even if the input later goes bottom. (A builtin whose output *can*
+be eclipsed by bottom after holding a value should wrap its output slot
+in `graphix_package_core::Resident` so recovery emits `Tag::MOVED`.)
+`seam_tick` is `Some` only for a `Fired` delivery, the event
 that advances a builtin's state; `seam_value` is `Some` for any
 delivery holding a value, fired or stale, for an argument read as
 configuration; `seam_arg` updates an argument node and returns its
@@ -285,11 +291,14 @@ element type, a cast target.
 
 A builtin whose behaviour depends on a type the program chooses, such as
 `str::parse` or `json::read` choosing what to decode, declares that type
-`Concrete` in its signature, in the `.gx` and the `.gxi` alike:
+`Concrete` in its `.gxi` `val` signature (written once; the `.gx` binding
+just names the builtin):
 
 ```graphix,ignore
-let parse = 'b: Concrete |s: string| -> Result<'b, `ParseError(string)> 'str_parse
+// mod.gxi
 val parse: fn<'b: Concrete>(s: string) -> Result<'b, `ParseError(string)>;
+// mod.gx
+let parse = 'str_parse
 ```
 
 The type checker then refuses every program in which `'b` is not fully
@@ -302,11 +311,13 @@ program that type checked has a known type there.
 #### Builtins that wrap a function
 
 A builtin that takes any function and reads its signature, such as
-`queuefn`, declares that parameter's type `Function`:
+`queuefn`, declares that parameter's type `Function` in its `.gxi` `val`:
 
 ```graphix,ignore
-let queuefn = 'a: Function |#count: [&mut i64, null] = null, #clock: Any, f: 'a| -> 'a 'core_queuefn;
-val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #clock:Any, f: 'a) -> 'a;
+// mod.gxi
+val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #clock: Any, f: 'a) -> 'a;
+// mod.gx
+let queuefn = |#count = null, #clock, f| 'core_queuefn;
 ```
 
 The type checker refuses every program that passes something else

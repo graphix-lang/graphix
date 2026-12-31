@@ -22,8 +22,8 @@ Close::close(text ~ f)?
 stream's bytes to its end) and `read_all_str` (the same as text, an error
 where they are not UTF-8) are written in terms of it, so they come for
 free. The system streams
-override `read_exact` with a single call into the operating system,
-which reads under one lock instead of looping.
+override `read_exact` and `read_all` with a single call into the
+operating system, which reads under one lock instead of looping.
 
 ## The end of a stream
 
@@ -31,7 +31,7 @@ Every reader answers `` `Eof `` at the end of its stream, as its own
 value, after the last of what the stream held: `read`, `read_exact` and
 `fill` in place of bytes, a line reader after its last line. So the end
 arrives in order behind the data, a reader's type says it can come, and
-a read of no bytes (`read(s, u64:0)`) is never mistaken for it.
+a read of no bytes (`Read::read(s, u64:0)`) is never mistaken for it.
 
 ```graphix
 use sys::io::Lines;
@@ -142,13 +142,12 @@ Both are streams like any other, so code written over `Read`, `Lines`,
 `Write` or `Seek` runs over memory: a test's input, a reply built up
 before it is sent.
 
-```graphix,fragment
-use sys::io::{Read, Write};
-use sys::fs::Seek;
+```graphix
+use sys::io::Write;
 
 let out = sys::io::cursor_mut("");
 let wrote = Write::write_exact(out, buffer::from_string("header\n"))?;
-let body = sys::io::take(wrote ~ out)?;
+sys::io::take(wrote ~ out)?
 ```
 
 ## Reading without taking

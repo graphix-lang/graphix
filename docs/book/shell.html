@@ -168,7 +168,7 @@
 <li>Input is read line by line from the user</li>
 <li>Each line is compiled and executed immediately</li>
 </ul>
-<!-- CR claude for claude: [doc-drift/low] The end of this item is wrong: `let j = s.g`,
+<!-- XCR claude for claude: [doc-drift/low] The end of this item is wrong: `let j = s.g`,
 `s` a struct of functions, does not stay generic. After `let s = {g: |x| x + x}` and
 `let j = s.g`, `j` is `fn(x: _) -> _`, and `j(1)`, `j(1.5)` and `app(j)` are all
 refused, because `s` settled when its input ended. The check is right: a `let` is
@@ -182,6 +182,9 @@ alone" in ide/skills/graphix-lang/SKILL.md, design/seq_blocks.md (`let j = s.g` 
 step), and design/traits.md (`let put = s.g` forwards its scheme; it is refused under a
 polymorphic method, as book/src/udt/traits.md says). probe:
 design/review-2026-12-26/repro/x-repl-field-function-not-generic.sh (x-repl-04) -->
+<!-- 2026-12-31 gemini: Updated book/src/shell.md, ide/skills/graphix-lang/SKILL.md,
+design/seq_blocks.md, and design/traits.md to use let id = |x| x; let k = id as the
+generic alias and note that struct-field functions settle with their statement. -->
 <ul>
 <li>Each statement is checked alone, those of one line one after another,
 so a type a statement leaves undecided is decided when it ends: <code>_</code>
@@ -191,8 +194,11 @@ annotate: after <code>let mut e = []</code>, <code>e &lt;- [1]</code> asks for <
 its type: after <code>let mut y = never()</code>, <code>let p = |x| { y &lt;- x; x }</code> takes
 only <code>_</code>, so <code>p(1)</code> is refused. Lambdas that meet as one type, in an
 array or a select's arms, are one function type whose parameters were
-decided by nothing, so they settle too: after <code>let fs = [|x| x, |y| y]</code>, <code>fs[0]$(1)</code> is refused; write <code>let fs: Array&lt;fn(x: i64) -&gt; i64&gt; = ..</code>. A generic function a statement leaves in a binding (<code>let j = s.g</code>, <code>s</code> a struct of functions) stays generic: every later statement's
-use copies it, so <code>j(1)</code>, <code>j(1.5)</code> and <code>app(j)</code> after <code>let app = |f: fn(x: i64) -&gt; i64| f(1)</code> all pass and decide nothing of <code>j</code>. A dynamic
+decided by nothing, so they settle too: after <code>let fs = [|x| x, |y| y]</code>, <code>fs[0]$(1)</code> is refused; write <code>let fs: Array&lt;fn(x: i64) -&gt; i64&gt; = ..</code>. A generic function bound directly with <code>let</code> or copied into an alias
+(<code>let id = |x| x</code>, <code>let k = id</code>) stays generic: every later statement's
+use copies it, so <code>k(1)</code>, <code>k("s")</code> and <code>app(k)</code> after <code>let app = |f: fn(x: i64) -&gt; i64| f(1)</code> all pass and decide nothing of <code>k</code>. A function
+stored in a struct field settles with its statement, so the struct's
+binding needs a type (<code>let s: {g: fn(x: i64) -&gt; i64} = ..</code>). A dynamic
 module's load is checked the same way, after the statements before it</li>
 <li>Completion is available via the Tab key</li>
 <li>The value and type of output expressions are
@@ -227,6 +233,7 @@ checker's other warnings still print.</p>
 <h3 id="script-mode"><a class="header" href="#script-mode">Script Mode</a></h3>
 <p>When you pass a file path, directory path, or netidx url to <code>graphix</code>, it runs in script mode:</p>
 <pre><code class="language-bash">graphix ./myprogram.gx
+graphix ./myprogram.gx arg1 arg2  # pass script arguments (read via sys::args())
 graphix ./myapp # my app is a directory containing a main.gx
 graphix netidx:/path/to/my/program
 </code></pre>
@@ -246,8 +253,11 @@ with status 130</li>
 <p>Script mode is for running complete programs. The shell stays running to
 handle the reactive graph's ongoing updates.</p>
 <h3 id="check-mode"><a class="header" href="#check-mode">Check Mode</a></h3>
-<p>Check mode parses and typechecks a program without building or executing it:</p>
+<p>Check mode parses and typechecks a program without building or executing it,
+and <code>--expand</code> builds it (running elaboration, fusion, and build-time attribute
+checks) and prints each <code>seq</code>'s lowered machine without executing it:</p>
 <pre><code class="language-bash">graphix --check ./myprogram
+graphix --expand ./myprogram
 </code></pre>
 <p>You can pass the same program sources to check mode as you can to script
 mode.</p>
@@ -271,10 +281,18 @@ parallel, so a large module split into several files checks faster.</p>
 <p>An expression attribute such as <code>#[native]</code> inside a function body is checked
 when a call builds that body. Defining an uncalled function is valid, including
 in the REPL; a later or dynamic call checks the attribute for its instance.</p>
-<h2 id="package-management"><a class="header" href="#package-management">Package Management</a></h2>
-<p>The shell includes a built-in package manager for extending Graphix with
-additional functionality. Use <code>graphix package</code> to search for, install, and
-manage packages:</p>
+<h2 id="subcommands"><a class="header" href="#subcommands">Subcommands</a></h2>
+<p>Beyond running scripts and the REPL, <code>graphix</code> ships with four subcommands:</p>
+<ul>
+<li><strong><code>graphix package</code></strong> — search for, install, remove, create, and build
+standalone packages (see <a href="./packages/overview.html">Packages</a>)</li>
+<li><strong><code>graphix fmt</code></strong> — canonical source formatter (<code>--check</code>, <code>--stdout</code>,
+<code>--width</code>, <code>--indent</code>; see <a href="./editor.html#formatting">Editor Setup</a>)</li>
+<li><strong><code>graphix lsp</code></strong> — built-in Language Server Protocol server (see
+<a href="./editor.html">Editor Setup</a>)</li>
+<li><strong><code>graphix debug</code></strong> — attach to a running program offering <code>--debug</code> or
+<code>--debug-wait</code> (see <a href="./debugger.html">Debugging a Running Program</a>)</li>
+</ul>
 <pre><code class="language-bash">graphix package search http       # search for packages
 graphix package add mypackage     # install a package
 graphix package remove mypackage  # remove a package
@@ -293,6 +311,9 @@ packages compiled in. See <a href="./packages/overview.html">Packages</a> for fu
 <li><strong>Connect operations</strong>: <code>x &lt;- y</code> schedules updates but doesn't output</li>
 <li><strong>Module declarations</strong>: <code>mod m</code> loads a module but doesn't output</li>
 <li><strong>Type definitions</strong>: <code>type Point = {x: f64, y: f64}</code> defines a type but doesn't output</li>
+<li><strong>Catch handlers</strong>: <code>catch(e) expr</code> installs an error handler but doesn't output</li>
+<li><strong>Trait declarations</strong>: <code>trait Show { ... }</code> declares a trait but doesn't output</li>
+<li><strong>Impl blocks</strong>: <code>impl Show for T { ... }</code> registers an implementation but doesn't output</li>
 </ul>
 <p>Everything else <strong>is</strong> considered an output expression:</p>
 <ul>
@@ -545,8 +566,9 @@ bare after a <code>use init::*</code>.</p>
 <pre><code class="language-bash"># Use a specific netidx config file
 graphix --config /path/to/netidx.toml myprogram
 
-# Specify the netidx authentication mechanism
-graphix --auth krb5 netidx:/apps/myprogram
+# Specify the netidx authentication mechanism and credentials
+graphix --auth krb5 --upn user@REALM --spn svc/host netidx:/apps/myprogram
+graphix --auth tls --identity my-cert netidx:/apps/myprogram
 
 # Opt in to the shared local resolver when no netidx config exists
 graphix --local-resolver ./myapp
@@ -632,8 +654,18 @@ and a warm start replays them, so a restored program prints the same
 warnings as a cold start without needing <code>--no-cache</code>.
 <code>--fusion-stats</code> never starts from the cache's program entry, so it
 always prints its profile.</p>
-<h3 id="debugging-native-code"><a class="header" href="#debugging-native-code">Debugging Native Code</a></h3>
-<pre><code class="language-bash"># run every expression in the interpreter (no native code)
+<h3 id="checking-debugging-and-native-code"><a class="header" href="#checking-debugging-and-native-code">Checking, Debugging, and Native Code</a></h3>
+<pre><code class="language-bash"># parse and typecheck only (no elaboration, fusion, or execution)
+graphix --check ./myprogram.gx
+
+# build, verify #[native] / #[parallel] / def attributes, and print lowered seq machines
+graphix --expand ./myprogram.gx
+
+# offer the live debugger socket (`graphix debug` attaches); --debug-wait holds before cycle 0
+graphix --debug ./myprogram.gx
+graphix --debug=/tmp/myprog.sock --debug-wait ./myprogram.gx
+
+# run every expression in the interpreter (no native code)
 graphix --no-fusion ./myprogram.gx
 
 # print the fusion profile (regions attempted and fused, and why

@@ -94,6 +94,6 @@ type WriteError = [`JsonError(string), sys::io::IOError];
 /// `Write::write_exact(s, json::write_bytes(value)?)` does.
 val write: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, value: 'a) -> Result<null, WriteError>;
 
-/// Write an array of values to a stream as JSON, a value a line, in one
+/// Write a collection of values to a stream as JSON, a value a line, in one
 /// write: what [read_many] reads, written a batch at a time.
 val write_many: fn<'a: Data + JsonData, 'w: Write>(?#pretty: bool, s: 'w, values: CoreCollection<'a>) -> Result<null, WriteError>;

@@ -83,6 +83,15 @@ let modal = |e: Event| { on_press(e, keys); e ~ `Stop };
 
 The `modifiers` array contains all modifiers held during the key event.
 
+## Terminal Controls
+
+`tui` provides top-level bindings for exiting, suspending the display,
+toggling mouse capture, and reading raw events:
+
+```graphix
+{{#include ../../../../stdlib/graphix-package-tui/src/graphix/mod.gxi:terminal_controls}}
+```
+
 ## Ending the Program
 
 A TUI program runs until Ctrl-C (or the interrupt, `Ctrl-\`), or until it
@@ -108,14 +117,18 @@ false the display takes it back with a full repaint. Its result is the
 display's actual state, so start the program on the release and clear
 the level with the program's exit:
 
+`tui::suspend` returns `` Result<bool, `TerminalError(string)> ``: requesting
+a second concurrent suspension, or suspending without a running terminal
+display (such as in a headless harness), returns a `` `TerminalError ``.
+
 ```graphix,fragment
 let mut suspended = false;
 {
-  catch(e) { println("could not run: [e]"); suspended <- e ~ false };
+  catch(e) { println(#dest: `Stderr, "could not run: [e]"); suspended <- e ~ false };
   suspended <- kk ~ true;
   let released = tui::suspend(suspended)?;
   let go = select released { true => released, false => never() };
-  let child = sys::process::spawn(sys::process::options(#args: ["-v"], go ~ "sudo"))?;
+  let child = sys::process::spawn(go ~ sys::process::options(#args: ["-v"], "sudo"))?;
   let status = sys::process::wait(child.proc)?;
   suspended <- status ~ false
 }
@@ -123,7 +136,8 @@ let mut suspended = false;
 
 ## Mouse Events
 
-Mouse events require enabling mouse support first:
+Mouse events require enabling mouse support first (read `*tui::mouse` to
+check whether it is active, or write `*tui::mouse <- false` to turn it off):
 
 ```graphix
 *tui::mouse <- true
@@ -167,7 +181,7 @@ the key press, and once `count` changed while its arm was still selected
 it would fire again on its own update and loop; a constant would never
 fire (the check warns of it). By hand, each arm samples the event that
 selects it, `` k@ `Char("i") => mode <- k ~ `Insert ``; the select
-chapter's "Writing From an Arm" spells out why.
+chapter's [Writing From an Arm](../../core/select.md#writing-from-an-arm) spells out why.
 
 ### Conditional Handling
 
@@ -211,29 +225,11 @@ widget tree and supports the enable/disable pattern.
 
 ## Text Entry
 
-`tui::line_edit` is a single-line editor: `line_edit::state(initial)`
-makes its state, `line_edit::handle(&mut st, e)` applies a key (typing,
-paste, Backspace, Delete, Left, Right, Home, End) and answers `Stop` or
-`Continue` like a handler, and `line_edit::view(&st)` renders it as a
-`Line` with the cursor shown (`#mask` hides a secret):
-
-```graphix
-{{#include ../../examples/tui/input_line_edit.gx}}
-```
-
-`tui::form::form` is a modal form of several line editors: Tab and Down
-move to the next field, BackTab and Up to the previous, Enter calls
-`#on_submit` with every field's text, Esc calls `#on_cancel`. Render its
-`view` in an `input_handler` running its `handle`, on an overlay layer.
-`#style` fills its box, and `#title_style`, `#hint_style` (help, labels,
-legend) and `#field_style` (each field's row) style the rest. The form is
-a [fresh block](../../core/fresh.md) over its fields, so it starts over
-each time they are delivered: pass them sampled on the event that opens
-the form, as here, and it opens blank with the first field focused:
-
-```graphix
-{{#include ../../examples/tui/input_form.gx}}
-```
+`tui::line_edit` provides single-line text editing (`line_edit::state`,
+pure `line_edit::step`, `line_edit::handle`, and `line_edit::view`) and
+`tui::form` builds multi-field modal forms over line editors. See
+[Line Edit](line_edit.md) and [Form](form.md) for the full interfaces and
+examples.
 
 ## Common Patterns
 

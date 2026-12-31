@@ -151,20 +151,17 @@ an `impl` is restricted to where its author answers for it:
 - an **abstract type** (`Abstract<..>` or Rust-backed) may be
   implemented in the type's package or the trait's package;
 - **any other type** — a primitive, `Array<..>`, a struct, a tuple, a
-  variant, an alias — only inside the **trait's own package**, except
-  under a **constructor trait** (one over `self<'a>`, such as
-  `Collection`): there a named type (`L<'_>`, even a union alias) may be
-  implemented in the package that defines the name or the trait's
-  package, which is how a script implements `Collection` for its own
-  `L` ([Collection](./collection.md)).
+  variant, an alias — only inside the **trait's own package** (including
+  under a constructor trait such as `Collection`: a script implementing
+  `Collection` for its own type wraps it in `Abstract<..>`; see
+  [Collection](./collection.md)).
 
 A structural type is its shape, so `impl Show for {x: i64, y: i64}`
 would apply to every `{x: i64, y: i64}` in the program; only the
 trait's author may decide that. A type that should carry behaviour
 gets a name: `type Point = Abstract<{x: i64, y: i64}>`. Unions are
-never targets (each member is implemented separately) outside a
-constructor trait's named head, and one implementation per (trait, type)
-is enforced.
+never targets (each member is implemented separately), and one
+implementation per (trait, type) is enforced.
 
 ## Calling Trait Methods
 
@@ -458,7 +455,9 @@ them, wherever the `impl` is written. In
 ```graphix,ignore
 let n = Show::show(1);
 let k = 10;
-impl Ord for Level { /* reads k */ };
+impl Ord for Level { // reads k
+    let cmp = |a, b| ...
+};
 impl Show for i64 { let show = |x| map::len({Level("low") => x}) };
 ```
 
@@ -713,6 +712,7 @@ A collection a program defines is a `Collection` and not a
   only, and a union of collections has no implementation (dispatch
   over a union receiver is for plain traits).
 - Hashing is `Eq::hash`, not a trait of its own (`Map` is ordered by `Ord`).
-- A `==` or `<` whose implementation sits inside a composite (an
-  `Array<Key>`) runs on the node-walk; one on the whole type is a
-  static call and fuses like any call.
+- Both direct (`Key == Key`) and composite (`Array<Key> == Array<Key>`)
+  core-trait comparisons fuse into native code, though a fused kernel
+  meeting an abstract value runs its loops on one thread rather than
+  forking them across worker threads.

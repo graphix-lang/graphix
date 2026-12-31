@@ -278,20 +278,17 @@ an <code>impl</code> is restricted to where its author answers for it:</p>
 <li>an <strong>abstract type</strong> (<code>Abstract&lt;..&gt;</code> or Rust-backed) may be
 implemented in the type's package or the trait's package;</li>
 <li><strong>any other type</strong> — a primitive, <code>Array&lt;..&gt;</code>, a struct, a tuple, a
-variant, an alias — only inside the <strong>trait's own package</strong>, except
-under a <strong>constructor trait</strong> (one over <code>self&lt;'a&gt;</code>, such as
-<code>Collection</code>): there a named type (<code>L&lt;'_&gt;</code>, even a union alias) may be
-implemented in the package that defines the name or the trait's
-package, which is how a script implements <code>Collection</code> for its own
-<code>L</code> (<a href="./collection.html">Collection</a>).</li>
+variant, an alias — only inside the <strong>trait's own package</strong> (including
+under a constructor trait such as <code>Collection</code>: a script implementing
+<code>Collection</code> for its own type wraps it in <code>Abstract&lt;..&gt;</code>; see
+<a href="./collection.html">Collection</a>).</li>
 </ul>
 <p>A structural type is its shape, so <code>impl Show for {x: i64, y: i64}</code>
 would apply to every <code>{x: i64, y: i64}</code> in the program; only the
 trait's author may decide that. A type that should carry behaviour
 gets a name: <code>type Point = Abstract&lt;{x: i64, y: i64}&gt;</code>. Unions are
-never targets (each member is implemented separately) outside a
-constructor trait's named head, and one implementation per (trait, type)
-is enforced.</p>
+never targets (each member is implemented separately), and one
+implementation per (trait, type) is enforced.</p>
 <h2 id="calling-trait-methods"><a class="header" href="#calling-trait-methods">Calling Trait Methods</a></h2>
 <p>A trait's methods live under the trait's name, like a module's items:</p>
 <pre><code class="language-graphix fragment">Show::show(Counter(42));
@@ -519,7 +516,9 @@ it stands: what its methods use counts at the first statement that can run
 them, wherever the <code>impl</code> is written. In</p>
 <pre><code class="language-graphix ignore">let n = Show::show(1);
 let k = 10;
-impl Ord for Level { /* reads k */ };
+impl Ord for Level { // reads k
+    let cmp = |a, b| ...
+};
 impl Show for i64 { let show = |x| map::len({Level("low") =&gt; x}) };
 </code></pre>
 <p>the call <code>Show::show(1)</code> compares <code>Level</code>s before <code>k</code> has a value, so it is
@@ -729,9 +728,10 @@ is the element.</li>
 only, and a union of collections has no implementation (dispatch
 over a union receiver is for plain traits).</li>
 <li>Hashing is <code>Eq::hash</code>, not a trait of its own (<code>Map</code> is ordered by <code>Ord</code>).</li>
-<li>A <code>==</code> or <code>&lt;</code> whose implementation sits inside a composite (an
-<code>Array&lt;Key&gt;</code>) runs on the node-walk; one on the whole type is a
-static call and fuses like any call.</li>
+<li>Both direct (<code>Key == Key</code>) and composite (<code>Array&lt;Key&gt; == Array&lt;Key&gt;</code>)
+core-trait comparisons fuse into native code, though a fused kernel
+meeting an abstract value runs its loops on one thread rather than
+forking them across worker threads.</li>
 </ul>
 
                     </main>

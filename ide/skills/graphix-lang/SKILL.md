@@ -402,8 +402,10 @@ of which values of different types are never equal (`[i64, f64]`:
 `i64:3 == f64:3.0` is false). Two types that hold neither are refused
 (`1 == "b"`, an `i64` against an `f64`: cast one side). The orderings
 (`<` `<=` `>` `>=`) take the same operands and any two numbers besides
-(`1 < 2.5`): every two values have an order, numbers by value whatever
-their types. Sorts, `min`/`max` and map keys refuse only functions and
+(`1 < 2.5`): every two values have an order, numbers by value, with
+equal-value numbers of different types breaking ties by their type to
+keep the order total (`i64:100 < f64:100.0` is `true` and `100 >= 100.0`
+is `false`, so cast one side before mixed-type boundary comparisons). Sorts, `min`/`max` and map keys refuse only functions and
 references. A generic function that compares is judged at each call.
 Arithmetic is `fn<'a: Number + Singleton>(x: 'a, y: 'a) -> 'a`: a type
 holding two numeric types (`[i64, f64]`, `Number`) is refused even
@@ -1155,9 +1157,11 @@ away the element it had in hand. Build the final row there:
   = []`, a later `e <- [1]` is refused (write `let mut e: Array<i64> = []`),
   and a later function writing `e` takes only `_`. Lambdas that meet in
   one array or select settle the same way (`let fs = [|x| x, |y| y]`
-  takes no later `fs[0]$(1)`: annotate `fs`). A generic function it
-  leaves in a binding (`let j = s.g`) stays generic: each later use
-  copies it, `j(1)` and `app(j)` alike.
+  takes no later `fs[0]$(1)`: annotate `fs`). A generic function bound
+  directly with `let` or copied into an alias (`let id = |x| x`, `let k =
+  id`) stays generic: each later use copies it, `k(1)` and `app(k)` alike
+  (a function in a struct field settles with its statement; annotate the
+  struct's binding).
 - `--check` a witness before arguing about a semantics question.
 
 ```graphix,cases

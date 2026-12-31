@@ -1,6 +1,6 @@
 # Blocks
 
-A block is a group of code between `{` and `}` that has it's own scope, and
+A block is a group of code between `{` and `}` that has its own scope, and
 evaluates to the last value in the block. Expressions in a block are `;`
 separated, meaning every expression except the last one must end in a `;` and
 it is illegal for a block to have just one expression (it will not parse).

@@ -156,34 +156,50 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="installing-graphix"><a class="header" href="#installing-graphix">Installing Graphix</a></h1>
-<p>To install the Graphix shell from source you need to install a rust build
-environment. See <a href="https://www.rust-lang.org/tools/install">here</a> for
-instructions on how to do that for your platform. Once you have that set up, you
-can just run</p>
-<p><code>cargo install graphix-shell</code></p>
-<p>That should build the <code>graphix</code> command and install it in your
-~/.cargo/bin directory. Windows and Mac OS should work out of the box
-as long as you have the prerequisites for rust installed.</p>
-<h2 id="linux-prerequisites"><a class="header" href="#linux-prerequisites">Linux Prerequisites</a></h2>
-<h3 id="debianubuntu"><a class="header" href="#debianubuntu">Debian/Ubuntu</a></h3>
-<p>You need to install</p>
+<h2 id="prebuilt-binaries"><a class="header" href="#prebuilt-binaries">Prebuilt Binaries</a></h2>
+<p>Tagged releases publish prebuilt <code>graphix</code> archives on
+<a href="https://github.com/graphix-lang/graphix/releases">GitHub Releases</a> for Linux
+(<code>x86_64</code>) and macOS (<code>aarch64</code>). These can be extracted directly onto your
+<code>PATH</code> or installed via tools such as <code>mise</code> without building from source.</p>
+<h2 id="building-from-source"><a class="header" href="#building-from-source">Building From Source</a></h2>
+<p>To install the Graphix shell from source you need a Rust build environment
+(<a href="https://www.rust-lang.org/tools/install">rustup</a>) and the platform libraries
+below. Once those are installed, run:</p>
+<pre><code class="language-bash">cargo install graphix-shell
+</code></pre>
+<p>That builds the <code>graphix</code> command and installs it in <code>~/.cargo/bin</code>.</p>
+<h3 id="linux-prerequisites"><a class="header" href="#linux-prerequisites">Linux Prerequisites</a></h3>
+<h4 id="debianubuntu"><a class="header" href="#debianubuntu">Debian/Ubuntu</a></h4>
 <ul>
-<li>clang</li>
-<li>libkrb5-dev</li>
+<li><code>clang</code></li>
+<li><code>libkrb5-dev</code></li>
+<li><code>libssl-dev</code></li>
+<li><code>pkg-config</code></li>
 </ul>
-<h3 id="on-fedora"><a class="header" href="#on-fedora">On Fedora</a></h3>
-<p>You need to install</p>
+<h4 id="fedora"><a class="header" href="#fedora">Fedora</a></h4>
 <ul>
-<li>clang-devel</li>
-<li>krb5-devel</li>
+<li><code>clang-devel</code></li>
+<li><code>krb5-devel</code></li>
+<li><code>openssl-devel</code></li>
+<li><code>pkgconf-pkg-config</code></li>
 </ul>
+<h3 id="macos-prerequisites"><a class="header" href="#macos-prerequisites">macOS Prerequisites</a></h3>
+<p>Install Kerberos, OpenSSL, and <code>pkgconf</code> with Homebrew and point <code>pkg-config</code>
+at them:</p>
+<pre><code class="language-bash">brew install krb5 openssl@3 pkgconf
+export OPENSSL_DIR="$(brew --prefix openssl@3)"
+export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix krb5)/lib/pkgconfig"
+</code></pre>
+<h3 id="windows"><a class="header" href="#windows">Windows</a></h3>
+<p>Windows works out of the box once the standard Rust toolchain prerequisites
+(Visual Studio Build Tools) are installed.</p>
 <h2 id="netidx"><a class="header" href="#netidx">Netidx</a></h2>
-<p>Graphix uses netidx to import and export data streams. Netidx works with zero
-configuration for local use on a single machine - separate Graphix processes can
-communicate with each other out of the box.</p>
-<p>For more advanced setups involving multiple machines, authentication, or custom
-resolver configurations, see the <a href="https://netidx.github.io/netidx-book">netidx book</a>
-for details on setting up a netidx environment.</p>
+<p>Graphix uses netidx to import and export data streams (<code>sys::net</code>). Without a
+netidx configuration, <code>graphix</code> defaults to an in-process, internal-only mode.
+To let separate local Graphix processes communicate with each other without
+writing a config file, pass <code>--local-resolver</code> (see <a href="./shell.html#netidx-options">The Graphix Shell</a>).</p>
+<p>For multi-machine setups, authentication, or custom resolver configurations,
+see the <a href="https://netidx.github.io/netidx-book">netidx book</a>.</p>
 
                     </main>
 

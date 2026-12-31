@@ -215,7 +215,13 @@ container(
 </code></pre>
 <h2 id="visual-types"><a class="header" href="#visual-types">Visual Types</a></h2>
 <h3 id="color"><a class="header" href="#color">Color</a></h3>
-<p>RGBA color with floating-point components in the range 0.0 to 1.0. Color is an abstract type — use the <code>color</code> constructor to create values. Components default to 0.0 except alpha which defaults to 1.0. Out-of-range values return an <code>InvalidColor</code> error.</p>
+<p>RGBA color with floating-point components in the range 0.0 to 1.0. Color is an abstract type — use the <code>color</code> constructor to create values. Components default to 0.0 except alpha which defaults to 1.0. Out-of-range values return an <code>`InvalidColor(string)</code> error.</p>
+<pre><code class="language-graphix">type Color;
+
+/// Create a color with components in [0, 1]
+val color: fn(?#r: f64, ?#g: f64, ?#b: f64, ?#a: f64) -&gt; [Color, Error&lt;`InvalidColor(string)&gt;];
+
+</code></pre>
 <pre><code class="language-graphix fragment">// Solid red ($ swallows errors with a warning)
 let red = color(#r: 1.0)$;
 
@@ -258,6 +264,11 @@ type Font = { family: FontFamily, weight: FontWeight, style: FontStyle };
 <h3 id="contentfit"><a class="header" href="#contentfit">ContentFit</a></h3>
 <p>Controls how an image or SVG is scaled within its bounds:</p>
 <pre><code class="language-graphix">type ContentFit = [`Fill, `Contain, `Cover, `None, `ScaleDown];
+
+</code></pre>
+<h3 id="imagesource"><a class="header" href="#imagesource">ImageSource</a></h3>
+<p>Describes an image source for <code>image</code> widgets and window <code>#icon</code>s:</p>
+<pre><code class="language-graphix">type ImageSource = [string, `Bytes(bytes), `Svg(string), `Rgba({width: u32, height: u32, pixels: bytes})];
 
 </code></pre>
 <h2 id="widget"><a class="header" href="#widget">Widget</a></h2>

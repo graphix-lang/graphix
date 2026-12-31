@@ -204,7 +204,7 @@ module, they are required to be defined in order, sig and source,</p>
 <p>a <code>sig</code> statement is the type signature of the module, written as an
 <a href="./interfaces.html">interface</a> is. Its statements are,</p>
 <ul>
-<li>a val statement defines a value and it's type, <code>val add: fn(x: i64) -&gt; i64</code> is
+<li>a val statement defines a value and its type, <code>val add: fn(x: i64) -&gt; i64</code> is
 an example of a val statement, it need not be a function it can be any type</li>
 <li>a type statement defines a type in the loaded module, e.g. <code>type T = { foo: string, bar: string }</code> val statements that come after a type statement may
 use the defined type. The type statement is identical to the normal type
@@ -221,15 +221,16 @@ signature imports is also everything the loaded module can see, as
 described below.</li>
 </ul>
 <p>Like an interface, the signature sees only what it imports or declares
-itself. A type of the loading program is imported, <code>use super::Config;</code>,
-and declared above the module; a signature naming a type it does not
-import is refused when the loading program is checked.</p>
+itself. A type of the loading program is imported (<code>use super::Config;</code>)
+or written by path (<code>super::Config</code>), and may be declared above or below
+the module; a signature naming a type it does not import or qualify is
+refused when the loading program is checked.</p>
 <p>A dynamic module has no sub-modules: its source is one piece of text, so
 it cannot declare a <code>mod</code>, and a <code>mod</code> in its sig is refused.</p>
 </li>
 <li>
 <p>a <code>source</code> statement defines where the source code for the dynamic module will
-come from. It's type must be a string. The source expression is part of the
+come from. Its type must be a string. The source expression is part of the
 loading program, so it resolves in the enclosing scope — referencing <code>path</code>
 above works even though it appears inside the <code>mod foo dynamic</code> block.</p>
 </li>

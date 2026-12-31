@@ -347,7 +347,7 @@ over a type holding two numeric types, <code>[i64, f64]</code> or <code>Number</
 <code>x * x</code>: its values would promote at runtime, so the result's type
 would not say what it is. A call of <code>f</code> with two <code>[i64, f64]</code> values is
 refused the same way, where it is called.</p>
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says any two numbers order
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says any two numbers order
 "by their value whatever their types", and polymorphism.md and the graphix-lang skill
 say the same. Two numbers of different types that are equal in value order by their type
 instead: with `n: i64 = 100` and `limit: f64 = 100.0`, `n < limit` is true and `n >=
@@ -355,6 +355,9 @@ limit` is false. The tie rule is ruled and keeps the order total, but no user do
 states it, so a threshold test written from this text is silently wrong at the boundary.
 State the rule in all three places, with the advice to cast one side. probe:
 design/review-2026-12-26/repro/f-abi-mixed-number-tie.gx (f-abi-02) -->
+<!-- 2026-12-31 gemini: Documented the equal-value mixed-number type-tag tie-break rule
+(e.g. i64:100 < f64:100.0) and cast advice in book/src/core/reading_types.md,
+book/src/functions/polymorphism.md, and ide/skills/graphix-lang/SKILL.md. -->
 <p>A comparison takes two operands where one's type holds the other's.
 <code>x == 3</code> over <code>x: [i64, null]</code> and <code>v == `Red</code> over <code>v: [`Green, `Red]</code> check, and so do two values of one union type, of which values
 of different types are never equal (over two <code>[i64, f64]</code> values,
@@ -362,15 +365,15 @@ of different types are never equal (over two <code>[i64, f64]</code> values,
 neither, <code>1 == "b"</code> or an <code>i64</code> against an <code>f64</code>, is refused: the two
 could never be equal. The orderings (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) take the same
 operands, and any two numbers besides (<code>1 &lt; 2.5</code>): every two values have
-an order, numbers by their value whatever their types. A function with a
+an order, numbers by their value, with equal-value numbers of different
+types breaking ties by their type to keep the order total (<code>i64:100 &lt; f64:100.0</code> is <code>true</code> and <code>100 &gt;= 100.0</code> is <code>false</code>, so cast one side
+before mixed-type boundary comparisons). A function with a
 comparison in its body is judged at each call, so <code>|x, y| x == y</code> called
 with an <code>i64</code> and a <code>string</code> is refused where it is called.</p>
 <p>Because unchecked arithmetic operators like <code>+</code> wrap on overflow, and
 <code>/</code> and <code>%</code> return bottom on a zero divisor, rather than throwing, there
 is no <code>throws</code> clause in the type signature. (A bottomed division is
-logged by the interpreter; JIT compiled code, the default, returns
-bottom without logging. Run with <code>--no-fusion</code> to see the diagnostics
-when debugging.)</p>
+logged on stderr by both the interpreter and JIT-compiled code.)</p>
 <p>The shell prints the same signature, naming the inferred variable:</p>
 <pre><code class="language-graphix">〉f
 -: fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a
@@ -448,16 +451,17 @@ values that arrived before the <code>n</code>-th are discarded</li>
 <h2 id="quick-reference-table"><a class="header" href="#quick-reference-table">Quick Reference Table</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Notation</th><th>Meaning</th><th>Example</th></tr></thead><tbody>
 <tr><td><code>'a</code>, <code>'b</code>, <code>'e</code></td><td>Type parameter (generic)</td><td><code>fn(x: 'a) -&gt; 'a</code></td></tr>
-<tr><td><code>'_23</code>, <code>'_24</code>, <code>'_25</code></td><td>Inferred type parameter (generic)</td><td><code>fn(x: '_23) -&gt; '_23</code></td></tr>
+<tr><td><code>fn&lt;'a: Bound&gt;</code></td><td>Constrained / inferred type parameter header</td><td><code>fn&lt;'a: Number + Singleton&gt;(x: 'a, y: 'a) -&gt; 'a</code></td></tr>
 <tr><td><code>name: T</code>, <code>T</code></td><td>Positional argument (name optional)</td><td><code>fn(x: i64) -&gt; i64</code>, <code>fn(i64) -&gt; i64</code></td></tr>
 <tr><td><code>?#param</code></td><td>Optional labeled argument (its default is the lambda's, <code>|#x: i64 = 0| ..</code>)</td><td><code>fn(?#x: i64)</code></td></tr>
 <tr><td><code>#param</code></td><td>Required labeled argument</td><td><code>fn(#x: i64)</code></td></tr>
 <tr><td><code>@args</code></td><td>Variadic (any number of args)</td><td><code>fn(@args: i64)</code></td></tr>
-<tr><td><code>&amp;T</code></td><td>Reference to type T</td><td><code>fn(s: &amp;string)</code></td></tr>
+<tr><td><code>&amp;T</code>, <code>&amp;mut T</code></td><td>Read-only / writable reference to type T</td><td><code>fn(s: &amp;string)</code>, <code>fn(n: &amp;mut i64)</code></td></tr>
 <tr><td><code>throws 'e</code></td><td>Can throw errors of type 'e</td><td><code>fn() -&gt; i64 throws 'e</code></td></tr>
 <tr><td><code>[T, U]</code></td><td>T or U (set/union type)</td><td><code>[i64, null]</code></td></tr>
 <tr><td><code>-&gt;</code></td><td>Returns</td><td><code>fn(x: i64) -&gt; string</code></td></tr>
 <tr><td><code>Array&lt;T&gt;</code></td><td>Array of T</td><td><code>Array&lt;string&gt;</code></td></tr>
+<tr><td><code>List&lt;T&gt;</code></td><td>Singly linked list of T</td><td><code>List&lt;i64&gt;</code></td></tr>
 <tr><td><code>Map&lt;K, V&gt;</code></td><td>Map with keys K, values V</td><td><code>Map&lt;string, i64&gt;</code></td></tr>
 <tr><td><code>Error&lt;'e&gt;</code></td><td>Error containing type 'e</td><td><code>Error&lt;`ParseError&gt;</code></td></tr>
 <tr><td><code>Result&lt;'r, 'e&gt;</code></td><td>Success 'r or Error 'e</td><td><code>Result&lt;i64, `Err&gt;</code></td></tr>

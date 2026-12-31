@@ -176,8 +176,9 @@ For example, the <code>tui</code> package depends on <code>sys</code>. When you 
 standard-library package, <code>graphix</code> cascades and also removes any
 installed standard-library packages that depend on it (after asking, so
 removing <code>sys</code> also removes <code>tui</code>; see <a href="./using.html">Using Packages</a>).
-If an installed third-party package depends on the package you asked to
-remove, removal is refused until that package is removed. Cargo handles
+If an installed third-party package depends on a standard-library
+package you asked to remove, removal is refused until that third-party
+package is removed. Cargo handles
 the underlying build dependency graph automatically.</p>
 <h2 id="the-standard-library-as-packages"><a class="header" href="#the-standard-library-as-packages">The Standard Library as Packages</a></h2>
 <p>The standard library is itself implemented as a set of packages, listed in

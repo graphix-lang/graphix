@@ -166,7 +166,7 @@ is known. Late binding is a powerful abstraction tool.</p>
 the write gives it the same function. The call keeps its existing
 instance: its counters and local state are not reset.</p>
 <p>For example we can create two structs of type <code>T</code> that each contain a different
-implementation of <code>f</code>, and we can use them interchangibly with any function that
+implementation of <code>f</code>, and we can use them interchangeably with any function that
 accepts a <code>T</code>. In this simple example we create one implementation of <code>f</code> that
 increments the count, and one that decrements it.</p>
 <pre><code class="language-graphix">type T = { count: i64, f: fn(t: T) -&gt; T };

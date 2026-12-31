@@ -14,9 +14,11 @@ does. The places it can fork are:
 - the chunks of a fused native loop over a large array.
 
 Two siblings are independent when no later one reads what an earlier
-one writes, no later one writes what an earlier one reads, they do not
-cross a module, trait, impl or `catch`, and they do not both reach a
-builtin whose state is shared across calls (`queuefn`). A `seq` machine
+one binds or publishes in the same cycle, no later one binds or publishes
+what an earlier one reads (`<-` writes land next cycle and merge in
+serial order, so they do not block forking), they do not cross a module,
+trait, impl or `catch`, and they do not both reach a builtin whose state
+is shared across calls (e.g. `queuefn` or `sys::net::call`). A `seq` machine
 runs its steps in order and does not fork inside a step itself, though
 the bodies of functions a step calls may still fork.
 
@@ -36,10 +38,10 @@ let fast = #[parallel] array::map(array::init(n, |i| i), |i| i * i);
 let slow = #[serial] array::map(array::init(n, |i| i), |i| i + 1)
 ```
 
-`#[parallel]` forks every fork point under it (a compile error where
-nothing can fork; the bodies of the functions it calls are not
-included). `#[serial]` keeps everything under it on one thread, the
-functions it calls included.
+`#[parallel]` forks every fork point under it (`#[parallel(n)]` sets the
+minimum slot or chunk grain `n`; a compile error where nothing can fork;
+the bodies of the functions it calls are not included). `#[serial]` keeps
+everything under it on one thread, the functions it calls included.
 
 ## Effects
 

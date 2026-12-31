@@ -255,7 +255,7 @@ type WriteError = [`JsonError(string), sys::io::IOError];
 /// `Write::write_exact(s, json::write_bytes(value)?)` does.
 val write: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, value: 'a) -&gt; Result&lt;null, WriteError&gt;;
 
-/// Write an array of values to a stream as JSON, a value a line, in one
+/// Write a collection of values to a stream as JSON, a value a line, in one
 /// write: what [read_many] reads, written a batch at a time.
 val write_many: fn&lt;'a: Data + JsonData, 'w: Write&gt;(?#pretty: bool, s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
@@ -333,8 +333,9 @@ reads on past it; where it did not, nothing is taken, since nothing says
 where the value ends.</p>
 <h2 id="writing-to-a-stream"><a class="header" href="#writing-to-a-stream">Writing to a stream</a></h2>
 <p><code>json::write(s, value)</code> writes a value to a stream as a line of JSON, and
-<code>json::write_many(s, values)</code> writes an array of them, a line a value, in
-one write. The newline is what keeps values written one after another
+<code>json::write_many(s, values)</code> writes a collection (<code>Array</code>, <code>List</code>, or
+<code>Map</code> values) of them, a line a value, in one write (<code>#pretty: true</code>
+writes pretty-printed JSON terminated by a newline). The newline is what keeps values written one after another
 apart: two numbers with nothing between them would read back as one. What
 they write is what <code>json::read</code> and <code>json::read_many</code> read.</p>
 <pre><code class="language-graphix fragment">let out = sys::fs::open(out_path, `Create)?;

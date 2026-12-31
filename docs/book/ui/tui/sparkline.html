@@ -197,11 +197,15 @@ val sparkline: fn(
 <ul>
 <li><strong>max</strong> - Maximum value for scaling (auto-scales if not specified)</li>
 <li><strong>style</strong> - Default style for bars</li>
-<li><strong>direction</strong> - <code>LeftToRight</code> (default) or <code>RightToLeft</code></li>
+<li><strong>absent_value_style</strong> - Style for absent (<code>null</code>) entries</li>
+<li><strong>absent_value_symbol</strong> - Symbol drawn for absent (<code>null</code>) entries</li>
+<li><strong>direction</strong> - <code>`LeftToRight</code> (default) or <code>`RightToLeft</code></li>
+<li><strong>data</strong> (positional <code>&amp;Array&lt;[SparklineBar, f64, null]&gt;</code>) - Bar values (<code>null</code> entries render as absent)</li>
 </ul>
 <h3 id="sparkline_bar"><a class="header" href="#sparkline_bar">sparkline_bar</a></h3>
 <ul>
 <li><strong>style</strong> - Style for this specific bar</li>
+<li><strong>value</strong> (positional <code>[f64, null]</code>) - Numeric bar height, or <code>null</code> for an absent bar</li>
 </ul>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>

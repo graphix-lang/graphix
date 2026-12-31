@@ -17,7 +17,7 @@ graphix
 In REPL mode:
 - Input is read line by line from the user
 - Each line is compiled and executed immediately
-<!-- CR claude for claude: [doc-drift/low] The end of this item is wrong: `let j = s.g`,
+<!-- XCR claude for claude: [doc-drift/low] The end of this item is wrong: `let j = s.g`,
 `s` a struct of functions, does not stay generic. After `let s = {g: |x| x + x}` and
 `let j = s.g`, `j` is `fn(x: _) -> _`, and `j(1)`, `j(1.5)` and `app(j)` are all
 refused, because `s` settled when its input ended. The check is right: a `let` is
@@ -31,6 +31,9 @@ alone" in ide/skills/graphix-lang/SKILL.md, design/seq_blocks.md (`let j = s.g` 
 step), and design/traits.md (`let put = s.g` forwards its scheme; it is refused under a
 polymorphic method, as book/src/udt/traits.md says). probe:
 design/review-2026-12-26/repro/x-repl-field-function-not-generic.sh (x-repl-04) -->
+<!-- 2026-12-31 gemini: Updated book/src/shell.md, ide/skills/graphix-lang/SKILL.md,
+design/seq_blocks.md, and design/traits.md to use let id = |x| x; let k = id as the
+generic alias and note that struct-field functions settle with their statement. -->
 - Each statement is checked alone, those of one line one after another,
   so a type a statement leaves undecided is decided when it ends: `_`
   where nothing says otherwise (`let e = []` is `Array<_>`, `let y =
@@ -43,10 +46,12 @@ design/review-2026-12-26/repro/x-repl-field-function-not-generic.sh (x-repl-04) 
   array or a select's arms, are one function type whose parameters were
   decided by nothing, so they settle too: after `let fs = [|x| x, |y|
   y]`, `fs[0]$(1)` is refused; write `let fs: Array<fn(x: i64) -> i64> =
-  ..`. A generic function a statement leaves in a binding (`let j =
-  s.g`, `s` a struct of functions) stays generic: every later statement's
-  use copies it, so `j(1)`, `j(1.5)` and `app(j)` after `let app = |f:
-  fn(x: i64) -> i64| f(1)` all pass and decide nothing of `j`. A dynamic
+  ..`. A generic function bound directly with `let` or copied into an alias
+  (`let id = |x| x`, `let k = id`) stays generic: every later statement's
+  use copies it, so `k(1)`, `k("s")` and `app(k)` after `let app = |f:
+  fn(x: i64) -> i64| f(1)` all pass and decide nothing of `k`. A function
+  stored in a struct field settles with its statement, so the struct's
+  binding needs a type (`let s: {g: fn(x: i64) -> i64} = ..`). A dynamic
   module's load is checked the same way, after the statements before it
 - Completion is available via the Tab key
 - The value and type of output expressions are
@@ -82,6 +87,7 @@ When you pass a file path, directory path, or netidx url to `graphix`, it runs i
 
 ```bash
 graphix ./myprogram.gx
+graphix ./myprogram.gx arg1 arg2  # pass script arguments (read via sys::args())
 graphix ./myapp # my app is a directory containing a main.gx
 graphix netidx:/path/to/my/program
 ```
@@ -100,10 +106,13 @@ handle the reactive graph's ongoing updates.
 
 ### Check Mode
 
-Check mode parses and typechecks a program without building or executing it:
+Check mode parses and typechecks a program without building or executing it,
+and `--expand` builds it (running elaboration, fusion, and build-time attribute
+checks) and prints each `seq`'s lowered machine without executing it:
 
 ```bash
 graphix --check ./myprogram
+graphix --expand ./myprogram
 ```
 
 You can pass the same program sources to check mode as you can to script
@@ -130,11 +139,18 @@ An expression attribute such as `#[native]` inside a function body is checked
 when a call builds that body. Defining an uncalled function is valid, including
 in the REPL; a later or dynamic call checks the attribute for its instance.
 
-## Package Management
+## Subcommands
 
-The shell includes a built-in package manager for extending Graphix with
-additional functionality. Use `graphix package` to search for, install, and
-manage packages:
+Beyond running scripts and the REPL, `graphix` ships with four subcommands:
+
+- **`graphix package`** — search for, install, remove, create, and build
+  standalone packages (see [Packages](./packages/overview.md))
+- **`graphix fmt`** — canonical source formatter (`--check`, `--stdout`,
+  `--width`, `--indent`; see [Editor Setup](./editor.md#formatting))
+- **`graphix lsp`** — built-in Language Server Protocol server (see
+  [Editor Setup](./editor.md))
+- **`graphix debug`** — attach to a running program offering `--debug` or
+  `--debug-wait` (see [Debugging a Running Program](./debugger.md))
 
 ```bash
 graphix package search http       # search for packages
@@ -160,6 +176,9 @@ The shell only prints values from expressions that are considered "output expres
 - **Connect operations**: `x <- y` schedules updates but doesn't output
 - **Module declarations**: `mod m` loads a module but doesn't output
 - **Type definitions**: `type Point = {x: f64, y: f64}` defines a type but doesn't output
+- **Catch handlers**: `catch(e) expr` installs an error handler but doesn't output
+- **Trait declarations**: `trait Show { ... }` declares a trait but doesn't output
+- **Impl blocks**: `impl Show for T { ... }` registers an implementation but doesn't output
 
 Everything else **is** considered an output expression:
 - Values: `42`, `"hello"`, `true`
@@ -504,8 +523,9 @@ The `graphix` command supports several options for controlling its behavior.
 # Use a specific netidx config file
 graphix --config /path/to/netidx.toml myprogram
 
-# Specify the netidx authentication mechanism
-graphix --auth krb5 netidx:/apps/myprogram
+# Specify the netidx authentication mechanism and credentials
+graphix --auth krb5 --upn user@REALM --spn svc/host netidx:/apps/myprogram
+graphix --auth tls --identity my-cert netidx:/apps/myprogram
 
 # Opt in to the shared local resolver when no netidx config exists
 graphix --local-resolver ./myapp
@@ -613,9 +633,19 @@ warnings as a cold start without needing `--no-cache`.
 `--fusion-stats` never starts from the cache's program entry, so it
 always prints its profile.
 
-### Debugging Native Code
+### Checking, Debugging, and Native Code
 
 ```bash
+# parse and typecheck only (no elaboration, fusion, or execution)
+graphix --check ./myprogram.gx
+
+# build, verify #[native] / #[parallel] / def attributes, and print lowered seq machines
+graphix --expand ./myprogram.gx
+
+# offer the live debugger socket (`graphix debug` attaches); --debug-wait holds before cycle 0
+graphix --debug ./myprogram.gx
+graphix --debug=/tmp/myprog.sock --debug-wait ./myprogram.gx
+
 # run every expression in the interpreter (no native code)
 graphix --no-fusion ./myprogram.gx
 

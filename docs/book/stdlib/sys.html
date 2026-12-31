@@ -159,24 +159,25 @@
 <p>The <code>sys</code> module provides access to operating system level functionality:
 files, sockets, processes, timers, and the netidx publish/subscribe
 system. Each kind of stream (a file, a TCP or TLS connection, stdio, a
-child process's pipe) is its own type, and the <code>Read</code>, <code>Lines</code>, <code>Write</code>,
-<code>Close</code> and <code>Seek</code> traits give them the same operations; see
-<a href="sys/io.html">sys::io</a>.</p>
-<p>A handle (a stream, a listener, a process, a watcher) is equal only to
+child process's pipe, or an in-memory cursor) is its own type, and the
+<code>Read</code>, <code>Lines</code>, <code>BufRead</code>, <code>Write</code>, and <code>Close</code> traits (along with
+<code>sys::fs::Seek</code> and <code>sys::tcp::Socket</code>) give them the same operations;
+see <a href="sys/io.html">sys::io</a>.</p>
+<p>A handle (a stream, a server, a process, a watcher) is equal only to
 itself. Handles order and hash by identity, so a sort of handles, or a
 map keyed by them, is stable within a run but not between runs.</p>
 <div class="table-wrapper"><table><thead><tr><th>Module</th><th>Purpose</th></tr></thead><tbody>
-<tr><td><code>sys::io</code></td><td>The stream traits, stdin/stdout/stderr</td></tr>
+<tr><td><code>sys::io</code></td><td>Stream traits, stdin/stdout/stderr, memory cursors, and <code>Buffered</code></td></tr>
 <tr><td><code>sys::fs</code></td><td>Open files, directory operations, filesystem watching</td></tr>
-<tr><td><code>sys::tcp</code></td><td>TCP connect, listen, accept</td></tr>
+<tr><td><code>sys::tcp</code></td><td>TCP client <code>connect</code>, server <code>serve</code>, and <code>Socket</code> operations</td></tr>
 <tr><td><code>sys::tls</code></td><td>Upgrade TCP streams to TLS</td></tr>
 <tr><td><code>sys::process</code></td><td>Spawn child processes, their pipes and exit status</td></tr>
 <tr><td><code>sys::net</code></td><td>Netidx publish/subscribe and RPC</td></tr>
-<tr><td><code>sys::time</code></td><td>Timers and current time</td></tr>
+<tr><td><code>sys::time</code></td><td>Timers, current time, and datetime/duration arithmetic</td></tr>
 <tr><td><code>sys::dirs</code></td><td>Platform-aware standard directory paths</td></tr>
 </tbody></table>
 </div>
-<pre><code class="language-graphix">// A handle (a stream, a listener, a process, a watcher) is equal only to
+<pre><code class="language-graphix">// A handle (a stream, a server, a process, a watcher) is equal only to
 // itself, and handles order and hash by identity: an order, a sort or a
 // map keyed by handles is stable within a run, not between runs.
 mod io;

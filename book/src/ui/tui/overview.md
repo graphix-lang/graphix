@@ -8,6 +8,8 @@ The TUI library provides all the essential building blocks:
 
 - **Layout**: Flexible container system with horizontal/vertical arrangement and various sizing constraints
 - **Block**: Wrapper component that adds borders, titles, and styling to other components
+- **Overlay**: Layered modal and popup stacking over base content
+- **Scrollbar**: Visual scroll indicator beside scrollable content
 - **Text**: Rich text rendering with styling, colors, and formatting
 - **Paragraph**: Multi-line text with scrolling and word wrapping
 
@@ -18,17 +20,25 @@ The TUI library provides all the essential building blocks:
 - **Tabs**: Tabbed interface for organizing content
 - **Browser**: Netidx browser component
 - **Calendar**: Month calendar with highlighted dates and events
-- **Line edit and Form**: Single-line text editing and modal forms (see [Text Entry](input.md#text-entry))
+- **Line Edit & Form**: Single-line text editing ([`line_edit`](line_edit.md)) and modal forms ([`form`](form.md))
 
 ### Data Visualization
 
 - **Chart**: Line charts with multiple datasets, custom axes, and styling
 - **Bar Chart**: Grouped and individual bar charts with labels
 - **Sparkline**: Compact inline charts perfect for dashboards
-- **Gauge**: Progress indicators and meters
+- **Gauge & Line Gauge**: Progress indicators and meters ([`gauge`](gauge.md), [`line_gauge`](linegauge.md))
 - **Canvas**: Low-level drawing surface for custom graphics
 
-### Input Handling
+### Terminal Globals and Input Handling
+
+Top-level `tui` exposes the terminal size (`tui::size: Size`), the raw event
+stream (`tui::event`), mouse toggle (`tui::mouse: &mut bool`), graceful exit
+(`tui::exit`), and terminal suspension (`tui::suspend`).
+
+```graphix
+{{#include ../../../../stdlib/graphix-package-tui/src/graphix/mod.gxi:terminal_globals}}
+```
 
 Interactive components wrap a widget in an `input_handler` to handle
 UI events that flow through the widget graph from parent to child.
@@ -68,7 +78,7 @@ The layout system provides flexible component arrangement:
 
 - **Direction**: `Horizontal` or `Vertical`
 - **Constraints**: `Percentage(50)`, `Length(20)`, `Min(10)`, `Max(100)`, `Ratio(1, 3)`, `Fill(1)`
-- **Flex**: how leftover space is distributed: `Start`, `End`, `Center`, `SpaceBetween`, `SpaceEvenly`, `SpaceAround`
+- **Flex**: how leftover space is distributed: `Legacy`, `Start`, `End`, `Center`, `SpaceBetween`, `SpaceEvenly`, `SpaceAround`
 - **Focus Management**: Built-in focus handling for interactive components
 
 ```graphix

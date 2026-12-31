@@ -23,8 +23,9 @@ For example, the `tui` package depends on `sys`. When you remove a
 standard-library package, `graphix` cascades and also removes any
 installed standard-library packages that depend on it (after asking, so
 removing `sys` also removes `tui`; see [Using Packages](./using.md)).
-If an installed third-party package depends on the package you asked to
-remove, removal is refused until that package is removed. Cargo handles
+If an installed third-party package depends on a standard-library
+package you asked to remove, removal is refused until that third-party
+package is removed. Cargo handles
 the underlying build dependency graph automatically.
 
 ## The Standard Library as Packages

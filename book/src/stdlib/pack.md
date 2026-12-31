@@ -24,7 +24,8 @@ let batch: Result<[`Eof, Array<Rec>], pack::ReadError> = pack::read_many(header 
 ```
 
 `pack::write(s, value)` writes a packed value to a stream and
-`pack::write_many(s, values)` an array of them in one write. Packed values
+`pack::write_many(s, values)` a collection (`Array`, `List`, or `Map`
+values) of them in one write. Packed values
 frame themselves, so nothing separates them.
 
 The Pack format is a compact binary encoding native to netidx. It is

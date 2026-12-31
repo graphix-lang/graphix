@@ -187,6 +187,9 @@ val tabs: fn(
 <li><strong>highlight_style</strong> - Style for the selected tab title</li>
 <li><strong>style</strong> - Base style for unselected tab titles</li>
 <li><strong>divider</strong> - A <code>Span</code> separating tab titles</li>
+<li><strong>padding_left</strong>, <strong>padding_right</strong> - Optional <code>Line</code> padding around each tab title</li>
+<li><strong>size</strong> (output) - Inner area left for the selected tab's content below the 1-row tab bar; pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
+<li><strong>tabs</strong> (positional <code>&amp;Array&lt;(Line, Tui)&gt;</code>) - Tab title and content pairs</li>
 </ul>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>

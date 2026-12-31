@@ -333,9 +333,9 @@ carries the read binding's scheme as a `let` of it does
 (Eric 11-05): the reads
 in such a value share one copy of a function as of a holder
 (`bind::Naming::Passed`), the entry fire's two reads of it are that copy, and a `let` of a step's or a block's value
-(`let j = s.g`, `let g = f`, `let v = { let n = 1; s }`) is generic as
+(`let g = f`, `let v = { let n = 1; f }`) is generic as
 it is outside a seq. Only those forms pass a scheme on: what the program wrote inside
-them is judged as the same `let` outside a seq, so `let j = (1, s.g).1`,
+them is judged as the same `let` outside a seq, so `let j = s.g`, `let j = (1, s.g).1`,
 `k ~! s.g` or `any(s.g, s.g)` in a step is one instance; what the
 snapshot reads is still read at the step's entry, a holder's part that
 tracks a variable included. A step's `let mut` is monomorphic at its

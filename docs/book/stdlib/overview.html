@@ -159,13 +159,13 @@
 <p>The Graphix standard library is split into several packages. The <code>core</code>
 module is always imported with an implicit use statement.</p>
 <ul>
-<li><code>core</code> fundamental functions, types, bitwise operations, and binary encoding/decoding</li>
+<li><code>core</code> fundamental functions, types, core traits (<code>Eq</code>, <code>Ord</code>, <code>Display</code>, <code>Cast</code>, <code>Collection</code>), <code>math</code>, <code>opt</code>, bitwise operations, and binary encoding/decoding</li>
 <li><code>array</code> functions for manipulating arrays</li>
 <li><code>map</code> functions for manipulating maps</li>
 <li><code>str</code> functions for manipulating strings</li>
 <li><code>re</code> regular expressions</li>
 <li><code>rand</code> random number generator</li>
-<li><code>sys</code> system-level I/O, filesystem, networking, timers, stdio, and directory paths</li>
+<li><code>sys</code> system-level I/O, filesystem, child processes, networking, timers, stdio, and directory paths</li>
 <li><code>http</code> HTTP client/server and REST helpers</li>
 <li><code>json</code> JSON serialization and type-directed deserialization</li>
 <li><code>toml</code> TOML serialization and type-directed deserialization</li>
@@ -196,8 +196,10 @@ argument that only says when to run again is <code>trigger</code>, the last
 positional argument (<code>sys::time::now(trigger)</code>), or the option
 <code>#trigger</code>; one that paces a combinator is <code>#clock</code>. A call that leaves
 out or misnames an argument is refused with the function's signature.</p>
-<p>An error is a tag ending in <code>Error</code> over a description, and <code>?</code>, <code>$</code> and
-<code>select</code> handle it as any other value.</p>
+<p>Most errors are tags ending in <code>Error</code> carrying a description (with
+structured exceptions such as <code>sys::io::IOError</code>, <code>`InvalidCast</code>,
+<code>`Eof</code>, and <code>`Conflict</code>), and <code>?</code>, <code>$</code> and <code>select</code> handle them
+as any other value.</p>
 
                     </main>
 

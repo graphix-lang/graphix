@@ -41,6 +41,6 @@ type WriteError = [`PackError(string), sys::io::IOError];
 /// `Write::write_exact(s, pack::write_bytes(value)?)` does.
 val write: fn<'a: PackData, 'w: Write>(s: 'w, value: 'a) -> Result<null, WriteError>;
 
-/// Write an array of values to a stream, packed one after another, in one
+/// Write a collection of values to a stream, packed one after another, in one
 /// write.
 val write_many: fn<'a: PackData, 'w: Write>(s: 'w, values: CoreCollection<'a>) -> Result<null, WriteError>;

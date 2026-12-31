@@ -10,7 +10,7 @@ The `scrollable` widget wraps content that may exceed the available space, provi
 
 ## Parameters
 
-- **direction** — scroll direction: `Vertical` (default), `Horizontal`, or `Both`
+- **direction** — scroll direction: `` `Vertical `` (default), `` `Horizontal ``, or `` `Both ``
 - **on_scroll** — callback receiving the scroll offset as `{x, y}` when the user scrolls
 - **width** — widget width
 - **height** — widget height

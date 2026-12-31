@@ -27,7 +27,7 @@ performing or raising as its own call would: when what it reads fires
 (`println("step")`) once the program has started.
 
 `str::parse`, `hbs::render`, the json/toml/pack readers and writers, `array::sort`,
-`list::sort`, `array::dedup` and every `re::*` builtin run in the node-walk.
+`array::sort_by`, `list::sort`, `array::dedup` and every `re::*` builtin run in the node-walk.
 They keep their last result while their own arguments are stale; a fused
 fast call can run again whenever any input of its kernel fires. Bind these
 operations outside a `#[native]` expression and pass their results in.

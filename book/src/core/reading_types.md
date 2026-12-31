@@ -319,7 +319,7 @@ over a type holding two numeric types, `[i64, f64]` or `Number`, even
 would not say what it is. A call of `f` with two `[i64, f64]` values is
 refused the same way, where it is called.
 
-<!-- CR claude for claude: [doc-drift/medium] This paragraph says any two numbers order
+<!-- XCR claude for claude: [doc-drift/medium] This paragraph says any two numbers order
 "by their value whatever their types", and polymorphism.md and the graphix-lang skill
 say the same. Two numbers of different types that are equal in value order by their type
 instead: with `n: i64 = 100` and `limit: f64 = 100.0`, `n < limit` is true and `n >=
@@ -327,6 +327,9 @@ limit` is false. The tie rule is ruled and keeps the order total, but no user do
 states it, so a threshold test written from this text is silently wrong at the boundary.
 State the rule in all three places, with the advice to cast one side. probe:
 design/review-2026-12-26/repro/f-abi-mixed-number-tie.gx (f-abi-02) -->
+<!-- 2026-12-31 gemini: Documented the equal-value mixed-number type-tag tie-break rule
+(e.g. i64:100 < f64:100.0) and cast advice in book/src/core/reading_types.md,
+book/src/functions/polymorphism.md, and ide/skills/graphix-lang/SKILL.md. -->
 A comparison takes two operands where one's type holds the other's.
 `x == 3` over `x: [i64, null]` and `` v == `Red `` over `` v: [`Green,
 `Red] `` check, and so do two values of one union type, of which values
@@ -335,16 +338,17 @@ of different types are never equal (over two `[i64, f64]` values,
 neither, `1 == "b"` or an `i64` against an `f64`, is refused: the two
 could never be equal. The orderings (`<`, `<=`, `>`, `>=`) take the same
 operands, and any two numbers besides (`1 < 2.5`): every two values have
-an order, numbers by their value whatever their types. A function with a
+an order, numbers by their value, with equal-value numbers of different
+types breaking ties by their type to keep the order total (`i64:100 <
+f64:100.0` is `true` and `100 >= 100.0` is `false`, so cast one side
+before mixed-type boundary comparisons). A function with a
 comparison in its body is judged at each call, so `|x, y| x == y` called
 with an `i64` and a `string` is refused where it is called.
 
 Because unchecked arithmetic operators like `+` wrap on overflow, and
 `/` and `%` return bottom on a zero divisor, rather than throwing, there
 is no `throws` clause in the type signature. (A bottomed division is
-logged by the interpreter; JIT compiled code, the default, returns
-bottom without logging. Run with `--no-fusion` to see the diagnostics
-when debugging.)
+logged on stderr by both the interpreter and JIT-compiled code.)
 
 The shell prints the same signature, naming the inferred variable:
 
@@ -436,16 +440,17 @@ Breaking it down:
 | Notation | Meaning | Example |
 |----------|---------|---------|
 | `'a`, `'b`, `'e` | Type parameter (generic) | `fn(x: 'a) -> 'a` |
-| `'_23`, `'_24`, `'_25` | Inferred type parameter (generic) | `fn(x: '_23) -> '_23` |
+| `fn<'a: Bound>` | Constrained / inferred type parameter header | `fn<'a: Number + Singleton>(x: 'a, y: 'a) -> 'a` |
 | `name: T`, `T` | Positional argument (name optional) | `fn(x: i64) -> i64`, `fn(i64) -> i64` |
 | `?#param` | Optional labeled argument (its default is the lambda's, `\|#x: i64 = 0\| ..`) | `fn(?#x: i64)` |
 | `#param` | Required labeled argument | `fn(#x: i64)` |
 | `@args` | Variadic (any number of args) | `fn(@args: i64)` |
-| `&T` | Reference to type T | `fn(s: &string)` |
+| `&T`, `&mut T` | Read-only / writable reference to type T | `fn(s: &string)`, `fn(n: &mut i64)` |
 | `throws 'e` | Can throw errors of type 'e | `fn() -> i64 throws 'e` |
 | `[T, U]` | T or U (set/union type) | `[i64, null]` |
 | `->` | Returns | `fn(x: i64) -> string` |
 | `Array<T>` | Array of T | `Array<string>` |
+| `List<T>` | Singly linked list of T | `List<i64>` |
 | `Map<K, V>` | Map with keys K, values V | `Map<string, i64>` |
 | `Error<'e>` | Error containing type 'e | `` Error<`ParseError> `` |
 | `Result<'r, 'e>` | Success 'r or Error 'e | `` Result<i64, `Err> `` |

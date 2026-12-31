@@ -32,7 +32,7 @@ let mut ctx = GXRt::new_state()?;
 // ... use the context to register all your built-ins, etc
 
 // set up a channel to receive events from the RT
-let (tx, rx) = mpsc::channel(100);
+let (tx, mut rx) = mpsc::channel(100);
 // build the config and start the runtime
 let handle = GXConfig::builder(ctx, tx)
     // set up a root module. Note if you want the standard library you must
@@ -139,8 +139,10 @@ for ev in batch.drain(..) {
 }
 ```
 
-You can also set refs, which is exactly the same thing as the connect operator
-`<-`, and does what you expect it should do.
+You can also write to refs: `r.set(v)` writes to a binding compiled with
+`compile_ref_by_name` (the same as `foo <- v`), whereas writing through a
+Graphix `&mut` reference cell compiled with `compile_ref` (including place
+references like `&mut s.f`) uses `r.set_deref(v)` (the same as `*r <- v`).
 
 ### Ref By Name
 
@@ -150,7 +152,7 @@ We can also reference a variable by name:
 let mut r = handle.compile_ref_by_name(
     &env,
     &graphix_compiler::Scope::root(),
-    &graphix_compiler::ModPath::from(["foo"]),
+    &graphix_compiler::expr::ModPath::from(["foo"]),
 ).await?;
 
 // the rest of the code is exactly the same
@@ -200,18 +202,20 @@ ref first:
 let r = handle.compile_ref_by_name(
     &env,
     &graphix_compiler::Scope::root(),
-    &graphix_compiler::ModPath::from(["sum"]),
+    &graphix_compiler::expr::ModPath::from(["sum"]),
 ).await?;
 let sum = r.last.clone().ok_or_else(|| anyhow::anyhow!("sum has no value yet"))?;
 let f = handle.compile_callable(sum).await?;
 ```
 
 [`call_answered`](https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Callable.html#method.call_answered)
-calls it, and its return value arrives on the channel under the
+calls it synchronously, and its return value arrives on the channel under the
 callable's `answer` id:
 
 ```rust
-f.call_answered(netidx_value::ValArray::from_iter_exact(
+use netidx_value::{ValArray, Value};
+
+f.call_answered(ValArray::from_iter_exact(
     [Value::from(1), Value::from(2), Value::from(3)]
 ))?;
 'answer: loop {
@@ -229,5 +233,6 @@ f.call_answered(netidx_value::ValArray::from_iter_exact(
 }
 ```
 
-`call` makes the same call without an answer, for a function called
-for its effects (an event handler).
+`call` is an `async fn` that sends the arguments without an `answer` tag
+(delivering any return updates on `f.expr` via `f.update`, useful for event
+handlers); `call_unchecked` is its non-async counterpart.

@@ -1,38 +1,62 @@
 # Installing Graphix
 
-To install the Graphix shell from source you need to install a rust build
-environment. See [here](https://www.rust-lang.org/tools/install) for
-instructions on how to do that for your platform. Once you have that set up, you
-can just run
+## Prebuilt Binaries
 
-`cargo install graphix-shell`
+Tagged releases publish prebuilt `graphix` archives on
+[GitHub Releases](https://github.com/graphix-lang/graphix/releases) for Linux
+(`x86_64`) and macOS (`aarch64`). These can be extracted directly onto your
+`PATH` or installed via tools such as `mise` without building from source.
 
-That should build the `graphix` command and install it in your
-~/.cargo/bin directory. Windows and Mac OS should work out of the box
-as long as you have the prerequisites for rust installed.
+## Building From Source
 
-## Linux Prerequisites
+To install the Graphix shell from source you need a Rust build environment
+([rustup](https://www.rust-lang.org/tools/install)) and the platform libraries
+below. Once those are installed, run:
 
-### Debian/Ubuntu
+```bash
+cargo install graphix-shell
+```
 
-You need to install
+That builds the `graphix` command and installs it in `~/.cargo/bin`.
 
-- clang
-- libkrb5-dev
+### Linux Prerequisites
 
-### On Fedora
+#### Debian/Ubuntu
 
-You need to install
+- `clang`
+- `libkrb5-dev`
+- `libssl-dev`
+- `pkg-config`
 
-- clang-devel
-- krb5-devel
+#### Fedora
+
+- `clang-devel`
+- `krb5-devel`
+- `openssl-devel`
+- `pkgconf-pkg-config`
+
+### macOS Prerequisites
+
+Install Kerberos, OpenSSL, and `pkgconf` with Homebrew and point `pkg-config`
+at them:
+
+```bash
+brew install krb5 openssl@3 pkgconf
+export OPENSSL_DIR="$(brew --prefix openssl@3)"
+export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix krb5)/lib/pkgconfig"
+```
+
+### Windows
+
+Windows works out of the box once the standard Rust toolchain prerequisites
+(Visual Studio Build Tools) are installed.
 
 ## Netidx
 
-Graphix uses netidx to import and export data streams. Netidx works with zero
-configuration for local use on a single machine - separate Graphix processes can
-communicate with each other out of the box.
+Graphix uses netidx to import and export data streams (`sys::net`). Without a
+netidx configuration, `graphix` defaults to an in-process, internal-only mode.
+To let separate local Graphix processes communicate with each other without
+writing a config file, pass `--local-resolver` (see [The Graphix Shell](./shell.md#netidx-options)).
 
-For more advanced setups involving multiple machines, authentication, or custom
-resolver configurations, see the [netidx book](https://netidx.github.io/netidx-book)
-for details on setting up a netidx environment.
+For multi-machine setups, authentication, or custom resolver configurations,
+see the [netidx book](https://netidx.github.io/netidx-book).

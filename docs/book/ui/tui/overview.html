@@ -162,6 +162,8 @@
 <ul>
 <li><strong>Layout</strong>: Flexible container system with horizontal/vertical arrangement and various sizing constraints</li>
 <li><strong>Block</strong>: Wrapper component that adds borders, titles, and styling to other components</li>
+<li><strong>Overlay</strong>: Layered modal and popup stacking over base content</li>
+<li><strong>Scrollbar</strong>: Visual scroll indicator beside scrollable content</li>
 <li><strong>Text</strong>: Rich text rendering with styling, colors, and formatting</li>
 <li><strong>Paragraph</strong>: Multi-line text with scrolling and word wrapping</li>
 </ul>
@@ -172,17 +174,26 @@
 <li><strong>Tabs</strong>: Tabbed interface for organizing content</li>
 <li><strong>Browser</strong>: Netidx browser component</li>
 <li><strong>Calendar</strong>: Month calendar with highlighted dates and events</li>
-<li><strong>Line edit and Form</strong>: Single-line text editing and modal forms (see <a href="input.html#text-entry">Text Entry</a>)</li>
+<li><strong>Line Edit &amp; Form</strong>: Single-line text editing (<a href="line_edit.html"><code>line_edit</code></a>) and modal forms (<a href="form.html"><code>form</code></a>)</li>
 </ul>
 <h3 id="data-visualization"><a class="header" href="#data-visualization">Data Visualization</a></h3>
 <ul>
 <li><strong>Chart</strong>: Line charts with multiple datasets, custom axes, and styling</li>
 <li><strong>Bar Chart</strong>: Grouped and individual bar charts with labels</li>
 <li><strong>Sparkline</strong>: Compact inline charts perfect for dashboards</li>
-<li><strong>Gauge</strong>: Progress indicators and meters</li>
+<li><strong>Gauge &amp; Line Gauge</strong>: Progress indicators and meters (<a href="gauge.html"><code>gauge</code></a>, <a href="linegauge.html"><code>line_gauge</code></a>)</li>
 <li><strong>Canvas</strong>: Low-level drawing surface for custom graphics</li>
 </ul>
-<h3 id="input-handling"><a class="header" href="#input-handling">Input Handling</a></h3>
+<h3 id="terminal-globals-and-input-handling"><a class="header" href="#terminal-globals-and-input-handling">Terminal Globals and Input Handling</a></h3>
+<p>Top-level <code>tui</code> exposes the terminal size (<code>tui::size: Size</code>), the raw event
+stream (<code>tui::event</code>), mouse toggle (<code>tui::mouse: &amp;mut bool</code>), graceful exit
+(<code>tui::exit</code>), and terminal suspension (<code>tui::suspend</code>).</p>
+<pre><code class="language-graphix">type Size = { width: i64, height: i64 };
+
+/// The size of the terminal window. Setting this can't change
+/// the terminal window size.
+val size: Size;
+</code></pre>
 <p>Interactive components wrap a widget in an <code>input_handler</code> to handle
 UI events that flow through the widget graph from parent to child.
 Parents can choose to pass on events they receive or not. See
@@ -248,7 +259,7 @@ input_handler(
 <ul>
 <li><strong>Direction</strong>: <code>Horizontal</code> or <code>Vertical</code></li>
 <li><strong>Constraints</strong>: <code>Percentage(50)</code>, <code>Length(20)</code>, <code>Min(10)</code>, <code>Max(100)</code>, <code>Ratio(1, 3)</code>, <code>Fill(1)</code></li>
-<li><strong>Flex</strong>: how leftover space is distributed: <code>Start</code>, <code>End</code>, <code>Center</code>, <code>SpaceBetween</code>, <code>SpaceEvenly</code>, <code>SpaceAround</code></li>
+<li><strong>Flex</strong>: how leftover space is distributed: <code>Legacy</code>, <code>Start</code>, <code>End</code>, <code>Center</code>, <code>SpaceBetween</code>, <code>SpaceEvenly</code>, <code>SpaceAround</code></li>
 <li><strong>Focus Management</strong>: Built-in focus handling for interactive components</li>
 </ul>
 <pre><code class="language-graphix">use tui::{

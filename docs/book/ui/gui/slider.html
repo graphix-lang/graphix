@@ -3,7 +3,7 @@
     <head>
         <!-- Book generated using mdBook -->
         <meta charset="UTF-8">
-        <title>Slider - The Graphix Programming Language</title>
+        <title>Sliders &amp; Progress Bar - The Graphix Programming Language</title>
 
 
         <!-- Custom HTML head -->
@@ -230,7 +230,7 @@ val vertical_slider: fn(
 <p>Same as <code>slider</code> except:</p>
 <ul>
 <li><strong><code>#width</code></strong> -- Width of the slider track in pixels, or <code>null</code> for the default width. This is <code>&amp;[f64, null]</code>, not <code>&amp;Length</code>.</li>
-<li><strong><code>#height</code></strong> -- Height of the slider track. Accepts <code>Length</code> values (<code>`Fill</code>, <code>`Shrink</code>, <code>`Fixed(f64)</code>). This is <code>&amp;Length</code>, not <code>&amp;[f64, null]</code>.</li>
+<li><strong><code>#height</code></strong> -- Height of the slider track. Accepts <code>Length</code> values (<code>`Fill</code>, <code>`Shrink</code>, <code>`Fixed(f64)</code>, <code>`FillPortion(i64)</code>). Defaults to <code>`Fill</code>. This is <code>&amp;Length</code>, not <code>&amp;[f64, null]</code>.</li>
 </ul>
 <h2 id="progress-bar"><a class="header" href="#progress-bar">Progress Bar</a></h2>
 <p>A non-interactive horizontal bar that fills proportionally to a value within a range. Use it to display progress, levels, or any metric that the user should see but not control.</p>

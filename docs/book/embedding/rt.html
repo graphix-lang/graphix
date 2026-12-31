@@ -184,7 +184,7 @@ let mut ctx = GXRt::new_state()?;
 // ... use the context to register all your built-ins, etc
 
 // set up a channel to receive events from the RT
-let (tx, rx) = mpsc::channel(100);
+let (tx, mut rx) = mpsc::channel(100);
 // build the config and start the runtime
 let handle = GXConfig::builder(ctx, tx)
     // set up a root module. Note if you want the standard library you must
@@ -283,8 +283,10 @@ for ev in batch.drain(..) {
     }
 }
 <span class="boring">}</span></code></pre></pre>
-<p>You can also set refs, which is exactly the same thing as the connect operator
-<code>&lt;-</code>, and does what you expect it should do.</p>
+<p>You can also write to refs: <code>r.set(v)</code> writes to a binding compiled with
+<code>compile_ref_by_name</code> (the same as <code>foo &lt;- v</code>), whereas writing through a
+Graphix <code>&amp;mut</code> reference cell compiled with <code>compile_ref</code> (including place
+references like <code>&amp;mut s.f</code>) uses <code>r.set_deref(v)</code> (the same as <code>*r &lt;- v</code>).</p>
 <h3 id="ref-by-name"><a class="header" href="#ref-by-name">Ref By Name</a></h3>
 <p>We can also reference a variable by name:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -292,7 +294,7 @@ for ev in batch.drain(..) {
 </span>let mut r = handle.compile_ref_by_name(
     &amp;env,
     &amp;graphix_compiler::Scope::root(),
-    &amp;graphix_compiler::ModPath::from(["foo"]),
+    &amp;graphix_compiler::expr::ModPath::from(["foo"]),
 ).await?;
 
 // the rest of the code is exactly the same
@@ -337,17 +339,19 @@ ref first:</p>
 </span>let r = handle.compile_ref_by_name(
     &amp;env,
     &amp;graphix_compiler::Scope::root(),
-    &amp;graphix_compiler::ModPath::from(["sum"]),
+    &amp;graphix_compiler::expr::ModPath::from(["sum"]),
 ).await?;
 let sum = r.last.clone().ok_or_else(|| anyhow::anyhow!("sum has no value yet"))?;
 let f = handle.compile_callable(sum).await?;
 <span class="boring">}</span></code></pre></pre>
 <p><a href="https://docs.rs/graphix-compiler/latest/graphix_compiler/rt/struct.Callable.html#method.call_answered"><code>call_answered</code></a>
-calls it, and its return value arrives on the channel under the
+calls it synchronously, and its return value arrives on the channel under the
 callable's <code>answer</code> id:</p>
 <pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>f.call_answered(netidx_value::ValArray::from_iter_exact(
+</span>use netidx_value::{ValArray, Value};
+
+f.call_answered(ValArray::from_iter_exact(
     [Value::from(1), Value::from(2), Value::from(3)]
 ))?;
 'answer: loop {
@@ -364,8 +368,9 @@ callable's <code>answer</code> id:</p>
     }
 }
 <span class="boring">}</span></code></pre></pre>
-<p><code>call</code> makes the same call without an answer, for a function called
-for its effects (an event handler).</p>
+<p><code>call</code> is an <code>async fn</code> that sends the arguments without an <code>answer</code> tag
+(delivering any return updates on <code>f.expr</code> via <code>f.update</code>, useful for event
+handlers); <code>call_unchecked</code> is its non-async counterpart.</p>
 
                     </main>
 

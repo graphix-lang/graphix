@@ -219,8 +219,8 @@ its own state and the variables it captures are live, as an asynchronous
 builtin's subscription or socket is. So what a run must agree on, it
 passes as arguments. A run sees its own effects: a statement is entered
 after the writes before it have landed, so it reads them, a function's
-writes included. `live` means nothing outside a seq and is refused
-there.
+writes included. `live` is only legal inside `seq`/`seqq` and `on` blocks
+and is refused everywhere else.
 
 ## Call inputs
 

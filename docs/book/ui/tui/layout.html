@@ -199,10 +199,20 @@ val layout: fn(
 ) -&gt; Tui;
 </code></pre>
 <h2 id="parameters"><a class="header" href="#parameters">Parameters</a></h2>
+<h3 id="layout"><a class="header" href="#layout">layout</a></h3>
 <ul>
-<li><strong>direction</strong> - <code>Horizontal</code> or <code>Vertical</code> (default: <code>Vertical</code>)</li>
+<li><strong>direction</strong> - <code>`Horizontal</code> or <code>`Vertical</code> (default: <code>`Vertical</code>)</li>
 <li><strong>focused</strong> - Index of the currently focused child (0-indexed, the first when not set). Every event, keys and mouse alike, goes only to the focused child: an <code>input_handler</code> in another child hears nothing, and a click over another pane goes to the focused one</li>
-<li><strong>flex</strong> - How leftover space is distributed when children don't fill it: <code>Legacy</code>, <code>Start</code>, <code>End</code>, <code>Center</code>, <code>SpaceBetween</code>, <code>SpaceEvenly</code>, <code>SpaceAround</code></li>
+<li><strong>flex</strong> - How leftover space is distributed when children don't fill it: <code>`Legacy</code>, <code>`Start</code>, <code>`End</code>, <code>`Center</code>, <code>`SpaceBetween</code>, <code>`SpaceEvenly</code>, <code>`SpaceAround</code></li>
+<li><strong>margin</strong>, <strong>horizontal_margin</strong>, <strong>vertical_margin</strong> - Outer margin in cells around the layout</li>
+<li><strong>spacing</strong> - Gap between children: <code>`Space(i64)</code> or <code>`Overlap(i64)</code></li>
+<li><strong>children</strong> (positional <code>&amp;Array&lt;Child&gt;</code>) - Children constructed with <code>layout::child</code></li>
+</ul>
+<h3 id="child"><a class="header" href="#child">child</a></h3>
+<ul>
+<li><strong>constraint</strong> (required) - Sizing <code>Constraint</code> for this child</li>
+<li><strong>size</strong> (output) - Inner area allocated to this child; pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
+<li><strong>child</strong> (positional <code>Tui</code>) - The widget rendered in this slot</li>
 </ul>
 <h2 id="constraint-types"><a class="header" href="#constraint-types">Constraint Types</a></h2>
 <ul>
@@ -427,7 +437,7 @@ input_handler(
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../../ui/tui/input.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../../ui/tui/form.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
@@ -441,7 +451,7 @@ input_handler(
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../../ui/tui/input.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../../ui/tui/form.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <i class="fa fa-angle-left"></i>
                     </a>
 

@@ -46,6 +46,14 @@ The `select` expression is Graphix's answer to `switch`, `match`, and `if/else`.
 
 The compiler checks your select expressions exhaustively—if you forget a case, it won't compile. If you match a case that can never happen, it won't compile. This eliminates entire classes of bugs.
 
+## Structured Reactivity: `seq`, `on`, and `fresh`
+
+While raw `<-`, `~`, and `select` can express any reactive machine, Graphix provides structured blocks for the three most common reactive patterns:
+
+- **[Seq and Seqq](./seq.md)** — sequential step machines (`seq` / `seqq`) that run asynchronous or event-driven steps one after another with `await`, `until`, `live`, and `try ... with`
+- **[On Blocks](./on.md)** — `on e { ... }` clocks a whole block to one event so every outside read is sampled at `e` with no accidental self-loops
+- **[Fresh Blocks](./fresh.md)** — `fresh e { ... }` tears down and restarts a live reactive subtree on each event fire instead of resuming stale state
+
 ## Error Handling: Exceptions, Done Right
 
 Graphix has first-class error handling with scoped `catch` handlers and the `?` operator. Errors are just values with the special `Error<'a>` type, and they're tracked through the type system.

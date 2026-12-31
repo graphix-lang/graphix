@@ -175,14 +175,14 @@ Close::close(text ~ f)?
 stream's bytes to its end) and <code>read_all_str</code> (the same as text, an error
 where they are not UTF-8) are written in terms of it, so they come for
 free. The system streams
-override <code>read_exact</code> with a single call into the operating system,
-which reads under one lock instead of looping.</p>
+override <code>read_exact</code> and <code>read_all</code> with a single call into the
+operating system, which reads under one lock instead of looping.</p>
 <h2 id="the-end-of-a-stream"><a class="header" href="#the-end-of-a-stream">The end of a stream</a></h2>
 <p>Every reader answers <code>`Eof</code> at the end of its stream, as its own
 value, after the last of what the stream held: <code>read</code>, <code>read_exact</code> and
 <code>fill</code> in place of bytes, a line reader after its last line. So the end
 arrives in order behind the data, a reader's type says it can come, and
-a read of no bytes (<code>read(s, u64:0)</code>) is never mistaken for it.</p>
+a read of no bytes (<code>Read::read(s, u64:0)</code>) is never mistaken for it.</p>
 <pre><code class="language-graphix">use sys::io::Lines;
 
 let f = sys::fs::open("/etc/hosts", `Read)?;
@@ -286,8 +286,8 @@ type IOError = `IOError(IOErrorKind, string);
 /// `read` is the only method an implementation must supply — the
 /// others are written in terms of it, so a stream written in Graphix
 /// (a decoder, a framer, a mock for a test) gets them for free. The
-/// system streams override `read_exact` with a single call into the
-/// operating system, which reads under one lock instead of looping.
+/// system streams override `read_exact` and `read_all` with a single call
+/// into the operating system, which reads under one lock instead of looping.
 trait Read {
     /// Read up to n bytes from the stream. May return fewer bytes than
     /// requested if fewer are available, and `` `Eof `` at the end of
@@ -592,12 +592,11 @@ it, and <code>sys::io::take</code> takes everything it holds and leaves it empty
 Both are streams like any other, so code written over <code>Read</code>, <code>Lines</code>,
 <code>Write</code> or <code>Seek</code> runs over memory: a test's input, a reply built up
 before it is sent.</p>
-<pre><code class="language-graphix fragment">use sys::io::{Read, Write};
-use sys::fs::Seek;
+<pre><code class="language-graphix">use sys::io::Write;
 
 let out = sys::io::cursor_mut("");
 let wrote = Write::write_exact(out, buffer::from_string("header\n"))?;
-let body = sys::io::take(wrote ~ out)?;
+sys::io::take(wrote ~ out)?
 </code></pre>
 <h2 id="reading-without-taking"><a class="header" href="#reading-without-taking">Reading without taking</a></h2>
 <p>A reader that frames its input with a parser finds a frame's end by

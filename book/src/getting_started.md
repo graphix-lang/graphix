@@ -231,7 +231,7 @@ Now that you've experienced Graphix's reactive nature, you're ready to dive deep
 
 - **[Core Language](./core/overview.md)** - Learn the fundamental language constructs
 - **[Functions](./functions/overview.md)** - Master functions, closures, and higher-order programming
-- **[Building UIs](./ui/overview.md)** - Create rich terminal user interfaces
+- **[Building UIs](./ui/overview.md)** - Create rich terminal and graphical user interfaces
 - **[Standard Library](./stdlib/overview.md)** - Explore built-in functions and modules
 
 The best way to learn Graphix is to experiment! Keep the REPL open as you read through the documentation and try out the examples. Every code snippet in this book is designed to be runnable.

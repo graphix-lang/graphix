@@ -196,8 +196,8 @@ val browser: fn(
 <ul>
 <li><strong>path</strong> - The netidx path whose children are listed. The listing refreshes when <code>path</code> changes and about once a second, so rows published later appear on the next refresh</li>
 <li><strong>cursor</strong> - Programmatic cursor movement: <code>Left(n)</code>, <code>Right(n)</code>, <code>Up(n)</code>, <code>Down(n)</code></li>
-<li><strong>selected_row</strong> (output) - Full path of the selected row (e.g. <code>/t/r1</code>), null while the listing is empty</li>
-<li><strong>selected_path</strong> (output) - Full path of the selected cell: the row in a list, the row and column in a table; null while the listing is empty</li>
+<li><strong>selected_row</strong> (output) - Full path of the selected row (e.g. <code>/t/r1</code>), null while the listing is empty; pass <code>&amp;mut selected_row</code> where <code>selected_row: [string, null]</code></li>
+<li><strong>selected_path</strong> (output) - Full path of the selected cell: the row in a list, the row and column in a table; null while the listing is empty; pass <code>&amp;mut selected_path</code> where <code>selected_path: [string, null]</code></li>
 <li><strong>size</strong> (input) - The area the browser is drawn in, which sizes its viewport; pass the enclosing block's <code>#size</code> output</li>
 <li><strong>rate</strong> - The most often a cell's subscription updates the display (default <code>duration:0.5s</code>)</li>
 <li><strong>flex</strong> - How the columns share leftover width (default <code>`SpaceBetween</code>)</li>

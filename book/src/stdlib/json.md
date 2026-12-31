@@ -96,8 +96,9 @@ where the value ends.
 ## Writing to a stream
 
 `json::write(s, value)` writes a value to a stream as a line of JSON, and
-`json::write_many(s, values)` writes an array of them, a line a value, in
-one write. The newline is what keeps values written one after another
+`json::write_many(s, values)` writes a collection (`Array`, `List`, or
+`Map` values) of them, a line a value, in one write (`#pretty: true`
+writes pretty-printed JSON terminated by a newline). The newline is what keeps values written one after another
 apart: two numbers with nothing between them would read back as one. What
 they write is what `json::read` and `json::read_many` read.
 

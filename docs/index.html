@@ -120,17 +120,17 @@
                                         >overview_first.gx</span
                                     >
                                 </div>
-                                <pre><code><span class="keyword">use</span> tui;
-<span class="keyword">use</span> tui::block;
-<span class="keyword">use</span> tui::text;
+                                <pre><code><span class="keyword">use</span> tui::{line, style, block::block, text::text};
 
-<span class="keyword">let</span> counter = count(time::timer(duration:<span class="number">1.</span>s, <span class="boolean">true</span>));
+<span class="keyword">let</span> counter = count(sys::time::timer(duration:<span class="number">1.</span>s, <span class="boolean">true</span>));
+
+<span class="keyword">let</span> content = text(<span class="operator">&amp;</span><span class="string">"Counter: [counter]"</span>);
 
 block(
   <span class="operator">#</span>border: <span class="operator">&amp;</span>`All,
   <span class="operator">#</span>title: <span class="operator">&amp;</span>line(<span class="string">"My First TUI"</span>),
   <span class="operator">#</span>style: <span class="operator">&amp;</span>style(<span class="operator">#</span>fg: `Green),
-  <span class="operator">&amp;</span>text(<span class="operator">&amp;</span><span class="string">"Counter: [counter]"</span>)
+  <span class="operator">&amp;</span>content
 )</code></pre>
                             </div>
                             <div class="demo-image">
@@ -378,21 +378,21 @@ block(
                         <div class="tab-content">
                             <div class="tab-pane active" id="reactive" data-tab-group="examples">
                                 <div class="code-window">
-                                    <pre><code><span class="keyword">use</span> tui;
-<span class="keyword">use</span> tui::block;
-<span class="keyword">use</span> tui::text;
+                                    <pre><code><span class="keyword">use</span> tui::{line, style, block::block, text::text};
 
-<span class="keyword">let</span> counter = count(time::timer(duration:<span class="number">1.</span>s, <span class="boolean">true</span>));
+<span class="keyword">let</span> counter = count(sys::time::timer(duration:<span class="number">1.</span>s, <span class="boolean">true</span>));
+
+<span class="keyword">let</span> content = text(<span class="operator">&amp;</span><span class="string">"Counter: [counter]"</span>);
 
 block(
   <span class="operator">#</span>border: <span class="operator">&amp;</span>`All,
   <span class="operator">#</span>title: <span class="operator">&amp;</span>line(<span class="string">"My First TUI"</span>),
   <span class="operator">#</span>style: <span class="operator">&amp;</span>style(<span class="operator">#</span>fg: `Green),
-  <span class="operator">&amp;</span>text(<span class="operator">&amp;</span><span class="string">"Counter: [counter]"</span>)
+  <span class="operator">&amp;</span>content
 )</code></pre>
                                 </div>
                                 <p class="example-description">
-                                    <code>time::timer</code> fires every second,
+                                    <code>sys::time::timer</code> fires every second,
                                     and <code>count</code> tallies its events
                                     into a reactive value. <code>counter</code>
                                     automatically updates whenever the timer
@@ -423,14 +423,16 @@ block(
                             </div>
                             <div class="tab-pane" id="network" data-tab-group="examples">
                                 <div class="code-window">
-                                    <pre><code><span class="keyword">let</span> value: i64 = net::subscribe(<span class="string">"/sensor/temperature"</span>)<span class="operator">?</span>;
-<span class="keyword">let</span> fahrenheit = value <span class="operator">*</span> ((<span class="number">9</span> <span class="operator">/</span> <span class="number">5</span>) + <span class="number">32</span>);
+                                    <pre><code><span class="keyword">use</span> tui::text::text;
+
+<span class="keyword">let</span> value: i64 = sys::net::subscribe(<span class="string">"/sensor/temperature"</span>)<span class="operator">$</span>;
+<span class="keyword">let</span> fahrenheit = (value <span class="operator">*</span> <span class="number">9</span>) <span class="operator">/</span> <span class="number">5</span> <span class="operator">+</span> <span class="number">32</span>;
 
 text(<span class="operator">&amp;</span><span class="string">"Temperature: [fahrenheit]°F"</span>)</code></pre>
                                 </div>
                                 <p class="example-description">
                                     Subscribe to network data streams with
-                                    <code>net::subscribe</code>. The annotated
+                                    <code>sys::net::subscribe</code>. The annotated
                                     type drives the conversion — no explicit
                                     <code>cast</code> needed. Values update
                                     reactively as new data arrives.

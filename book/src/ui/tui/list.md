@@ -14,8 +14,10 @@ The `list` widget displays a scrollable list of items and draws a selection the 
 - **scroll** - Scroll position (offset from the top). A render keeps the selected item in view, moving the offset when the selection is outside it
 - **highlight_style** - Style for the selected item
 - **highlight_symbol** - String displayed before selected item (e.g., "▶ ")
+- **highlight_spacing** - When to reserve space for `#highlight_symbol`: `` `Always ``, `` `WhenSelected ``, or `` `Never ``
 - **repeat_highlight_symbol** - Whether to repeat symbol on wrapped lines
 - **style** - Base style for all list items
+- **items** (positional `&Array<Line>`) - Items to display in the list
 
 ## Examples
 

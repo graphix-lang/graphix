@@ -243,12 +243,15 @@ val chart: fn(
 <li><strong>y_axis</strong> - Y-axis configuration, the same</li>
 <li><strong>legend_position</strong> - Where the legend, one entry per named dataset, is drawn: <code>Top</code>, <code>TopRight</code> (the default), <code>TopLeft</code>, <code>Left</code>, <code>Right</code>, <code>Bottom</code>, <code>BottomRight</code> or <code>BottomLeft</code>; null hides the legend</li>
 <li><strong>hidden_legend_constraints</strong> - Hides the legend once it would cover more of the chart than its <code>width</code> and <code>height</code> constraints allow</li>
+<li><strong>datasets</strong> (positional <code>&amp;Array&lt;Dataset&gt;</code>) - Datasets to plot</li>
 </ul>
 <h3 id="axis"><a class="header" href="#axis">axis</a></h3>
 <ul>
 <li><strong>title</strong> - Line for axis title</li>
 <li><strong>labels</strong> - Array of lines displayed along axis</li>
+<li><strong>labels_alignment</strong> - Alignment for axis labels: <code>`Left</code>, <code>`Center</code>, or <code>`Right</code></li>
 <li><strong>style</strong> - Style for axis lines and ticks</li>
+<li><strong>bounds</strong> (positional <code>{min: f64, max: f64}</code>) - Numeric range of the axis</li>
 </ul>
 <h3 id="dataset"><a class="header" href="#dataset">dataset</a></h3>
 <ul>
@@ -256,6 +259,7 @@ val chart: fn(
 <li><strong>graph_type</strong> - <code>Line</code>, <code>Scatter</code>, or <code>Bar</code></li>
 <li><strong>marker</strong> - One of <code>Dot</code>, <code>Block</code>, <code>Bar</code>, <code>Braille</code>, <code>HalfBlock</code>, <code>Quadrant</code>, <code>Sextant</code>, <code>Octant</code></li>
 <li><strong>name</strong> - Line naming the dataset (for legends)</li>
+<li><strong>data</strong> (positional <code>&amp;Array&lt;(f64, f64)&gt;</code>) - <code>(x, y)</code> points to plot</li>
 </ul>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>

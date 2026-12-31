@@ -44,8 +44,8 @@ type IOError = `IOError(IOErrorKind, string);
 /// `read` is the only method an implementation must supply — the
 /// others are written in terms of it, so a stream written in Graphix
 /// (a decoder, a framer, a mock for a test) gets them for free. The
-/// system streams override `read_exact` with a single call into the
-/// operating system, which reads under one lock instead of looping.
+/// system streams override `read_exact` and `read_all` with a single call
+/// into the operating system, which reads under one lock instead of looping.
 trait Read {
     /// Read up to n bytes from the stream. May return fewer bytes than
     /// requested if fewer are available, and `` `Eof `` at the end of

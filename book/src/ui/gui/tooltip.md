@@ -11,7 +11,7 @@ The `tooltip` widget displays a popup hint when the user hovers over a child wid
 ## Parameters
 
 - **tip** — (required) the tooltip content widget, typically `text(...)`. This is a required labeled argument.
-- **position** — where the tooltip appears relative to the child: `Top`, `Bottom`, `Left`, `Right`, or `FollowCursor`
+- **position** — where the tooltip appears relative to the child: `` `Top ``, `` `Bottom `` (default), `` `Left ``, `` `Right ``, or `` `FollowCursor ``
 - **gap** — space in pixels between the child and the tooltip
 
 The positional argument is a reference to the child widget that triggers the tooltip on hover.

@@ -3,13 +3,13 @@
 The Graphix standard library is split into several packages. The `core`
 module is always imported with an implicit use statement.
 
-- `core` fundamental functions, types, bitwise operations, and binary encoding/decoding
+- `core` fundamental functions, types, core traits (`Eq`, `Ord`, `Display`, `Cast`, `Collection`), `math`, `opt`, bitwise operations, and binary encoding/decoding
 - `array` functions for manipulating arrays
 - `map` functions for manipulating maps
 - `str` functions for manipulating strings
 - `re` regular expressions
 - `rand` random number generator
-- `sys` system-level I/O, filesystem, networking, timers, stdio, and directory paths
+- `sys` system-level I/O, filesystem, child processes, networking, timers, stdio, and directory paths
 - `http` HTTP client/server and REST helpers
 - `json` JSON serialization and type-directed deserialization
 - `toml` TOML serialization and type-directed deserialization
@@ -46,5 +46,7 @@ positional argument (`sys::time::now(trigger)`), or the option
 `#trigger`; one that paces a combinator is `#clock`. A call that leaves
 out or misnames an argument is refused with the function's signature.
 
-An error is a tag ending in `Error` over a description, and `?`, `$` and
-`select` handle it as any other value.
+Most errors are tags ending in `Error` carrying a description (with
+structured exceptions such as `sys::io::IOError`, `` `InvalidCast ``,
+`` `Eof ``, and `` `Conflict ``), and `?`, `$` and `select` handle them
+as any other value.

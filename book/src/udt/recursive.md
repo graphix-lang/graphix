@@ -99,8 +99,8 @@ let rec fold = |l: Lst<'a>, init: 'b, f: fn(acc: 'b, x: 'a) -> 'b| -> 'b select 
 }
 ```
 
-You can probably see where functional programming gets it's (partly deserved)
-reputation for being elegant and simple. Lets try them out,
+You can probably see where functional programming gets its (partly deserved)
+reputation for being elegant and simple. Let's try them out,
 
 ```graphix,fragment
 let l = cons(cons(cons(cons(`Nil, 1), 2), 3), 4);

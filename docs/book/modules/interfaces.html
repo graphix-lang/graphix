@@ -203,7 +203,7 @@ interface boundary.</p>
 <p>Export type definitions that users of the module can reference:</p>
 <pre><code class="language-graphix">type Color = [`Red, `Green, `Blue];
 type Point = { x: f64, y: f64 };
-type Result&lt;'a, 'e&gt; = ['a, Error&lt;'e&gt;];
+type Outcome&lt;'a: NoError, 'e&gt; = ['a, Error&lt;'e&gt;];
 // abstract: defined in the implementation
 type Handle;
 // a public newtype
@@ -340,7 +340,7 @@ for every call, and is refused: give <code>y</code> a type that holds every <cod
 calls a function a call returned, <code>let k = mk(); let f = |x| k(x)</code>: the
 call's result is one instance, so write a lambda in its place, <code>let k = |x| ..</code>. So is a <code>let mut</code> binding (<code>let mut f = |x| x</code>), which is never
 generalized: declare <code>f</code> at one type.</p>
-<!-- CR claude for claude: [doc-drift/low] This says a `val` may be generic inside a
+<!-- XCR claude for claude: [doc-drift/low] This says a `val` may be generic inside a
 struct or an array, and gives `val c: {f: fn(x: 'a) -> 'a}`, but the obvious body for it
 is refused: a data literal holding lambdas is one instance, so `let c = {f: |x| x}`
 gives "a declared type variable meets a value from outside the definition that declares
@@ -354,9 +354,16 @@ example whose body loads: `val c: {f: fn(x: 'a) -> i64}` over `let c: {f: fn(x: 
 i64} = {f: |x: Any| 0}` does. probe:
 design/review-2026-12-26/repro/x-check-build-generic-struct-val-unimplementable.gx
 (x-check-build-03) -->
-<p>A <code>val</code> whose type holds a variable is generic wherever its function
-types stand: in a struct (<code>val c: {f: fn(x: 'a) -&gt; 'a}</code>), an array or a
-type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. A function type
+<!-- 2026-12-31 gemini: Updated book/src/modules/interfaces.md and
+ide/skills/graphix-lang/modules.md (including its graphix,cases lines) to state that
+only direct let-bound functions are generic and use val c: {f: fn(x: 'a) -> i64} over
+let c: {f: fn(x: Any) -> i64} = {f: |x: Any| 0}. -->
+<p>Only a function bound directly with <code>let</code> is generic, so a <code>val</code> whose
+type is a function type (<code>val f: fn&lt;'a: Any&gt;(..)</code> or <code>val f: fn(x: 'a) -&gt; 'a</code>) or a type alias of one is the form to use; each use takes it at
+its own types. A function inside a struct or array literal is one
+monomorphic instance, so a <code>val</code> holding one must be implemented by a
+function that accepts every type itself (<code>val c: {f: fn(x: 'a) -&gt; i64}</code>
+over <code>let c: {f: fn(x: Any) -&gt; i64} = {f: |x: Any| 0}</code>); <code>val c: {f: fn(x: 'a) -&gt; 'a}</code> cannot be implemented by <code>{f: |x| x}</code>. A function type
 with quantifiers of its own stands only as the val's whole type: inside
 its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A
 <code>let mut</code> binding that copies a generic <code>val</code>, <code>let mut g = m::c; g &lt;- ..</code>, is one instance of it: what is written decides its type for every
@@ -614,11 +621,13 @@ type Container = { items: Array&lt;Element&gt; };
 <p>This allows you to export complex data structures while keeping the element type
 opaque.</p>
 <h3 id="equality-and-printing"><a class="header" href="#equality-and-printing">Equality and Printing</a></h3>
-<p>Two abstract values are equal when they carry the same tag and equal
-payloads; a value prints as its constructor applied to its payload
-(<code>Counter(5)</code>). The box costs one allocation per construction, so use
-abstract types for handles and newtypes rather than for hot data
-structures.</p>
+<p>Two abstract values are equal when they carry the same tag, type
+parameters, and equal payloads (unless overridden with <code>impl Eq</code> /
+<code>impl Ord</code>); a value prints as its constructor applied to its payload
+(<code>Counter(5)</code>, unless overridden with <code>impl Display</code>; see
+<a href="../udt/traits.html">Traits</a>). The box costs one allocation per
+construction, so use abstract types for handles and newtypes rather than
+for hot data structures.</p>
 <h3 id="abstract-types-vs-type-aliases"><a class="header" href="#abstract-types-vs-type-aliases">Abstract Types vs Type Aliases</a></h3>
 <div class="table-wrapper"><table><thead><tr><th>Declaration</th><th>Meaning</th></tr></thead><tbody>
 <tr><td><code>type T;</code></td><td>Abstract type — nominal, representation hidden</td></tr>

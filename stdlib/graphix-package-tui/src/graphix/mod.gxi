@@ -143,14 +143,17 @@ type Marker = [
   `Octant
 ];
 
+// ANCHOR: terminal_globals
 type Size = { width: i64, height: i64 };
 
 /// The size of the terminal window. Setting this can't change
 /// the terminal window size.
 val size: Size;
+// ANCHOR_END: terminal_globals
 
 mod input_handler;
 
+// ANCHOR: terminal_controls
 /// The raw event stream from the terminal. Use input_handlers
 /// to route events to widgets in a more ergonomic way.
 val event: input_handler::Event;
@@ -178,6 +181,7 @@ val exit: fn(trigger: Any) -> 'a;
 /// another site holds one, or with no terminal display running (a
 /// headless harness), is an error.
 val suspend: fn(suspended: bool) -> Result<bool, `TerminalError(string)>;
+// ANCHOR_END: terminal_controls
 
 mod text;
 mod paragraph;

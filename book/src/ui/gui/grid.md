@@ -1,6 +1,6 @@
 # The Grid Widget
 
-A layout container that arranges child widgets in a grid with a fixed number of columns. Items wrap to the next row automatically.
+A layout container that arranges child widgets in a grid with a fixed or fluid number of columns. Items wrap to the next row automatically.
 
 ## Interface
 

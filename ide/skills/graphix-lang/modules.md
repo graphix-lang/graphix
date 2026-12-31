@@ -411,9 +411,14 @@ type every read of `k` shares (the val at one type).
 A `val`'s type variable stands only inside a function type, where each
 use picks it: `val v: Array<'a>` is refused (declare it at one type,
 `Array<i64>`), and so is `val c: {f: fn(x: 'a) -> string, last: ['a,
-null]}`. A val generic in a variable (`val c: {f: fn(x: 'a) -> 'a}`,
-`val g: fn<'a: Any>(..)` at its top, `val h: F<'a>` over `type F<'a> =
-fn(x: 'a) -> 'a`) is copied by each use. Direct writes (`<-`) and `&mut`
+null]}`. Only a function bound directly with `let` is generic, so a `val`
+that is a function type (`val g: fn<'a: Any>(..)`) or an alias of one
+(`val h: F<'a>` over `type F<'a> = fn(x: 'a) -> 'a`) is the form to use.
+A function inside a struct or array literal is one monomorphic instance,
+so a `val` holding one (`val c: {f: fn(x: 'a) -> i64}`) must be
+implemented by a function that accepts every type itself (`let c: {f:
+fn(x: Any) -> i64} = {f: |x: Any| 0}`); `val c: {f: fn(x: 'a) -> 'a}`
+cannot be implemented by `{f: |x| x}`. Direct writes (`<-`) and `&mut`
 are restricted to bindings declared in the same module: a `val` exported
 by another module is read-only unless it exports a `&mut T` (written via
 `*m::v <- ..`) or a setter function. The same rule governs a dynamic
@@ -427,12 +432,12 @@ making `g` one instance of the val, which the write decides for every use of
 ok let st = mod m dynamic { sig { val x: [i64, null] }; source "let x = 3" }; m::x$ + 1
 ok let st = mod m dynamic { sig { val x: [i64, null]; val y: i64; val f: fn(x: [i64, null]) -> i64 }; source "let x = 3; let y = x$; let f = |x| x$" }; (m::y, m::f(4))
 no "declare the val at one type" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> string, last: ['a, null]} }; source "let c = 1" }; st
-ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; (m::c.f(1), m::c.f("s"))
+ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> i64} }; source "let c: {f: fn(x: Any) -> i64} = {f: |x: Any| 0}" }; (m::c.f(1), m::c.f("s"))
 no "belongs to module m, not this module" let st = mod m dynamic { sig { val f: fn(x: 'a) -> 'a }; source "let f = |x| x" }; m::f <- |x| x; st
-no "belongs to module m, not this module" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a, n: i64} }; source "let c = {f: |x| x, n: 1}" }; let r = &mut m::c.n; st
+no "belongs to module m, not this module" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> i64, n: i64} }; source "let c: {f: fn(x: Any) -> i64, n: i64} = {f: |x: Any| 0, n: 1}" }; let r = &mut m::c.n; st
 ok let st = mod m dynamic { sig { val v: &mut i64 }; source "let mut x = 1; let v = &mut x" }; *m::v <- 2; st
 no "belongs to module str, not this module" str::trim <- |s: string| s; 0
-no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let mut g = m::c; g <- {f: |x: i64| x}; g.f("s")
+no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> i64} }; source "let c: {f: fn(x: Any) -> i64} = {f: |x: Any| 0}" }; let mut g = m::c; g <- {f: |x: i64| x}; g.f("s")
 ```
 
 ## Packages on disk (`--package`)

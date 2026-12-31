@@ -16,7 +16,7 @@ either labeled argument in either order. e.g. `f(#lbl2, #lbl1, a)`.
 let f = |#opt = null, a| ...
 ```
 
-`opt` need not be specifed when `f` is called, if it isn't specified then it
+`opt` need not be specified when `f` is called, if it isn't specified then it
 will be `null`. e.g. `f(2)` is a valid way to call `f`. You can also apply type
 constraints to labeled and optional arguments.
 
@@ -31,12 +31,12 @@ variable's constraint. So `'a: [Int, Float] |#start: 'a = 0.0, x: 'a|`
 is fine; a call that omits `start` takes `'a` from the default, and a
 call that passes `#start: 1` takes it from the call.
 
-A default that returns an enclosing function's open type requires a closed
-parameter type. Annotate the enclosing parameter (`|z: i64|`) or the
-defaulted parameter (`|#d: i64 = z, x|`). An unannotated factory such as
-`|z| { let g = |#d = z, x| (d, x); g }` is refused, as is a default
-like `#d: Array<'q> = [z]`: a call cannot safely infer the enclosing
-function's type from an omitted argument.
+A labeled default may read an enclosing function's parameter, annotated
+or not: `|z| { let g = |#d = z, x| (d, x); g }` checks, and the default
+takes the type the factory was passed. By contrast, a generic inner
+function — one that declares its own type variable, such as
+`#d: Array<'q> = [z]` — cannot capture an undecided outer binding `z`,
+so annotate `z` (or declare `'q` on the enclosing function).
 
 A type variable the enclosing function declares is closed, since each
 call of that function fixes it: `|z: 'a| { let g = |#d: 'a = z, y: i64| d;

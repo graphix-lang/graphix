@@ -168,8 +168,8 @@ rpc's arguments as its handler takes them (<code>rpc</code>) and a publication's
 writes (<code>publish</code>).</p>
 <p>Unlike <code>json</code>, <code>toml</code>, <code>pack</code>, and <code>db</code>, <code>sys::net</code> does not enforce a
 disambiguated union bound (<code>JsonData</code>/<code>TomlData</code>/<code>PackData</code>): it stays
-permissive (<code>Data</code>) so Graphix programs can read arbitrary unmarked
-values published by non-Graphix netidx services.
+permissive (<code>Concrete</code> for reads, <code>Data</code> for writes) so Graphix programs
+can read arbitrary unmarked values published by non-Graphix netidx services.
 Because wire values carry no Graphix kind markers, a union whose members
 share the same unmarked wire form — such as <code>[Array&lt;i64&gt;, (i64, i64)]</code>
 (both are <code>Value::Array</code>) or <code>[string, `A]</code> (bare variant <code>`A</code>
@@ -351,7 +351,7 @@ val list: fn(?#trigger: Any, path: string) -&gt; Result&lt;Array&lt;string&gt;, 
 /// again at each `#trigger` as `list` does.
 val list_table: fn(?#trigger: Any, path: string) -&gt; Result&lt;Table, `ListError(string)&gt;;
 
-/// Publish the specifed value at the specified path. A write to it is cast
+/// Publish the specified value at the specified path. A write to it is cast
 /// to #on_write's argument type, and a value that does not cast answers the
 /// writer with the cast's message as its error. Without a handler the
 /// publication takes no writes, and while the handler is null a write

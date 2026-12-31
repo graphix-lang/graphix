@@ -11,10 +11,10 @@ The `container` widget wraps a single child widget, providing padding and alignm
 ## Parameters
 
 - **padding** — space between the container's edges and its child
-- **width** — container width (`Fill`, `Shrink`, `Fixed(px)`, or `FillPortion(n)`)
+- **width** — container width (`` `Fill ``, `` `Shrink ``, `` `Fixed(px) ``, or `` `FillPortion(n) ``)
 - **height** — container height
-- **halign** — horizontal alignment of the child (`Left`, `Center`, `Right`)
-- **valign** — vertical alignment of the child (`Top`, `Center`, `Bottom`)
+- **halign** — horizontal alignment of the child (`` `Left ``, `` `Center ``, `` `Right ``)
+- **valign** — vertical alignment of the child (`` `Top ``, `` `Center ``, `` `Bottom ``)
 
 The positional argument is a reference to the child widget.
 

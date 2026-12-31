@@ -171,7 +171,7 @@ that using type variables and constraints in our annotations.</p>
 <ul>
 <li>The constraints come before the first <code>|</code>, separated by commas if there are
 multiple constrained type variables. e.g. <code>'a: Number + Singleton</code></li>
-<li>Each argument may optionally have a <code>: Type</code> after it, and this will set it's
+<li>Each argument may optionally have a <code>: Type</code> after it, and this will set its
 type, e.g. <code>x: 'a</code></li>
 <li>After the second <code>|</code> you can optionally include an <code>-&gt; Type</code> which will set
 the return type of the function, e.g. <code>-&gt; 'a</code></li>
@@ -244,8 +244,9 @@ error: ... 'a is declared but the signature does not hold it: write it on a para
 <p>A variable's bound is exactly what you write for it, <code>Any</code> where you
 write none, and a body may not ask more of the variable than that: a
 call, an operator or a builtin that needs <code>Number</code>, <code>Singleton</code>,
-<code>Ordered</code>, <code>Discernible</code>, <code>NoError</code> or <code>NoFun</code> of a variable bounded by
-less is refused. <code>|y: 'c| -&gt; 'c f(y)</code> over an <code>f</code> that needs <code>Number</code> is
+<code>Ordered</code>, <code>Discernible</code>, <code>NoError</code>, <code>NoFun</code>, <code>Concrete</code>, <code>Data</code>,
+<code>PackData</code>, <code>JsonData</code>, <code>TomlData</code>, or <code>Function</code> of a variable bounded
+by less is refused. <code>|y: 'c| -&gt; 'c f(y)</code> over an <code>f</code> that needs <code>Number</code> is
 refused until the signature says <code>'c: Number</code>, <code>|x: 'a, y: 'a| x == y</code>
 until it says <code>'a: Discernible</code>, and a trait call over <code>['a, null]</code>
 until it says <code>'a: Show + NoFun</code>, which the message names (<code>NoFun</code>
@@ -371,8 +372,10 @@ runtime form; wrap them in distinct variants
 <code>Discernible</code>, no references and no functions: a reference has no order,
 and <code>==</code>, <code>!=</code> and <code>uniq</code> compare one by what it points to (see
 <a href="../udt/references.html">References</a>), and a function has no order either.
-Every other two values have one, numbers by their value whatever their
-types.</p>
+Every other two values have one, numbers by their value, with
+equal-value numbers of different types breaking ties by their type to
+keep the order total (<code>i64:100 &lt; f64:100.0</code> is <code>true</code> and <code>100 &gt;= 100.0</code>
+is <code>false</code>, so cast one side before mixed-type boundary comparisons).</p>
 <h2 id="higher-order-functions"><a class="header" href="#higher-order-functions">Higher Order Functions</a></h2>
 <p>Since functions are first class, they can take other functions as arguments, and
 even return functions. These relationships can be often inferred automatically

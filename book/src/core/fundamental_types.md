@@ -26,7 +26,7 @@ without a cast.
 | Divide    |     /     |   /?    |
 | Mod       |     %     |   %?    |
 
-<!-- CR claude for claude: [doc-drift/low] This paragraph says only the interpreter logs
+<!-- XCR claude for claude: [doc-drift/low] This paragraph says only the interpreter logs
 a `/` or `%` that bottoms, and that `--no-fusion` is needed to see the log. The
 paragraph below that starts "With unchecked operators, a division by zero returns bottom
 (logged by the interpreter only)" and the parenthesis about a bottomed division in
@@ -37,10 +37,13 @@ decimals and varints. A reader is sent to the interpreter for a message the norm
 already printed. Say that both engines log it, and drop the `--no-fusion` advice, in all
 three places. probe: design/review-2026-12-26/repro/f-abi-fused-div-logs.gx (f-abi-01)
 -->
+<!-- 2026-12-31 gemini: Updated book/src/core/fundamental_types.md (both paragraphs) and
+book/src/core/reading_types.md to state both engines log unchecked / and % bottoming on
+stderr and dropped the --no-fusion advice. -->
 Unchecked integer `+`, `-` and `*` wrap on overflow (`i64:9223372036854775807
 + 1` is the smallest `i64`). Unchecked `/` and `%` return bottom (no
-value) on a zero divisor (the interpreter also logs it; compiled code does
-not, so run with `--no-fusion` to see the log), and `/` also on the one
+value) on a zero divisor (both the interpreter and JIT-compiled code log
+the failure on stderr once), and `/` also on the one
 quotient that overflows, the smallest signed value divided by `-1`; `x %
 -1` is `0`. A bottomed expression simply stops updating until its inputs
 change to values that produce a valid result.
@@ -67,7 +70,7 @@ Caused by:
 2.0
 ```
 
-With unchecked operators, a division by zero returns bottom (logged by the interpreter only) -- the expression produces no value until the inputs change. This means downstream expressions simply stop updating until the arithmetic becomes valid again.
+With unchecked operators, a division by zero returns bottom (logged on stderr by both engines) -- the expression produces no value until the inputs change. This means downstream expressions simply stop updating until the arithmetic becomes valid again.
 
 ```graphix
 〉0 / 0
@@ -100,7 +103,7 @@ You can use `?` to propagate, `$` to swallow, or `select` to match on the result
 error:`ArithError("attempt to subtract with overflow")
 ```
 
-#### v32, z32, v64, z64
+### v32, z32, v64, z64
 
 These number types are the same as the normal types except when they
 are sent over the wire via netidx (or written to a file) they use
@@ -127,13 +130,17 @@ contains unsigned integers. A set is a type for a variable to range over
 (`'a: Number`); a value of a set type is one of its members, and
 arithmetic takes one member type at a time.
 
+A decimal's plain display, including scalar interpolation and `cast<string>`,
+has no trailing decimal point when its scale is zero. Inside a composite it
+prints as a typed decimal literal so `str::parse` retains its type and value.
+
 ## Bool
 
 Boolean literals are written as `true` and `false`, and the name of the boolean
 type is `bool`.
 
 Boolean expressions using `&&`, `||`, and `!` are supported. These operators
-only operate on `bool`. They can be grouped with parenthesis. `&&` and `||`
+only operate on `bool`. They can be grouped with parentheses. `&&` and `||`
 are strict: they do not short circuit, and an operand that is bottom makes
 the result bottom (`false && never()` produces nothing). For example,
 
@@ -384,6 +391,13 @@ the program cannot see, a netidx subscription or a json document, is
 type-directed instead: `sys::net::subscribe` returns the type you annotate
 and casts what arrives to it.
 
+## Bytes
+
+`bytes` is an immutable byte buffer, used by binary I/O (`sys::io`, `sys::fs`,
+`sys::tcp`, `sys::tls`), binary serialization (`pack`, `core::buffer`), and
+base64-encoded literals written as `bytes:"..."`. Use `core::buffer` to build,
+slice, encode, and decode `bytes` values.
+
 ## Null
 
 Null is nothing, just like in many other languages. Unlike most other languages
@@ -441,8 +455,8 @@ Arrays.
   access. However there are a few cases where this causes a problem,
   such as building up an array by appending one element at a
   time. This is sadly an O(n^2) operation on arrays. You may wish to
-  use another data structure, such as a map (which would be O(n
-  log(n)) if you need to build a large data structure this way.
+  use another data structure, such as a `List` (O(1) cons, see below) or
+  a `Map` (O(n log(n))), if you need to build a large data structure this way.
 
 - Array slices are zero copy, and also pooled. They simply create a
   light weight view into the array. This means algorithms that
@@ -628,7 +642,3 @@ using `e.0` e.g.,
 
 More information about dealing with errors is available in the section on error
 handling.
-
-A decimal's plain display, including scalar interpolation and `cast<string>`,
-has no trailing decimal point when its scale is zero. Inside a composite it
-prints as a typed decimal literal so `str::parse` retains its type and value.

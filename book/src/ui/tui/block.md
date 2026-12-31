@@ -12,11 +12,18 @@ The `block` widget is a container that wraps other widgets with optional borders
 
 - **border** - Which sides have a border: `` `All ``, `` `None ``, or an array of sides, e.g. `` &[`Top, `Left] `` (one side alone is still an array, `` &[`Top] ``)
 - **border_style** - Style for the border
-- **merge_borders** - Strategy for merging borders of adjacent blocks: `Replace`, `Exact`, or `Fuzzy`
-- **title** - Line displayed at the top of the block
-- **title_bottom** - Line displayed at the bottom of the block
+- **border_type** - Line style for borders: `` `Plain ``, `` `Rounded ``, `` `Double ``, `` `Thick ``, `` `QuadrantInside ``, or `` `QuadrantOutside ``
+- **merge_borders** - Strategy for merging borders of adjacent blocks: `` `Replace ``, `` `Exact ``, or `` `Fuzzy ``
+- **padding** - Interior padding `{ bottom, left, right, top }`
+- **title** - Title `Line` (placed according to `#title_position`, top by default)
+- **title_top** - `Line` pinned to the top border
+- **title_bottom** - `Line` pinned to the bottom border
+- **title_style** - Style applied to titles
+- **title_position** - Position for `#title`: `` `Top `` or `` `Bottom ``
+- **title_alignment** - Alignment for titles: `` `Left ``, `` `Center ``, or `` `Right ``
 - **style** - Style for the block's interior
 - **size** (output) - Inner area the child is drawn in (inside borders and padding); pass `&mut size` where `size: tui::Size`
+- **child** (positional `&Tui`) - The widget rendered inside the block
 
 ## Examples
 

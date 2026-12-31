@@ -11,6 +11,8 @@ running:
 
 ```bash
 graphix lsp
+# mount local pure-Graphix source packages (repeatable):
+graphix lsp --package [NAME=]DIR
 ```
 
 It speaks LSP over stdin/stdout, so make sure `graphix` is on the `PATH`
@@ -134,16 +136,20 @@ With [coc.nvim](https://github.com/neoclide/coc.nvim), add to
 - `graphix-ts-mode` — tree-sitter mode for Emacs 29+. Selected
   automatically when the grammar is available.
 
-Drop the file on your `load-path` and require it:
+Drop the file on your `load-path` and require it. `graphix-mode.el`
+automatically registers `graphix lsp` with both `eglot` (for
+`graphix-mode` and `graphix-ts-mode`) and `lsp-mode`:
 
 ```elisp
 (require 'graphix-mode)
 
 ;; Eglot (built-in, Emacs 29+):
-(add-to-list 'eglot-server-programs
-             '(graphix-mode . ("graphix" "lsp")))
 (add-hook 'graphix-mode-hook #'eglot-ensure)
 (add-hook 'graphix-ts-mode-hook #'eglot-ensure)
+
+;; Or lsp-mode:
+;; (add-hook 'graphix-mode-hook #'lsp-deferred)
+;; (add-hook 'graphix-ts-mode-hook #'lsp-deferred)
 ```
 
 To install the tree-sitter grammar:
@@ -155,9 +161,6 @@ M-x graphix-ts-mode-install-grammar
 This compiles the grammar from the GitHub repo via
 `treesit-install-language-grammar`. Once it succeeds, opening a `.gx`
 file will route to `graphix-ts-mode` automatically.
-
-`lsp-mode` users can replace the `eglot-*` lines with the equivalent
-`lsp-mode` registration; the LSP command is the same.
 
 ## Helix
 
@@ -192,20 +195,18 @@ To verify, open a `.gx` file and run `:tree-sitter-scopes` or
 query files exist; if coloring is missing entirely, the reason is in
 `~/.cache/helix/helix.log`.
 
-If you're hacking on the grammar locally, edit the `[[grammar]]` block
-in your `languages.toml` to point at your checkout instead of the git
-URL. See `ide/editors/helix/README.md` for the exact form.
+By default `install.sh` points `[[grammar]]` at the local checkout's
+`ide/tree-sitter-graphix` directory via a `path` source; pass `--copy`
+to write a commit-pinned git URL instead (for a checkout you won't
+keep). See `ide/editors/helix/README.md` for details.
 
 ## Zed
 
-The Zed extension lives in `ide/editors/zed/`. For development:
-
-```bash
-ln -s "$PWD/ide/editors/zed" ~/.config/zed/extensions/installed/graphix
-```
-
-Restart Zed. The extension auto-detects `.gx` and `.gxi` files and
-launches `graphix lsp`.
+The Zed extension lives in `ide/editors/zed/` and compiles a small Rust
+WASM crate, so install it through Zed's command palette with
+`zed: install dev extension` and select the `ide/editors/zed` directory.
+The extension auto-detects `.gx` and `.gxi` files and launches
+`graphix lsp`.
 
 The query files under `languages/graphix/` are symlinks to the
 canonical ones in `ide/tree-sitter-graphix/queries/`, so a development
@@ -318,7 +319,8 @@ its parentheses, and inside a `use` what the module under the cursor
 exports, however deep the tree.
 
 Warnings (an error no `catch` will see, for instance) are shown beside
-errors, and stay while a buffer does not compile.
+errors. While a buffer does not compile, stale warnings on the modified
+file are pruned while warnings on unmodified workspace files stay.
 
 A package that defines its own builtins (an external `graphix-package-*`
 crate) can be edited with the stock `graphix`: each builtin it declares

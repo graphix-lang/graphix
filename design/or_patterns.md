@@ -123,13 +123,11 @@ select v { (x, _) | {x, ..} => x }` on a value of each member. (x-typecheck-patt
   A member that is a declared variable bounded by a struct or a tuple is read
   through its bound, as a read of that variable alone is (`data.rs::union_of`,
   pin `a_field_read_through_a_union_of_bounded_variables`).
-- **A shadowed alternative is a dead-arm error** (the house select
-  rule applied within the arm): `` `A | `A ``, `_ | p`, and
-  `[x, r..] | [a, b, c]` are errors. At compile a duplicate, or any
-  alternative after a bare name or `_`, is refused (under an explicit
-  predicate, any after an alternative that matches anything); the rest
-  is `Reach::arm`'s walk, which subtracts each irrefutable alternative
-  from what reaches the next against its own member.
+- **Duplicate and post-wildcard alternatives are refused.** At compile a
+  duplicate (`` `A | `A ``) or any alternative after a bare name or `_` is
+  refused. Other alternatives that cannot match — such as `(1, _) | (1, 2)`,
+  `[x, r..] | [x, _, r..]`, or `` `A | `Z `` over `` [`A, `B] `` — are
+  accepted and never taken (pinned by `or_covered_alt_allowed`).
 - **Coverage is per coverage atom** (`PatternNode::atoms`, `node/pattern/`):
   an or-arm claims once per alternative against its own member of the
   raw inferred Set, so `true | false` completes bool and `[] | [_, ..]`

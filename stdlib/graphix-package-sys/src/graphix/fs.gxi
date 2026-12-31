@@ -90,11 +90,11 @@ val read_all_bin: fn(path: string) -> Result<bytes, IOError>;
 val mmap: fn(path: string) -> Result<bytes, IOError>;
 
 /// Write data to path. If path does not exist it will be created. If path exists it
-/// will be truncated and it's contents will be replaced with data.
+/// will be truncated and its contents will be replaced with data.
 val write_all: fn(#path: string, data: string) -> Result<null, IOError>;
 
 /// Write data to path. If path does not exist it will be created. If path exists it
-/// will be truncated and it's contents will be replaced with data.
+/// will be truncated and its contents will be replaced with data.
 val write_all_bin: fn(#path: string, data: bytes) -> Result<null, IOError>;
 
 /// if path is a file then return path

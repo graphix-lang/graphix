@@ -630,7 +630,8 @@ mathematical constants. Argument and result conventions match
 <code>std::f64</code>: angles are in radians, NaN propagates through arithmetic,
 and <code>min</code>/<code>max</code> return the non-NaN operand when one input is NaN.</p>
 <p><code>abs</code>, <code>signum</code>, <code>min</code>, <code>max</code>, <code>clamp</code> and <code>pow</code> take any one numeric
-type (<code>math::abs(-3)</code>, <code>math::pow(2, 10)</code>); the rest are <code>f64</code> only. For
+type (<code>math::abs(-3)</code>, <code>math::pow(2, 10)</code>); <code>zero</code> and <code>one</code> produce any
+concrete numeric type; the rest are <code>f64</code> only. For
 <code>min</code> and <code>max</code> over any number of arguments of any ordered type, use
 the top-level functions in <code>core</code>. The sum and product of a collection
 are <code>Collection</code>'s methods (<code>array::sum(a)</code>, <code>list::product(l)</code>).</p>
@@ -813,11 +814,12 @@ the first alone, select on it: <code>select a { null =&gt; b, v =&gt; v }</code>
 <code>contains(v, x)</code> is that select already: a null <code>v</code> answers <code>false</code>
 without waiting for <code>x</code>.</p>
 <p>The higher-order combinators (<code>map</code>, <code>flat_map</code>, <code>filter</code>, <code>or_else</code>,
-<code>ok_or_else</code>, <code>is_some_and</code>, <code>is_none_or</code>) are deliberately
-fire-and-forget: they never queue inputs. If a callback is slow or
-never produces a value, a new input simply supersedes the pending one
-(latest wins). Use the explicit <code>core::queue</code> / <code>core::hold</code> operators
-when you need ordered async behavior.</p>
+<code>ok_or_else</code>, <code>is_some_and</code>, <code>is_none_or</code>) are written over <code>select v</code>
+and follow <code>select</code> arm and sleep semantics: <code>map</code>, <code>flat_map</code>,
+<code>is_some_and</code>, and <code>is_none_or</code> pass each non-null input to <code>f</code> (and
+sleep the arm when <code>v</code> becomes <code>null</code>), while <code>filter</code> pairs an async
+predicate's verdict with the current <code>v</code> and <code>or_else</code>/<code>ok_or_else</code> take
+a zero-argument fallback — see the per-function notes below.</p>
 <pre><code class="language-graphix">use super::Result;
 /// true if v is not null
 val is_some: fn(v: ['a, null]) -&gt; bool;

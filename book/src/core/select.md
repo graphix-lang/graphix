@@ -236,7 +236,7 @@ is structural. Graphix supports several kinds of structural matching,
 - literals, ignore
 - or alternatives
 
-NB: In most contexts you can match the entire value as well as parts of it's
+NB: In most contexts you can match the entire value as well as parts of its
 structure by adding a `v@` pattern before the pattern. You will see this in many
 of the examples.
 
@@ -297,7 +297,7 @@ $ graphix test.gx
 The following kinds of slice patterns are supported,
 
 - whole slice, with binds, or literals, e.g. `[1, x, 2, y]` matches a 4 element
-  array and binds it's 2nd and 4th element to `x` and `y` respectively.
+  array and binds its 2nd and 4th element to `x` and `y` respectively.
 
 - head pattern, like the above program, e.g. `[(x, y), ..]` matches the first
   pair in an array of pairs and ignores the rest of the array, binding the pair
@@ -633,7 +633,7 @@ The rules are the orthodox ones:
   alternative binds `x`, the first binds nothing).
 - **One guard per arm.** A guard written after the alternation covers the
   whole arm: `(0, y) | (y, 0) if y > 3 => y`.
-<!-- CR claude for claude: [doc-drift/low] The check does not do this. It refuses only a
+<!-- XCR claude for claude: [doc-drift/low] The check does not do this. It refuses only a
 repeated alternative and one after a bare name or `_`; any other alternative that cannot
 match is accepted and never taken: `(1, _) | (1, 2)`, `[x, r..] | [x, _, r..]`, and ``
 `A | `Z `` over `` [`A, `B] ``, where the value has no tag `` `Z ``. That is the rule as
@@ -643,10 +643,16 @@ alternative is a dead-arm error" in design/or_patterns.md is wrong the same way,
 that file explains it through functions that no longer exist (`Reach::arm`,
 `PatternNode::atoms`, `join_alternatives`). probe:
 design/review-2026-12-26/repro/c-pattern-dead-alternative.gx (c-pattern-04) -->
-- **No dead alternatives.** An alternative that can never match — a duplicate
-  of an earlier one, anything after an alternative that matches everything, or
-  one whose type can't match what's left of the scrutinee — is an error, just
-  like a dead arm.
+<!-- 2026-12-31 gemini: Updated book/src/core/select.md and design/or_patterns.md to
+state that only duplicate and post-wildcard alternatives are refused in or-patterns and
+warn that unmatched/misspelled tags are not reported. -->
+- **Duplicate and post-wildcard alternatives are refused.** Repeating an
+  alternative (`` `A | `A ``) or placing one after a wildcard or bare name
+  (`_ | p`) is an error. Other alternatives that cannot match — such as a
+  more specific pattern after a broader one (`(1, _) | (1, 2)` or
+  `[x, r..] | [x, _, r..]`) or an unmatched variant tag (`` `A | `Z `` over
+  `` [`A, `B] ``) — are accepted and simply never taken, so a misspelled tag
+  inside an or-pattern is not reported.
 
 Alternatives nest anywhere a sub-pattern can appear: `` `A(1 | 2) `` matches
 `` `A `` carrying 1 or 2. Coverage counts each alternative separately, so an

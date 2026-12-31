@@ -16,17 +16,21 @@ The `chart` widget renders line charts with multiple datasets, custom axes, labe
 - **y_axis** - Y-axis configuration, the same
 - **legend_position** - Where the legend, one entry per named dataset, is drawn: `Top`, `TopRight` (the default), `TopLeft`, `Left`, `Right`, `Bottom`, `BottomRight` or `BottomLeft`; null hides the legend
 - **hidden_legend_constraints** - Hides the legend once it would cover more of the chart than its `width` and `height` constraints allow
+- **datasets** (positional `&Array<Dataset>`) - Datasets to plot
 
 ### axis
 - **title** - Line for axis title
 - **labels** - Array of lines displayed along axis
+- **labels_alignment** - Alignment for axis labels: `` `Left ``, `` `Center ``, or `` `Right ``
 - **style** - Style for axis lines and ticks
+- **bounds** (positional `{min: f64, max: f64}`) - Numeric range of the axis
 
 ### dataset
 - **style** - Style for the dataset (line and markers)
 - **graph_type** - `Line`, `Scatter`, or `Bar`
 - **marker** - One of `Dot`, `Block`, `Bar`, `Braille`, `HalfBlock`, `Quadrant`, `Sextant`, `Octant`
 - **name** - Line naming the dataset (for legends)
+- **data** (positional `&Array<(f64, f64)>`) - `(x, y)` points to plot
 
 ## Examples
 

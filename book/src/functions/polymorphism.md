@@ -17,7 +17,7 @@ that using type variables and constraints in our annotations.
 In type annotations of lambda expressions,
 - The constraints come before the first `|`, separated by commas if there are
   multiple constrained type variables. e.g. `'a: Number + Singleton`
-- Each argument may optionally have a `: Type` after it, and this will set it's
+- Each argument may optionally have a `: Type` after it, and this will set its
   type, e.g. `x: 'a`
 - After the second `|` you can optionally include an `-> Type` which will set
   the return type of the function, e.g. `-> 'a`
@@ -116,8 +116,9 @@ A written function type follows the same rule: `fn<'a: Number>(x: i64)
 A variable's bound is exactly what you write for it, `Any` where you
 write none, and a body may not ask more of the variable than that: a
 call, an operator or a builtin that needs `Number`, `Singleton`,
-`Ordered`, `Discernible`, `NoError` or `NoFun` of a variable bounded by
-less is refused. `|y: 'c| -> 'c f(y)` over an `f` that needs `Number` is
+`Ordered`, `Discernible`, `NoError`, `NoFun`, `Concrete`, `Data`,
+`PackData`, `JsonData`, `TomlData`, or `Function` of a variable bounded
+by less is refused. `|y: 'c| -> 'c f(y)` over an `f` that needs `Number` is
 refused until the signature says `'c: Number`, `|x: 'a, y: 'a| x == y`
 until it says `'a: Discernible`, and a trait call over `['a, null]`
 until it says `'a: Show + NoFun`, which the message names (`NoFun`
@@ -273,8 +274,10 @@ What orders or hashes values (`<` and the other orderings, map keys,
 `Discernible`, no references and no functions: a reference has no order,
 and `==`, `!=` and `uniq` compare one by what it points to (see
 [References](../udt/references.md)), and a function has no order either.
-Every other two values have one, numbers by their value whatever their
-types.
+Every other two values have one, numbers by their value, with
+equal-value numbers of different types breaking ties by their type to
+keep the order total (`i64:100 < f64:100.0` is `true` and `100 >= 100.0`
+is `false`, so cast one side before mixed-type boundary comparisons).
 
 ## Higher Order Functions
 

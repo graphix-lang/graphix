@@ -11,9 +11,11 @@ The `paragraph` widget displays multi-line text with automatic word wrapping and
 ## Parameters
 
 - **scroll** - Record with `x` and `y` fields for scroll position
-- **alignment** - `Left`, `Center`, or `Right`
+- **alignment** - `` `Left ``, `` `Center ``, or `` `Right ``
 - **wrap** - Break long lines at the paragraph's width (default: true); `scroll.x` applies only when this is false
 - **trim** - Trim leading whitespace when wrapping (default: true)
+- **style** - Base `Style` for the paragraph
+- **lines** (positional `&[Array<Line>, string]`) - Text content to render
 
 ## Examples
 

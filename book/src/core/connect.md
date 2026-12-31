@@ -50,7 +50,7 @@ happened "now", then the parts of the program that care about those particular
 events are evaluated, and then the main loop goes back to waiting for events.
 
 What connect does is it schedules an update to `x` for the next cycle, the
-current cycle proceeds as normal to it's conclusion as if the connect didn't
+current cycle proceeds as normal to its conclusion as if the connect didn't
 happen yet, because it didn't. In the above case the event loop would never
 wait, because there is always work to do adding 1 to `x`, however it will still
 check for other events every cycle.

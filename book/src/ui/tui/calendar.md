@@ -11,10 +11,12 @@ The `calendar` widget displays a monthly calendar view with support for highligh
 ## Parameters
 
 ### calendar
+- **default_style** - Base style for dates without an event
 - **show_month** - Style for the month header
 - **show_weekday** - Style for weekday headers (Mon, Tue, etc.)
 - **show_surrounding** - Style for dates from surrounding months
 - **events** - Array of CalendarEvent objects to highlight dates
+- **display_date** (positional `&Date`) - Date whose month is displayed
 
 ### calendar_event
 Takes a style and a date to create an event marker.

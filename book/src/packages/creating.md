@@ -516,8 +516,9 @@ answered in one place:
   delivered.
 - `Effect::Stateless(fast)` — same-cycle, and the result depends only
   on the arguments; never an effect. `fast` is the fast call described
-  next, or `None` only for a raw `Apply` that answers before all its
-  arguments have arrived. A wrong `Stateless` is a semantics bug: an
+  above, or `None` for a `cached` builtin (which stays in the node-walk
+  and keeps its last answer while arguments are stale) or a raw `Apply`
+  without a fast path. A wrong `Stateless` is a semantics bug: an
   arm holding the builtin skips sleep, and a wake recomputes it.
 - `Effect::Io(io)` — same-cycle and stateless, but it acts on the world
   each time its trigger argument fires (printing, a log line, `exit`).

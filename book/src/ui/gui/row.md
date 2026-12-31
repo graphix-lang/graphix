@@ -12,9 +12,9 @@ The `row` widget arranges child widgets horizontally from left to right. It is o
 
 - **spacing** — horizontal space between child widgets in pixels
 - **padding** — space around the row's edges
-- **width** — row width (`Fill`, `Shrink`, `Fixed(px)`, or `FillPortion(n)`)
+- **width** — row width (`` `Fill ``, `` `Shrink ``, `` `Fixed(px) ``, or `` `FillPortion(n) ``)
 - **height** — row height
-- **valign** — vertical alignment of children within the row (`Top`, `Center`, `Bottom`)
+- **valign** — vertical alignment of children within the row (`` `Top ``, `` `Center ``, `` `Bottom ``)
 
 The positional argument is a reference to an array of child widgets.
 

@@ -184,6 +184,13 @@ count &lt;- timer ~ (count + 1)
 <li>Build loops by combining select with connect</li>
 </ul>
 <p>The compiler checks your select expressions exhaustively—if you forget a case, it won't compile. If you match a case that can never happen, it won't compile. This eliminates entire classes of bugs.</p>
+<h2 id="structured-reactivity-seq-on-and-fresh"><a class="header" href="#structured-reactivity-seq-on-and-fresh">Structured Reactivity: <code>seq</code>, <code>on</code>, and <code>fresh</code></a></h2>
+<p>While raw <code>&lt;-</code>, <code>~</code>, and <code>select</code> can express any reactive machine, Graphix provides structured blocks for the three most common reactive patterns:</p>
+<ul>
+<li><strong><a href="./seq.html">Seq and Seqq</a></strong> — sequential step machines (<code>seq</code> / <code>seqq</code>) that run asynchronous or event-driven steps one after another with <code>await</code>, <code>until</code>, <code>live</code>, and <code>try ... with</code></li>
+<li><strong><a href="./on.html">On Blocks</a></strong> — <code>on e { ... }</code> clocks a whole block to one event so every outside read is sampled at <code>e</code> with no accidental self-loops</li>
+<li><strong><a href="./fresh.html">Fresh Blocks</a></strong> — <code>fresh e { ... }</code> tears down and restarts a live reactive subtree on each event fire instead of resuming stale state</li>
+</ul>
 <h2 id="error-handling-exceptions-done-right"><a class="header" href="#error-handling-exceptions-done-right">Error Handling: Exceptions, Done Right</a></h2>
 <p>Graphix has first-class error handling with scoped <code>catch</code> handlers and the <code>?</code> operator. Errors are just values with the special <code>Error&lt;'a&gt;</code> type, and they're tracked through the type system.</p>
 <p><strong><a href="./error.html">Error Handling</a></strong> explains:</p>

@@ -187,8 +187,10 @@ val list: fn(
 <li><strong>scroll</strong> - Scroll position (offset from the top). A render keeps the selected item in view, moving the offset when the selection is outside it</li>
 <li><strong>highlight_style</strong> - Style for the selected item</li>
 <li><strong>highlight_symbol</strong> - String displayed before selected item (e.g., "▶ ")</li>
+<li><strong>highlight_spacing</strong> - When to reserve space for <code>#highlight_symbol</code>: <code>`Always</code>, <code>`WhenSelected</code>, or <code>`Never</code></li>
 <li><strong>repeat_highlight_symbol</strong> - Whether to repeat symbol on wrapped lines</li>
 <li><strong>style</strong> - Base style for all list items</li>
+<li><strong>items</strong> (positional <code>&amp;Array&lt;Line&gt;</code>) - Items to display in the list</li>
 </ul>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>

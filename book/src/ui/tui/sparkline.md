@@ -13,10 +13,14 @@ The `sparkline` widget renders compact inline charts perfect for dashboards and 
 ### sparkline
 - **max** - Maximum value for scaling (auto-scales if not specified)
 - **style** - Default style for bars
-- **direction** - `LeftToRight` (default) or `RightToLeft`
+- **absent_value_style** - Style for absent (`null`) entries
+- **absent_value_symbol** - Symbol drawn for absent (`null`) entries
+- **direction** - `` `LeftToRight `` (default) or `` `RightToLeft ``
+- **data** (positional `&Array<[SparklineBar, f64, null]>`) - Bar values (`null` entries render as absent)
 
 ### sparkline_bar
 - **style** - Style for this specific bar
+- **value** (positional `[f64, null]`) - Numeric bar height, or `null` for an absent bar
 
 ## Examples
 

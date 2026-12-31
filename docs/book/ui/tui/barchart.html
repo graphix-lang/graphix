@@ -223,10 +223,12 @@ val bar_chart: fn(
 <li><strong>bar_style</strong> - Default style for every bar</li>
 <li><strong>label_style</strong> - Style for the bar and group labels</li>
 <li><strong>value_style</strong> - Default style for the values drawn on the bars</li>
+<li><strong>data</strong> (positional <code>&amp;Array&lt;BarGroup&gt;</code>) - Groups of bars to render</li>
 </ul>
 <h3 id="bar_group"><a class="header" href="#bar_group">bar_group</a></h3>
 <ul>
 <li><strong>label</strong> - Line labeling the group (displayed below bars)</li>
+<li><strong>bars</strong> (positional <code>Array&lt;Bar&gt;</code>) - Bars in this group (plain array, not <code>&amp;</code>)</li>
 </ul>
 <h3 id="bar"><a class="header" href="#bar">bar</a></h3>
 <ul>
@@ -234,6 +236,7 @@ val bar_chart: fn(
 <li><strong>label</strong> - Line labeling the bar</li>
 <li><strong>text_value</strong> - String displayed above the bar (defaults to the numeric value)</li>
 <li><strong>value_style</strong> - Style for this bar's value</li>
+<li><strong>value</strong> (positional <code>&amp;i64</code>) - Numeric bar height</li>
 </ul>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>

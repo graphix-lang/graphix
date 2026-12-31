@@ -3,7 +3,7 @@
 You can name types to avoid having to type them more than once. A named type
 is an alias for the full structure of the type it references, unless it is
 defined as `Abstract<..>` (see [nominal types](#nominal-types) below). The
-fully written out type is the same as the alias and visa versa. Lets go back to
+fully written out type is the same as the alias and vice versa. Let's go back to
 our foods example from the section on variants.
 
 ```graphix,ignore

@@ -171,7 +171,7 @@ represent paths data can take through the program. A simple expression like,</p>
 const(2) ──&gt; + &lt;── const(2)
          
 </code></pre>
-<p>The semantics of simple examples like this aren't noticibly different
+<p>The semantics of simple examples like this aren't noticeably different
 from a normal programming language. However a more complex example
 such as,</p>
 <pre><code class="language-graphix">let x: i64 = sys::net::subscribe("/foo")$;
@@ -202,7 +202,7 @@ transforming data streams.</p>
 <h2 id="dataflow-but-otherwise-normal"><a class="header" href="#dataflow-but-otherwise-normal">Dataflow but Otherwise Normal</a></h2>
 <p>Besides being a dataflow language Graphix tries hard to be a normal
 functional language that would feel familiar to anyone who knows
-Haskell, OCaml, F# or a similar ML derived language. Some of it's
+Haskell, OCaml, F# or a similar ML derived language. Some of its
 features are,</p>
 <ul>
 <li>lexically scoped</li>
@@ -210,11 +210,14 @@ features are,</p>
 <li>strongly statically typed</li>
 <li>type inference</li>
 <li>structural type discipline with nominal abstract types</li>
+<li>traits and trait implementations</li>
 <li>parametric polymorphism</li>
 <li>algebraic data types</li>
 <li>pattern matching</li>
 <li>first class functions, and closures</li>
 <li>late binding</li>
+<li>structured reactivity (<code>seq</code> / <code>seqq</code>, <code>on</code>, and <code>fresh</code> blocks)</li>
+<li>native Cranelift JIT compilation and parallel evaluation</li>
 </ul>
 
                     </main>

@@ -11,7 +11,7 @@ should not be used.
 
 A function call site becomes a graph at compile time, the function's
 arguments are connected to the arguments passed in at the call site,
-and it's output is connected to the call site itself. All the local
+and its output is connected to the call site itself. All the local
 variables are unique and invisible to the outside, and the types are
 resolved at compile time for each call site. Consider,
 
@@ -29,11 +29,11 @@ output of `f` to the output of the program. Whenever
 which causes `x + y + y` to update which causes the call site to
 return `x + y + y`, which causes the program to print `x + y + y`
 
-Lets transform this program into something closer to the actual graph
+Let's transform this program into something closer to the actual graph
 that is executed,
 
 ```graphix
-let n: i64 = sys::net::subscribe("/hev/stats/power")?;
+let n: i64 = sys::net::subscribe("/hev/stats/power")$;
 n + 1 + 1
 ```
 
@@ -53,7 +53,7 @@ has a value again, because `y` did.
 
 ## Functions, Cycles, and Connect
 
-Lets revisit an earlier example where we used select and connect to find the
+Let's revisit an earlier example where we used select and connect to find the
 length of an array. Suppose we want to generalize that into a function,
 
 ```graphix
@@ -73,7 +73,7 @@ let len = |a: Array<'a>| {
 Now this is a very contrived example, meant to illustrate the
 semantics of connect when combined with functions, normally you'd use
 a sequential iterator like `array::fold` for a job like
-this. Nevertheless, lets carry on
+this. Nevertheless, let's carry on
 
 ```graphix,fragment
 let a = [1, 2, 3, 4, 5];
@@ -155,7 +155,7 @@ friends), which allows you to control how updates to a variable are
 processed.
 
 ```graphix,sig
-val queue: fn(#clock: Any, v: 'a) -> 'a
+val queue: fn(#clock: Any, ?#flush: Any, ?#flush_before: [i64, null], v: 'a) -> 'a
 ```
 
 Every time clock updates queue allows a 'a through. If no 'a is
@@ -171,7 +171,7 @@ A wrapper call site releases at most one invocation per runtime cycle,
 so each invocation keeps its own arguments. The optional `#count: &mut depth`
 reports the number of queued invocations.
 
-Lets use it to write two different subscription functions with
+Let's use it to write two different subscription functions with
 different but equally valid and useful semantics.
 
 ```graphix
@@ -193,7 +193,7 @@ Now suppose we have published
 This program will always return "baz2"
 
 ```text
-$ graphix text.gx
+$ graphix test.gx
 "baz2"
 ```
 
@@ -227,7 +227,7 @@ f(path)
 This will sequence the subscriptions and result in,
 
 ```text
-$ test.gx
+$ graphix test.gx
 "baz0"
 "baz1"
 "baz2"
@@ -237,7 +237,7 @@ $ test.gx
 
 Advice about not using <- in iteration aside, if you understand cycles
 then you can do it if you wish, and maybe in advanced examples there
-is even a reason to. Lets fix our `len` function to be cycle aware and
+is even a reason to. Let's fix our `len` function to be cycle aware and
 work in any situation using `queue`.
 
 ```graphix

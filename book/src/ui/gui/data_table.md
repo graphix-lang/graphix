@@ -34,7 +34,7 @@ in one synthesized column. Its “value” header does not invoke `on_header_cli
 ## `data_table` Parameters
 
 - **`#table`** -- The table shape: `{ rows: Array<string>, columns:
-  Array<[string, ColumnSpec]> }`. `sys::net::list_table(path)`
+  Array<[string, ColumnSpec]> }`. Unwrapping `sys::net::list_table(path)$`
   produces a value whose `columns: Array<string>` unifies with this
   type via the union element. The caller owns the shape: to filter,
   sort, hide, or reorder rows and columns — or to attach custom
@@ -146,8 +146,10 @@ Widths are controlled by two refs per column:
 
 - **`on_resize: &[fn(width: f64) -> Any, null]`** -- Fired while the user
   drags a column header's right edge. The callable receives the new
-  pixel width. The reference is a `&` field so the callable can be
-  swapped, nulled, or initialized reactively.
+  pixel width. On `ColumnSpec` this field is a `&` reference so the
+  callable can be swapped, nulled, or initialized reactively; the
+  `*_column` builder helpers take `#on_resize: [fn(width: f64) -> Any, null]`
+  directly (without `&`) and wrap it into the reference for you.
 
 Double-clicking any column's resize handle auto-fits *every* column
 to its widest cell among the subscribed rows (those within 50 of the
@@ -303,14 +305,6 @@ window and drops those leaving it.
 {{#include ../../examples/gui/data_table_scrolling.gx}}
 ```
 
-## See Also
-
-- [Table](table.md) -- static row/column layout from graphix
-  widgets, no netidx subscriptions.
-- [Chart](chart.md) -- larger-scale line / area / scatter plots.
-- [`sys::net`](../../stdlib/sys/net.md) -- the `Table` record and
-  `list_table` helper consumed by `#table`.
-
 ## Subscription Window
 
 Netidx cells are subscribed within the visible rows plus 50 rows on either
@@ -322,3 +316,11 @@ so off-screen rows still re-sort, even outside the visible columns.
 window (not off-screen sort-only subscriptions); it does not provide a
 complete stream for every table cell. Sparkline history records only
 updates received while subscribed.
+
+## See Also
+
+- [Table](table.md) -- static row/column layout from graphix
+  widgets, no netidx subscriptions.
+- [Chart](chart.md) -- larger-scale line / area / scatter plots.
+- [`sys::net`](../../stdlib/sys/net.md) -- the `Table` record and
+  `list_table` helper consumed by `#table`.

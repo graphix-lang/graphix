@@ -196,7 +196,7 @@ the network, timers, and other IO is processed into a set of all events that
 happened "now", then the parts of the program that care about those particular
 events are evaluated, and then the main loop goes back to waiting for events.</p>
 <p>What connect does is it schedules an update to <code>x</code> for the next cycle, the
-current cycle proceeds as normal to it's conclusion as if the connect didn't
+current cycle proceeds as normal to its conclusion as if the connect didn't
 happen yet, because it didn't. In the above case the event loop would never
 wait, because there is always work to do adding 1 to <code>x</code>, however it will still
 check for other events every cycle.</p>

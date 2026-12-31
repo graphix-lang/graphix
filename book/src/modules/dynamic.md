@@ -53,7 +53,7 @@ module, they are required to be defined in order, sig and source,
 
 - a `sig` statement is the type signature of the module, written as an
   [interface](./interfaces.md) is. Its statements are,
-  - a val statement defines a value and it's type, `val add: fn(x: i64) -> i64` is
+  - a val statement defines a value and its type, `val add: fn(x: i64) -> i64` is
     an example of a val statement, it need not be a function it can be any type
   - a type statement defines a type in the loaded module, e.g. `type T = { foo:
     string, bar: string }` val statements that come after a type statement may
@@ -72,14 +72,15 @@ module, they are required to be defined in order, sig and source,
     described below.
 
   Like an interface, the signature sees only what it imports or declares
-  itself. A type of the loading program is imported, `use super::Config;`,
-  and declared above the module; a signature naming a type it does not
-  import is refused when the loading program is checked.
+  itself. A type of the loading program is imported (`use super::Config;`)
+  or written by path (`super::Config`), and may be declared above or below
+  the module; a signature naming a type it does not import or qualify is
+  refused when the loading program is checked.
 
   A dynamic module has no sub-modules: its source is one piece of text, so
   it cannot declare a `mod`, and a `mod` in its sig is refused.
 - a `source` statement defines where the source code for the dynamic module will
-  come from. It's type must be a string. The source expression is part of the
+  come from. Its type must be a string. The source expression is part of the
   loading program, so it resolves in the enclosing scope — referencing `path`
   above works even though it appears inside the `mod foo dynamic` block.
 

@@ -116,7 +116,7 @@ val list: fn(?#trigger: Any, path: string) -> Result<Array<string>, `ListError(s
 /// again at each `#trigger` as `list` does.
 val list_table: fn(?#trigger: Any, path: string) -> Result<Table, `ListError(string)>;
 
-/// Publish the specifed value at the specified path. A write to it is cast
+/// Publish the specified value at the specified path. A write to it is cast
 /// to #on_write's argument type, and a value that does not cast answers the
 /// writer with the cast's message as its error. Without a handler the
 /// publication takes no writes, and while the handler is null a write

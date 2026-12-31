@@ -10,9 +10,20 @@ The `layout` widget arranges child widgets in horizontal or vertical layouts wit
 
 ## Parameters
 
-- **direction** - `Horizontal` or `Vertical` (default: `Vertical`)
+### layout
+
+- **direction** - `` `Horizontal `` or `` `Vertical `` (default: `` `Vertical ``)
 - **focused** - Index of the currently focused child (0-indexed, the first when not set). Every event, keys and mouse alike, goes only to the focused child: an `input_handler` in another child hears nothing, and a click over another pane goes to the focused one
-- **flex** - How leftover space is distributed when children don't fill it: `Legacy`, `Start`, `End`, `Center`, `SpaceBetween`, `SpaceEvenly`, `SpaceAround`
+- **flex** - How leftover space is distributed when children don't fill it: `` `Legacy ``, `` `Start ``, `` `End ``, `` `Center ``, `` `SpaceBetween ``, `` `SpaceEvenly ``, `` `SpaceAround ``
+- **margin**, **horizontal_margin**, **vertical_margin** - Outer margin in cells around the layout
+- **spacing** - Gap between children: `` `Space(i64) `` or `` `Overlap(i64) ``
+- **children** (positional `&Array<Child>`) - Children constructed with `layout::child`
+
+### child
+
+- **constraint** (required) - Sizing `Constraint` for this child
+- **size** (output) - Inner area allocated to this child; pass `&mut size` where `size: tui::Size`
+- **child** (positional `Tui`) - The widget rendered in this slot
 
 ## Constraint Types
 

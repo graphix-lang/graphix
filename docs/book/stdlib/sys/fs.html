@@ -250,11 +250,11 @@ val read_all_bin: fn(path: string) -&gt; Result&lt;bytes, IOError&gt;;
 val mmap: fn(path: string) -&gt; Result&lt;bytes, IOError&gt;;
 
 /// Write data to path. If path does not exist it will be created. If path exists it
-/// will be truncated and it's contents will be replaced with data.
+/// will be truncated and its contents will be replaced with data.
 val write_all: fn(#path: string, data: string) -&gt; Result&lt;null, IOError&gt;;
 
 /// Write data to path. If path does not exist it will be created. If path exists it
-/// will be truncated and it's contents will be replaced with data.
+/// will be truncated and its contents will be replaced with data.
 val write_all_bin: fn(#path: string, data: bytes) -&gt; Result&lt;null, IOError&gt;;
 
 /// if path is a file then return path
@@ -425,7 +425,7 @@ val create: fn(
 /// also get a new established event if you change the interest or the path.
 ///
 /// If path is a directory the watch will report events about immediate children.
-/// If the watch could not be established establishement will be retried every
+/// If the watch could not be established, establishment will be retried every
 /// time path updates
 ///
 /// Filesystem watches are a limited operating system resource, like file
@@ -435,7 +435,7 @@ val watch: fn(?#interest: Array&lt;Interest&gt;, watcher: Watcher, path: string)
 
 /// The path of the filesystem object involved in the most recent
 /// watch event. Updates reactively when new events arrive.
-/// Accepts a single Watch, an Array of Watches, or a Map with Watch values.
+/// Accepts a single Watch, an Array or List of Watches, or a Map with Watch values.
 /// When given a collection, flattens to a single stream — fires when
 /// any watch in the collection fires.
 val path: fn(@args: [Watch, Array&lt;Watch&gt;, List&lt;Watch&gt;, Map&lt;'k, Watch&gt;]) -&gt; Result&lt;string, `WatchError(string)&gt;;

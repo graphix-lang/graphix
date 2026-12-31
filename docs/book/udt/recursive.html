@@ -238,8 +238,8 @@ let rec fold = |l: Lst&lt;'a&gt;, init: 'b, f: fn(acc: 'b, x: 'a) -&gt; 'b| -&gt
   `Nil =&gt; init
 }
 </code></pre>
-<p>You can probably see where functional programming gets it's (partly deserved)
-reputation for being elegant and simple. Lets try them out,</p>
+<p>You can probably see where functional programming gets its (partly deserved)
+reputation for being elegant and simple. Let's try them out,</p>
 <pre><code class="language-graphix fragment">let l = cons(cons(cons(cons(`Nil, 1), 2), 3), 4);
 l
 </code></pre>

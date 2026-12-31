@@ -120,7 +120,7 @@ tui::paragraph::paragraph(
 
 // Styled gauge
 tui::gauge::gauge(
-  #style: &tui::style(#fg: `Green),
+  #gauge_style: &tui::style(#fg: `Green),
   &0.75
 )
 ```

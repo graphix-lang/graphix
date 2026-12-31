@@ -159,9 +159,9 @@
 <p>The <code>toml</code> module provides TOML serialization and deserialization.
 Like <code>json::read</code>, <code>toml::read</code> uses type-directed deserialization, and
 the writers write a value as its type says, as <code>json::write_str</code> does: a
-document is a struct or a map keyed by strings; any other known root type
-(including scalars, arrays such as <code>Array&lt;(string, T)&gt;</code>, tuples, variants,
-and non-string maps) is refused statically by its type.
+document is a struct, a map keyed by strings, or an abstract type; any
+other known root type (including scalars, arrays such as <code>Array&lt;(string, T)&gt;</code>,
+tuples, variants, and non-string maps) is refused statically by its type.
 As with json, only a value whose type says nothing (<code>Any</code>) is written by
 its contents, where an array of <code>(string, _)</code> pairs in key order is a
 table.</p>

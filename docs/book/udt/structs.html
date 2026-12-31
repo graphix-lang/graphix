@@ -213,8 +213,8 @@ field. The result has the union of their field types. The other fields may
 differ, and the shared field need not have the same position in each struct.
 A functional update over such a union replaces that field in every member.</p>
 <h2 id="mutability-and-functional-update"><a class="header" href="#mutability-and-functional-update">Mutability and Functional Update</a></h2>
-<p>Structs are not mutable, like everything else in Graphix. However There is a
-quick way create a new struct from an existing struct with only some fields
+<p>Structs are not mutable, like everything else in Graphix. However, there is a
+quick way to create a new struct from an existing struct with only some fields
 changed. This is called functional struct update syntax. For example,</p>
 <pre><code class="language-graphix fragment">{ s with bar: 21 }
 </code></pre>
@@ -240,10 +240,11 @@ pre computed at compile time, so field references are always O(1).
 Because structs are array backed, they are also memory pooled, and so
 making a new struct does not usually allocate any memory, but instead
 reuses objects from the pool.</p>
-<p>Data carries no marker. A writer (the network, <code>json</code>, <code>toml</code>, <code>pack</code>)
-writes a struct as its sorted array of pairs, so the field names travel
-with the values and nothing is lost; a <code>cast</code> or a typed read builds the
-struct from the pairs again.</p>
+<p>Unmarked netidx data (<code>sys::net</code>) carries no marker and writes a struct
+as its sorted array of <code>[field, value]</code> pairs, so the field names travel
+with the values and a <code>cast</code> or typed read rebuilds the struct. <code>json</code>
+and <code>toml</code> write a struct as a JSON object or TOML table, and <code>pack</code> and
+<code>db</code> preserve the struct kind marker directly on the wire.</p>
 <p>The <code>cast</code> operator can cast an unsorted array of pairs where the first element
 is a string to a struct type. For example,</p>
 <pre><code class="language-graphix">〉cast&lt;{foo: string, bar: i64}&gt;([["foo", "I am foo"], ["bar", 42]])$

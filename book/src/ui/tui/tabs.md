@@ -14,6 +14,9 @@ The `tabs` widget creates a tabbed interface for organizing content into multipl
 - **highlight_style** - Style for the selected tab title
 - **style** - Base style for unselected tab titles
 - **divider** - A `Span` separating tab titles
+- **padding_left**, **padding_right** - Optional `Line` padding around each tab title
+- **size** (output) - Inner area left for the selected tab's content below the 1-row tab bar; pass `&mut size` where `size: tui::Size`
+- **tabs** (positional `&Array<(Line, Tui)>`) - Tab title and content pairs
 
 ## Examples
 

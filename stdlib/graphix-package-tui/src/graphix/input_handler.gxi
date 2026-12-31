@@ -166,3 +166,4 @@ val input_handler: fn(
 /// body, `|e: Event| on_press(e, |k| select k.code { .. })`, or a part
 /// of one.
 val on_press: fn(e: Event, f: fn(k: KeyEvent) -> [`Stop, `Continue] throws 'e) -> [`Stop, `Continue] throws 'e;
+// ANCHOR_END: handler

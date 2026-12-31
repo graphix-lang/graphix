@@ -333,8 +333,8 @@ its own state and the variables it captures are live, as an asynchronous
 builtin's subscription or socket is. So what a run must agree on, it
 passes as arguments. A run sees its own effects: a statement is entered
 after the writes before it have landed, so it reads them, a function's
-writes included. <code>live</code> means nothing outside a seq and is refused
-there.</p>
+writes included. <code>live</code> is only legal inside <code>seq</code>/<code>seqq</code> and <code>on</code> blocks
+and is refused everywhere else.</p>
 <h2 id="call-inputs"><a class="header" href="#call-inputs">Call inputs</a></h2>
 <p>In both forms, each call waits until all its explicit arguments are
 present, then samples them together with <code>~!</code> and issues once. This gives

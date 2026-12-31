@@ -172,6 +172,12 @@ val text: fn(
 ) -&gt; Tui;
 </code></pre>
 <p>The <code>text</code> widget uses <code>Style</code>, <code>Line</code>, <code>Span</code>, <code>Color</code>, <code>Modifier</code> and <code>Alignment</code>. They are the <code>tui</code> package's own types, declared at its root, so they are imported from <code>tui</code> (<code>use tui::{Line, Style, line, span}</code>); <code>tui::style</code> is the function that builds a <code>Style</code>, not a module. The <a href="style.html">style</a> page describes them.</p>
+<h2 id="parameters"><a class="header" href="#parameters">Parameters</a></h2>
+<ul>
+<li><strong>style</strong> (<code>&amp;Style</code>) - Base style for the text</li>
+<li><strong>alignment</strong> (<code>&amp;[Alignment, null]</code>) - Text alignment: <code>`Left</code>, <code>`Center</code>, or <code>`Right</code></li>
+<li><strong>lines</strong> (positional <code>&amp;[Array&lt;Line&gt;, string]</code>) - Text content to display</li>
+</ul>
 <h2 id="text-hierarchy"><a class="header" href="#text-hierarchy">Text Hierarchy</a></h2>
 <ul>
 <li><strong>Span</strong>: A single segment of text with a single style</li>
@@ -238,7 +244,7 @@ text(&amp;[
 <p><img src="./media/text_alignment.png" alt="Text Alignment" /></p>
 <h2 id="color-support"><a class="header" href="#color-support">Color Support</a></h2>
 <ul>
-<li><strong>Named colors</strong>: <code>Red</code>, <code>Green</code>, <code>Blue</code>, <code>Yellow</code>, <code>Magenta</code>, <code>Cyan</code>, <code>White</code>, <code>Black</code>, <code>Gray</code>, <code>DarkGray</code>, and <code>Light*</code> variants</li>
+<li><strong>Named colors</strong>: <code>Reset</code>, <code>Red</code>, <code>Green</code>, <code>Blue</code>, <code>Yellow</code>, <code>Magenta</code>, <code>Cyan</code>, <code>White</code>, <code>Black</code>, <code>Gray</code>, <code>DarkGray</code>, and <code>Light*</code> variants</li>
 <li><strong>Indexed colors</strong>: <code>Indexed(202)</code> for 256-color palette</li>
 <li><strong>RGB colors</strong>: <code>Rgb({r: 255, g: 100, b: 50})</code> for true color</li>
 </ul>

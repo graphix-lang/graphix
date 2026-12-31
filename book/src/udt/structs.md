@@ -80,8 +80,8 @@ A functional update over such a union replaces that field in every member.
 
 ## Mutability and Functional Update
 
-Structs are not mutable, like everything else in Graphix. However There is a
-quick way create a new struct from an existing struct with only some fields
+Structs are not mutable, like everything else in Graphix. However, there is a
+quick way to create a new struct from an existing struct with only some fields
 changed. This is called functional struct update syntax. For example,
 
 ```graphix,fragment
@@ -117,10 +117,11 @@ Because structs are array backed, they are also memory pooled, and so
 making a new struct does not usually allocate any memory, but instead
 reuses objects from the pool.
 
-Data carries no marker. A writer (the network, `json`, `toml`, `pack`)
-writes a struct as its sorted array of pairs, so the field names travel
-with the values and nothing is lost; a `cast` or a typed read builds the
-struct from the pairs again.
+Unmarked netidx data (`sys::net`) carries no marker and writes a struct
+as its sorted array of `[field, value]` pairs, so the field names travel
+with the values and a `cast` or typed read rebuilds the struct. `json`
+and `toml` write a struct as a JSON object or TOML table, and `pack` and
+`db` preserve the struct kind marker directly on the wire.
 
 The `cast` operator can cast an unsorted array of pairs where the first element
 is a string to a struct type. For example,

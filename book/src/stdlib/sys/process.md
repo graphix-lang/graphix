@@ -4,7 +4,7 @@ The `sys::process` module starts and manages local child processes. A
 child stream redirected to `` `Pipe `` is the parent's end of the pipe,
 a type per direction: `ChildStdin` implements the [sys::io](io.md)
 `Write` and `Close` traits, `ChildStdout` and `ChildStderr` implement
-`Read`, `Lines` and `Close`.
+`Read`, `Lines`, `BufRead` and `Close`.
 
 ```graphix
 {{#include ../../../../stdlib/graphix-package-sys/src/graphix/process.gxi}}
@@ -40,7 +40,6 @@ Example:
 
 ```graphix
 {
-  use opt;
   let options = sys::process::options(
     #args: ["-c", "printf hello"],
     #stdio: sys::process::stdio(#stdout: `Pipe, #stderr: `Inherit),

@@ -166,7 +166,7 @@ arguments before any non labeled arguments.</p>
 either labeled argument in either order. e.g. <code>f(#lbl2, #lbl1, a)</code>.</p>
 <pre><code class="language-graphix ignore">let f = |#opt = null, a| ...
 </code></pre>
-<p><code>opt</code> need not be specifed when <code>f</code> is called, if it isn't specified then it
+<p><code>opt</code> need not be specified when <code>f</code> is called, if it isn't specified then it
 will be <code>null</code>. e.g. <code>f(2)</code> is a valid way to call <code>f</code>. You can also apply type
 constraints to labeled and optional arguments.</p>
 <pre><code class="language-graphix ignore">let f = |#opt: [i64, null] = null, a| ..
@@ -177,12 +177,12 @@ argument's type, and when that type is a declared type variable, the
 variable's constraint. So <code>'a: [Int, Float] |#start: 'a = 0.0, x: 'a|</code>
 is fine; a call that omits <code>start</code> takes <code>'a</code> from the default, and a
 call that passes <code>#start: 1</code> takes it from the call.</p>
-<p>A default that returns an enclosing function's open type requires a closed
-parameter type. Annotate the enclosing parameter (<code>|z: i64|</code>) or the
-defaulted parameter (<code>|#d: i64 = z, x|</code>). An unannotated factory such as
-<code>|z| { let g = |#d = z, x| (d, x); g }</code> is refused, as is a default
-like <code>#d: Array&lt;'q&gt; = [z]</code>: a call cannot safely infer the enclosing
-function's type from an omitted argument.</p>
+<p>A labeled default may read an enclosing function's parameter, annotated
+or not: <code>|z| { let g = |#d = z, x| (d, x); g }</code> checks, and the default
+takes the type the factory was passed. By contrast, a generic inner
+function — one that declares its own type variable, such as
+<code>#d: Array&lt;'q&gt; = [z]</code> — cannot capture an undecided outer binding <code>z</code>,
+so annotate <code>z</code> (or declare <code>'q</code> on the enclosing function).</p>
 <p>A type variable the enclosing function declares is closed, since each
 call of that function fixes it: <code>|z: 'a| { let g = |#d: 'a = z, y: i64| d; g(1) }</code> is fine, as are <code>#d: Array&lt;'a&gt; = [z]</code> and an unannotated <code>#d = z</code>,
 which takes the type <code>'a</code>. Such a default must fit its parameter whatever

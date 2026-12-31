@@ -205,7 +205,7 @@ val clear: fn(trigger: Any) -&gt; Result&lt;null, `ClipboardError(string)&gt;
 <ul>
 <li><strong>clear</strong> — clears all clipboard contents.</li>
 </ul>
-<p>All read functions take an <code>Any</code> argument as an event trigger — they execute when the trigger fires. All functions return <code>Result</code> types that may contain a <code>ClipboardError</code>.</p>
+<p>All read functions and <code>clear</code> take an <code>Any</code> argument as an event trigger — they execute when the trigger fires. All functions return <code>Result</code> types that may contain a <code>`ClipboardError(string)</code>.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <pre><code class="language-graphix">use gui::{
   clipboard, window,

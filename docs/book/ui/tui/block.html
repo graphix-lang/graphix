@@ -231,11 +231,18 @@ val block: fn(
 <ul>
 <li><strong>border</strong> - Which sides have a border: <code>`All</code>, <code>`None</code>, or an array of sides, e.g. <code>&amp;[`Top, `Left]</code> (one side alone is still an array, <code>&amp;[`Top]</code>)</li>
 <li><strong>border_style</strong> - Style for the border</li>
-<li><strong>merge_borders</strong> - Strategy for merging borders of adjacent blocks: <code>Replace</code>, <code>Exact</code>, or <code>Fuzzy</code></li>
-<li><strong>title</strong> - Line displayed at the top of the block</li>
-<li><strong>title_bottom</strong> - Line displayed at the bottom of the block</li>
+<li><strong>border_type</strong> - Line style for borders: <code>`Plain</code>, <code>`Rounded</code>, <code>`Double</code>, <code>`Thick</code>, <code>`QuadrantInside</code>, or <code>`QuadrantOutside</code></li>
+<li><strong>merge_borders</strong> - Strategy for merging borders of adjacent blocks: <code>`Replace</code>, <code>`Exact</code>, or <code>`Fuzzy</code></li>
+<li><strong>padding</strong> - Interior padding <code>{ bottom, left, right, top }</code></li>
+<li><strong>title</strong> - Title <code>Line</code> (placed according to <code>#title_position</code>, top by default)</li>
+<li><strong>title_top</strong> - <code>Line</code> pinned to the top border</li>
+<li><strong>title_bottom</strong> - <code>Line</code> pinned to the bottom border</li>
+<li><strong>title_style</strong> - Style applied to titles</li>
+<li><strong>title_position</strong> - Position for <code>#title</code>: <code>`Top</code> or <code>`Bottom</code></li>
+<li><strong>title_alignment</strong> - Alignment for titles: <code>`Left</code>, <code>`Center</code>, or <code>`Right</code></li>
 <li><strong>style</strong> - Style for the block's interior</li>
 <li><strong>size</strong> (output) - Inner area the child is drawn in (inside borders and padding); pass <code>&amp;mut size</code> where <code>size: tui::Size</code></li>
+<li><strong>child</strong> (positional <code>&amp;Tui</code>) - The widget rendered inside the block</li>
 </ul>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>

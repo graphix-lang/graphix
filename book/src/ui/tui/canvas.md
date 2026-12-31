@@ -14,6 +14,7 @@ The `canvas` widget provides a low-level drawing surface for custom graphics. Yo
 - **marker** - Marker type, one of `Dot`, `Block`, `Bar`, `Braille`, `HalfBlock`, `Quadrant`, `Sextant`, `Octant`; `Braille` by default
 - **x_bounds** - X-axis range with `min` and `max` fields (required)
 - **y_bounds** - Y-axis range with `min` and `max` fields (required)
+- **shapes** (positional `&Array<&CanvasShape>`) - Reference to an array of shape references (e.g. `&[&shape1, &shape2]`)
 
 ## Shape Types
 
@@ -78,9 +79,10 @@ The `canvas` widget provides a low-level drawing surface for custom graphics. Yo
 
 ## Marker Comparison
 
-- **Braille**: Highest resolution, smoothest curves, best for detailed graphics
+- **Braille**: Highest resolution (2x4 dots per cell), smoothest curves, best for detailed graphics
 - **Dot**: Fast rendering, lower resolution, good for simple shapes
 - **Block**: High contrast, blocky appearance, good for filled areas
+- **Bar**, **HalfBlock**, **Quadrant**, **Sextant**, **Octant**: Intermediate block/sub-cell resolutions (see [Chart Markers](chart.md#marker-comparison))
 
 ## Coordinate System
 

@@ -524,9 +524,11 @@ A method's `let` takes the signature as its annotation, where it writes
 none, whatever its value is but a read of a binding: past parentheses
 and a block's final expression, a name, or a field or tuple of one
 (`signature_of`, `reads_binding`). That one is typed as a `let` of the
-read is, so a read of a generalized binding (`let put = s.g`, a default
-`= s.g`) forwards its scheme and each call copies it, as a `val`
-implemented so does. `implements` then holds the binding's own type to
+read is, so a read of a generalized binding (`let put = f`)
+forwards its scheme and each call copies it, as a `val`
+implemented so does (a field read like `s.g` is a monomorphic instance
+and is refused under a polymorphic method, as `book/src/udt/traits.md`
+says). `implements` then holds the binding's own type to
 the declaration, which may be less general but not wider (a wider
 result, a narrower `self`), as a `val`'s may not; the refusal says so
 and names the lambda, which takes the declared type

@@ -20,15 +20,18 @@ The `bar_chart` widget displays categorical data as bars, vertical by default (`
 - **bar_style** - Default style for every bar
 - **label_style** - Style for the bar and group labels
 - **value_style** - Default style for the values drawn on the bars
+- **data** (positional `&Array<BarGroup>`) - Groups of bars to render
 
 ### bar_group
 - **label** - Line labeling the group (displayed below bars)
+- **bars** (positional `Array<Bar>`) - Bars in this group (plain array, not `&`)
 
 ### bar
 - **style** - Style for the bar
 - **label** - Line labeling the bar
 - **text_value** - String displayed above the bar (defaults to the numeric value)
 - **value_style** - Style for this bar's value
+- **value** (positional `&i64`) - Numeric bar height
 
 ## Examples
 
