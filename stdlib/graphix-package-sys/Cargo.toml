@@ -65,4 +65,4 @@ arcstr = { workspace = true }
 tempfile = { workspace = true }
 
 [build-dependencies]
-graphix-ast-pack = { path = "../../graphix-ast-pack" }
+graphix-ast-pack = { version = "1.0.0", path = "../../graphix-ast-pack" }
