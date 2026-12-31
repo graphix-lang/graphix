@@ -1,8 +1,15 @@
 [package]
 name = "graphix-ast-pack"
 version = "1.0.0"
+authors = ["Eric Stokes <eestokes@pm.me>"]
 edition = "2024"
+homepage = "https://graphix-lang.github.io/graphix"
+repository = "https://github.com/graphix-lang/graphix"
 description = "Build-time helper that packs a package's graphix source into a pre-parsed AST blob"
+documentation = "https://docs.rs/graphix-ast-pack"
+readme = "../README.md"
+license = "MIT"
+categories = ["network-programming", "compilers", "gui"]
 
 [dependencies]
 graphix-types = { version = "1.0.0", path = "../graphix-types" }
