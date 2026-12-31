@@ -1,0 +1,58 @@
+// (rev1235-01) A step's `select` whose value nothing uses: fused code leaves it out,
+// and the step is then taken to have read every arm of it, not the taken one.
+// Each result is what the next step's `live(once(..))` got; only an arm that was
+// taken spends the event. Run it fused and with --no-fusion:
+//   graphix --no-cache FILE              353d354b3 (100, 100, 1000, 2, 2, 2)
+//                                        14f57518b (200, 200, 2000, 2, 2, 2)
+//   graphix --no-cache --no-fusion FILE  both      (100, 200, 1000, 1, 2, 1)
+let mut step = 0;
+step <- select step { s if s < 40 => s + 1, _ => never() };
+let mut x = 0;
+x <- select step { 6 => 1, 18 => 2, _ => never() };
+let fs = {
+    let mut f: fn(i64) -> i64 = never();
+    f <- select step { 5 => |v: i64| v + 100, 17 => |v: i64| v + 200, _ => never() };
+    f
+};
+let (x1, x2) = (1000, 2000);
+let rs = {
+    let mut r: &i64 = never();
+    r <- select step { 5 => &x1, 17 => &x2, _ => never() };
+    r
+};
+let go = select step { 10 => 1, _ => never() };
+let five = 5;
+let unused = |f: fn(i64) -> i64, v: i64| v;
+let fn_untaken = seq go {
+    let a = unused(select five { 2 => live(fs), _ => |v: i64| v }, 0);
+    let b = live(once(fs));
+    b(a)
+};
+let fn_taken = seq go {
+    let a = unused(select five { 5 => live(fs), _ => |v: i64| v }, 0);
+    let b = live(once(fs));
+    b(a)
+};
+let ref_untaken = seq go {
+    let a = 0 + { let u = select five { 2 => live(rs), _ => &x1 }; 0 };
+    let b = live(once(rs));
+    *b + a
+};
+let int_untaken = seq go {
+    let a = 0 + { let u = select five { 2 => live(x), _ => 1 }; 0 };
+    let b = live(once(x));
+    b + a
+};
+let int_taken = seq go {
+    let a = 0 + { let u = select five { 5 => live(x), _ => 1 }; 0 };
+    let b = live(once(x));
+    b + a
+};
+let guard_unasked = seq go {
+    let a = 0 + { let u = select five { 5 => 1, n if live(x) > n => 2, _ => 3 }; 0 };
+    let b = live(once(x));
+    b + a
+};
+let done = select step { 39 => 1, _ => never() };
+println(done ~ "([fn_untaken], [fn_taken], [ref_untaken], [int_untaken], [int_taken], [guard_unasked])");
+sys::exit(done ~ 0)

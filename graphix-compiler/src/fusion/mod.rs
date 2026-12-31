@@ -3106,6 +3106,33 @@ pub(crate) fn effect_blocker(node: &Node) -> Option<&'static str> {
             Some("module statement is structure, not computation")
         }
         NodeView::Impl(_) => Some("impl statement is structure, not computation"),
+        // CR claude for claude: [bug/medium] A seq step's select with `live_arms` can
+        // still go into a kernel when nothing uses its value, and the kernel then
+        // counts every arm's reads, not the taken one's. `Select::emit_clif` refuses
+        // such a select, but codegen never reaches it as the argument of a function
+        // parameter the callee ignores (`skipped` in `emit/call.rs`) or in a dead
+        // `let` (`block_live`), since `stmt_subtree_effect_free` finds no effect in
+        // it. A kernel's reads are fixed when `kernel_node` builds it, every arm's,
+        // where the select itself reports its taken arm's alone under
+        // `wake::external_refs`. So an arm that was not taken spends the event, and
+        // the next step's `live(once(..))` waits for another. For `seq go { let a =
+        // unused(select five { 2 => live(fs), _ => |v: i64| v }, 0); let b =
+        // live(once(fs)); b(a) }` the node-walk answers 100 at the first event and
+        // fused code 200 at the second.
+        // For function and reference reads this is new in 14f57518b: `extra_refs`
+        // reports arms the kernel used to leave out, so a program whose untaken arm
+        // reads one was right on 353d354b3 and is wrong now, while the taken arm
+        // (what the soak found) was wrong and is right. For reads that are kernel
+        // inputs (an i64) it is older and unchanged.
+        // Of 284 random seq programs of this kind 353d354b3 gets 93 wrong and
+        // 14f57518b 6.
+        // Tried: naming a `live_arms` select here, so the region is refused and the
+        // select stays in the node-walk as design/seq_blocks.md says. That is 4 lines
+        // and an accessor; 240 random programs then all agree, and fusecheck's
+        // manifest does not change. With a test, cold and warm:
+        // repro/rev1235-trial-fixes.diff.
+        // probe: design/review-2026-12-26/repro/rev1235-01-unused-step-select.gx
+        // (rev1235-01)
         _ => None,
     }
 }
