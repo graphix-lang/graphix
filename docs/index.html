@@ -5,58 +5,51 @@
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <meta
             name="description"
-            content="Graphix - A reactive dataflow programming language with strong static typing, perfect for building reactive UIs and network applications."
+            content="Graphix 1.0 — A statically-typed reactive dataflow programming language with Cranelift JIT fusion, automatic parallel evaluation, traits, structured reactivity, and TUI/GUI frameworks."
         />
         <meta
             name="keywords"
-            content="graphix, dataflow, reactive programming, functional programming, static typing, TUI, terminal UI, GUI, graphical UI"
+            content="graphix, dataflow, reactive programming, functional programming, static typing, cranelift, jit, TUI, GUI, netidx"
         />
 
         <!-- Open Graph / Social Media -->
         <meta property="og:type" content="website" />
-        <meta
-            property="og:url"
-            content="https://graphix-lang.github.io/graphix/"
-        />
-        <meta
-            property="og:title"
-            content="Graphix - Reactive Dataflow Programming"
-        />
+        <meta property="og:url" content="https://graphix-lang.github.io/graphix/" />
+        <meta property="og:title" content="Graphix 1.0 — Reactive Dataflow at Native Speed" />
         <meta
             property="og:description"
-            content="A statically-typed functional language where changes propagate automatically through the dataflow graph."
+            content="A statically-typed functional dataflow language with Cranelift JIT compilation, auto-parallelism, traits, structured reactivity, and a live debugger."
         />
-        <meta
-            property="og:image"
-            content="https://graphix-lang.github.io/graphix/graphix-icon.svg"
+        <meta property="og:image" content="https://graphix-lang.github.io/graphix/graphix-icon.svg" />
+
+        <title>Graphix 1.0 — Reactive Dataflow Programming</title>
+
+        <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+        <link rel="icon" type="image/png" href="favicon.png" />
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+        <link
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+            rel="stylesheet"
         />
-
-        <title>Graphix - Reactive Dataflow Programming</title>
-
-        <link rel="icon" type="image/svg+xml" href="graphix-icon.svg" />
         <link rel="stylesheet" href="assets/css/landing.css" />
     </head>
     <body>
-        <!-- Animated Background -->
-        <div class="background">
-            <div class="orb orb-1"></div>
-            <div class="orb orb-2"></div>
-            <div class="orb orb-3"></div>
-        </div>
+        <div class="background" aria-hidden="true"></div>
 
         <!-- Header -->
         <header class="header">
             <div class="container">
                 <div class="header-content">
-                    <a href="/" class="logo">
-                        <img
-                            src="graphix-logo-full.svg"
-                            alt="Graphix"
-                            height="40"
-                        />
+                    <a href="./" class="logo" aria-label="Graphix Home">
+                        <img src="graphix-logo-full.svg" alt="Graphix" height="42" />
                     </a>
-                    <nav class="nav">
-                        <a href="book/" class="nav-link">Documentation</a>
+                    <nav class="nav" aria-label="Primary">
+                        <a href="#dataflow" class="nav-link">How It Works</a>
+                        <a href="#features" class="nav-link">Features</a>
+                        <a href="#showcase" class="nav-link">Showcase</a>
+                        <a href="#examples" class="nav-link">Examples</a>
+                        <a href="book/" class="nav-link">The Book</a>
                         <a
                             href="https://github.com/graphix-lang/graphix"
                             class="nav-link"
@@ -71,72 +64,100 @@
                             rel="noopener"
                             >Discord</a
                         >
+                        <a href="#getting-started" class="nav-link-accent">Install 1.0</a>
                     </nav>
                 </div>
             </div>
         </header>
 
         <main>
-            <!-- Hero Section -->
+            <!-- Hero -->
             <section class="hero">
                 <div class="container">
                     <div class="hero-content">
                         <div class="hero-text">
+                            <a
+                                href="https://github.com/graphix-lang/graphix/blob/main/CHANGELOG.md"
+                                class="release-pill"
+                                target="_blank"
+                                rel="noopener"
+                            >
+                                <span class="release-pill-tag">v1.0</span>
+                                <span>Cranelift JIT · Parallel Eval · Traits · Live Debugger</span>
+                            </a>
                             <h1 class="hero-title">
-                                Build Reactive UIs with Dataflow
+                                Reactive Dataflow.<br />
+                                <span class="gradient-text">Compiled to Native Speed.</span>
                             </h1>
                             <p class="hero-subtitle">
-                                A statically-typed functional language where
-                                changes propagate automatically
+                                A statically-typed functional language where reactivity is built
+                                into the semantics — not bolted on as a library.
                             </p>
                             <p class="hero-body">
-                                Unlike React or Vue where reactivity is a
-                                library bolted onto the language, Graphix is
-                                reactive at the language level. Every expression
-                                compiles to a node in a live dataflow graph —
-                                change any input and updates flow through
-                                automatically.
+                                Every expression compiles to a live dataflow graph with
+                                bounds-based inference, traits, nominal abstract types, and
+                                structured reactivity (<code>seq</code>, <code>on</code>,
+                                <code>fresh</code>). Pure graphs and loops JIT-compile with
+                                Cranelift and evaluate in parallel across cores.
                             </p>
                             <div class="hero-cta">
-                                <a href="book/" class="btn btn-primary"
-                                    >Read the Docs</a
-                                >
+                                <a href="book/" class="btn btn-primary">Read the Book</a>
+                                <a href="#examples" class="btn btn-secondary">Explore 1.0 Code</a>
                                 <a
-                                    href="book/ui/overview.html"
+                                    href="https://github.com/graphix-lang/graphix"
                                     class="btn btn-secondary"
-                                    >View Examples</a
+                                    target="_blank"
+                                    rel="noopener"
+                                    >GitHub</a
                                 >
                             </div>
+                            <div class="hero-install">
+                                <span class="prompt">$</span>
+                                <span class="cmd">cargo install graphix-shell</span>
+                                <button
+                                    type="button"
+                                    class="copy-btn"
+                                    data-copy="cargo install graphix-shell"
+                                >
+                                    Copy
+                                </button>
+                            </div>
                         </div>
+
                         <div class="hero-demo">
-                            <div class="code-window">
+                            <div class="code-window bracketed">
                                 <div class="code-header">
-                                    <div class="code-dots">
-                                        <span></span>
-                                        <span></span>
-                                        <span></span>
+                                    <div class="code-header-left">
+                                        <div class="code-dots" aria-hidden="true">
+                                            <span></span><span></span><span></span>
+                                        </div>
+                                        <span class="code-title">overview_first.gx</span>
                                     </div>
-                                    <span class="code-title"
-                                        >overview_first.gx</span
+                                    <button
+                                        type="button"
+                                        class="copy-btn"
+                                        data-copy-target="hero-code"
                                     >
+                                        Copy
+                                    </button>
                                 </div>
-                                <pre><code><span class="keyword">use</span> tui::{line, style, block::block, text::text};
+                                <pre><code id="hero-code"><span class="kw">use</span> tui::{line, style, block::block, text::text};
 
-<span class="keyword">let</span> counter = count(sys::time::timer(duration:<span class="number">1.</span>s, <span class="boolean">true</span>));
+<span class="kw">let</span> counter = <span class="fn">count</span>(sys::time::<span class="fn">timer</span>(duration:<span class="num">1.s</span>, <span class="bool">true</span>));
 
-<span class="keyword">let</span> content = text(<span class="operator">&amp;</span><span class="string">"Counter: [counter]"</span>);
+<span class="kw">let</span> content = <span class="fn">text</span>(<span class="op">&amp;</span><span class="str">"Counter: [counter]"</span>);
 
-block(
-  <span class="operator">#</span>border: <span class="operator">&amp;</span>`All,
-  <span class="operator">#</span>title: <span class="operator">&amp;</span>line(<span class="string">"My First TUI"</span>),
-  <span class="operator">#</span>style: <span class="operator">&amp;</span>style(<span class="operator">#</span>fg: `Green),
-  <span class="operator">&amp;</span>content
+<span class="fn">block</span>(
+  <span class="op">#</span>border: <span class="op">&amp;</span><span class="tag">`All</span>,
+  <span class="op">#</span>title: <span class="op">&amp;</span><span class="fn">line</span>(<span class="str">"My First TUI"</span>),
+  <span class="op">#</span>style: <span class="op">&amp;</span><span class="fn">style</span>(<span class="op">#</span>fg: <span class="tag">`Green</span>),
+  <span class="op">&amp;</span>content
 )</code></pre>
                             </div>
                             <div class="demo-image">
                                 <img
                                     src="book/ui/tui/media/overview_first.gif"
-                                    alt="Reactive counter demo"
+                                    alt="Reactive terminal counter running in Graphix"
                                     loading="eager"
                                 />
                             </div>
@@ -145,350 +166,1052 @@ block(
                 </div>
             </section>
 
-            <!-- Features Section -->
-            <section class="features">
+            <!-- 1.0 Scale Strip -->
+            <section class="stats-strip" aria-label="Graphix 1.0 highlights">
                 <div class="container">
-                    <h2 class="section-title">Key Features</h2>
-                    <div class="features-grid">
-                        <div class="feature-card">
-                            <div class="feature-icon">⚡</div>
-                            <h3 class="feature-title">Reactive Dataflow</h3>
-                            <p class="feature-description">
-                                Changes propagate automatically through the
-                                dataflow graph. No manual state management or
-                                update logic needed.
-                            </p>
-                        </div>
-                        <div class="feature-card">
-                            <div class="feature-icon">🔒</div>
-                            <h3 class="feature-title">Strong Static Typing</h3>
-                            <p class="feature-description">
-                                Type inference with structural type discipline
-                                catches errors at compile time. Parametric
-                                polymorphism for flexible, type-safe code.
-                            </p>
-                        </div>
-                        <div class="feature-card">
-                            <div class="feature-icon">📊</div>
-                            <h3 class="feature-title">Rich UI Frameworks</h3>
-                            <p class="feature-description">
-                                Terminal UIs with ratatui and graphical UIs with
-                                iced. Charts, tables, widgets, theming, and more
-                                — all with reactive updates.
-                            </p>
-                        </div>
-                        <div class="feature-card">
-                            <div class="feature-icon">λ</div>
-                            <h3 class="feature-title">First-Class Functions</h3>
-                            <p class="feature-description">
-                                Closures, higher-order functions, and pattern
-                                matching. Functional programming meets reactive
-                                dataflow.
-                            </p>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Visual Showcase Section -->
-            <section class="showcase">
-                <div class="container">
-                    <h2 class="section-title">See It In Action</h2>
-                    <p class="section-subtitle">
-                        Terminal and graphical UIs built with Graphix
-                    </p>
-                    <div class="tabs showcase-tabs" data-tab-group="showcase">
-                        <div class="tab-buttons">
-                            <button
-                                class="tab-button active"
-                                data-tab="showcase-tui"
-                            >
-                                Terminal UI
-                            </button>
-                            <button
-                                class="tab-button"
-                                data-tab="showcase-gui"
-                            >
-                                Graphical UI
-                            </button>
-                        </div>
-                    </div>
-                    <div class="tab-pane active" id="showcase-tui" data-tab-group="showcase">
-                    <div class="showcase-grid">
-                        <a
-                            class="showcase-item"
-                            href="book/ui/tui/chart.html"
-                            data-caption="Real-time chart updates"
-                        >
-                            <img
-                                src="book/ui/tui/media/chart_realtime.gif"
-                                alt="Real-time chart"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/tui/table.html"
-                            data-caption="Interactive tables"
-                        >
-                            <img
-                                src="book/ui/tui/media/table_interactive.gif"
-                                alt="Interactive table"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/tui/canvas.html"
-                            data-caption="Dynamic canvas animations"
-                        >
-                            <img
-                                src="book/ui/tui/media/canvas_animated.gif"
-                                alt="Canvas animation"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/tui/browser.html"
-                            data-caption="Navigation and routing"
-                        >
-                            <img
-                                src="book/ui/tui/media/browser_navigation.gif"
-                                alt="Browser navigation"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/tui/gauge.html"
-                            data-caption="Threshold gauges"
-                        >
-                            <img
-                                src="book/ui/tui/media/gauge_threshold.gif"
-                                alt="Gauge with thresholds"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/tui/layout.html"
-                            data-caption="Focus management"
-                        >
-                            <img
-                                src="book/ui/tui/media/layout_focus.gif"
-                                alt="Layout focus"
-                                loading="lazy"
-                            />
-                        </a>
-                    </div>
-                    </div>
-                    <div class="tab-pane" id="showcase-gui" data-tab-group="showcase">
-                    <div class="showcase-grid">
-                        <a
-                            class="showcase-item"
-                            href="book/ui/gui/chart.html"
-                            data-caption="Reactive data visualization"
-                        >
-                            <img
-                                src="book/ui/gui/media/chart.png"
-                                alt="GUI chart"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/gui/slider.html"
-                            data-caption="Interactive sliders"
-                        >
-                            <img
-                                src="book/ui/gui/media/slider.gif"
-                                alt="GUI sliders"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/gui/text_editor.html"
-                            data-caption="Text editor"
-                        >
-                            <img
-                                src="book/ui/gui/media/text_editor.gif"
-                                alt="GUI text editor"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/gui/markdown.html"
-                            data-caption="Markdown rendering"
-                        >
-                            <img
-                                src="book/ui/gui/media/markdown.gif"
-                                alt="GUI markdown"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/gui/mouse_area.html"
-                            data-caption="Mouse interaction"
-                        >
-                            <img
-                                src="book/ui/gui/media/mouse_area.gif"
-                                alt="GUI mouse area"
-                                loading="lazy"
-                            />
-                        </a>
-                        <a
-                            class="showcase-item"
-                            href="book/ui/gui/theming.html"
-                            data-caption="Built-in themes"
-                        >
-                            <img
-                                src="book/ui/gui/media/themes.png"
-                                alt="GUI themes"
-                                loading="lazy"
-                            />
-                        </a>
-                    </div>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Code Examples Section -->
-            <section class="examples">
-                <div class="container">
-                    <h2 class="section-title">Code Examples</h2>
-                    <div class="tabs" data-tab-group="examples">
-                        <div class="tab-buttons">
-                            <button
-                                class="tab-button active"
-                                data-tab="reactive"
-                            >
-                                Reactive Updates
-                            </button>
-                            <button class="tab-button" data-tab="pattern">
-                                Pattern Matching
-                            </button>
-                            <button class="tab-button" data-tab="network">
-                                Network Data
-                            </button>
-                        </div>
-                        <div class="tab-content">
-                            <div class="tab-pane active" id="reactive" data-tab-group="examples">
-                                <div class="code-window">
-                                    <pre><code><span class="keyword">use</span> tui::{line, style, block::block, text::text};
-
-<span class="keyword">let</span> counter = count(sys::time::timer(duration:<span class="number">1.</span>s, <span class="boolean">true</span>));
-
-<span class="keyword">let</span> content = text(<span class="operator">&amp;</span><span class="string">"Counter: [counter]"</span>);
-
-block(
-  <span class="operator">#</span>border: <span class="operator">&amp;</span>`All,
-  <span class="operator">#</span>title: <span class="operator">&amp;</span>line(<span class="string">"My First TUI"</span>),
-  <span class="operator">#</span>style: <span class="operator">&amp;</span>style(<span class="operator">#</span>fg: `Green),
-  <span class="operator">&amp;</span>content
-)</code></pre>
-                                </div>
-                                <p class="example-description">
-                                    <code>sys::time::timer</code> fires every second,
-                                    and <code>count</code> tallies its events
-                                    into a reactive value. <code>counter</code>
-                                    automatically updates whenever the timer
-                                    ticks, and the
-                                    <code>text</code> widget rerenders because
-                                    it depends on it. The
-                                    <code>block</code> widget wraps the content
-                                    with borders, a title, and styling.
-                                </p>
+                    <div class="stats-grid">
+                        <div class="stat-card">
+                            <div class="stat-value">Cranelift JIT</div>
+                            <div class="stat-label">
+                                Native fusion for pure graphs, native lists &amp; tail loops on
+                                Linux, macOS &amp; Windows
                             </div>
-                            <div class="tab-pane" id="pattern" data-tab-group="examples">
-                                <div class="code-window">
-                                    <pre><code><span class="keyword">let</span> status: [i64, string, null] = <span class="number">42</span>;
-
-<span class="keyword">select</span> status {
-  i64 <span class="keyword">as</span> n <span class="keyword">if</span> n <span class="operator">&gt;</span> <span class="number">0</span> <span class="operator">=&gt;</span> <span class="string">"positive number: [n]"</span>,
-  i64 <span class="keyword">as</span> n <span class="operator">=&gt;</span> <span class="string">"non positive number: [n]"</span>,
-  string <span class="keyword">as</span> s <span class="operator">=&gt;</span> <span class="string">"got string: [s]"</span>,
-  null <span class="keyword">as</span> _ <span class="operator">=&gt;</span> <span class="string">"no value"</span>
-}</code></pre>
-                                </div>
-                                <p class="example-description">
-                                    Pattern matching on types with guards. The
-                                    <code>select</code> statement matches on
-                                    which type the variant currently holds. The
-                                    type system ensures all cases are covered.
-                                </p>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-value">Auto-Parallel</div>
+                            <div class="stat-label">
+                                Parallel module checking, codegen &amp; serial-equivalent multi-core
+                                cycle evaluation
                             </div>
-                            <div class="tab-pane" id="network" data-tab-group="examples">
-                                <div class="code-window">
-                                    <pre><code><span class="keyword">use</span> tui::text::text;
-
-<span class="keyword">let</span> value: i64 = sys::net::subscribe(<span class="string">"/sensor/temperature"</span>)<span class="operator">$</span>;
-<span class="keyword">let</span> fahrenheit = (value <span class="operator">*</span> <span class="number">9</span>) <span class="operator">/</span> <span class="number">5</span> <span class="operator">+</span> <span class="number">32</span>;
-
-text(<span class="operator">&amp;</span><span class="string">"Temperature: [fahrenheit]°F"</span>)</code></pre>
-                                </div>
-                                <p class="example-description">
-                                    Subscribe to network data streams with
-                                    <code>sys::net::subscribe</code>. The annotated
-                                    type drives the conversion — no explicit
-                                    <code>cast</code> needed. Values update
-                                    reactively as new data arrives.
-                                </p>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-value">38,800+ Tests</div>
+                            <div class="stat-label">
+                                Hardened by 896 regression pins &amp; continuous multi-host
+                                differential fuzzing
+                            </div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-value">18+ Packages</div>
+                            <div class="stat-label">
+                                TUI, GPU GUI, HTTP, JSON/TOML/Pack, SQLite, embedded ACID DB &amp;
+                                Netidx
                             </div>
                         </div>
                     </div>
                 </div>
             </section>
 
-            <!-- Getting Started Section -->
-            <section class="getting-started">
+            <!-- Interactive Dataflow & JIT Explorer -->
+            <section class="dataflow-section" id="dataflow">
                 <div class="container">
-                    <h2 class="section-title">Getting Started</h2>
-                    <div class="getting-started-content">
-                        <div class="install-steps">
-                            <div class="step">
-                                <div class="step-number">1</div>
-                                <div class="step-content">
-                                    <h3>Install Graphix</h3>
-                                    <div class="terminal">
-                                        <code>cargo install graphix-shell</code>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="step">
-                                <div class="step-number">2</div>
-                                <div class="step-content">
-                                    <h3>Start the REPL</h3>
-                                    <div class="terminal">
-                                        <code>graphix</code>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="step">
-                                <div class="step-number">3</div>
-                                <div class="step-content">
-                                    <h3>Try an Example</h3>
-                                    <div class="terminal">
-                                        <code>let x = 5; x * 2</code>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="install-note">
-                            <p>
-                                Requires Rust and some Linux dependencies. See
-                                the
-                                <a href="book/install.html"
-                                    >installation guide</a
+                    <div class="section-header">
+                        <div class="section-eyebrow">Interactive Model</div>
+                        <h2 class="section-title">Watch a Reactive Cycle Propagate</h2>
+                        <p class="section-subtitle">
+                            Click <strong>Tick Timer</strong> to step the graph one cycle. Toggle
+                            <strong>Cranelift JIT</strong> to see how Graphix fuses pure
+                            expression subtrees into a single native kernel with identical
+                            semantics.
+                        </p>
+                    </div>
+
+                    <div class="dataflow-panel bracketed">
+                        <div class="dataflow-toolbar">
+                            <div class="dataflow-controls">
+                                <button type="button" class="df-btn df-btn-primary" id="df-tick">
+                                    &#9654; Tick Timer
+                                </button>
+                                <button
+                                    type="button"
+                                    class="df-btn"
+                                    id="df-auto"
+                                    aria-pressed="false"
                                 >
-                                for full details.
-                            </p>
-                            <a href="book/" class="btn btn-primary"
-                                >Read Full Documentation</a
+                                    Auto-Tick: Off
+                                </button>
+                                <button
+                                    type="button"
+                                    class="df-btn active"
+                                    id="df-fuse"
+                                    aria-pressed="true"
+                                >
+                                    Cranelift JIT: Fused
+                                </button>
+                            </div>
+                            <div class="dataflow-telemetry">
+                                <span class="telemetry-item"
+                                    >Cycle: <strong class="val-teal" id="df-cycle">1</strong></span
+                                >
+                                <span class="telemetry-item"
+                                    >Output:
+                                    <strong class="val-teal" id="df-output"
+                                        >"20°C -> 68°F"</strong
+                                    ></span
+                                >
+                                <span class="telemetry-item"
+                                    >Walked:
+                                    <strong class="val-amber" id="df-mode"
+                                        >3 nodes (1 native kernel)</strong
+                                    ></span
+                                >
+                            </div>
+                        </div>
+
+                        <div class="dataflow-stage fused" id="df-stage">
+                            <svg
+                                class="dataflow-svg"
+                                viewBox="0 0 920 225"
+                                role="img"
+                                aria-label="Interactive reactive dataflow graph showing timer, count state, arithmetic nodes or fused native kernel, and text widget output"
                             >
+                                <defs>
+                                    <marker
+                                        id="arrow"
+                                        viewBox="0 0 10 10"
+                                        refX="8"
+                                        refY="5"
+                                        markerWidth="6"
+                                        markerHeight="6"
+                                        orient="auto-start-reverse"
+                                    >
+                                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#2c5373" />
+                                    </marker>
+                                    <marker
+                                        id="arrow-hot"
+                                        viewBox="0 0 10 10"
+                                        refX="8"
+                                        refY="5"
+                                        markerWidth="6"
+                                        markerHeight="6"
+                                        orient="auto-start-reverse"
+                                    >
+                                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#00d4b4" />
+                                    </marker>
+                                    <marker
+                                        id="arrow-fb-hot"
+                                        viewBox="0 0 10 10"
+                                        refX="8"
+                                        refY="5"
+                                        markerWidth="6"
+                                        markerHeight="6"
+                                        orient="auto-start-reverse"
+                                    >
+                                        <path d="M 0 1 L 10 5 L 0 9 z" fill="#00b4d8" />
+                                    </marker>
+                                </defs>
+
+                                <!-- Fused Kernel Envelope -->
+                                <rect
+                                    class="df-kernel-box"
+                                    x="338"
+                                    y="22"
+                                    width="380"
+                                    height="136"
+                                    rx="10"
+                                />
+                                <text class="df-kernel-label" x="352" y="42">
+                                    #[native] FusedKernel — Cranelift machine code
+                                </text>
+
+                                <!-- Edges -->
+                                <path
+                                    id="edge-1"
+                                    class="df-edge"
+                                    d="M 148 98 L 182 98"
+                                    marker-end="url(#arrow)"
+                                />
+                                <path
+                                    id="edge-2"
+                                    class="df-edge"
+                                    d="M 314 98 L 352 98"
+                                    marker-end="url(#arrow)"
+                                />
+                                <path
+                                    id="edge-3"
+                                    class="df-edge"
+                                    d="M 454 98 L 478 98"
+                                    marker-end="url(#arrow)"
+                                />
+                                <path
+                                    id="edge-4"
+                                    class="df-edge"
+                                    d="M 578 98 L 602 98"
+                                    marker-end="url(#arrow)"
+                                />
+                                <path
+                                    id="edge-5"
+                                    class="df-edge"
+                                    d="M 704 98 L 748 98"
+                                    marker-end="url(#arrow)"
+                                />
+
+                                <!-- Next-cycle connect feedback edge -->
+                                <path
+                                    id="edge-fb"
+                                    class="df-edge-feedback"
+                                    d="M 278 134 C 278 186, 218 186, 218 136"
+                                    marker-end="url(#arrow)"
+                                />
+                                <text class="df-edge-label" x="249" y="203" text-anchor="middle">
+                                    c &lt;- c + 2 (next cycle)
+                                </text>
+
+                                <!-- Node 1: Timer -->
+                                <g class="df-node" id="node-timer" transform="translate(18, 62)">
+                                    <rect width="130" height="72" rx="8" />
+                                    <text class="df-title" x="14" y="24">sys::time</text>
+                                    <text class="df-sub" x="14" y="40">timer(1.s)</text>
+                                    <text class="df-val" id="val-timer" x="14" y="59">tick #1</text>
+                                </g>
+
+                                <!-- Node 2: State binding -->
+                                <g class="df-node" id="node-count" transform="translate(184, 62)">
+                                    <rect width="130" height="72" rx="8" />
+                                    <text class="df-title" x="14" y="24">let mut c</text>
+                                    <text class="df-sub" x="14" y="40">i64 state</text>
+                                    <text class="df-val" id="val-count" x="14" y="59">20°C</text>
+                                </g>
+
+                                <!-- Node 3: * 9 -->
+                                <g class="df-node fused-child" id="node-mul" transform="translate(354, 62)">
+                                    <rect width="100" height="72" rx="8" />
+                                    <text class="df-title" x="14" y="24">c * 9</text>
+                                    <text class="df-sub" x="14" y="40">i64 mul</text>
+                                    <text class="df-val" id="val-mul" x="14" y="59">180</text>
+                                </g>
+
+                                <!-- Node 4: / 5 -->
+                                <g class="df-node fused-child" id="node-div" transform="translate(480, 62)">
+                                    <rect width="98" height="72" rx="8" />
+                                    <text class="df-title" x="14" y="24">/ 5</text>
+                                    <text class="df-sub" x="14" y="40">i64 div</text>
+                                    <text class="df-val" id="val-div" x="14" y="59">36</text>
+                                </g>
+
+                                <!-- Node 5: + 32 -->
+                                <g class="df-node fused-child" id="node-add" transform="translate(604, 62)">
+                                    <rect width="100" height="72" rx="8" />
+                                    <text class="df-title" x="14" y="24">+ 32</text>
+                                    <text class="df-sub" x="14" y="40">i64 add</text>
+                                    <text class="df-val" id="val-add" x="14" y="59">68°F</text>
+                                </g>
+
+                                <!-- Node 6: UI Output -->
+                                <g class="df-node" id="node-text" transform="translate(750, 62)">
+                                    <rect width="152" height="72" rx="8" />
+                                    <text class="df-title" x="14" y="24">tui::text</text>
+                                    <text class="df-sub" x="14" y="40">reactive view</text>
+                                    <text class="df-val" id="val-text" x="14" y="59">"20°C -> 68°F"</text>
+                                </g>
+                            </svg>
+                        </div>
+
+                        <div class="dataflow-caption">
+                            <span id="df-caption">
+                                Cranelift collapses pure arithmetic <code>(c * 9) / 5 + 32</code>
+                                into one <code>#[native]</code> kernel — same cycle, zero
+                                intermediate node overhead.
+                            </span>
+                            <a href="book/functions/semantics.html" class="example-link"
+                                >Read cycle semantics &rarr;</a
+                            >
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Features Grid -->
+            <section class="features" id="features">
+                <div class="container">
+                    <div class="section-header">
+                        <div class="section-eyebrow">What's in 1.0</div>
+                        <h2 class="section-title">A Complete Reactive Language &amp; Toolchain</h2>
+                        <p class="section-subtitle">
+                            Everything from structured reactive control flow to native codegen,
+                            interactive debugging, and GPU-accelerated UIs ships in one binary.
+                        </p>
+                    </div>
+
+                    <div class="features-grid">
+                        <article class="feature-card">
+                            <div class="feature-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                    <circle cx="5" cy="12" r="2.5"/>
+                                    <circle cx="12" cy="5.5" r="2.5"/>
+                                    <circle cx="12" cy="18.5" r="2.5"/>
+                                    <circle cx="19" cy="12" r="2.5"/>
+                                    <path d="M7.2 10.5L10 7.4M7.2 13.5L10 16.6M14 7.4l2.8 3.1M14 16.6l2.8-3.1"/>
+                                </svg>
+                            </div>
+                            <h3 class="feature-title">Structured Reactivity</h3>
+                            <p class="feature-description">
+                                Compose async steps cleanly with <code>seq</code> / <code>seqq</code>
+                                (<code>await</code>, <code>until</code>, <code>try … with</code>),
+                                clock event handlers with <code>on e { … }</code>, and reset live
+                                subtrees with <code>fresh e { … }</code>.
+                            </p>
+                        </article>
+
+                        <article class="feature-card">
+                            <div class="feature-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                                </svg>
+                            </div>
+                            <h3 class="feature-title">Cranelift JIT &amp; Auto-Parallel</h3>
+                            <p class="feature-description">
+                                Pure expression graphs, native <code>List</code>s, inline collection
+                                loops, and tail recursion compile to native code across Linux,
+                                macOS, and Windows. Independent subtrees fork across cores with
+                                serial-equivalent merge order.
+                            </p>
+                        </article>
+
+                        <article class="feature-card">
+                            <div class="feature-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+                                    <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>
+                                </svg>
+                            </div>
+                            <h3 class="feature-title">Bounds Typing, Traits &amp; <code>let mut</code></h3>
+                            <p class="feature-description">
+                                Rebuilt DAG-scaled constraint solver with structural and nominal
+                                <code>Abstract&lt;T&gt;</code> types, <code>trait</code> /
+                                <code>impl</code> (including higher-kinded <code>Collection</code>),
+                                immutable-by-default bindings, <code>&amp;T</code> /
+                                <code>&amp;mut T</code> place refs, and exhaustive
+                                <code>select</code>.
+                            </p>
+                        </article>
+
+                        <article class="feature-card">
+                            <div class="feature-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                    <polyline points="4 17 10 11 4 5"/>
+                                    <line x1="12" y1="19" x2="20" y2="19"/>
+                                </svg>
+                            </div>
+                            <h3 class="feature-title">Live Debugger, Formatter &amp; LSP</h3>
+                            <p class="feature-description">
+                                Attach <code>graphix debug</code> to running programs to ask
+                                <code>why</code> a value is missing, set <code>break</code> points,
+                                <code>step</code> cycles, or evaluate live. Ships with
+                                <code>graphix fmt</code> and <code>graphix lsp</code> for VS Code,
+                                Neovim, Helix, Emacs, and Zed.
+                            </p>
+                        </article>
+
+                        <article class="feature-card">
+                            <div class="feature-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                    <rect x="3" y="4" width="18" height="16" rx="2"/>
+                                    <line x1="3" y1="9" x2="21" y2="9"/>
+                                    <line x1="9" y1="9" x2="9" y2="20"/>
+                                </svg>
+                            </div>
+                            <h3 class="feature-title">Terminal &amp; GPU-Accelerated UIs</h3>
+                            <p class="feature-description">
+                                Build responsive terminal apps with <code>ratatui</code> (charts,
+                                tables, overlays, forms, terminal suspend) and native desktop GUIs
+                                with <code>iced</code> (virtualized <code>data_table</code>,
+                                sparklines, 2D/3D charts, markdown, canvas, 22 themes).
+                            </p>
+                        </article>
+
+                        <article class="feature-card">
+                            <div class="feature-icon" aria-hidden="true">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                    <ellipse cx="12" cy="5" rx="8" ry="3"/>
+                                    <path d="M4 5v7c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/>
+                                    <path d="M4 12v7c0 1.66 3.58 3 8 3s8-1.34 8-3v-7"/>
+                                </svg>
+                            </div>
+                            <h3 class="feature-title">Batteries Included &amp; Embeddable</h3>
+                            <p class="feature-description">
+                                Trait-based <code>sys::io</code> streams, <code>sys::process</code>,
+                                HTTP, type-directed JSON/TOML/Pack/SQLite, embedded ACID
+                                <code>db</code>, <code>netidx</code> pub/sub &amp; RPC, on-disk
+                                session caching, and a clean Rust embedding API.
+                            </p>
+                        </article>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Visual Showcase -->
+            <section class="showcase" id="showcase">
+                <div class="container">
+                    <div class="section-header">
+                        <div class="section-eyebrow">Visual Showcase</div>
+                        <h2 class="section-title">Terminal &amp; Graphical UIs, Zero Boilerplate</h2>
+                        <p class="section-subtitle">
+                            Real applications rendered directly from Graphix programs — no virtual
+                            DOM diffing, no manual subscription plumbing.
+                        </p>
+                    </div>
+
+                    <div class="pill-tabs" role="tablist" aria-label="UI Showcase">
+                        <button
+                            type="button"
+                            class="pill-tab active"
+                            role="tab"
+                            aria-selected="true"
+                            data-tab-trigger="showcase-gui"
+                            data-tab-group="showcase"
+                        >
+                            Graphical UI (iced)
+                        </button>
+                        <button
+                            type="button"
+                            class="pill-tab"
+                            role="tab"
+                            aria-selected="false"
+                            data-tab-trigger="showcase-tui"
+                            data-tab-group="showcase"
+                        >
+                            Terminal UI (ratatui)
+                        </button>
+                    </div>
+
+                    <div
+                        class="tab-pane active"
+                        id="showcase-gui"
+                        data-tab-group="showcase"
+                        role="tabpanel"
+                    >
+                        <div class="showcase-grid">
+                            <a class="showcase-item" href="book/ui/gui/data_table.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/gui/media/data_table_dashboard.png"
+                                        alt="Virtualized GUI data table dashboard"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Virtualized Data Table</span>
+                                    <span class="showcase-tag">gui::data_table</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/gui/chart.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/gui/media/chart.gif"
+                                        alt="Live reactive GUI chart"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Live Data Visualization</span>
+                                    <span class="showcase-tag">gui::chart</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/gui/data_table.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/gui/media/data_table_sparkline.png"
+                                        alt="Data table with rolling sparkline cells"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Inline Sparkline Columns</span>
+                                    <span class="showcase-tag">sparkline_column</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/gui/slider.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/gui/media/slider.gif"
+                                        alt="Reactive GUI sliders"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Interactive Controls</span>
+                                    <span class="showcase-tag">gui::slider</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/gui/text_editor.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/gui/media/text_editor.gif"
+                                        alt="Reactive GUI text editor"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Multi-Line Text Editor</span>
+                                    <span class="showcase-tag">gui::text_editor</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/gui/theming.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/gui/media/themes.png"
+                                        alt="Built-in and custom GUI themes"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">22 Built-In &amp; Custom Themes</span>
+                                    <span class="showcase-tag">gui::style</span>
+                                </div>
+                            </a>
+                        </div>
+                    </div>
+
+                    <div
+                        class="tab-pane"
+                        id="showcase-tui"
+                        data-tab-group="showcase"
+                        role="tabpanel"
+                    >
+                        <div class="showcase-grid">
+                            <a class="showcase-item" href="book/ui/tui/chart.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/tui/media/chart_realtime.gif"
+                                        alt="Real-time TUI chart"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Real-Time Streaming Charts</span>
+                                    <span class="showcase-tag">tui::chart</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/tui/table.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/tui/media/table_realtime.gif"
+                                        alt="Live updating TUI table"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Live Updating Tables</span>
+                                    <span class="showcase-tag">tui::table</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/tui/canvas.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/tui/media/canvas_animated.gif"
+                                        alt="Animated Braille canvas in TUI"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Animated Braille Canvas</span>
+                                    <span class="showcase-tag">tui::canvas</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/tui/sparkline.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/tui/media/sparkline_rolling.gif"
+                                        alt="Rolling sparkline in TUI"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Rolling Sparklines</span>
+                                    <span class="showcase-tag">tui::sparkline</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/tui/browser.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/tui/media/browser_navigation.gif"
+                                        alt="Interactive Netidx tree browser"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Netidx Tree Browser</span>
+                                    <span class="showcase-tag">tui::browser</span>
+                                </div>
+                            </a>
+                            <a class="showcase-item" href="book/ui/tui/tabs.html">
+                                <div class="showcase-thumb">
+                                    <img
+                                        src="book/ui/tui/media/tabs_navigation.gif"
+                                        alt="Tabbed TUI navigation"
+                                        loading="lazy"
+                                    />
+                                </div>
+                                <div class="showcase-meta">
+                                    <span class="showcase-caption">Tabs &amp; Focus Routing</span>
+                                    <span class="showcase-tag">tui::tabs</span>
+                                </div>
+                            </a>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Code Tour -->
+            <section class="examples" id="examples">
+                <div class="container">
+                    <div class="section-header">
+                        <div class="section-eyebrow">Language Tour</div>
+                        <h2 class="section-title">Expressive, Concise, Checked End-to-End</h2>
+                        <p class="section-subtitle">
+                            Every snippet below builds cleanly under Graphix 1.0 (including
+                            <code>#[native]</code> and <code>#[parallel]</code> verification).
+                        </p>
+                    </div>
+
+                    <div class="tabs">
+                        <div class="tab-buttons" role="tablist" aria-label="Code Examples">
+                            <button
+                                type="button"
+                                class="tab-button active"
+                                role="tab"
+                                aria-selected="true"
+                                data-tab-trigger="ex-seq-on"
+                                data-tab-group="examples"
+                            >
+                                seq &amp; on
+                            </button>
+                            <button
+                                type="button"
+                                class="tab-button"
+                                role="tab"
+                                aria-selected="false"
+                                data-tab-trigger="ex-traits"
+                                data-tab-group="examples"
+                            >
+                                Traits &amp; Abstracts
+                            </button>
+                            <button
+                                type="button"
+                                class="tab-button"
+                                role="tab"
+                                aria-selected="false"
+                                data-tab-trigger="ex-select"
+                                data-tab-group="examples"
+                            >
+                                Exhaustive select
+                            </button>
+                            <button
+                                type="button"
+                                class="tab-button"
+                                role="tab"
+                                aria-selected="false"
+                                data-tab-trigger="ex-native"
+                                data-tab-group="examples"
+                            >
+                                Native JIT &amp; Parallel
+                            </button>
+                            <button
+                                type="button"
+                                class="tab-button"
+                                role="tab"
+                                aria-selected="false"
+                                data-tab-trigger="ex-debug"
+                                data-tab-group="examples"
+                            >
+                                Live Debugger
+                            </button>
+                        </div>
+
+                        <!-- Tab 1: seq & on -->
+                        <div
+                            class="tab-pane active"
+                            id="ex-seq-on"
+                            data-tab-group="examples"
+                            role="tabpanel"
+                        >
+                            <div class="code-window">
+                                <div class="code-header">
+                                    <div class="code-header-left">
+                                        <div class="code-dots" aria-hidden="true">
+                                            <span></span><span></span><span></span>
+                                        </div>
+                                        <span class="code-title">workflow.gx</span>
+                                        <span class="code-badge">structured reactivity</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="copy-btn"
+                                        data-copy-target="code-seq-on"
+                                    >
+                                        Copy
+                                    </button>
+                                </div>
+                                <pre><code id="code-seq-on"><span class="kw">let mut</span> status = <span class="str">"idle"</span>;
+<span class="kw">let mut</span> clicks = <span class="num">0</span>;
+
+<span class="kw">let</span> save = |click: <span class="ty">null</span>| <span class="kw">on</span> click {
+    clicks <span class="op">&lt;-</span> clicks + <span class="num">1</span>;
+    status <span class="op">&lt;-</span> <span class="str">"saving #[clicks]"</span>
+};
+
+<span class="kw">let</span> load = |trigger: <span class="ty">Any</span>| <span class="kw">seq</span> trigger {
+    status <span class="op">&lt;-</span> <span class="str">"loading..."</span>;
+    <span class="kw">try</span> {
+        <span class="kw">let</span> body = sys::fs::<span class="fn">read_all</span>(<span class="str">"config.toml"</span>)<span class="op">?</span>;
+        status <span class="op">&lt;-</span> <span class="str">"loaded"</span>;
+        body
+    } <span class="kw">with</span>(e) {
+        status <span class="op">&lt;-</span> <span class="str">"failed"</span>;
+        <span class="str">"error: [e]"</span>
+    }
+};
+
+(save, load)</code></pre>
+                            </div>
+                            <div class="example-footer">
+                                <p class="example-description">
+                                    <code>on click { … }</code> clocks every outside read to the
+                                    event — eliminating accidental self-loops — while
+                                    <code>seq</code> sequences async I/O and typed
+                                    <code>try … with</code> error handling one step at a time.
+                                </p>
+                                <a href="book/core/seq.html" class="example-link"
+                                    >Seq &amp; On Docs &rarr;</a
+                                >
+                            </div>
+                        </div>
+
+                        <!-- Tab 2: Traits & Abstracts -->
+                        <div
+                            class="tab-pane"
+                            id="ex-traits"
+                            data-tab-group="examples"
+                            role="tabpanel"
+                        >
+                            <div class="code-window">
+                                <div class="code-header">
+                                    <div class="code-header-left">
+                                        <div class="code-dots" aria-hidden="true">
+                                            <span></span><span></span><span></span>
+                                        </div>
+                                        <span class="code-title">units.gx</span>
+                                        <span class="code-badge">nominal + traits</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="copy-btn"
+                                        data-copy-target="code-traits"
+                                    >
+                                        Copy
+                                    </button>
+                                </div>
+                                <pre><code id="code-traits"><span class="kw">type</span> <span class="ty">Meters</span> = <span class="ty">Abstract</span>&lt;<span class="ty">f64</span>&gt;;
+<span class="kw">type</span> <span class="ty">Feet</span> = <span class="ty">Abstract</span>&lt;<span class="ty">f64</span>&gt;;
+
+<span class="kw">trait</span> <span class="ty">Distance</span> {
+    <span class="kw">val</span> meters: <span class="kw">fn</span>(self) <span class="op">-&gt;</span> <span class="ty">f64</span>;
+};
+
+<span class="kw">impl</span> <span class="ty">Distance</span> <span class="kw">for</span> <span class="ty">Meters</span> { <span class="kw">let</span> meters = |self| self.<span class="num">0</span> };
+<span class="kw">impl</span> <span class="ty">Distance</span> <span class="kw">for</span> <span class="ty">Feet</span> { <span class="kw">let</span> meters = |self| self.<span class="num">0</span> * <span class="num">0.3048</span> };
+<span class="kw">impl</span> <span class="ty">Display</span> <span class="kw">for</span> <span class="ty">Meters</span> { <span class="kw">let</span> fmt = |self| <span class="str">"[self.0]m"</span> };
+
+<span class="kw">let</span> total = |a: [<span class="ty">Meters</span>, <span class="ty">Feet</span>], b: [<span class="ty">Meters</span>, <span class="ty">Feet</span>]|
+    <span class="fn">Meters</span>(Distance::<span class="fn">meters</span>(a) + Distance::<span class="fn">meters</span>(b));
+
+<span class="str">"[total(Meters(10.0), Feet(10.0))]"</span>  <span class="cmt">// "13.048m"</span></code></pre>
+                            </div>
+                            <div class="example-footer">
+                                <p class="example-description">
+                                    <code>Abstract&lt;f64&gt;</code> gives nominal identity so
+                                    <code>Meters</code> and <code>Feet</code> can never be mixed up.
+                                    Traits dispatch over union receivers directly, and core
+                                    <code>Display</code> / <code>Eq</code> / <code>Ord</code> /
+                                    <code>Cast</code> integrate everywhere.
+                                </p>
+                                <a href="book/udt/traits.html" class="example-link"
+                                    >Traits Chapter &rarr;</a
+                                >
+                            </div>
+                        </div>
+
+                        <!-- Tab 3: Exhaustive select -->
+                        <div
+                            class="tab-pane"
+                            id="ex-select"
+                            data-tab-group="examples"
+                            role="tabpanel"
+                        >
+                            <div class="code-window">
+                                <div class="code-header">
+                                    <div class="code-header-left">
+                                        <div class="code-dots" aria-hidden="true">
+                                            <span></span><span></span><span></span>
+                                        </div>
+                                        <span class="code-title">events.gx</span>
+                                        <span class="code-badge">exhaustive narrowing</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="copy-btn"
+                                        data-copy-target="code-select"
+                                    >
+                                        Copy
+                                    </button>
+                                </div>
+                                <pre><code id="code-select"><span class="kw">type</span> <span class="ty">Event</span> = [<span class="tag">`Tick</span>(<span class="ty">i64</span>), <span class="tag">`Batch</span>(<span class="ty">Array</span>&lt;<span class="ty">i64</span>&gt;), <span class="tag">`Reset</span>, <span class="tag">`Idle</span>];
+
+<span class="kw">let</span> describe = |ev: <span class="ty">Event</span>| <span class="kw">select</span> ev {
+    <span class="tag">`Tick</span>(n) <span class="kw">if</span> n <span class="op">&gt;</span> <span class="num">100</span> <span class="op">=&gt;</span> <span class="str">"spike: [n]"</span>,
+    <span class="tag">`Tick</span>(n) <span class="op">=&gt;</span> <span class="str">"tick: [n]"</span>,
+    <span class="tag">`Batch</span>([]) <span class="op">=&gt;</span> <span class="str">"empty batch"</span>,
+    <span class="tag">`Batch</span>([head, rest..]) <span class="op">=&gt;</span> <span class="str">"head [head] (+[array::len(rest)] more)"</span>,
+    <span class="tag">`Reset</span> | <span class="tag">`Idle</span> <span class="op">=&gt;</span> <span class="str">"standing by"</span>
+};
+
+<span class="fn">describe</span>(<span class="tag">`Batch</span>([<span class="num">10</span>, <span class="num">20</span>, <span class="num">30</span>]))  <span class="cmt">// "head 10 (+2 more)"</span></code></pre>
+                            </div>
+                            <div class="example-footer">
+                                <p class="example-description">
+                                    <code>select</code> combines algebraic variants, slice ladders,
+                                    guards, and or-patterns with full compile-time exhaustiveness
+                                    and dead-arm checking — no fallback <code>_</code> needed.
+                                </p>
+                                <a href="book/core/select.html" class="example-link"
+                                    >Select Chapter &rarr;</a
+                                >
+                            </div>
+                        </div>
+
+                        <!-- Tab 4: Native JIT & Parallel -->
+                        <div
+                            class="tab-pane"
+                            id="ex-native"
+                            data-tab-group="examples"
+                            role="tabpanel"
+                        >
+                            <div class="code-window">
+                                <div class="code-header">
+                                    <div class="code-header-left">
+                                        <div class="code-dots" aria-hidden="true">
+                                            <span></span><span></span><span></span>
+                                        </div>
+                                        <span class="code-title">compute.gx</span>
+                                        <span class="code-badge">Cranelift JIT + parallel</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="copy-btn"
+                                        data-copy-target="code-native"
+                                    >
+                                        Copy
+                                    </button>
+                                </div>
+                                <pre><code id="code-native"><span class="kw">let rec</span> sum_squares = |n: <span class="ty">i64</span>, acc: <span class="ty">i64</span>| <span class="op">-&gt;</span> <span class="ty">i64</span>
+    <span class="kw">select</span> n {
+        <span class="num">0</span> <span class="op">=&gt;</span> acc,
+        _ <span class="op">=&gt;</span> <span class="fn">sum_squares</span>(n - <span class="num">1</span>, acc + n * n)
+    };
+
+<span class="kw">let</span> fast_sum = <span class="attr">#[native]</span> <span class="fn">sum_squares</span>(<span class="num">10000</span>, <span class="num">0</span>);
+<span class="kw">let</span> roots = <span class="attr">#[parallel]</span> array::<span class="fn">map</span>(
+    array::<span class="fn">init</span>(<span class="num">1000</span>, |i| <span class="fn">cast</span>&lt;<span class="ty">f64</span>&gt;(i)<span class="op">$</span>),
+    |x| math::<span class="fn">sqrt</span>(x)
+);
+
+(fast_sum, array::<span class="fn">len</span>(roots))</code></pre>
+                            </div>
+                            <div class="example-footer">
+                                <p class="example-description">
+                                    <code>#[native]</code> asserts at build time that
+                                    <code>sum_squares</code> compiles to a native Cranelift tail
+                                    loop (constant stack, any depth), while
+                                    <code>#[parallel]</code> forks collection chunks across worker
+                                    threads with exact serial-equivalent results.
+                                </p>
+                                <a href="book/functions/parallel.html" class="example-link"
+                                    >Parallel &amp; JIT Docs &rarr;</a
+                                >
+                            </div>
+                        </div>
+
+                        <!-- Tab 5: Live Debugger -->
+                        <div
+                            class="tab-pane"
+                            id="ex-debug"
+                            data-tab-group="examples"
+                            role="tabpanel"
+                        >
+                            <div class="code-window">
+                                <div class="code-header">
+                                    <div class="code-header-left">
+                                        <div class="code-dots" aria-hidden="true">
+                                            <span></span><span></span><span></span>
+                                        </div>
+                                        <span class="code-title">graphix debug</span>
+                                        <span class="code-badge">live introspection</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="copy-btn"
+                                        data-copy-target="code-debug"
+                                    >
+                                        Copy
+                                    </button>
+                                </div>
+                                <pre><code id="code-debug"><span class="cmt">$ graphix --debug ./app.gx &amp;</span>
+<span class="cmt">$ graphix debug -c 'why total'</span>
+total has no value
+  &lt;- select at app.gx:18 is on arm 1 (never())
+  &lt;- status: [`Loading, `Ready] = `Loading   #412 app.gx:4:5
+
+<span class="cmt">$ graphix debug -c 'break total' -c 'wait' -c 'print total'</span>
+break 1: held after cycle 14: total = 420
+total: i64 = 420    #438 app.gx:18:5, written in cycle 14
+
+<span class="cmt">$ graphix debug -c 'set discount = 0.15' -c 'step' -c 'continue'</span>
+held after cycle 15: discount = 0.15, total = 357
+running</code></pre>
+                            </div>
+                            <div class="example-footer">
+                                <p class="example-description">
+                                    Never guess why a reactive value hasn't fired: ask
+                                    <code>why</code> to trace the live dependency graph back to the
+                                    root cause, pause/step cycles, set breakpoints, or inject live
+                                    values and Graphix expressions over a local socket.
+                                </p>
+                                <a href="book/debugger.html" class="example-link"
+                                    >Debugger Guide &rarr;</a
+                                >
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Engineering Reliability -->
+            <section class="reliability" aria-label="Engineering reliability">
+                <div class="container">
+                    <div class="reliability-grid">
+                        <div class="reliability-card">
+                            <div class="reliability-kicker">Differential Verification</div>
+                            <h3>Five Execution Modes, One Semantics</h3>
+                            <p>
+                                Continuous multi-host fuzzing verifies that the node-walk
+                                interpreter, Cranelift JIT, parallel evaluation, walk pruning, and
+                                warm session-image restore agree on every cycle and every value.
+                            </p>
+                        </div>
+                        <div class="reliability-card">
+                            <div class="reliability-kicker">Fast Startup</div>
+                            <h3>Validated Session Image Cache</h3>
+                            <p>
+                                Compiled packages, program graphs, and native kernels cache on disk
+                                automatically (<code>--warm</code> pre-builds for deployment),
+                                turning subsequent launches into near-instant restores.
+                            </p>
+                        </div>
+                        <div class="reliability-card">
+                            <div class="reliability-kicker">Predictable Execution</div>
+                            <h3>Unbounded &amp; Contained</h3>
+                            <p>
+                                Tail recursion runs in constant stack as native loops; non-tail
+                                recursion scales via heap activations guarded by stack and
+                                activation budgets — and the core runtime is completely
+                                network-free.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Getting Started -->
+            <section class="getting-started" id="getting-started">
+                <div class="container">
+                    <div class="section-header">
+                        <div class="section-eyebrow">Get Started</div>
+                        <h2 class="section-title">Up and Running in Minutes</h2>
+                        <p class="section-subtitle">
+                            Download a prebuilt release binary or install directly from Cargo — one
+                            executable includes the runtime, REPL, debugger, formatter, and LSP.
+                        </p>
+                    </div>
+
+                    <div class="install-grid">
+                        <div class="install-card bracketed">
+                            <h3>Install via Cargo</h3>
+                            <p>
+                                Builds the <code>graphix</code> binary (runtime, REPL,
+                                <code>fmt</code>, <code>lsp</code>, <code>debug</code>, and package
+                                manager) with Rust, <code>clang</code>, OpenSSL, Kerberos, and
+                                <code>pkg-config</code>.
+                            </p>
+                            <div class="terminal-row">
+                                <code>cargo install graphix-shell</code>
+                                <button
+                                    type="button"
+                                    class="copy-btn"
+                                    data-copy="cargo install graphix-shell"
+                                >
+                                    Copy
+                                </button>
+                            </div>
+                            <p>
+                                Or grab prebuilt Linux (<code>x86_64</code>) &amp; macOS
+                                (<code>aarch64</code>) archives from
+                                <a
+                                    href="https://github.com/graphix-lang/graphix/releases"
+                                    target="_blank"
+                                    rel="noopener"
+                                    >GitHub Releases</a
+                                >.
+                            </p>
+                        </div>
+
+                        <div class="install-card bracketed">
+                            <h3>Try the Toolchain</h3>
+                            <p>
+                                Explore interactively in the REPL, type-check scripts without
+                                running them, format canonically, or run with the live debugger.
+                            </p>
+                            <div class="terminal-row">
+                                <code>graphix <span class="cmt"># start the REPL</span></code>
+                                <button type="button" class="copy-btn" data-copy="graphix">
+                                    Copy
+                                </button>
+                            </div>
+                            <div class="terminal-row">
+                                <code>graphix --check app.gx <span class="cmt"># typecheck</span></code>
+                                <button
+                                    type="button"
+                                    class="copy-btn"
+                                    data-copy="graphix --check app.gx"
+                                >
+                                    Copy
+                                </button>
+                            </div>
+                            <div class="terminal-row">
+                                <code>graphix fmt app.gx <span class="cmt"># format</span></code>
+                                <button
+                                    type="button"
+                                    class="copy-btn"
+                                    data-copy="graphix fmt app.gx"
+                                >
+                                    Copy
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="quickstart-bar">
+                        <div class="quickstart-text">
+                            <h3>Ready to dive deeper?</h3>
+                            <p>
+                                Read the full Graphix Book, set up LSP &amp; tree-sitter in your
+                                editor, or embed Graphix in Rust.
+                            </p>
+                        </div>
+                        <div class="quickstart-links">
+                            <a href="book/" class="btn btn-primary">Read the Book</a>
+                            <a href="book/install.html" class="btn btn-secondary">Install Guide</a>
+                            <a href="book/editor.html" class="btn btn-secondary">Editor Setup</a>
                         </div>
                     </div>
                 </div>
@@ -499,16 +1222,20 @@ text(<span class="operator">&amp;</span><span class="string">"Temperature: [fahr
         <footer class="footer">
             <div class="container">
                 <div class="footer-content">
-                    <div class="footer-brand">
-                        <img
-                            src="graphix-logo-full.svg"
-                            alt="Graphix"
-                            height="32"
-                        />
-                    </div>
-                    <nav class="footer-links">
-                        <a href="book/">Documentation</a>
-                        <a href="book/ui/overview.html">Examples</a>
+                    <a href="./" class="logo" aria-label="Graphix Home">
+                        <img src="graphix-logo-full.svg" alt="Graphix" height="34" />
+                    </a>
+                    <nav class="footer-links" aria-label="Footer">
+                        <a href="book/">The Book</a>
+                        <a href="book/ui/overview.html">UI Examples</a>
+                        <a href="book/editor.html">Editor Setup</a>
+                        <a href="book/debugger.html">Debugger</a>
+                        <a
+                            href="https://github.com/graphix-lang/graphix/blob/main/CHANGELOG.md"
+                            target="_blank"
+                            rel="noopener"
+                            >Changelog</a
+                        >
                         <a
                             href="https://github.com/graphix-lang/graphix"
                             target="_blank"
@@ -522,9 +1249,7 @@ text(<span class="operator">&amp;</span><span class="string">"Temperature: [fahr
                             >Discord</a
                         >
                     </nav>
-                    <div class="footer-legal">
-                        <p>Licensed under MIT</p>
-                    </div>
+                    <div class="footer-legal">Graphix 1.0 · MIT License</div>
                 </div>
             </div>
         </footer>
