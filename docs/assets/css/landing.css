@@ -1431,6 +1431,62 @@ code {
     white-space: pre;
 }
 
+.ai-skill-card {
+    max-width: 960px;
+    margin: 0 auto 1.5rem;
+    background: linear-gradient(135deg, rgba(0, 212, 180, 0.09), rgba(13, 26, 38, 0.92) 55%);
+    border: 1px solid rgba(0, 212, 180, 0.34);
+    border-radius: var(--radius-md);
+    padding: 1.65rem 1.75rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1.35rem;
+    min-width: 0;
+}
+
+.ai-skill-content {
+    flex: 1 1 460px;
+    min-width: 0;
+}
+
+.ai-skill-eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--teal);
+    margin-bottom: 0.4rem;
+}
+
+.ai-skill-content h3 {
+    font-size: 1.18rem;
+    font-weight: 680;
+    margin-bottom: 0.45rem;
+    color: var(--text-primary);
+}
+
+.ai-skill-content p {
+    color: var(--text-secondary);
+    font-size: 0.93rem;
+    line-height: 1.65;
+}
+
+.ai-skill-content code {
+    color: var(--teal);
+    background: rgba(8, 18, 28, 0.78);
+    padding: 0.1rem 0.4rem;
+    border-radius: 4px;
+    font-size: 0.85em;
+}
+
+.ai-skill-actions {
+    display: flex;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
 .quickstart-bar {
     max-width: 960px;
     margin: 0 auto;

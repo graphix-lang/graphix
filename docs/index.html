@@ -488,13 +488,13 @@
                                     <line x1="12" y1="19" x2="20" y2="19"/>
                                 </svg>
                             </div>
-                            <h3 class="feature-title">Live Debugger, Formatter &amp; LSP</h3>
+                            <h3 class="feature-title">Debugger, LSP &amp; AI Skill</h3>
                             <p class="feature-description">
-                                Attach <code>graphix debug</code> to running programs to ask
-                                <code>why</code> a value is missing, set <code>break</code> points,
-                                <code>step</code> cycles, or evaluate live. Ships with
-                                <code>graphix fmt</code> and <code>graphix lsp</code> for VS Code,
-                                Neovim, Helix, Emacs, and Zed.
+                                Attach <code>graphix debug</code> to ask <code>why</code> a value is
+                                missing, set <code>break</code> points, or <code>step</code> cycles.
+                                Ships with <code>graphix fmt</code>, <code>graphix lsp</code> (VS
+                                Code, Neovim, Helix, Emacs, Zed), and a test-gated
+                                <a href="#ai-skill">AI coding skill</a>.
                             </p>
                         </article>
 
@@ -1406,6 +1406,38 @@ running</code></pre>
                         </div>
                     </div>
 
+                    <div class="ai-skill-card bracketed" id="ai-skill">
+                        <div class="ai-skill-content">
+                            <div class="ai-skill-eyebrow">Agent Skill · Test-Gated in CI</div>
+                            <h3>Works with Your AI Assistant</h3>
+                            <p>
+                                Graphix is too new to be in most models' training sets — so the repo
+                                ships with a complete, compiler-checked
+                                <code>graphix-lang</code> skill covering reactivity,
+                                <code>seq</code>/<code>on</code>, generics, <code>select</code>,
+                                traits, modules, and UIs. Point Claude Code, Gemini, Codex, or any
+                                skills-compatible coding assistant at it to write idiomatic Graphix
+                                right away.
+                            </p>
+                        </div>
+                        <div class="ai-skill-actions">
+                            <a
+                                href="https://github.com/graphix-lang/graphix/tree/main/ide/skills/graphix-lang"
+                                class="btn btn-primary"
+                                target="_blank"
+                                rel="noopener"
+                                >Get the AI Skill</a
+                            >
+                            <a
+                                href="https://github.com/graphix-lang/graphix/blob/main/ide/skills/graphix-lang/SKILL.md"
+                                class="btn btn-secondary"
+                                target="_blank"
+                                rel="noopener"
+                                >Read SKILL.md</a
+                            >
+                        </div>
+                    </div>
+
                     <div class="quickstart-bar">
                         <div class="quickstart-text">
                             <h3>Ready to dive deeper?</h3>
@@ -1436,6 +1468,12 @@ running</code></pre>
                         <a href="#papers">Papers</a>
                         <a href="book/ui/overview.html">UI Examples</a>
                         <a href="book/editor.html">Editor Setup</a>
+                        <a
+                            href="https://github.com/graphix-lang/graphix/tree/main/ide/skills/graphix-lang"
+                            target="_blank"
+                            rel="noopener"
+                            >AI Skill</a
+                        >
                         <a href="book/debugger.html">Debugger</a>
                         <a
                             href="https://github.com/graphix-lang/graphix/blob/main/CHANGELOG.md"
