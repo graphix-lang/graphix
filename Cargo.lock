@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-ast-pack"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arcstr",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-compiler"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-derive"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-lsp"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-args"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-array"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-core"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2978,7 +2978,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-db"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-gui"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-hbs"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-http"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-json"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-list"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-map"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-pack"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-rand"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-re"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-sqlite"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-str"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-sys"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-toml"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-tui"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-package-xls"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-shell"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-tests"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "graphix-types"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "netidx"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5171,7 +5171,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-activation"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5192,7 +5192,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-core"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arcstr",
@@ -5220,7 +5220,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-derive"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5229,7 +5229,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-netproto"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arcstr",
@@ -5248,7 +5248,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-protocols"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5270,7 +5270,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-tpm"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5285,7 +5285,7 @@ dependencies = [
 
 [[package]]
 name = "netidx-value"
-version = "0.32.0"
+version = "1.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -8717,7 +8717,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-graphix"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "cc",
  "tree-sitter",
