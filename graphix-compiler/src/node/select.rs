@@ -468,6 +468,11 @@ impl Select {
         self.flags.contains(CFlag::Dispatch)
     }
 
+    /// Whether its reads are its taken arm's alone, which a kernel's are not.
+    pub(crate) fn live_arms(&self) -> bool {
+        self.live_arms
+    }
+
     fn with_live_arms(
         arg: Held,
         arms: Vec<(PatternNode, Node)>,

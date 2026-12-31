@@ -2914,3 +2914,107 @@ async fn fused_kernel_preserves_extra_refs_in_seq_warm_image() -> Result<()> {
     )
     .await
 }
+
+const REV1235_01_UNUSED_STEP_SELECT_PROGRAM: &str = r#"{
+    let mut step = 0;
+    step <- select step { s if s < 40 => s + 1, _ => never() };
+    let mut x = 0;
+    x <- select step { 6 => 1, 18 => 2, _ => never() };
+    let fs = {
+        let mut f: fn(i64) -> i64 = never();
+        f <- select step { 5 => |v: i64| v + 100, 17 => |v: i64| v + 200, _ => never() };
+        f
+    };
+    let (x1, x2) = (1000, 2000);
+    let rs = {
+        let mut r: &i64 = never();
+        r <- select step { 5 => &x1, 17 => &x2, _ => never() };
+        r
+    };
+    let go = select step { 10 => 1, _ => never() };
+    let five = 5;
+    let unused = |f: fn(i64) -> i64, v: i64| v;
+    let unused_i64 = |u: i64, v: i64| v;
+    let shape: [i64, f64] = 1;
+    trait ReadLive { val read_live: fn(self) -> i64; };
+    impl ReadLive for i64 { let read_live = |self| self };
+    impl ReadLive for f64 { let read_live = |self| 5 + x };
+
+    let fn_untaken = seq go {
+        let a = unused(select five { 2 => live(fs), _ => |v: i64| v }, 0);
+        let b = live(once(fs));
+        b(a)
+    };
+    let fn_taken = seq go {
+        let a = unused(select five { 5 => live(fs), _ => |v: i64| v }, 0);
+        let b = live(once(fs));
+        b(a)
+    };
+    let ref_untaken = seq go {
+        let a = 0 + { let u = select five { 2 => live(rs), _ => &x1 }; 0 };
+        let b = live(once(rs));
+        *b + a
+    };
+    let int_untaken = seq go {
+        let a = 0 + { let u = select five { 2 => live(x), _ => 1 }; 0 };
+        let b = live(once(x));
+        b + a
+    };
+    let int_taken = seq go {
+        let a = 0 + { let u = select five { 5 => live(x), _ => 1 }; 0 };
+        let b = live(once(x));
+        b + a
+    };
+    let int_arg_untaken = seq go {
+        let a = unused_i64(select five { 2 => live(x), _ => 1 }, 0);
+        let b = live(once(x));
+        b + a
+    };
+    let int_arg_taken = seq go {
+        let a = unused_i64(select five { 5 => live(x), _ => 1 }, 0);
+        let b = live(once(x));
+        b + a
+    };
+    let guard_unasked = seq go {
+        let a = 0 + { let u = select five { 5 => 1, n if live(x) > n => 2, _ => 3 }; 0 };
+        let b = live(once(x));
+        b + a
+    };
+    let trait_untaken = seq go {
+        let a = 0 + { let u = ReadLive::read_live(shape); 0 };
+        let b = live(once(x));
+        b + a
+    };
+    select step {
+        39 => (
+            fn_untaken,
+            fn_taken,
+            ref_untaken,
+            int_untaken,
+            int_taken,
+            int_arg_untaken,
+            int_arg_taken,
+            guard_unasked,
+            trait_untaken,
+        ),
+        _ => never()
+    }
+}"#;
+
+const REV1235_01_UNUSED_STEP_SELECT_EXPECTED: &str =
+    "[i64:100, i64:200, i64:1000, i64:1, i64:2, i64:1, i64:2, i64:1, i64:1]";
+
+run!(
+    rev1235_01_an_unused_step_select_spends_only_its_taken_arm,
+    REV1235_01_UNUSED_STEP_SELECT_PROGRAM,
+    prints(REV1235_01_UNUSED_STEP_SELECT_EXPECTED)
+);
+
+#[tokio::test]
+async fn rev1235_01_unused_step_select_warm_image() -> Result<()> {
+    assert_warm_image_matches(
+        REV1235_01_UNUSED_STEP_SELECT_PROGRAM,
+        REV1235_01_UNUSED_STEP_SELECT_EXPECTED,
+    )
+    .await
+}

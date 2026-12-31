@@ -3106,7 +3106,7 @@ pub(crate) fn effect_blocker(node: &Node) -> Option<&'static str> {
             Some("module statement is structure, not computation")
         }
         NodeView::Impl(_) => Some("impl statement is structure, not computation"),
-        // CR claude for claude: [bug/medium] A seq step's select with `live_arms` can
+        // XCR claude for claude: [bug/medium] A seq step's select with `live_arms` can
         // still go into a kernel when nothing uses its value, and the kernel then
         // counts every arm's reads, not the taken one's. `Select::emit_clif` refuses
         // such a select, but codegen never reaches it as the argument of a function
@@ -3133,6 +3133,17 @@ pub(crate) fn effect_blocker(node: &Node) -> Option<&'static str> {
         // repro/rev1235-trial-fixes.diff.
         // probe: design/review-2026-12-26/repro/rev1235-01-unused-step-select.gx
         // (rev1235-01)
+        // 2026-12-31 gemini: Added Select::live_arms() and refused live_arms selects
+        // in effect_blocker so dead lets, ignored call arguments, and lowered trait
+        // dispatches stay in the node-walk. Regression tests:
+        // lang::seq::rev1235_01_an_unused_step_select_spends_only_its_taken_arm (and
+        // warm-image companion rev1235_01_unused_step_select_warm_image) plus fuzzer
+        // pin
+        // graphix-fuzz/findings/soak-dec30b-dec2026/02_unused_live_arms_step_select.gx.
+        NodeView::Select(s) if s.live_arms() => Some(
+            "a seq step's select reading live arm inputs tracks active arms in the \
+             node-walk",
+        ),
         _ => None,
     }
 }

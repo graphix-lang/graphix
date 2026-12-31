@@ -649,6 +649,7 @@ reject	N: a type variable ('a) on an unnamed lambda cannot be generalized: bind 
 trace	soak-dec29a-dec2026/01_block_wrapped_strip_over_unannotated_index.gx
 trace	soak-dec30a-dec2026/01_on_named_static_fn_arg.gx
 trace	soak-dec30b-dec2026/01_fused_kernel_extra_refs.gx
+trace	soak-dec30b-dec2026/02_unused_live_arms_step_select.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx
