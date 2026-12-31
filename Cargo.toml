@@ -75,7 +75,7 @@ poolshark = { version = "0.2.12" }
 proptest = "1"
 rand = "0.10"
 ratatui = { version = "0.30.2", features = ["widget-calendar", "unstable-rendered-line-info"] }
-reedline = "0.53"
+reedline = "0.54"
 regex = "1"
 reqwest = { version = "0.13", features = ["stream"] }
 resvg = "0.51"
@@ -117,10 +117,10 @@ tokio = { version = "1", features = [
     "io-std",
 ] }
 toml = { version = "1" }
-calamine = { version = "0.40", features = ["dates"] }
-quick-xml = "0.42"
+calamine = { version = "0.41", features = ["dates"] }
+quick-xml = "0.43"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-rust_xlsxwriter = "0.106"
+rust_xlsxwriter = "0.108"
 toml_edit = { version = "0.25" }
 triomphe = { version = "0.1" }
 unicode-truncate = "3"
@@ -133,13 +133,13 @@ tree-sitter = "0.27"
 tree-sitter-language = "0.1"
 tree-sitter-graphix = { version = "0.9.0", path = "ide/tree-sitter-graphix" }
 cc = "1"
-cranelift-codegen = "0.138"
-cranelift-frontend = "0.138"
-cranelift-jit = "0.138"
-cranelift-module = "0.138"
-cranelift-native = "0.138"
+cranelift-codegen = "0.139"
+cranelift-frontend = "0.139"
+cranelift-jit = "0.139"
+cranelift-module = "0.139"
+cranelift-native = "0.139"
 region = "4"
-wasmtime-internal-jit-icache-coherence = "51"
+wasmtime-internal-jit-icache-coherence = "52"
 windows-sys = "0.101"
 dashmap = "6"
 
