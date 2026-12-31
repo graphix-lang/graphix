@@ -65,10 +65,10 @@ graphix-package-sys = { version = "1.0.0", path = "../graphix-package-sys" }
 env_logger = { workspace = true }
 nohash = { workspace = true }
 ahash = { workspace = true }
-graphix-package-array = { version = "0.9.0", path = "../graphix-package-array" }
-graphix-package-map = { version = "0.9.0", path = "../graphix-package-map" }
-graphix-package-rand = { version = "0.9.0", path = "../graphix-package-rand" }
-graphix-package-re = { version = "0.9.0", path = "../graphix-package-re" }
+graphix-package-array = { version = "1.0.0", path = "../graphix-package-array" }
+graphix-package-map = { version = "1.0.0", path = "../graphix-package-map" }
+graphix-package-rand = { version = "1.0.0", path = "../graphix-package-rand" }
+graphix-package-re = { version = "1.0.0", path = "../graphix-package-re" }
 netidx-core = { workspace = true }
 poolshark = { workspace = true }
 
