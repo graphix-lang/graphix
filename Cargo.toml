@@ -61,12 +61,12 @@ crossbeam-channel = "0.5"
 crossbeam-deque = "0.8"
 lsp-types = "0.97"
 libc = "0.2"
-netidx-activation = { version = "0.32.0", path = "../netidx/netidx-activation" }
-netidx-core = { version = "0.32.0", path = "../netidx/netidx-core" }
-netidx-derive = { version = "0.32.0", path = "../netidx/netidx-derive" }
-netidx-protocols = { version = "0.32.0", path = "../netidx/netidx-protocols" }
-netidx-value = { version = "0.32.0", path = "../netidx/netidx-value" }
-netidx = { version = "0.32.0", default-features = false, path = "../netidx/netidx" }
+netidx-activation = { version = "1.0.0", path = "../netidx/netidx-activation" }
+netidx-core = { version = "1.0.0", path = "../netidx/netidx-core" }
+netidx-derive = { version = "1.0.0", path = "../netidx/netidx-derive" }
+netidx-protocols = { version = "1.0.0", path = "../netidx/netidx-protocols" }
+netidx-value = { version = "1.0.0", path = "../netidx/netidx-value" }
+netidx = { version = "1.0.0", default-features = false, path = "../netidx/netidx" }
 parking_lot = "0.13"
 percent-encoding = "2"
 plotters = { version = "0.3", default-features = false, features = ["area_series", "line_series", "point_series", "candlestick", "errorbar", "datetime", "histogram", "surface_series"] }
