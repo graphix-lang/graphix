@@ -22,6 +22,40 @@ async fn reconciliation_preserves_old_entries_until_success() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn reconcile_sync_preserves_old_entries_until_success() -> Result<()> {
+    let mut old = vec![(Value::I64(1), "first"), (Value::I64(2), "second")];
+    let items = || [2, 3, 4, 1].map(Value::I64).into_iter().collect();
+    // Fail on the second fresh item (4) after compiling the first (3): old must stay intact.
+    assert!(
+        reconcile_sync(&mut old, items(), |v| {
+            if v == Value::I64(4) {
+                anyhow::bail!("bad item")
+            }
+            Ok("fresh")
+        })
+        .is_err()
+    );
+    assert_eq!(old, [(Value::I64(1), "first"), (Value::I64(2), "second")]);
+
+    let mut compiled = Vec::new();
+    reconcile_sync(&mut old, items(), |v| {
+        compiled.push(v.clone());
+        Ok("fresh")
+    })?;
+    assert_eq!(compiled, [Value::I64(3), Value::I64(4)]);
+    assert_eq!(
+        old,
+        [
+            (Value::I64(2), "second"),
+            (Value::I64(3), "fresh"),
+            (Value::I64(4), "fresh"),
+            (Value::I64(1), "first"),
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn reconciliation_compiles_fresh_entries_concurrently() -> Result<()> {
     use std::time::Duration;

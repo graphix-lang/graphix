@@ -83,6 +83,35 @@ pub async fn reconcile<T, F: Future<Output = Result<T>>>(
     Ok(())
 }
 
+/// Synchronous counterpart to [`reconcile`] for use inside [`super::GXBatch`].
+/// Old entries stay intact until every fresh item compiles; equal values keep
+/// their existing item.
+pub fn reconcile_sync<T>(
+    old: &mut Vec<(Value, T)>,
+    mut items: LPooled<Vec<Value>>,
+    mut compile: impl FnMut(Value) -> Result<T>,
+) -> Result<()> {
+    let mut kept =
+        keep_equal(old.iter().enumerate().map(|(i, (v, _))| (v.clone(), i)), &items);
+    let mut fresh: LPooled<Vec<T>> = LPooled::take();
+    for (v, k) in items.iter().zip(kept.iter()) {
+        if k.is_none() {
+            fresh.push(compile(v.clone())?);
+        }
+    }
+    let mut fresh = fresh.drain(..);
+    let mut slots: LPooled<Vec<Option<T>>> =
+        old.drain(..).map(|(_, t)| Some(t)).collect();
+    old.extend(items.drain(..).zip(kept.drain(..)).map(|(v, at)| {
+        let t = match at {
+            Some(i) => slots[i].take().expect("each kept item is used once"),
+            None => fresh.next().expect("each fresh item has a result"),
+        };
+        (v, t)
+    }));
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "reconcile_test.rs"]
 mod test;

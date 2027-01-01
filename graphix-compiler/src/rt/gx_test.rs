@@ -211,3 +211,311 @@ async fn compile_callable_zonk_cost_is_o1_and_leaves_no_tvars() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn with_batch_compile_refs_props_and_reconcile_sync() -> Result<()> {
+    crate::props! {
+        struct WidgetProps {
+            count: i64,
+            label: ArcStr,
+        }
+    }
+
+    let ctx = GXRt::new_state()?;
+    let (tx, mut rx) = tmpsc::channel(256);
+    let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
+    let _m = gx
+        .compile(literal!(
+            "let mut count: i64 = 10;\n\
+             let mut label: string = \"hi\";\n\
+             let h1 = |x: i64| x + count;\n\
+             let h2 = |x: i64| x * 2;\n\
+             let w = { count: &count, label: &label, on_click: &h1, alt: &h2 };\n\
+             let items = [&count, &label];"
+        ))
+        .await?;
+    gx.wait_idle().await?;
+    let env = gx.get_env().await?;
+    let count_id =
+        env.lookup_bind(&ModPath::root(), &ModPath::from(["count"]))?.unwrap().1.id;
+    let label_id =
+        env.lookup_bind(&ModPath::root(), &ModPath::from(["label"]))?.unwrap().1.id;
+
+    // 1. Async compile_refs, compile_fields, and props!::compile.
+    let refs = gx.compile_refs([count_id, label_id]).await?;
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[0].last, Some(Value::I64(10)));
+    assert_eq!(refs[1].last, Some(Value::String(literal!("hi"))));
+    drop(refs);
+
+    let w_ref =
+        gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["w"])).await?;
+    let w_val = w_ref.last.clone().context("w has no value")?;
+    let f_refs = gx.compile_fields(&w_val, &["count", "label"]).await?;
+    assert_eq!(f_refs.len(), 2);
+    assert_eq!(f_refs[0].last, Some(Value::I64(10)));
+    assert_eq!(f_refs[1].last, Some(Value::String(literal!("hi"))));
+    drop(f_refs);
+    assert!(gx.compile_fields(&w_val, &["missing"]).await.is_err());
+    assert!(gx.compile_fields(&Value::I64(7), &["count"]).await.is_err());
+    assert!(gx.compile_fields(&w_val, &[]).await?.is_empty());
+
+    let async_props = WidgetProps::compile(&gx, &w_val).await?;
+    assert_eq!(async_props.count.t, Some(10));
+    assert_eq!(async_props.label.t.as_deref(), Some("hi"));
+    drop(async_props);
+    gx.wait_idle().await?;
+
+    // 2. Whole-tree sync compile in one GXHandle::with_batch RTT.
+    let rebuilds_before = gx.control().rebuilds();
+    let expected_ctl = gx.control().id();
+    let (mut sync_props, items_out, _h_ref, handler) = gx
+        .with_batch({
+            let env = env.clone();
+            let w_val = w_val.clone();
+            move |b| -> Result<_> {
+                assert_eq!(b.handle().control().id(), expected_ctl);
+                let _ = b.ctx().env.by_id.len();
+                let props = WidgetProps::compile_in(b, &w_val)?;
+                let h_ref = b.compile_field(&w_val, "on_click")?;
+                let alt_ref = b.compile_field(&w_val, "alt")?;
+                let items_ref = b.compile_ref_by_name(
+                    &env,
+                    &Scope::root(),
+                    &ModPath::from(["items"]),
+                )?;
+                let mut children: Vec<(Value, Ref)> = Vec::new();
+                let raw_items: LPooled<Vec<Value>> = match items_ref.last.clone() {
+                    Some(Value::Array(a)) => a.iter().cloned().collect(),
+                    other => bail!("unexpected items: {other:?}"),
+                };
+                crate::rt::reconcile_sync(&mut children, raw_items, |v| {
+                    let bid = v.cast_to::<BindId>()?;
+                    b.compile_ref(bid)
+                })?;
+
+                let h1_val = h_ref.last.clone().context("h1 missing")?;
+                let h2_val = alt_ref.last.clone().context("h2 missing")?;
+                let mut cur = Some(b.compile_callable(h1_val.clone())?);
+                assert!(b.update_callable(&mut cur, &h1_val)?.is_none());
+                assert!(b.update_callable(&mut cur, &h2_val)?.is_some());
+                assert!(b.update_callable(&mut cur, &h1_val)?.is_some());
+                let cleared = b.update_callable(&mut cur, &Value::Null)?;
+                assert!(cleared.is_some() && cur.is_none());
+                let _ = b.update_callable(&mut cur, &h1_val)?;
+                Ok((props, children, h_ref, cur.expect("handler compiled")))
+            }
+        })
+        .await??;
+    assert_eq!(sync_props.count.t, Some(10));
+    assert_eq!(sync_props.label.t.as_deref(), Some("hi"));
+    assert_eq!(items_out.len(), 2);
+    assert!(gx.control().rebuilds() > rebuilds_before);
+
+    // Ref-only with_batch bumps rebuilds() exactly once regardless of ref count.
+    let before = gx.control().rebuilds();
+    let batch_refs = gx
+        .with_batch(move |b| -> Result<Vec<Ref>> {
+            let mut out = Vec::with_capacity(10);
+            for _ in 0..10 {
+                out.push(b.compile_ref(count_id)?);
+            }
+            Ok(out)
+        })
+        .await??;
+    assert_eq!(gx.control().rebuilds(), before + 1);
+    drop(batch_refs);
+
+    // Verify compiled refs and callable work live.
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+    gx.set(count_id, Value::I64(42))?;
+    gx.wait_idle().await?;
+    let mut saw_count = false;
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e
+                && sync_props.update(id, &v)?
+            {
+                saw_count = true;
+            }
+        }
+    }
+    assert!(saw_count);
+    assert_eq!(sync_props.count.t, Some(42));
+
+    let ans_id = handler.answer;
+    handler.call_answered(ValArray::from_iter_exact([Value::I64(5)].into_iter()))?;
+    let ans = timeout(Duration::from_secs(5), async {
+        while let Some(mut b) = rx.recv().await {
+            for e in b.drain(..) {
+                if let GXEvent::Updated(id, v) = e
+                    && id == ans_id
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    })
+    .await?
+    .context("handler did not answer")?;
+    assert_eq!(ans, Value::I64(47));
+
+    drop(handler);
+    drop(sync_props);
+    drop(items_out);
+    drop(w_ref);
+    gx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn with_batch_partial_failure_keeps_earlier_refs_and_cleans_up() -> Result<()> {
+    let ctx = GXRt::new_state()?;
+    ctx.control.set_callable_reuse(false);
+    let (tx, mut rx) = tmpsc::channel(256);
+    let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
+    let _m = gx
+        .compile(literal!(
+            "let mut x: i64 = 1;\n\
+             let mut y: i64 = 2;\n\
+             let ok_fn = |a: i64| a + x;\n\
+             let bad_poly = |a| a;"
+        ))
+        .await?;
+    gx.wait_idle().await?;
+    let env = gx.get_env().await?;
+    let x_id = env.lookup_bind(&ModPath::root(), &ModPath::from(["x"]))?.unwrap().1.id;
+    let y_id = env.lookup_bind(&ModPath::root(), &ModPath::from(["y"]))?.unwrap().1.id;
+    let ok_val = gx
+        .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["ok_fn"]))
+        .await?
+        .last
+        .clone()
+        .context("ok_fn missing")?;
+    let bad_val = gx
+        .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["bad_poly"]))
+        .await?
+        .last
+        .clone()
+        .context("bad_poly missing")?;
+    gx.wait_idle().await?;
+
+    // 1. Failing compile_callable rolls back drop_deferred() without unregistering
+    // earlier compile_ref_direct refs in the same batch.
+    let (rx_ref, ry_ref) = gx
+        .with_batch({
+            let bad_val = bad_val.clone();
+            move |b| -> Result<(Ref, Ref)> {
+                let r1 = b.compile_ref(x_id)?;
+                let r2 = b.compile_ref(y_id)?;
+                assert!(b.compile_callable(bad_val).is_err());
+                Ok((r1, r2))
+            }
+        })
+        .await??;
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+    gx.set(x_id, Value::I64(11))?;
+    gx.set(y_id, Value::I64(22))?;
+    gx.wait_idle().await?;
+    let mut got_x = None;
+    let mut got_y = None;
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if let GXEvent::Updated(id, v) = e {
+                if id == rx_ref.id {
+                    got_x = Some(v);
+                } else if id == ry_ref.id {
+                    got_y = Some(v);
+                }
+            }
+        }
+    }
+    assert_eq!(got_x, Some(Value::I64(11)));
+    assert_eq!(got_y, Some(Value::I64(22)));
+    drop(rx_ref);
+    drop(ry_ref);
+    gx.wait_idle().await?;
+
+    // 2. Returning Err from with_batch drops partial refs and callables cleanly
+    // without deadlocking or leaking registry entries, leaving runtime healthy.
+    let base = gx.env_stats().await?;
+    let failed: Result<()> = gx
+        .with_batch({
+            let ok_val = ok_val.clone();
+            let bad_val = bad_val.clone();
+            move |b| {
+                let _r1 = b.compile_ref(x_id)?;
+                let _r2 = b.compile_ref(y_id)?;
+                let _c1 = b.compile_callable(ok_val)?;
+                let _c2 = b.compile_callable(bad_val)?;
+                Ok(())
+            }
+        })
+        .await?;
+    assert!(failed.is_err());
+    gx.wait_idle().await?;
+    assert_eq!(gx.env_stats().await?, base);
+
+    // Runtime remains healthy after rollback.
+    let c = gx.compile_callable(ok_val).await?;
+    let ans_id = c.answer;
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+    c.call_answered(ValArray::from_iter_exact([Value::I64(9)].into_iter()))?;
+    let ans = timeout(Duration::from_secs(5), async {
+        while let Some(mut b) = rx.recv().await {
+            for e in b.drain(..) {
+                if let GXEvent::Updated(id, v) = e
+                    && id == ans_id
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    })
+    .await?
+    .context("callable failed after batch rollback")?;
+    assert_eq!(ans, Value::I64(20));
+
+    drop(c);
+    gx.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch_delete_coalesces_env_events() -> Result<()> {
+    let ctx = GXRt::new_state()?;
+    let (tx, mut rx) = tmpsc::channel(256);
+    let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
+    let _m = gx.compile(literal!("let x: i64 = 1;")).await?;
+    gx.wait_idle().await?;
+    let env = gx.get_env().await?;
+    let x_id = env.lookup_bind(&ModPath::root(), &ModPath::from(["x"]))?.unwrap().1.id;
+    let base = gx.env_stats().await?;
+
+    let refs = gx.compile_refs(std::iter::repeat_n(x_id, 32)).await?;
+    gx.wait_idle().await?;
+    while rx.try_recv().is_ok() {}
+
+    drop(refs);
+    gx.wait_idle().await?;
+    assert_eq!(gx.env_stats().await?, base);
+
+    let mut env_events = 0usize;
+    while let Ok(mut b) = rx.try_recv() {
+        for e in b.drain(..) {
+            if matches!(e, GXEvent::Env(_)) {
+                env_events += 1;
+            }
+        }
+    }
+    assert!(env_events >= 1, "expected coalesced GXEvent::Env after delete");
+    assert!(env_events < 32, "expected Env events to coalesce, got {env_events}");
+
+    gx.shutdown().await;
+    Ok(())
+}

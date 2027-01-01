@@ -61,8 +61,8 @@ use tokio::{
 use triomphe::Arc;
 
 use crate::rt::{
-    Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXHandle, Ref, Settle,
-    ToGX, TraceEvent, TraceSegment, admit, gxrt::Via, park,
+    Callable, CallableId, CompExp, CompRes, GXBatch, GXConfig, GXEvent, GXHandle, Ref,
+    Settle, ToGX, TraceEvent, TraceSegment, admit, gxrt::Via, park,
 };
 
 static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
@@ -70,6 +70,14 @@ static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
 
 /// The sets an embedder's writes and a callable's arguments travel in.
 pub(crate) static SETS: std::sync::LazyLock<Pool<Vec<(BindId, Value)>>> =
+    std::sync::LazyLock::new(|| Pool::new(64, 1024));
+
+/// Pooled id lists for [`GXHandle::compile_refs`] and [`GXHandle::compile_fields`].
+pub(crate) static REF_IDS: std::sync::LazyLock<Pool<Vec<BindId>>> =
+    std::sync::LazyLock::new(|| Pool::new(64, 1024));
+
+/// Pooled compiled ref batches returned by [`GXHandle::compile_refs`].
+pub(crate) static REFS: std::sync::LazyLock<Pool<Vec<Ref>>> =
     std::sync::LazyLock::new(|| Pool::new(64, 1024));
 
 /// Whether `t` reaches an open type variable with no concrete lower bound
@@ -1402,12 +1410,17 @@ impl GX {
         batch: &mut GPooled<Vec<GXEvent>>,
     ) {
         let mut deleted = false;
+        let mut deleted_root = false;
         for m in input.drain(..) {
             if self.ctx.control.interrupted() {
                 break;
             }
             match m {
                 ToGX::WithCtx { f } => f(&mut self.ctx),
+                ToGX::WithBatch { rt, f } => {
+                    let mut gx_batch = GXBatch::new(self, rt);
+                    f(&mut gx_batch);
+                }
                 ToGX::GetEnv { res } => {
                     let _ = res.send(self.ctx.env.clone());
                 }
@@ -1433,13 +1446,25 @@ impl GX {
                     }
                     self.debug.forget(&id);
                     debug!("delete {id:?}");
-                    batch.push(GXEvent::Env(Box::new(self.ctx.env.clone())));
+                    deleted_root = true;
                 }
                 ToGX::CompileCallable { id, rt, res } => {
                     let _ = res.send(self.compile_callable(id, rt));
                 }
                 ToGX::CompileRef { id, rt, res } => {
                     let _ = res.send(self.compile_ref(rt, id));
+                }
+                ToGX::CompileRefs { mut ids, rt, res } => {
+                    let mut out = REFS.take();
+                    if !ids.is_empty() {
+                        self.sync_var_aliases();
+                        out.reserve(ids.len());
+                        for id in ids.drain(..) {
+                            out.push(self.compile_ref_direct(rt.clone(), id));
+                        }
+                        self.mark_rebuilt();
+                    }
+                    let _ = res.send(out);
                 }
                 ToGX::Set { id, v } => {
                     if self.admits(id, &v) {
@@ -1559,6 +1584,9 @@ impl GX {
             self.ctx.view().release_references();
             self.ctx.env.sweep_names();
             self.scrub_dead_writes(sets);
+        }
+        if deleted_root {
+            batch.push(GXEvent::Env(Box::new(self.ctx.env.clone())));
         }
     }
 
@@ -2037,7 +2065,23 @@ impl GX {
         ctx.control.set_has_parked(false);
     }
 
-    fn compile_callable(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
+    pub(super) fn exec_state_mut(&mut self) -> &mut ExecState {
+        &mut self.ctx
+    }
+
+    pub(super) fn sync_var_aliases(&mut self) {
+        self.ctx.view().sync_var_aliases();
+    }
+
+    pub(super) fn mark_rebuilt(&self) {
+        self.ctx.control.rebuilt();
+    }
+
+    pub(super) fn compile_callable(
+        &mut self,
+        v: Value,
+        rt: GXHandle,
+    ) -> Result<Callable> {
         self.drain_evictions();
         let lb =
             v.downcast_ref::<LambdaDef>().ok_or_else(|| anyhow!("invalid lambda {v}"))?;
@@ -2144,7 +2188,11 @@ impl GX {
         Ok(Callable { expr: eid, answer, rt, env, id: cid, lambda: lb.id, typ: ftype })
     }
 
-    fn compile_ref(&mut self, rt: GXHandle, id: BindId) -> Result<Ref> {
+    /// Compile a ref directly against the runtime, bypassing `pending_refs` so
+    /// a later failing `compile_callable` rolling back `drop_deferred()` in the
+    /// same batch cannot unregister earlier refs. Caller must have synced
+    /// var aliases and call `mark_rebuilt()` once at batch end.
+    pub(super) fn compile_ref_direct(&mut self, rt: GXHandle, id: BindId) -> Ref {
         let eid = ExprId::new();
         let typ = self
             .ctx
@@ -2153,16 +2201,25 @@ impl GX {
             .get(&id)
             .map(|b| b.typ.clone())
             .unwrap_or_else(|| Type::Any);
-        let n = genn::reference(&mut self.ctx.view(), id, typ.clone(), eid);
-        self.ctx.view().apply_deferred();
+        let reader =
+            crate::prune::Reader { root: eid, boundary: None, late: true, read: None };
+        self.ctx.rt.ref_var(id, reader);
+        let n = genn::reference_unrecorded(id, typ.clone(), eid);
         self.nodes.insert(eid, n);
-        Ok(Ref {
+        Ref {
             id: eid,
             bid: id,
             typ,
             last: self.ctx.rt.store_value(self.ctx.rt.var_of(id)),
             rt,
-        })
+        }
+    }
+
+    fn compile_ref(&mut self, rt: GXHandle, id: BindId) -> Result<Ref> {
+        self.sync_var_aliases();
+        let r = self.compile_ref_direct(rt, id);
+        self.mark_rebuilt();
+        Ok(r)
     }
 
     fn call_callable(

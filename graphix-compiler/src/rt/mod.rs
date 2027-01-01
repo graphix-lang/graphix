@@ -51,7 +51,7 @@ mod park;
 mod reconcile;
 use gx::GX;
 pub use gxrt::GXRt;
-pub use reconcile::{keep_equal, reconcile};
+pub use reconcile::{keep_equal, reconcile, reconcile_sync};
 
 /// Why a program image was not written: fusion is on and the JIT cannot
 /// be built, so the program has no kernels to image. The program runs
@@ -162,14 +162,26 @@ impl Ref {
     }
 }
 
+/// The sorted field slice of a struct value.
+#[doc(hidden)]
+pub fn struct_fields(v: &Value) -> Result<&[Value]> {
+    crate::rep::struct_fields(v).ok_or_else(|| anyhow!("expected a struct, got {v}"))
+}
+
+/// The bind id held by field `name` in an already-unwrapped struct field slice.
+#[doc(hidden)]
+pub fn field_id_in(fields: &[Value], name: &str) -> Result<BindId> {
+    crate::rep::field_named(fields, name)
+        .and_then(|(_, v)| v.clone().cast_to::<BindId>().ok())
+        .ok_or_else(|| anyhow!("no field {name}"))
+}
+
 /// The bind id a widget value's struct holds in the field `name`.
 #[doc(hidden)]
 pub fn field_id(v: &Value, name: &str) -> Result<BindId> {
     use crate::rep;
     match rep::struct_fields(v) {
-        Some(fields) => rep::field_named(fields, name)
-            .and_then(|(_, v)| v.clone().cast_to::<BindId>().ok())
-            .ok_or_else(|| anyhow!("no field {name}")),
+        Some(fields) => field_id_in(fields, name),
         None => bail!("expected a struct with the field {name}, got {v}"),
     }
 }
@@ -197,14 +209,28 @@ macro_rules! props {
             ) -> $crate::rt::__private::anyhow::Result<Self> {
                 use $crate::rt::__private::anyhow::Context as _;
                 let names = [$(stringify!($field)),*];
-                let refs = $crate::rt::__private::try_join_all(
-                    names.into_iter().map(|name| gx.compile_field(v, name)),
-                )
-                .await?;
-                let mut refs = refs.into_iter();
+                let mut refs = gx.compile_fields(v, &names).await?;
+                let mut refs = refs.drain(..);
                 Ok(Self {
                     $($field: $crate::rt::TRef::new(refs.next().expect("one ref a field"))
                         .context(stringify!($field))?,)*
+                })
+            }
+
+            #[allow(unused)]
+            pub fn compile_in(
+                b: &mut $crate::rt::GXBatch<'_>,
+                v: &$crate::rt::__private::Value,
+            ) -> $crate::rt::__private::anyhow::Result<Self> {
+                use $crate::rt::__private::anyhow::Context as _;
+                let fields = $crate::rt::struct_fields(v)?;
+                let _ = (&*b, fields);
+                Ok(Self {
+                    $($field: {
+                        let id = $crate::rt::field_id_in(fields, stringify!($field))?;
+                        let r = b.compile_ref(id).context(stringify!($field))?;
+                        $crate::rt::TRef::new(r).context(stringify!($field))?
+                    },)*
                 })
             }
 
@@ -432,6 +458,11 @@ enum ToGX {
     WithCtx {
         f: Box<dyn FnOnce(&mut ExecState) + Send>,
     },
+    /// Run a synchronous compilation batch on the runtime's thread.
+    WithBatch {
+        rt: GXHandle,
+        f: Box<dyn FnOnce(&mut GXBatch<'_>) + Send>,
+    },
     Delete {
         id: ExprId,
     },
@@ -469,6 +500,11 @@ enum ToGX {
         id: BindId,
         rt: GXHandle,
         res: oneshot::Sender<Result<Ref>>,
+    },
+    CompileRefs {
+        ids: GPooled<Vec<BindId>>,
+        rt: GXHandle,
+        res: oneshot::Sender<GPooled<Vec<Ref>>>,
     },
     Set {
         id: BindId,
@@ -701,6 +737,85 @@ impl Drop for RuntimeThread {
     }
 }
 
+/// Synchronous batch handle passed to [`GXHandle::with_batch`], running on the
+/// runtime's thread so an embedder can compile an entire tree of refs and
+/// callables in a single round trip.
+pub struct GXBatch<'a> {
+    gx: &'a mut GX,
+    rt: GXHandle,
+    compiled_refs: bool,
+}
+
+impl<'a> GXBatch<'a> {
+    fn new(gx: &'a mut GX, rt: GXHandle) -> Self {
+        gx.sync_var_aliases();
+        Self { gx, rt, compiled_refs: false }
+    }
+
+    /// Handle to the runtime for storing in compiled embedder objects or
+    /// sending writes.
+    pub fn handle(&self) -> &GXHandle {
+        &self.rt
+    }
+
+    /// Direct mutable access to the runtime's [`ExecState`] (e.g. `libstate`).
+    pub fn ctx(&mut self) -> &mut ExecState {
+        self.gx.exec_state_mut()
+    }
+
+    /// Compile a ref to `id` synchronously without a channel round trip.
+    pub fn compile_ref(&mut self, id: impl Into<BindId>) -> Result<Ref> {
+        self.compiled_refs = true;
+        Ok(self.gx.compile_ref_direct(self.rt.clone(), id.into()))
+    }
+
+    /// Compile a ref to the bind id held by struct field `name` of `v`.
+    pub fn compile_field(&mut self, v: &Value, name: &str) -> Result<Ref> {
+        self.compile_ref(field_id(v, name)?).with_context(|| format!("field {name}"))
+    }
+
+    /// Compile a ref to `name` in `scope`.
+    pub fn compile_ref_by_name(
+        &mut self,
+        env: &Env,
+        scope: &Scope,
+        name: &ModPath,
+    ) -> Result<Ref> {
+        let id = env
+            .lookup_bind(&scope.lexical, name)?
+            .ok_or_else(|| anyhow!("no such value {name} in scope {}", scope.lexical))?
+            .1
+            .id;
+        self.compile_ref(id)
+    }
+
+    /// Compile (or revive if parked) a callable for the lambda value `id`.
+    pub fn compile_callable(&mut self, id: Value) -> Result<Callable> {
+        self.gx.compile_callable(id, self.rt.clone())
+    }
+
+    /// Synchronous counterpart to [`GXHandle::update_callable`].
+    pub fn update_callable(
+        &mut self,
+        current: &mut Option<Callable>,
+        v: &Value,
+    ) -> Result<Option<Callable>> {
+        match v {
+            Value::Null => Ok(current.take()),
+            v if current.as_ref().is_some_and(|c| c.is_for(v)) => Ok(None),
+            v => Ok(current.replace(self.compile_callable(v.clone())?)),
+        }
+    }
+}
+
+impl Drop for GXBatch<'_> {
+    fn drop(&mut self) {
+        if self.compiled_refs {
+            self.gx.mark_rebuilt();
+        }
+    }
+}
+
 /// A handle to a running GX instance.
 ///
 /// Dropping the last handle shuts the runtime down.
@@ -733,6 +848,28 @@ impl GXHandle {
             .send(ToGX::WithCtx {
                 f: Box::new(move |ctx| {
                     let _ = tx.send(f(ctx));
+                }),
+            })
+            .map_err(|_| self.stopped("runtime is shut down"))?;
+        rx.await.map_err(|_| self.stopped("runtime did not respond"))
+    }
+
+    /// Run `f` synchronously on the runtime's thread with a [`GXBatch`],
+    /// collapsing arbitrarily deep trees of ref/callable compilations and
+    /// `ExecState` access into a single round trip. Do not block on async
+    /// [`GXHandle`] methods from inside `f`.
+    pub async fn with_batch<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut GXBatch<'_>) -> T + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .tx
+            .send(ToGX::WithBatch {
+                rt: self.clone(),
+                f: Box::new(move |batch| {
+                    let _ = tx.send(f(batch));
                 }),
             })
             .map_err(|_| self.stopped("runtime is shut down"))?;
@@ -1149,6 +1286,31 @@ impl GXHandle {
         self.compile_ref(field_id(v, name)?)
             .await
             .with_context(|| format!("field {name}"))
+    }
+
+    /// Compile refs to all bind ids in `ids` in a single runtime round trip.
+    pub async fn compile_refs(
+        &self,
+        ids: impl IntoIterator<Item = BindId>,
+    ) -> Result<GPooled<Vec<Ref>>> {
+        let mut batch = gx::REF_IDS.take();
+        batch.extend(ids);
+        self.exec(|res| ToGX::CompileRefs { ids: batch, rt: self.clone(), res }).await
+    }
+
+    /// Compile refs to the named struct fields of `v` in a single runtime round trip.
+    pub async fn compile_fields(
+        &self,
+        v: &Value,
+        names: &[&str],
+    ) -> Result<GPooled<Vec<Ref>>> {
+        let fields = struct_fields(v)?;
+        let mut ids = gx::REF_IDS.take();
+        ids.reserve(names.len());
+        for &name in names {
+            ids.push(field_id_in(fields, name)?);
+        }
+        self.exec(|res| ToGX::CompileRefs { ids, rt: self.clone(), res }).await
     }
 
     /// Compile a ref to a name
