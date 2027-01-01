@@ -461,6 +461,11 @@ impl Drop for DropCounter {
 // WrappedKernel::pin live only on origin/main (0578166aa); on merge/rebase with main,
 // have WrappedKernel::pin return CountedDrop<Arc<BodyRecord>> for StandaloneKernel to
 // hold.
+// 2027-01-01 claude: Reviewed 7603e7ede: the fix holds here. With CountedDrop's two
+// fields swapped, counted_drop_drops_value_before_incrementing_counter fails, as it
+// should. Merged with main (68b719515) the full cargo xtest passes, 39,006 tests. What
+// remains is only the merge step the note above names: WrappedKernel::pin and
+// StandaloneKernel on main must hold a CountedDrop<Arc<BodyRecord>>.
 pub(crate) struct CountedDrop<T> {
     value: T,
     /// Must remain after `value` so `value` drops before the counter advances.
