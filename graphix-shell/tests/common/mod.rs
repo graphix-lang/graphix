@@ -272,25 +272,25 @@ impl Instructions {
     }
 
     /// The count so far, running threads' included, scaled when the kernel
-    /// multiplexed the counter.
+    /// multiplexed the counters. A hybrid CPU's counter stops while the
+    /// thread is on the other kind of core, so only the time none of them
+    /// ran was missed.
     pub fn read(&self) -> u64 {
         use std::os::fd::AsRawFd;
-        self.0
-            .iter()
-            .map(|fd| {
-                let mut buf = [0u64; 3];
-                // SAFETY: reads [value, time_enabled, time_running] into buf.
-                let r =
-                    unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), 24) };
-                assert_eq!(r, 24, "read the instruction count");
-                let [value, enabled, running] = buf;
-                if running == 0 || enabled == running {
-                    value
-                } else {
-                    ((value as u128 * enabled as u128) / running as u128) as u64
-                }
-            })
-            .sum()
+        let (mut value, mut enabled, mut running) = (0u128, 0u128, 0u128);
+        for fd in &self.0 {
+            let mut buf = [0u64; 3];
+            // SAFETY: reads [value, time_enabled, time_running] into buf.
+            let r = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), 24) };
+            assert_eq!(r, 24, "read the instruction count");
+            value += buf[0] as u128;
+            enabled = enabled.max(buf[1] as u128);
+            running += buf[2] as u128;
+        }
+        match running {
+            0 => value as u64,
+            running => (value * enabled.max(running) / running) as u64,
+        }
     }
 }
 
