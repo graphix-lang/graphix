@@ -12,21 +12,20 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
-        <link rel="icon" href="../favicon.svg">
-        <link rel="shortcut icon" href="../favicon.png">
-        <link rel="stylesheet" href="../css/variables.css">
-        <link rel="stylesheet" href="../css/general.css">
-        <link rel="stylesheet" href="../css/chrome.css">
-        <link rel="stylesheet" href="../css/print.css" media="print">
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
-        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
-        <link rel="stylesheet" href="../fonts/fonts.css">
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
 
         <!-- Highlight.js Stylesheets -->
-        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
-        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
-        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
 
@@ -36,12 +35,24 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-dfb1bbf9.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc.js"></script>
+        <script src="../toc-4bc638ab.js"></script>
     </head>
     <body>
-    <div id="body-container">
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
         <!-- Work around some values being stored in localStorage wrapped in quotes -->
         <script>
             try {
@@ -70,56 +81,59 @@
             html.classList.add("js");
         </script>
 
-        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
 
         <!-- Hide / unhide sidebar before it is displayed -->
         <script>
             let sidebar = null;
-            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
             if (document.body.clientWidth >= 1080) {
                 try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
                 sidebar = sidebar || 'visible';
             } else {
                 sidebar = 'hidden';
+                sidebar_toggle.checked = false;
             }
-            sidebar_toggle.checked = sidebar === 'visible';
-            html.classList.remove('sidebar-visible');
-            html.classList.add("sidebar-" + sidebar);
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
         </script>
 
-        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
             <!-- populated by js -->
             <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
             <noscript>
                 <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
             </noscript>
-            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
                 <div class="sidebar-resize-indicator"></div>
             </div>
         </nav>
 
-        <div id="page-wrapper" class="page-wrapper">
+        <div id="mdbook-page-wrapper" class="page-wrapper">
 
             <div class="page">
-                <div id="menu-bar-hover-placeholder"></div>
-                <div id="menu-bar" class="menu-bar sticky">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
                     <div class="left-buttons">
-                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
-                            <i class="fa fa-bars"></i>
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
                         </label>
-                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
-                            <i class="fa fa-paint-brush"></i>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
                         </button>
-                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
-                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
                         </ul>
-                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
-                            <i class="fa fa-search"></i>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
                         </button>
                     </div>
 
@@ -127,33 +141,38 @@
 
                     <div class="right-buttons">
                         <a href="../print.html" title="Print this book" aria-label="Print this book">
-                            <i id="print-button" class="fa fa-print"></i>
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
                         </a>
 
                     </div>
                 </div>
 
-                <div id="search-wrapper" class="hidden">
-                    <form id="searchbar-outer" class="searchbar-outer">
-                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
                     </form>
-                    <div id="searchresults-outer" class="searchresults-outer hidden">
-                        <div id="searchresults-header" class="searchresults-header"></div>
-                        <ul id="searchresults">
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
                         </ul>
                     </div>
                 </div>
 
                 <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
                 <script>
-                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
-                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
-                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
                         link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
                     });
                 </script>
 
-                <div id="content" class="content">
+                <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="creating-packages"><a class="header" href="#creating-packages">Creating Packages</a></h1>
 <h2 id="scaffolding-a-new-package"><a class="header" href="#scaffolding-a-new-package">Scaffolding a New Package</a></h2>
@@ -175,10 +194,10 @@
       mod.gxi
 </code></pre>
 <h2 id="package-structure"><a class="header" href="#package-structure">Package Structure</a></h2>
-<h3 id="srclibrs----the-rust-entry-point"><a class="header" href="#srclibrs----the-rust-entry-point"><code>src/lib.rs</code> -- The Rust Entry Point</a></h3>
+<h3 id="srclibrs--the-rust-entry-point"><a class="header" href="#srclibrs--the-rust-entry-point"><code>src/lib.rs</code> – The Rust Entry Point</a></h3>
 <p>The heart of a package is <code>src/lib.rs</code>: its builtins, written in Rust, and
 the <code>defpackage!</code> macro that declares the package:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use graphix_derive::{builtin, defpackage};
 use netidx_value::Value;
@@ -194,23 +213,23 @@ defpackage! {
         mylib_any_true,
     ]
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p>The <code>defpackage!</code> macro generates:</p>
 <ul>
 <li>A <code>pub struct P</code> that implements the <code>Package</code> trait</li>
 <li>Registration code for all listed builtins</li>
 <li>Automatic inclusion of all <code>.gx</code> and <code>.gxi</code> files from <code>src/graphix/</code></li>
-<li>The <code>sig</code> module, what your Rust reads of each builtin's Graphix
+<li>The <code>sig</code> module, what your Rust reads of each builtin’s Graphix
 signature (see <a href="#writing-built-in-functions">Writing Built-in Functions</a>)</li>
 <li>Test infrastructure (<code>TEST_REGISTER</code>) for the test harness</li>
 </ul>
-<h3 id="buildrs----packing-the-graphix-source"><a class="header" href="#buildrs----packing-the-graphix-source"><code>build.rs</code> -- Packing the Graphix Source</a></h3>
+<h3 id="buildrs--packing-the-graphix-source"><a class="header" href="#buildrs--packing-the-graphix-source"><code>build.rs</code> – Packing the Graphix Source</a></h3>
 <p>Every package has the build script the scaffold writes. At build time it
-packs the package's Graphix source into a pre-parsed blob, and writes
+packs the package’s Graphix source into a pre-parsed blob, and writes
 the <code>sig</code> module from the same source:</p>
-<pre><pre class="playground"><code class="language-rust">fn main() {
+<pre class="playground"><code class="language-rust">fn main() {
     graphix_ast_pack::emit().expect("packing graphix AST blob");
-}</code></pre></pre>
+}</code></pre>
 <p>with <code>graphix-ast-pack</code> as its build-dependency in <code>Cargo.toml</code>:</p>
 <pre><code class="language-toml">[build-dependencies]
 graphix-ast-pack = "0.9.0"
@@ -218,14 +237,14 @@ graphix-ast-pack = "0.9.0"
 <p><code>defpackage!</code> includes both (<code>$OUT_DIR/graphix_ast.pack</code> and
 <code>$OUT_DIR/graphix_sig.rs</code>), so it refuses a package that lacks the build
 script or the build-dependency, with an error that says to add them.</p>
-<h3 id="srcgraphix----graphix-source-modules"><a class="header" href="#srcgraphix----graphix-source-modules"><code>src/graphix/</code> -- Graphix Source Modules</a></h3>
+<h3 id="srcgraphix--graphix-source-modules"><a class="header" href="#srcgraphix--graphix-source-modules"><code>src/graphix/</code> – Graphix Source Modules</a></h3>
 <p>Graphix source files in <code>src/graphix/</code> are automatically included in the
 package. These files provide the Graphix-level API for your package. The
 directory structure maps to the module hierarchy: <code>src/graphix/foo.gx</code> becomes
 the module <code>mylib::foo</code> (note you still need <code>mod foo</code> in mod.gx).</p>
-<h3 id="srcgraphixmodgxi----interface-file"><a class="header" href="#srcgraphixmodgxi----interface-file"><code>src/graphix/mod.gxi</code> -- Interface File</a></h3>
+<h3 id="srcgraphixmodgxi--interface-file"><a class="header" href="#srcgraphixmodgxi--interface-file"><code>src/graphix/mod.gxi</code> – Interface File</a></h3>
 <p>The interface file declares the public API of your package, and it is
-where a builtin's signature is written, once:</p>
+where a builtin’s signature is written, once:</p>
 <pre><code class="language-graphix sig">/// true if any argument is true
 val any_true: fn(@args: bool) -&gt; bool;
 
@@ -233,10 +252,10 @@ val any_true: fn(@args: bool) -&gt; bool;
 val repeat: fn(?#sep: string, s: string, n: i64) -&gt; string;
 </code></pre>
 <p>See <a href="../modules/interfaces.html">Interface Files</a> for the full interface syntax.</p>
-<h3 id="srcgraphixmodgx----binding-the-builtins"><a class="header" href="#srcgraphixmodgx----binding-the-builtins"><code>src/graphix/mod.gx</code> -- Binding the Builtins</a></h3>
+<h3 id="srcgraphixmodgx--binding-the-builtins"><a class="header" href="#srcgraphixmodgx--binding-the-builtins"><code>src/graphix/mod.gx</code> – Binding the Builtins</a></h3>
 <p>The top-level module file is <code>src/graphix/mod.gx</code>. It binds each builtin
-to the name the interface declares, by the builtin's name alone: the
-binding takes the <code>val</code>'s parameters, their types and its result.</p>
+to the name the interface declares, by the builtin’s name alone: the
+binding takes the <code>val</code>’s parameters, their types and its result.</p>
 <pre><code class="language-graphix fragment">let any_true = 'mylib_any_true;
 </code></pre>
 <p>A label a call may leave out (<code>?#sep</code>) has a default, which is a value,
@@ -248,10 +267,10 @@ so that binding writes a lambda for it and still leaves the types to the
 module) has no <code>val</code> to take its types from, and annotates every
 argument and its result itself: <code>let helper = |x: i64| -&gt; i64 'mylib_helper;</code>.</p>
 <p>A method of a trait implementation may be a builtin too, and takes the
-method's types from the trait:</p>
+method’s types from the trait:</p>
 <pre><code class="language-graphix fragment">impl Shape for Circle { let area = |s| 'mylib_circle_area };
 </code></pre>
-<p>A builtin's Rust side is compiled against the types its package's
+<p>A builtin’s Rust side is compiled against the types its package’s
 bindings give it, and every binding of it is held to them: one that
 gives it another type for a parameter or for its result is refused,
 naming both, when the binding is compiled.</p>
@@ -267,11 +286,11 @@ or drives other nodes implements the traits underneath, covered below.</p>
 <code>defpackage!</code> generates refuses any other name when the package loads.</p>
 <h3 id="a-pure-function-builtin"><a class="header" href="#a-pure-function-builtin">A Pure Function: <code>#[builtin]</code></a></h3>
 <p>The Rust function is named as the builtin is, and its parameters are the
-Graphix signature's, <strong>by name</strong>:</p>
+Graphix signature’s, <strong>by name</strong>:</p>
 <pre><code class="language-graphix sig">/// s repeated n times, sep between the copies
 val repeat: fn(?#sep: string, s: string, n: i64) -&gt; string;
 </code></pre>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use arcstr::ArcStr;
 use graphix_derive::builtin;
@@ -281,13 +300,13 @@ fn mylib_repeat(sep: &amp;str, s: &amp;str, n: i64) -&gt; ArcStr {
     let n = usize::try_from(n).unwrap_or(0);
     vec![s; n].join(sep).into()
 }
-<span class="boring">}</span></code></pre></pre>
-<p>List <code>mylib_repeat</code> in <code>defpackage!</code>'s <code>builtins</code> and bind it in
+<span class="boring">}</span></code></pre>
+<p>List <code>mylib_repeat</code> in <code>defpackage!</code>’s <code>builtins</code> and bind it in
 <code>mod.gx</code> (<code>let repeat = |#sep = "", s, n| 'mylib_repeat;</code>). The order
 of the Rust parameters does not matter, and nothing in the Rust says
 which argument comes first: the build reads that from the Graphix
 source.</p>
-<p><strong>The compiler holds the two sides together.</strong> Your package's build
+<p><strong>The compiler holds the two sides together.</strong> Your package’s build
 script writes a module <code>crate::sig</code> from the <code>.gx</code> and <code>.gxi</code>, with an
 entry for each builtin they bind, and <code>#[builtin]</code> reads the arguments
 through it. So each of these is a Rust compile error, at the function:</p>
@@ -296,23 +315,29 @@ through it. So each of these is a Rust compile error, at the function:</p>
 renamed one);</li>
 <li>a parameter of the signature the function leaves out;</li>
 <li>a parameter type that cannot read its Graphix type (<code>n: &amp;str</code> for an
-<code>i64</code>), reported at that parameter as "the method <code>read</code> exists ...
-but its trait bounds were not satisfied";</li>
-<li>a return type that is not the declared result's;</li>
-<li>a function name the package's Graphix source binds nowhere.</li>
+<code>i64</code>), reported at that parameter as “the method <code>read</code> exists …
+but its trait bounds were not satisfied”;</li>
+<li>a return type that is not the declared result’s;</li>
+<li>a function name the package’s Graphix source binds nowhere.</li>
 </ul>
-<p>A parameter's Rust type follows its Graphix type:</p>
-<div class="table-wrapper"><table><thead><tr><th>Graphix type</th><th>Rust parameter</th></tr></thead><tbody>
+<p>A parameter’s Rust type follows its Graphix type:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Graphix type</th><th>Rust parameter</th></tr>
+</thead>
+<tbody>
 <tr><td><code>null</code></td><td><code>()</code></td></tr>
 <tr><td><code>string</code></td><td><code>&amp;str</code>, <code>&amp;ArcStr</code></td></tr>
-<tr><td><code>bool</code>, <code>i64</code>, <code>u8</code>, <code>f64</code>, ...</td><td>the scalar by value (<code>v32</code>/<code>z32</code> are <code>u32</code>/<code>i32</code>, <code>v64</code>/<code>z64</code> are <code>u64</code>/<code>i64</code>)</td></tr>
+<tr><td><code>bool</code>, <code>i64</code>, <code>u8</code>, <code>f64</code>, …</td><td>the scalar by value (<code>v32</code>/<code>z32</code> are <code>u32</code>/<code>i32</code>, <code>v64</code>/<code>z64</code> are <code>u64</code>/<code>i64</code>)</td></tr>
 <tr><td><code>duration</code>, <code>datetime</code>, <code>decimal</code></td><td><code>std::time::Duration</code>, <code>chrono::DateTime&lt;Utc&gt;</code>, <code>rust_decimal::Decimal</code></td></tr>
 <tr><td><code>bytes</code></td><td><code>&amp;[u8]</code>, <code>&amp;PBytes</code></td></tr>
 <tr><td><code>Array&lt;T&gt;</code></td><td><code>&amp;[Value]</code>, <code>&amp;ValArray</code></td></tr>
 <tr><td><code>Map&lt;K, V&gt;</code></td><td><code>&amp;netidx_value::Map</code></td></tr>
-<tr><td><code>[T, null]</code>, <code>Option&lt;T&gt;</code></td><td><code>Option&lt;..&gt;</code> of <code>T</code>'s</td></tr>
+<tr><td><code>[T, null]</code>, <code>Option&lt;T&gt;</code></td><td><code>Option&lt;..&gt;</code> of <code>T</code>’s</td></tr>
 <tr><td>anything else</td><td><code>&amp;Value</code></td></tr>
-</tbody></table>
+</tbody>
+</table>
 </div>
 <p><code>&amp;Value</code> reads every parameter, so it is always allowed: use it for a
 type variable or a union, and wherever the function wants the value
@@ -328,7 +353,7 @@ of your own that derives it.</p>
 /// open the file at path
 val open: fn(path: string, mode: Mode) -&gt; Result&lt;File, `IOError(string)&gt;;
 </code></pre>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use netidx_derive::FromValue;
 
@@ -344,19 +369,19 @@ enum Mode {
 async fn mylib_open(path: ArcStr, mode: Mode) -&gt; Value {
     ..
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p>Such an argument is cloned and converted at each call, which a pure
 function called in a tight loop will notice and an async one will not.
 The derive must name <code>GraphixShape</code>, the layout Graphix gives structs,
-tuples and variants; without it the type reads netidx's own layout and
+tuples and variants; without it the type reads netidx’s own layout and
 no Graphix value converts. The Graphix type is checked and the Rust type
 is your reading of it, so there is nothing sensible to do with a value
 that does not convert: the call <strong>panics</strong>, naming the builtin, the
-parameter and the value. A scalar (<code>i64</code>, <code>bool</code>, <code>f64</code>, ...) is never
+parameter and the value. A scalar (<code>i64</code>, <code>bool</code>, <code>f64</code>, …) is never
 converted this way: it is its exact Rust type, or a compile error.</p>
 <p>The function answers a <code>Value</code>; or <code>Option&lt;Value&gt;</code>, where <code>None</code> is no
-value this cycle; or, where the declared result is one of the table's
-types, that type (<code>()</code>, <code>bool</code>, <code>i64</code>, <code>ArcStr</code>, <code>ValArray</code>, ...; or
+value this cycle; or, where the declared result is one of the table’s
+types, that type (<code>()</code>, <code>bool</code>, <code>i64</code>, <code>ArcStr</code>, <code>ValArray</code>, …; or
 <code>Option&lt;T&gt;</code> for <code>[T, null]</code> / <code>Option&lt;T&gt;</code> in an <code>async fn</code> or inside
 <code>Result</code>, where <code>None</code> is <code>Value::Null</code>); or, where the result is a
 string, bytes, an array, a map or has parts, any type that is
@@ -371,15 +396,15 @@ passes through unchanged.</p>
 <p>For example, the smallest of its arguments:</p>
 <pre><code class="language-graphix sig">val min: fn&lt;'a: Ordered&gt;(a: 'a, @args: 'a) -&gt; 'a;
 </code></pre>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>#[builtin(ordered(a..=args))]
 fn mylib_min(a: &amp;Value, args: &amp;[Value]) -&gt; Value {
     args.iter().fold(a, |least, v| if v &lt; least { v } else { least }).clone()
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p><code>'a: Ordered</code> holds the arguments to a type whose values order (no
-references or functions), the bound core's own <code>min</code> declares. A bound
+references or functions), the bound core’s own <code>min</code> declares. A bound
 is checked where the type is known, and a value typed <code>Any</code> may still
 hold a reference: <code>ordered(a..=args)</code> names the arguments the function
 orders, so that a call the check could not judge logs the failure and
@@ -394,14 +419,14 @@ parse).</li>
 <li><code>ordered(p)</code>, <code>ordered(p..=q)</code>: above.</li>
 <li><code>check = path</code>: a function <code>fn(&amp;Env, &amp;[Type]) -&gt; Result&lt;()&gt;</code> that
 refuses a call by its argument types at compile time.</li>
-<li><code>typed</code>: the function's first two parameters are the <code>&amp;Env</code> and the
-call site's resolved <code>&amp;FnType</code>, ahead of the Graphix parameters, for a
+<li><code>typed</code>: the function’s first two parameters are the <code>&amp;Env</code> and the
+call site’s resolved <code>&amp;FnType</code>, ahead of the Graphix parameters, for a
 builtin directed by its types (<code>str::parse</code> casting to its target).</li>
 </ul>
 <p>The contract of a pure builtin: the function only ever sees present
 values (a missing or bottom argument bottoms the call before it is
 invoked), and the compiler decides whether the result fired from the
-arguments. It is the builtin's <strong>fast call</strong>: native code calls it
+arguments. It is the builtin’s <strong>fast call</strong>: native code calls it
 directly on the argument values in place, with no dispatch and no
 marshal, a few nanoseconds a call where a node-walked call costs about
 140 ns, and the node-walk runs the same function. There is no result
@@ -410,12 +435,12 @@ enclosing region fired: keep it cheap, or mark it <code>cached</code>.</p>
 <h3 id="an-async-function-builtin-on-async-fn"><a class="header" href="#an-async-function-builtin-on-async-fn">An Async Function: <code>#[builtin]</code> on <code>async fn</code></a></h3>
 <p>A builtin that waits (a file, a socket, a child process) is an <code>async</code>
 function. Its arguments are taken by value when every one has arrived,
-the function runs as a task, and its result is the call's value on the
+the function runs as a task, and its result is the call’s value on the
 cycle it completes:</p>
 <pre><code class="language-graphix sig">/// the size of the file at path, in bytes
 val size: fn(path: string) -&gt; Result&lt;u64, `IOError(string)&gt;;
 </code></pre>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use arcstr::ArcStr;
 use compact_str::format_compact;
@@ -434,7 +459,7 @@ async fn mylib_size(path: ArcStr) -&gt; Result&lt;u64, SizeErr&gt; {
         .map_err(|e| SizeErr::IOError(format_compact!("{path}: {e}").as_str().into()))?;
     Ok(m.len())
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p>The same checks hold. Parameters are owned, since the task keeps them:
 <code>ArcStr</code>, the scalars, <code>ValArray</code>, <code>Map</code>, <code>PBytes</code>, <code>Option&lt;..&gt;</code> of
 those, and <code>Value</code> (a clone) for anything else. Its options:</p>
@@ -446,9 +471,9 @@ write, a handshake) finishes instead, unanswered.</li>
 <code>Calls::Fifo</code> (the default, one at a time in order), <code>Calls::Latest</code>
 (a new call aborts the one in flight) or <code>Calls::Concurrent</code>.</li>
 <li><code>data_args(p, ..)</code> and <code>data_result</code>, for a store: the named
-arguments leave as data and the answer is read back as the call's
+arguments leave as data and the answer is read back as the call’s
 result type, each abstract value through its <code>Cast</code> implementation
-(the <code>db</code> package's keys and values).</li>
+(the <code>db</code> package’s keys and values).</li>
 </ul>
 <h3 id="a-type-of-your-own-handles"><a class="header" href="#a-type-of-your-own-handles">A Type of Your Own: Handles</a></h3>
 <p>A package that hands out something to hold on to (a connection, an
@@ -463,8 +488,8 @@ val send: fn(conn: Conn, data: bytes) -&gt; Result&lt;null, `ConnError(string)&g
 val peer: fn(conn: Conn) -&gt; string;
 </code></pre>
 <p>On the Rust side the type is a struct that holds an <code>Arc</code>, declared a
-handle by <code>impl_abstract_arc!</code> with the type's full Graphix path:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+handle by <code>impl_abstract_arc!</code> with the type’s full Graphix path:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use graphix_package_core::impl_abstract_arc;
 use std::sync::Arc;
@@ -475,11 +500,11 @@ struct ConnValue {
 }
 
 impl_abstract_arc!(ConnValue, static CONN = "mylib::Conn");
-<span class="boring">}</span></code></pre></pre>
-<p>The struct is then a parameter type and a result of its package's
+<span class="boring">}</span></code></pre>
+<p>The struct is then a parameter type and a result of its package’s
 builtins. An <code>async fn</code> takes it by value (a clone of the <code>Arc</code>), a
 pure <code>fn</code> by reference, and <code>.into()</code> makes a value of one:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>#[derive(IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -507,9 +532,9 @@ async fn mylib_send(conn: ConnValue, data: PBytes) -&gt; Result&lt;(), ConnErr&g
 fn mylib_peer(conn: &amp;ConnValue) -&gt; ArcStr {
     conn.inner.peer().into()
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <ul>
-<li>The path is the type's own: <code>package::module::Type</code>, as Graphix code
+<li>The path is the type’s own: <code>package::module::Type</code>, as Graphix code
 names it from outside. It is what a type test (<code>Conn as c</code>) compares,
 so a misspelled path makes values that match no test.</li>
 <li>A handle is equal only to itself: <code>impl_abstract_arc!</code> compares, orders
@@ -517,25 +542,25 @@ and hashes it by the address of its <code>inner</code> (<code>@identity T.field<
 another field).</li>
 <li><code>[Conn, null]</code> is read as <code>Option&lt;ConnValue&gt;</code>.</li>
 <li>A value of another type reaching a handle parameter panics, naming the
-builtin and the parameter: the parameter's Graphix type is then not
+builtin and the parameter: the parameter’s Graphix type is then not
 the one the struct is declared as.</li>
 </ul>
 <p>A parameter that needs something else of its argument is a type of
 your own implementing <code>netidx_value::FromValue</code>. The conversion runs
-when the call is made, on the runtime's thread, so it may take from the
+when the call is made, on the runtime’s thread, so it may take from the
 value what the task should hold (<code>graphix_package_sys::AnyStream</code> reads
 the stream behind a value of any stream type).</p>
 <h3 id="keeping-state-evalcached"><a class="header" href="#keeping-state-evalcached">Keeping State: <code>EvalCached</code></a></h3>
 <p>A builtin that keeps something from one call to the next (a tally, a
 memo, a connection) is a struct implementing
 <code>graphix_package_core::EvalCached</code> (or <code>EvalCachedAsync</code>), wrapped by
-<code>CachedArgs</code> (<code>CachedArgsAsync</code>), which gives it every argument's
+<code>CachedArgs</code> (<code>CachedArgsAsync</code>), which gives it every argument’s
 latest value. It reads them by name through the same <code>sig</code> module,
-whose <code>index</code> holds each parameter's position:</p>
+whose <code>index</code> holds each parameter’s position:</p>
 <pre><code class="language-graphix sig">/// the largest value v has had, never less than floor
 val peak: fn(#floor: i64, v: i64) -&gt; i64;
 </code></pre>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use graphix_compiler::{Effect, ExecCtx};
 use graphix_package_core::{CachedArgs, CachedVals, EvalCached, pack_image_state};
@@ -562,24 +587,24 @@ impl EvalCached for PeakEv {
 }
 
 type Peak = CachedArgs&lt;PeakEv&gt;;
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p><code>a::floor</code> and <code>a::v</code> are the positions of the parameters <code>floor</code> and
 <code>v</code>, read from the Graphix source at build time: a name the signature
 lacks does not compile, and reordering the parameters in the interface
 moves the constants with them. <code>crate::sig::mylib_peak</code> also holds
 <code>NAME</code>, an <code>Args</code> struct with a field a parameter (<code>args(&amp;slice)</code>,
 <code>args_mut(&amp;mut slice)</code>, for destructuring a raw argument slice), and
-the <code>kind</code> of each parameter's type. <code>Peak</code> is what <code>defpackage!</code> lists.
-A builtin's state is part of a saved session image, so the struct
+the <code>kind</code> of each parameter’s type. <code>Peak</code> is what <code>defpackage!</code> lists.
+A builtin’s state is part of a saved session image, so the struct
 implements <code>ImageState</code>: <code>pack_image_state!</code> where its fields are
 <code>Pack</code>, <code>unit_image_state!</code> where it has none. <code>#[derive(Pack)]</code> is
-<code>netidx-derive</code>'s, and its expansion names <code>netidx-core</code> and <code>bytes</code>:
+<code>netidx-derive</code>’s, and its expansion names <code>netidx-core</code> and <code>bytes</code>:
 add the three to your <code>Cargo.toml</code>.</p>
 <h3 id="effect"><a class="header" href="#effect"><code>EFFECT</code></a></h3>
 <p><code>#[builtin]</code> sets it for you: <code>Stateless</code> with the fast call for a pure
 function, <code>Async</code> for an async one. A builtin written by hand declares
 it.</p>
-<p><code>EFFECT</code> is the builtin's whole classification, three questions
+<p><code>EFFECT</code> is the builtin’s whole classification, three questions
 answered in one place:</p>
 <ul>
 <li><code>Effect::Async</code> — the result may arrive on a later cycle than its
@@ -600,7 +625,7 @@ each time its trigger argument fires (printing, a log line, <code>exit</code>).
 An arm holding one sleeps, and a wake computes its value without the
 effect: <code>EvalCached::quiet</code> (its default is <code>eval</code>, so an <code>Io</code> builtin
 overrides it to skip the effect). <code>io</code> is an <code>IoCall</code>, how a fused
-kernel calls it: <code>result</code> computes the call's value, and each time
+kernel calls it: <code>result</code> computes the call’s value, and each time
 argument <code>trigger</code> fires the kernel queues the call, which
 <code>BuiltIn::perform</code> performs after the kernel returns; <code>None</code> keeps the
 builtin out of native code.</li>
@@ -610,9 +635,9 @@ only when every builtin it reaches is stateless, and fusion into native
 code needs the fast call.</p>
 <p><code>EFFECT</code> also decides what a call does in a select arm, a callback or a
 function entered after the program starts, where the arguments stand and
-nothing has fired: a <code>Stateless</code> builtin, and an <code>Io</code> builtin's result,
+nothing has fired: a <code>Stateless</code> builtin, and an <code>Io</code> builtin’s result,
 compute from the values that stand; a <code>Sync</code> or <code>Async</code> builtin, and an
-<code>Io</code> builtin's effect, wait for an argument to fire.</p>
+<code>Io</code> builtin’s effect, wait for an argument to fire.</p>
 <h3 id="the-full-control-path-builtin--apply"><a class="header" href="#the-full-control-path-builtin--apply">The Full-Control Path: <code>BuiltIn</code> + <code>Apply</code></a></h3>
 <p>For builtins that need to interact with the execution context, manage internal
 state across cycles, or work with higher-order functions, implement the
@@ -620,7 +645,7 @@ state across cycles, or work with higher-order functions, implement the
 <a href="../embedding/builtins.html">Writing Built in Functions</a> for a deep dive.</p>
 <p><a href="../embedding/builtins.html#implementing-once">Implementing Once</a> walks
 through a minimal one, <code>once</code>, which passes through exactly one update;
-in a package its name starts with the package's (<code>mylib_once</code>).</p>
+in a package its name starts with the package’s (<code>mylib_once</code>).</p>
 <h2 id="custom-displays"><a class="header" href="#custom-displays">Custom Displays</a></h2>
 <p>Packages can provide custom display implementations. Custom displays allow you
 to do something special with a value returned to the shell by a script or in the
@@ -628,7 +653,7 @@ REPL. For example the TUI package uses a custom display to take control of the
 terminal and render a terminal UI from the returned value.</p>
 <h3 id="the-customdisplay-trait"><a class="header" href="#the-customdisplay-trait">The <code>CustomDisplay</code> Trait</a></h3>
 <p>A custom display implements <code>CustomDisplay</code>:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>#[async_trait]
 pub trait CustomDisplay: Any {
@@ -650,11 +675,11 @@ pub trait CustomDisplay: Any {
     /// (`GXHandle::notify_idle`), every update before it processed.
     async fn idle(&amp;mut self);
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p>Every method is required. <code>idle</code> answers a display that called
 <code>GXHandle::notify_idle</code>: it comes after every update before it, so a
 display waiting to learn whether something it sent was answered (the
-GUI's controls do) finds out here. A display that never asks gives it
+GUI’s controls do) finds out here. A display that never asks gives it
 an empty body.</p>
 <h3 id="registering-a-custom-display"><a class="header" href="#registering-a-custom-display">Registering a Custom Display</a></h3>
 <p>To hook a custom display into the shell, provide <code>is_custom</code> and <code>init_custom</code>
@@ -681,7 +706,7 @@ session kept when left and fresh when interrupted.
 It also receives <code>run_on_main</code>, for a display that needs the main thread.</li>
 </ul>
 <p>Here is a minimal example that prints every update to stderr:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use async_trait::async_trait;
 use graphix_compiler::{env::Env, expr::ExprId, rt::CompExp};
@@ -722,7 +747,7 @@ defpackage! {
         Ok(Box::new(DebugDisplay { _stop: stop, _expr: e }))
     }
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p>The <code>e</code> parameter is a <code>CompExp</code> which has a <code>typ</code> field (the inferred result
 type) and an <code>id</code> field (the expression ID). Typically <code>is_custom</code> checks
 whether the result type matches something your display knows how to render, as
@@ -737,7 +762,7 @@ dropped CompExp is.</p>
 graphix-package-core = "0.9"
 graphix-package-sys = "0.9"
 </code></pre>
-<p>Your package's <code>register()</code> function (generated by <code>defpackage!</code>) automatically
+<p>Your package’s <code>register()</code> function (generated by <code>defpackage!</code>) automatically
 calls <code>register()</code> on all its <code>graphix-package-*</code> dependencies before
 registering itself. This ensures transitive dependencies are always available.</p>
 <h2 id="developing-without-rebuilding---package"><a class="header" href="#developing-without-rebuilding---package">Developing Without Rebuilding (<code>--package</code>)</a></h2>
@@ -758,16 +783,16 @@ the directory name when <code>NAME=</code> is omitted.</p>
 <ul>
 <li><strong>Pure-Graphix packages</strong> (<code>NAME</code> not compiled into the binary) mount as a
 real package root: callers use <code>mylib::...</code> without <code>mod mylib;</code>,
-<code>package::</code> inside submodules resolves to <code>mylib</code>, and the shell's stdlib
+<code>package::</code> inside submodules resolves to <code>mylib</code>, and the shell’s stdlib
 cache stays warm. Pure-Graphix mounts cannot bind <code>'builtin</code> markers.</li>
 <li><strong>Compiled-package overrides</strong> (<code>NAME</code> already compiled into the binary)
-replace that package's embedded <code>.gx</code> and <code>.gxi</code> files in place while
+replace that package’s embedded <code>.gx</code> and <code>.gxi</code> files in place while
 keeping its compiled Rust builtins. Once you have built a shell with your
-builtins, you can edit and test the package's Graphix modules immediately
+builtins, you can edit and test the package’s Graphix modules immediately
 with <code>--package</code>; <code>#[builtin]</code> signatures are still checked against the
 compiled Rust on load.</li>
 <li><code>--package</code> works with running scripts, <code>--check</code> (including checking the
-package's own <code>mod.gx</code> directly), the REPL, <code>graphix lsp --package ...</code>,
+package’s own <code>mod.gx</code> directly), the REPL, <code>graphix lsp --package ...</code>,
 and <code>graphix --package ... debug --run</code>. Edits to any file in <code>DIR</code>
 invalidate the cached program image automatically.</li>
 </ul>
@@ -775,7 +800,7 @@ invalidate the cached program image automatically.</li>
 <p>The <code>defpackage!</code> macro generates a <code>TEST_REGISTER</code> constant that includes
 register functions for all package dependencies. Use the test macros from
 <code>graphix-package-core</code>:</p>
-<pre><pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>#[cfg(test)]
 mod test {
@@ -791,7 +816,7 @@ mod test {
         matches!(r, Ok(Value::Error(_)))
     }; FuseExpect::None);
 }
-<span class="boring">}</span></code></pre></pre>
+<span class="boring">}</span></code></pre>
 <p>The <code>run!</code> macro sets up a full Graphix runtime with your package registered,
 compiles <code>let result = &lt;the expression&gt;</code>, and checks the first value it
 produces against your predicate, which receives a <code>Result&lt;&amp;Value&gt;</code>: the
@@ -819,11 +844,11 @@ cargo publish
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
                             <a rel="prev" href="../packages/using.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
-                                <i class="fa fa-angle-left"></i>
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
                             <a rel="next prefetch" href="../packages/standalone.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
-                                <i class="fa fa-angle-right"></i>
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
                         <div style="clear: both"></div>
@@ -833,16 +858,21 @@ cargo publish
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
                     <a rel="prev" href="../packages/using.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
-                        <i class="fa fa-angle-left"></i>
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
                     <a rel="next prefetch" href="../packages/standalone.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
-                        <i class="fa fa-angle-right"></i>
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>
 
         </div>
 
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
 
 
 
@@ -851,16 +881,17 @@ cargo publish
         </script>
 
 
-        <script src="../elasticlunr.min.js"></script>
-        <script src="../mark.min.js"></script>
-        <script src="../searcher.js"></script>
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
 
-        <script src="../clipboard.min.js"></script>
-        <script src="../highlight.js"></script>
-        <script src="../book.js"></script>
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
 
         <!-- Custom JS scripts -->
-        <script src="../theme/graphix-highlight.js"></script>
+        <script src="../theme/graphix-highlight-81bf9550.js"></script>
+
 
 
     </div>

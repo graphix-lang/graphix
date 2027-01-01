@@ -1,0 +1,41 @@
+let open = |
+    #backend = `Default,
+    #volume = 1.0,
+    #paused = false,
+    #fade = duration:15.ms,
+    trigger
+| 'audio_open;
+
+let track = |#volume = 1.0, #paused = false, #fade = duration:15.ms, output| 'audio_track;
+let load = 'audio_load;
+let decode = 'audio_decode;
+let from_pcm = |#sample_rate = u32:44100, samples| 'audio_from_pcm;
+let slice = |#start, #end = null, sound| 'audio_slice;
+let duration = 'audio_duration;
+let sample_rate = 'audio_sample_rate;
+let db = 'audio_db;
+
+let play = |
+    #volume = 1.0,
+    #rate = 1.0,
+    #pan = 0.0,
+    #start = duration:0.s,
+    #fade_in = duration:0.s,
+    output,
+    sound
+| 'audio_play;
+
+let player = |
+    #volume = 1.0,
+    #rate = 1.0,
+    #pan = 0.0,
+    #paused = false,
+    #loop = false,
+    #seek = null,
+    #fade = duration:15.ms,
+    #progress = null,
+    output,
+    source
+| 'audio_player;
+
+let mock_render = 'audio_mock_render

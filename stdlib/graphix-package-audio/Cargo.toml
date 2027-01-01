@@ -1,0 +1,40 @@
+[package]
+name = "graphix-package-audio"
+version = "1.0.0"
+authors = ["Eric Stokes <letaris@gmail.com>"]
+edition = "2024"
+homepage = "https://graphix-lang.github.io/graphix"
+repository = "https://github.com/graphix-lang/graphix"
+description = "A dataflow language for UIs and network programming, audio package"
+documentation = "https://docs.rs/graphix-package-audio"
+readme = "../../README.md"
+license = "MIT"
+categories = ["network-programming", "compilers", "multimedia::audio"]
+exclude = ["../../book"]
+
+[features]
+default = []
+krb5_iov = ["netidx/krb5_iov"]
+
+[dependencies]
+anyhow = { workspace = true }
+arcstr = { workspace = true }
+bytes = { workspace = true }
+compact_str = { workspace = true }
+graphix-compiler = { version = "1.0.0", path = "../../graphix-compiler" }
+graphix-derive = { version = "1.0.1", path = "../../graphix-derive" }
+graphix-package = { version = "1.0.0", path = "../../graphix-package" }
+graphix-package-core = { version = "1.0.0", path = "../graphix-package-core" }
+kira = { workspace = true }
+log = { workspace = true }
+netidx = { workspace = true }
+netidx-core = { workspace = true }
+netidx-derive = { workspace = true }
+netidx-value = { workspace = true }
+parking_lot = { workspace = true }
+poolshark = { workspace = true }
+tokio = { workspace = true }
+triomphe = { workspace = true }
+
+[build-dependencies]
+graphix-ast-pack = { version = "1.0.0", path = "../../graphix-ast-pack" }

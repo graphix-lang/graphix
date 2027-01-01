@@ -67,6 +67,7 @@
   - [list](./stdlib/list.md)
   - [args](./stdlib/args.md)
   - [hbs](./stdlib/hbs.md)
+  - [audio](./stdlib/audio.md)
 - [Building UIs With Graphix](./ui/overview.md)
   - [TUIs](./ui/tui/overview.md)
     - [style](./ui/tui/style.md)

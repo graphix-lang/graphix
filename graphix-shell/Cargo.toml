@@ -34,7 +34,7 @@ default = ["all"]
 # non-optional dependency, always compiled and registered.
 all = [
     "array", "str", "map", "sys", "args", "http", "db", "sqlite", "rand", "re",
-    "json", "toml", "pack", "xls", "list", "gui", "hbs", "tui",
+    "json", "toml", "pack", "xls", "list", "gui", "hbs", "tui", "audio",
 ]
 array = ["dep:graphix-package-array"]
 str = ["dep:graphix-package-str"]
@@ -54,6 +54,7 @@ list = ["dep:graphix-package-list", "array"]
 gui = ["dep:graphix-package-gui", "str", "sys"]
 hbs = ["dep:graphix-package-hbs", "json"]
 tui = ["dep:graphix-package-tui", "array", "str", "sys"]
+audio = ["dep:graphix-package-audio"]
 krb5_iov = [
     "graphix-compiler/krb5_iov",
     "graphix-package-sys?/krb5_iov",
@@ -104,6 +105,7 @@ graphix-package-toml = { version = "1.0.0", path = "../stdlib/graphix-package-to
 graphix-package-xls = { version = "1.0.0", path = "../stdlib/graphix-package-xls", optional = true }
 graphix-package-tui = { version = "1.0.0", path = "../stdlib/graphix-package-tui", optional = true }
 graphix-package-gui = { version = "1.0.0", path = "../stdlib/graphix-package-gui", optional = true }
+graphix-package-audio = { version = "1.0.0", path = "../stdlib/graphix-package-audio", optional = true }
 graphix-lsp = { version = "1.0.0", path = "../graphix-lsp" }
 log = { workspace = true }
 lsp-types = { workspace = true }

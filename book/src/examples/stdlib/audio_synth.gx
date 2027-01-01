@@ -1,0 +1,28 @@
+let (dur, sr, peak) = seq {
+    try {
+        let eng = audio::open(#backend: `Mock(u32:44100), null)?;
+        let sfx = audio::track(#volume: audio::db(-6.0), eng)?;
+        let samples = array::init(
+            4410,
+            |i| { let t = cast<f64>(i)$ / 44100.0; math::sin(math::tau * 440.0 * t) }
+        );
+        let tone = audio::from_pcm(#sample_rate: u32:44100, samples)?;
+        let clip = audio::slice(#start: duration:0.s, #end: duration:50.ms, tone)?;
+        audio::play(#pan: 0.0, sfx, clip)?;
+        let rendered = audio::mock_render(eng, u32:512)?;
+        let peak = array::fold(
+            rendered,
+            0.0,
+            |acc, frame| math::max(
+                acc,
+                math::max(math::abs(frame.0), math::abs(frame.1))
+            )
+        );
+        (audio::duration(clip), audio::sample_rate(clip), peak)
+    } with(e) {
+        println("audio failed: [e]");
+        (duration:0.s, u32:0, 0.0)
+    }
+};
+
+println("duration=[dur] rate=[sr] peak=[peak]")

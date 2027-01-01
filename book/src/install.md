@@ -17,12 +17,14 @@ That builds the `graphix` command and installs it in `~/.cargo/bin`.
 #### Debian/Ubuntu
 
 - `clang`
+- `libasound2-dev`
 - `libkrb5-dev`
 - `libssl-dev`
 - `pkg-config`
 
 #### Fedora
 
+- `alsa-lib-devel`
 - `clang-devel`
 - `krb5-devel`
 - `openssl-devel`

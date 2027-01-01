@@ -87,7 +87,9 @@ join len parse ..`), `re`, `rand`, `db` (an embedded key-value store:
 `open`, `tree`, `get`, `insert`, cursors, transactions, subscriptions),
 `sqlite` (`open`, `exec`, `query`, `begin` /`commit`), `hbs` (`render`,
 handlebars templates), `args` (command-line parsing: `positional`,
-`option`, `flag`, `command`, `parse`), `xls` (`sheets`, `read`).
+`option`, `flag`, `command`, `parse`), `xls` (`sheets`, `read`), `audio`
+(`open`, `track`, `load`, `decode`, `from_pcm`, `slice`, `play`, `player`,
+`mock_render`).
 
 `sys::time`: `timer(timeout: duration, repeat)` (the timeout is a
 `duration`, never a bare number: `duration:500.ms`, or

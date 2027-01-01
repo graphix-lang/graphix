@@ -20,6 +20,7 @@ module is always imported with an implicit use statement.
 - `list` immutable singly-linked lists with structural sharing
 - `args` command-line argument parsing with subcommands
 - `hbs` handlebars template rendering
+- `audio` real-time audio playback, mixer tracks, file/byte decoding, and procedural PCM buffers
 
 ## Conventions
 

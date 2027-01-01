@@ -1,0 +1,127 @@
+/// An open audio engine managing playback on an output device or offline mock backend.
+type Engine;
+
+/// A mixer bus (sub-track) whose volume and pause state apply to everything routed into it.
+type Track;
+
+/// A pre-decoded in-memory sound clip, cheap to clone and replay concurrently.
+type Sound;
+
+/// Any destination that accepts tracks or sounds: the engine's master bus or a sub-track.
+type Output = [Engine, Track];
+
+/// Audio backend selection for `open`:
+/// - `` `Default `` opens the system's default audio output device.
+/// - `` `Mock(sample_rate) `` opens an offline renderer at the given sample rate (Hz)
+///   for headless tests or offline mixing via `mock_render`.
+type Backend = [`Default, `Mock(u32)];
+
+/// Audio source accepted by `player`:
+/// - `Sound`: pre-decoded in-memory clip.
+/// - `` `File(path) ``: stream from a file on disk (WAV, OGG, MP3, FLAC).
+/// - `` `Bytes(data) ``: stream from encoded audio bytes in memory.
+type Source = [Sound, `File(string), `Bytes(bytes)];
+
+/// Raw PCM samples in [-1.0, 1.0]: mono (`Array<f64>`) or stereo (`Array<(f64, f64)>`).
+type Pcm = [Array<f64>, Array<(f64, f64)>];
+
+/// Loop setting for `player`:
+/// - `false`: play once.
+/// - `true`: loop the entire sound.
+/// - `{ start, end }`: loop from `start` to `end` (or to the end of the audio when `end` is `null`).
+type Loop = [bool, { start: duration, end: [null, duration] }];
+
+/// Playback state of an active `player`.
+type State = [`Playing, `Pausing, `Paused, `Resuming, `Stopping, `Stopped];
+
+/// Current status reported by `player`.
+type Status = { duration: [null, duration], position: duration, state: State };
+
+/// Open an audio engine when `trigger` fires.
+/// `#volume` (linear gain, default 1.0) and `#paused` (default false) update the
+/// master track smoothly over `#fade` (default 15 ms) without reopening the device
+/// or re-emitting the `Engine` handle.
+val open: fn(
+    ?#backend: Backend,
+    ?#volume: f64,
+    ?#paused: bool,
+    ?#fade: duration,
+    trigger: Any
+) -> Result<Engine, `AudioError(string)>;
+
+/// Create a mixer sub-track routed into `output` (an `Engine` or parent `Track`).
+/// `#volume` (default 1.0) and `#paused` (default false) update the track smoothly
+/// over `#fade` (default 15 ms) without recreating or re-emitting the `Track` handle.
+val track: fn(
+    ?#volume: f64,
+    ?#paused: bool,
+    ?#fade: duration,
+    output: Output
+) -> Result<Track, `AudioError(string)>;
+
+/// Load and decode an audio file (WAV, OGG, MP3, FLAC) into memory as a reusable `Sound`.
+val load: fn(path: string) -> Result<Sound, `AudioError(string)>;
+
+/// Decode encoded audio bytes (WAV, OGG, MP3, FLAC) into memory as a reusable `Sound`.
+val decode: fn(data: bytes) -> Result<Sound, `AudioError(string)>;
+
+/// Construct a reusable `Sound` from raw PCM samples (`Array<f64>` mono or
+/// `Array<(f64, f64)>` stereo) at `#sample_rate` (default 44100 Hz).
+val from_pcm: fn(?#sample_rate: u32, samples: Pcm) -> Result<Sound, `AudioError(string)>;
+
+/// Return a zero-copy sub-clip of `sound` from `#start` to `#end` (or the end of
+/// `sound` when `#end` is `null`).
+val slice: fn(
+    #start: duration,
+    ?#end: [null, duration],
+    sound: Sound
+) -> Result<Sound, `AudioError(string)>;
+
+/// Total duration of a pre-decoded `Sound`.
+val duration: fn(sound: Sound) -> duration;
+
+/// Sample rate (in Hz) of a pre-decoded `Sound`.
+val sample_rate: fn(sound: Sound) -> u32;
+
+/// Convert decibels to linear gain (`10^(db / 20)`). Values at or below -60 dB return 0.0.
+val db: fn(db: f64) -> f64;
+
+/// Fire-and-forget overlapping sound playback.
+/// Launches a new voice each time `sound` fires, reading `output`, `#volume`,
+/// `#rate`, `#pan`, `#start`, and `#fade_in` as standing levels so moving parameters
+/// (e.g. `#pan: ship_x`) never trigger extra shots.
+val play: fn(
+    ?#volume: f64,
+    ?#rate: f64,
+    ?#pan: f64,
+    ?#start: duration,
+    ?#fade_in: duration,
+    output: Output,
+    sound: Sound
+) -> Result<null, `AudioError(string)>;
+
+/// Reactive player for music, streams, and continuous or looping sounds.
+/// Starts a new voice whenever `source` fires (`null` fades out and stops).
+/// Changes to `#volume`, `#rate`, `#pan`, `#paused`, and `#loop` update the active
+/// voice smoothly over `#fade` without restarting playback.
+/// `#seek` seeks to the given timestamp each time a non-null duration fires.
+/// `#progress` optionally polls playback position at the given interval while active.
+val player: fn(
+    ?#volume: f64,
+    ?#rate: f64,
+    ?#pan: f64,
+    ?#paused: bool,
+    ?#loop: Loop,
+    ?#seek: [null, duration],
+    ?#fade: duration,
+    ?#progress: [null, duration],
+    output: Output,
+    source: [null, Source]
+) -> Result<Status, `AudioError(string)>;
+
+/// Render `frames` stereo frames from an engine opened with `` `Mock(sample_rate) ``.
+/// Advances offline audio time and notifies any active players on that engine.
+val mock_render: fn(
+    engine: Engine,
+    frames: u32
+) -> Result<Array<(f64, f64)>, `AudioError(string)>

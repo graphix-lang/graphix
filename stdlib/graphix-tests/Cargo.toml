@@ -27,6 +27,7 @@ graphix-package-pack = { version = "1.0.0", path = "../graphix-package-pack" }
 graphix-package-list = { version = "1.0.0", path = "../graphix-package-list" }
 graphix-package-sqlite = { version = "1.0.0", path = "../graphix-package-sqlite" }
 graphix-package-hbs = { version = "1.0.0", path = "../graphix-package-hbs" }
+graphix-package-audio = { version = "1.0.0", path = "../graphix-package-audio" }
 
 [dev-dependencies]
 ahash = { workspace = true }

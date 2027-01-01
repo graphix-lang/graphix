@@ -3,6 +3,7 @@ use netidx::subscriber::Value;
 mod args;
 mod arith;
 mod array;
+mod audio;
 mod bitwise;
 mod bottom;
 mod buffer;

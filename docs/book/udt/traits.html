@@ -12,21 +12,20 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
-        <link rel="icon" href="../favicon.svg">
-        <link rel="shortcut icon" href="../favicon.png">
-        <link rel="stylesheet" href="../css/variables.css">
-        <link rel="stylesheet" href="../css/general.css">
-        <link rel="stylesheet" href="../css/chrome.css">
-        <link rel="stylesheet" href="../css/print.css" media="print">
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-0392ca55.css">
+        <link rel="stylesheet" href="../css/chrome-fc474251.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
 
         <!-- Fonts -->
-        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
-        <link rel="stylesheet" href="../fonts/fonts.css">
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
 
         <!-- Highlight.js Stylesheets -->
-        <link rel="stylesheet" id="highlight-css" href="../highlight.css">
-        <link rel="stylesheet" id="tomorrow-night-css" href="../tomorrow-night.css">
-        <link rel="stylesheet" id="ayu-highlight-css" href="../ayu-highlight.css">
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
 
         <!-- Custom theme stylesheets -->
 
@@ -36,12 +35,24 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-dfb1bbf9.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc.js"></script>
+        <script src="../toc-4bc638ab.js"></script>
     </head>
     <body>
-    <div id="body-container">
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
         <!-- Work around some values being stored in localStorage wrapped in quotes -->
         <script>
             try {
@@ -70,56 +81,59 @@
             html.classList.add("js");
         </script>
 
-        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
 
         <!-- Hide / unhide sidebar before it is displayed -->
         <script>
             let sidebar = null;
-            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
             if (document.body.clientWidth >= 1080) {
                 try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
                 sidebar = sidebar || 'visible';
             } else {
                 sidebar = 'hidden';
+                sidebar_toggle.checked = false;
             }
-            sidebar_toggle.checked = sidebar === 'visible';
-            html.classList.remove('sidebar-visible');
-            html.classList.add("sidebar-" + sidebar);
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
         </script>
 
-        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
             <!-- populated by js -->
             <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
             <noscript>
                 <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
             </noscript>
-            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
                 <div class="sidebar-resize-indicator"></div>
             </div>
         </nav>
 
-        <div id="page-wrapper" class="page-wrapper">
+        <div id="mdbook-page-wrapper" class="page-wrapper">
 
             <div class="page">
-                <div id="menu-bar-hover-placeholder"></div>
-                <div id="menu-bar" class="menu-bar sticky">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
                     <div class="left-buttons">
-                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
-                            <i class="fa fa-bars"></i>
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
                         </label>
-                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
-                            <i class="fa fa-paint-brush"></i>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
                         </button>
-                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
-                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
-                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
                         </ul>
-                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
-                            <i class="fa fa-search"></i>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
                         </button>
                     </div>
 
@@ -127,38 +141,43 @@
 
                     <div class="right-buttons">
                         <a href="../print.html" title="Print this book" aria-label="Print this book">
-                            <i id="print-button" class="fa fa-print"></i>
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
                         </a>
 
                     </div>
                 </div>
 
-                <div id="search-wrapper" class="hidden">
-                    <form id="searchbar-outer" class="searchbar-outer">
-                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
                     </form>
-                    <div id="searchresults-outer" class="searchresults-outer hidden">
-                        <div id="searchresults-header" class="searchresults-header"></div>
-                        <ul id="searchresults">
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
                         </ul>
                     </div>
                 </div>
 
                 <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
                 <script>
-                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
-                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
-                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
                         link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
                     });
                 </script>
 
-                <div id="content" class="content">
+                <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="traits"><a class="header" href="#traits">Traits</a></h1>
 <p>A trait names a set of operations a type can support. It is declared
 once, implemented per type, and used as a bound on type variables —
-Graphix's traits are Rust's, spelled in Graphix.</p>
+Graphix’s traits are Rust’s, spelled in Graphix.</p>
 <h2 id="declaring-a-trait"><a class="header" href="#declaring-a-trait">Declaring a Trait</a></h2>
 <pre><code class="language-graphix">trait Show {
     // required: every implementor supplies it
@@ -173,24 +192,24 @@ receiver — the type implementing the trait — and a method takes it as
 a positional <code>self</code> parameter, written bare: <code>fn(self, n: u64) -&gt; bytes</code>
 is <code>self</code> followed by an ordinary named parameter. A method may use
 <code>self</code> anywhere in its signature (<code>fn(self) -&gt; self</code>), but every method
-of a program's trait must take a <code>self</code> argument so calls can dispatch
+of a program’s trait must take a <code>self</code> argument so calls can dispatch
 on it: declaring a method that names <code>self</code> only in its result
 (<code>fn(x: i64) -&gt; self</code>) is refused at the trait declaration. Only a core
-trait's runtime method (such as <code>Cast::from_value</code>, which the runtime
+trait’s runtime method (such as <code>Cast::from_value</code>, which the runtime
 calls and a program never calls) may return <code>self</code> alone.</p>
 <pre><code class="language-graphix cases">no "takes no `self` argument" trait Make { val mk: fn(x: i64) -&gt; self }; 0
 no "called by casts and writers, never by a program" Cast::from_value(1)
 </code></pre>
 <p>A method with a <code>= default</code> body is inherited by implementors that
-do not override it. Inside a default body the trait's other methods
+do not override it. Inside a default body the trait’s other methods
 are visible bare (<code>show(s)</code> above), as are the items of the declaring
 module.</p>
 <p>A trait can require something of every body of a method by writing
-<code>#[pure]</code> or <code>#[sync]</code> above its <code>val</code>. Each implementation's body, and
+<code>#[pure]</code> or <code>#[sync]</code> above its <code>val</code>. Each implementation’s body, and
 the default, then carries that assertion, and a body that breaks it is
 refused by the check even when no call reaches the method. A dynamic module
-with an invalid implementation fails to load. A function parameter's effects remain
-the caller's to supply, as for an assertion on an ordinary function definition:</p>
+with an invalid implementation fails to load. A function parameter’s effects remain
+the caller’s to supply, as for an assertion on an ordinary function definition:</p>
 <pre><code class="language-graphix">trait Score {
     #[pure]
     val score: fn(self) -&gt; i64
@@ -208,12 +227,12 @@ needed. <code>#[sync]</code> holds a body to the same cycle only.</p>
 <p>The check must be able to tell what a body calls. A function held in a
 structure (the value the method is called on included) or returned by a call
 counts as one that may do anything, so call functions by name, or pass them as
-arguments. A labeled argument's default counts only where a call leaves the
-label out. A trait's method called on a
-type variable (<code>Show::show(x)</code> where <code>x: 'a</code>) may be any implementation's, so
+arguments. A labeled argument’s default counts only where a call leaves the
+label out. A trait’s method called on a
+type variable (<code>Show::show(x)</code> where <code>x: 'a</code>) may be any implementation’s, so
 that trait must require <code>#[pure]</code> of the method too.</p>
 <p>Trait declarations are legal in <code>.gx</code> files and in <code>.gxi</code> interface
-files; an interface's declaration applies to the implementation file
+files; an interface’s declaration applies to the implementation file
 automatically, like a <code>type</code>, and must not be repeated there.</p>
 <h2 id="implementing-a-trait"><a class="header" href="#implementing-a-trait">Implementing a Trait</a></h2>
 <pre><code class="language-graphix fragment">type Counter = Abstract&lt;i64&gt;;
@@ -229,29 +248,29 @@ impl Show for i64 {
 };
 </code></pre>
 <p>An <code>impl</code> block holds one <code>let</code> per method. Each binding is checked
-against the trait's signature with <code>self</code> replaced by the target
+against the trait’s signature with <code>self</code> replaced by the target
 (<code>fn(self: Counter) -&gt; string</code> above), so the lambdas need no
 annotations. A required method left out is a compile error; a method
-the trait does not declare is too. The trait's methods are visible
+the trait does not declare is too. The trait’s methods are visible
 bare inside the block, so one method may call another: a bare name there
-is the trait's method, dispatched on its argument as anywhere else, in
+is the trait’s method, dispatched on its argument as anywhere else, in
 whichever order the block writes the two. A method only the runtime
-calls (<code>Cast</code>'s two, <code>Eq::hash</code>) is not called by a sibling either; put
+calls (<code>Cast</code>’s two, <code>Eq::hash</code>) is not called by a sibling either; put
 what they share in a function outside the <code>impl</code>. In a default body, and
-in a generic impl where the argument's type holds a type parameter
+in a generic impl where the argument’s type holds a type parameter
 (<code>Array&lt;'a&gt;</code>), such a call is not settled until the method is used, so a
 method required <code>#[pure]</code> or <code>#[sync]</code> calls there only trait methods whose
 <code>val</code> requires it too.</p>
 <p>Inside an <code>impl</code>, the type <code>self</code> is the target wherever the block
-writes a type: a method's own annotations, its <code>let</code>'s, and any lambda,
+writes a type: a method’s own annotations, its <code>let</code>’s, and any lambda,
 cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| "int [x + 1]"</code> reads <code>x: i64</code>.</p>
-<p>A method's type variables are each call's to pick, so a method must be
+<p>A method’s type variables are each call’s to pick, so a method must be
 as general as its declaration, a default included. Under <code>val put: fn(self, x: 'a) -&gt; 'a</code>, a method that keeps its argument in a binding
 outside it, <code>let mut y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
 a type that holds every <code>'a</code> (<code>let mut y: Any = never()</code>). A method whose
 value is a lambda or reads a generic binding (<code>let put = id</code>) is as generic as
 that binding, as an immutable <code>let</code> of it is. Any other value (a struct field
-<code>s.g</code>, a tuple element <code>(f, 1).0</code>, a call's result, a <code>let mut</code> binding) is one
+<code>s.g</code>, a tuple element <code>(f, 1).0</code>, a call’s result, a <code>let mut</code> binding) is one
 monomorphic instance, whose types all uses share: under a polymorphic method
 signature it is refused, and the way out is to write the method as a lambda.</p>
 <p><code>impl Trait for Target;</code> (no body) implements a trait whose methods
@@ -262,7 +281,7 @@ that the implementation provides the impl (see below).</p>
     let show = |xs| "\[[str::join(#sep: ", ", array::map(xs, Show::show))]\]"
 }
 </code></pre>
-<p>The head's type variables are declared in <code>impl&lt;..&gt;</code> with their
+<p>The head’s type variables are declared in <code>impl&lt;..&gt;</code> with their
 bounds; every one must occur in the target. <code>Array&lt;i64&gt;</code> then
 implements <code>Show</code> exactly when <code>i64</code> does.</p>
 <h3 id="where-an-impl-may-be-written"><a class="header" href="#where-an-impl-may-be-written">Where an impl may be written</a></h3>
@@ -276,21 +295,21 @@ To keep that coherent,
 an <code>impl</code> is restricted to where its author answers for it:</p>
 <ul>
 <li>an <strong>abstract type</strong> (<code>Abstract&lt;..&gt;</code> or Rust-backed) may be
-implemented in the type's package or the trait's package;</li>
+implemented in the type’s package or the trait’s package;</li>
 <li><strong>any other type</strong> — a primitive, <code>Array&lt;..&gt;</code>, a struct, a tuple, a
-variant, an alias — only inside the <strong>trait's own package</strong> (including
+variant, an alias — only inside the <strong>trait’s own package</strong> (including
 under a constructor trait such as <code>Collection</code>: a script implementing
 <code>Collection</code> for its own type wraps it in <code>Abstract&lt;..&gt;</code>; see
 <a href="./collection.html">Collection</a>).</li>
 </ul>
 <p>A structural type is its shape, so <code>impl Show for {x: i64, y: i64}</code>
 would apply to every <code>{x: i64, y: i64}</code> in the program; only the
-trait's author may decide that. A type that should carry behaviour
+trait’s author may decide that. A type that should carry behaviour
 gets a name: <code>type Point = Abstract&lt;{x: i64, y: i64}&gt;</code>. Unions are
 never targets (each member is implemented separately), and one
 implementation per (trait, type) is enforced.</p>
 <h2 id="calling-trait-methods"><a class="header" href="#calling-trait-methods">Calling Trait Methods</a></h2>
-<p>A trait's methods live under the trait's name, like a module's items:</p>
+<p>A trait’s methods live under the trait’s name, like a module’s items:</p>
 <pre><code class="language-graphix fragment">Show::show(Counter(42));
 
 // or `use Show::*`
@@ -305,14 +324,14 @@ fuse into the JIT). If the self type is not known at the call, the
 call is a compile error: annotate the argument.</p>
 <h3 id="dispatch-over-a-union"><a class="header" href="#dispatch-over-a-union">Dispatch over a union</a></h3>
 <p>When the self type is a union of implementors, the call picks the
-member's method by the value it is given, as the <code>select</code> you would
+member’s method by the value it is given, as the <code>select</code> you would
 otherwise write does, one arm per member:</p>
 <pre><code class="language-graphix fragment">let v: [i64, Counter] = select flag { true =&gt; 1, false =&gt; Counter(2) };
 // picks as: select v { i64 as x =&gt; show(x), Counter as x =&gt; show(x) }
 show(v)
 </code></pre>
 <p>It is still a call, and fires as one: when the method it picks does. A
-receiver that fires at the call is the method's argument and nothing
+receiver that fires at the call is the method’s argument and nothing
 more, so <code>read(go ~ sock, n)</code> over <code>[TcpStream, TlsStream]</code> answers once
 for each read, as it does over one of them. (The <code>select</code> written by
 hand fires when <code>v</code> does, with what its arm holds.)</p>
@@ -320,7 +339,7 @@ hand fires when <code>v</code> does, with what its arm holds.)</p>
 member. Where one member holds another (<code>Array&lt;i64&gt;</code> beside
 <code>Array&lt;[i64, string]&gt;</code>) the narrower is tested first. The call narrows
 only the <code>self</code> argument, so a trait with a method that takes <code>self</code>
-anywhere else (as another parameter's type, or in the bound of a type
+anywhere else (as another parameter’s type, or in the bound of a type
 variable) cannot be called on a union: write the <code>select</code> yourself there.
 (<code>Eq::eq</code> and <code>Ord::cmp</code> are the exception: they are the operators, and
 test no member.)</p>
@@ -328,9 +347,9 @@ test no member.)</p>
 the other: <code>[1]</code> is a value of both <code>Array&lt;[i64, string]&gt;</code> and
 <code>Array&lt;[i64, null]&gt;</code>, and the empty array is a value of every array type
 (the empty list and the empty map likewise), so nothing says which
-implementation such a value would take. Give the value one member's
+implementation such a value would take. Give the value one member’s
 type. Where it must stay a union, write the <code>select</code>: a value of both
-takes the arm you wrote first, and that arm names its member's type
+takes the arm you wrote first, and that arm names its member’s type
 again, since its bind holds only the values that reach it:</p>
 <pre><code class="language-graphix fragment">select v {
   Array&lt;[i64, null]&gt; as a =&gt; { let a: Array&lt;[i64, null]&gt; = a; show(a) },
@@ -338,7 +357,7 @@ again, since its bind holds only the values that reach it:</p>
 }
 </code></pre>
 <p>A union call is also refused if a member is a function or holds one (including
-in a parameterized abstract type's arguments, such as <code>Bx&lt;fn(q: i64) -&gt; i64&gt;</code>),
+in a parameterized abstract type’s arguments, such as <code>Bx&lt;fn(q: i64) -&gt; i64&gt;</code>),
 because a runtime type test cannot match a function type. When only one member
 holds a function, write a <code>select</code> that matches the other members and binds the
 function-holding member as the catch-all arm. A parameterless abstract wrapper
@@ -349,15 +368,15 @@ variable (<code>['a, null]</code>, <code>[Array&lt;'a&gt;, null]</code>), bound 
 <code>TomlData</code>) so no call can instantiate it to a function; <code>NoFun</code> accepts
 non-<code>Cast</code> abstract types as well.</p>
 <h2 id="traits-as-bounds"><a class="header" href="#traits-as-bounds">Traits as Bounds</a></h2>
-<p>A trait names no value's type; it constrains a type variable:</p>
+<p>A trait names no value’s type; it constrains a type variable:</p>
 <pre><code class="language-graphix fragment">let describe = 'a: Show |x: 'a| "&lt;[show(x)]&gt;";
 describe(3);
 describe(Counter(4))
 </code></pre>
 <p>Inside <code>describe</code>, <code>show(x)</code> resolves per use: each call site of
 <code>describe</code> elaborates the body with its own argument type, so <code>3</code>
-dispatches to <code>i64</code>'s <code>show</code> and <code>Counter(4)</code> to <code>Counter</code>'s.</p>
-<p>Writing the trait as a parameter's type is shorthand for a fresh
+dispatches to <code>i64</code>’s <code>show</code> and <code>Counter(4)</code> to <code>Counter</code>’s.</p>
+<p>Writing the trait as a parameter’s type is shorthand for a fresh
 bounded variable per parameter:</p>
 <pre><code class="language-graphix fragment">// the same as 'a: Show, 'b: Show |a: 'a, b: 'b| ...
 let both = |a: Show, b: Show| "[show(a)] [show(b)]"
@@ -381,13 +400,13 @@ is bounded by a trait can be used wherever one of its supertraits is
 asked for. A method is still called through the trait that declares it
 (<code>Shape::area</code>, never <code>Solid::area</code>). Several supertraits are joined
 with <code>+</code>, and each must be declared before the trait that names it.</p>
-<p>An implementation needs the supertraits' implementations for the same
+<p>An implementation needs the supertraits’ implementations for the same
 type. <code>impl Solid for Box</code> without an <code>impl Shape for Box</code> is refused,
 and the message names the impl to write. The two can be written in
 either order.</p>
 <p>A trait may have no methods at all. Such a marker says something about
 the types that implement it, and with a supertrait it stands for that
-trait's methods under a narrower name.</p>
+trait’s methods under a narrower name.</p>
 <h2 id="sealed-traits"><a class="header" href="#sealed-traits">Sealed Traits</a></h2>
 <p><code>#[sealed]</code> above a trait leaves it to its own package to implement:</p>
 <pre><code class="language-graphix fragment">#[sealed]
@@ -477,7 +496,7 @@ println({fg: red, n: 3})
 <p>Outside core only an abstract type may implement a core trait (the
 rule of the previous section). For a parametric abstract type
 <code>T&lt;'a, ..&gt;</code>, an <code>Eq</code> or <code>Ord</code> implementation must be uniform across all
-instantiations of <code>T</code>: it takes <code>T</code>'s own distinct parameters with no
+instantiations of <code>T</code>: it takes <code>T</code>’s own distinct parameters with no
 concrete specialization (<code>impl Eq for Opt&lt;i64&gt;</code> is refused), adds no
 bounds beyond what <code>T</code> itself declares, and every parameter bound must
 be union-closed (<code>Any</code>, <code>Ordered</code>, <code>Discernible</code>, <code>Data</code>, <code>NoError</code>, <code>NoFun</code>,
@@ -486,13 +505,13 @@ unions — not <code>Singleton</code>, <code>OneNumber</code>, <code>Function</c
 <code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>).
 Its methods compare the payload with the operators or with <code>Eq::eq</code> and
 <code>Ord::cmp</code>, and print it with <code>"[...]"</code>: <code>Display::fmt</code> does not take every
-union two instantiations can make, so it needs <code>Display</code> in the parameter's
+union two instantiations can make, so it needs <code>Display</code> in the parameter’s
 bound (as in any function), or a bound such as <code>Number</code> or <code>[i64, string]</code>
 whose types it can always tell apart. That guarantees mixed
 instantiations of <code>T</code> (for example under <code>Any</code> or a union <code>[T&lt;i64&gt;, T&lt;string&gt;]</code>) compare through that single implementation rather than
 falling back to structural comparison. <code>Display</code> and <code>Cast</code> remain free
 to specialize or add bounds.</p>
-<p>A core trait's method runs inside the comparison or the print, as many
+<p>A core trait’s method runs inside the comparison or the print, as many
 times as the comparison needs, a sort or a map lookup included, so core
 declares it <code>#[pure]</code>: a body that counts, prints, waits on a timer, or
 captures a <code>let mut</code> binding (written or not) is a compile error. Any
@@ -524,14 +543,14 @@ impl Show for i64 { let show = |x| map::len({Level("low") =&gt; x}) };
 <p>the call <code>Show::show(1)</code> compares <code>Level</code>s before <code>k</code> has a value, so it is
 refused: <code>let k</code> goes above it. The compiler does not ask which <code>impl</code> of
 <code>Show</code> a call takes. A type that holds <code>Level</code> in its representation
-counts as <code>Level</code> here. The <code>let</code> itself is held to this too: <code>let n = map::len({Level("low") =&gt; 1})</code> cannot be read by <code>Level</code>'s <code>Ord</code>, which
+counts as <code>Level</code> here. The <code>let</code> itself is held to this too: <code>let n = map::len({Level("low") =&gt; 1})</code> cannot be read by <code>Level</code>’s <code>Ord</code>, which
 would run before <code>n</code> has a value. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
 implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
 time — compare or format the payload (<code>a.0</code>) instead (structural
 recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
 and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
-user's <code>Ord</code>:</p>
+user’s <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
 impl Ord for T {
     // reversed
@@ -548,7 +567,7 @@ let m = {T(0) =&gt; 0, T(1) =&gt; 1, T(2) =&gt; 2};
 <p>and an <code>Ord</code> that calls two payloads equal unifies them as keys —
 inserting <code>Key("A")</code> replaces <code>Key("a")</code> under a case-insensitive
 order. A map consults <code>Ord</code> only (like a B-tree); keeping an <code>Eq</code>
-implementation consistent with the order is the implementor's duty,
+implementation consistent with the order is the implementor’s duty,
 as it is in Rust. Likewise the implementation must be a consistent
 total order — one that answers differently across cycles corrupts
 the maps keyed by it. Because maps store keys in the order active
@@ -558,18 +577,18 @@ dynamic module reload changes a <code>sig</code>-declared <code>Ord</code> keeps
 previous order and must be rebuilt (for example with
 <code>map::from_array(map::to_array(m))</code>) for lookups to use the new order;
 the compiler warns when a late <code>impl Ord</code> is registered or when a
-dynamic module reload changes the <code>Ord</code> method's text.</p>
+dynamic module reload changes the <code>Ord</code> method’s text.</p>
 <p>If an implementation produces no value for some pair (an error
 dropped with <code>$</code>, say), the comparison still needs an answer that
 preserves the total order — for the comparison operators (<code>==</code>, <code>!=</code>,
 <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) as well as maps and sorts. The rule is per key,
-like NaN's: a key the implementation bottoms on sorts below every real
+like NaN’s: a key the implementation bottoms on sorts below every real
 key and equals its fellow bottom keys. A <code>fmt</code> that produces nothing
 prints the structural form and logs a warning.</p>
 <p>Values compared where no Graphix code can run — on the wire, in the
-REPL's echo of a bare expression — compare and print structurally.</p>
+REPL’s echo of a bare expression — compare and print structurally.</p>
 <h2 id="abstract-types-in-data-cast"><a class="header" href="#abstract-types-in-data-cast">Abstract Types in Data: Cast</a></h2>
-<p>An abstract type hides its representation, so data can't make one by
+<p>An abstract type hides its representation, so data can’t make one by
 shape: a cast, a typed read (<code>json::read</code>, <code>pack::read</code>,
 <code>sys::net::subscribe</code>, a <code>db</code> tree) and a writer (<code>json::write_str</code>,
 <code>pack::write_bytes</code>, <code>sys::net::publish</code>, a <code>db</code> insert) reach an
@@ -599,7 +618,7 @@ let s: Result&lt;Sorted, json::ReadError&gt; =
     json::read("{\"Sorted\": \[2, 1\]}")
 </code></pre>
 <p><code>s</code> is the error <code>can't cast [2, 1] to Sorted: not sorted</code>. JSON and TOML
-write an abstract value inside an object its type's name keys
+write an abstract value inside an object its type’s name keys
 (<code>{"Sorted":[1,2]}</code>), so a union of abstract types and variants reads
 back, and <code>Transparent&lt;T&gt;</code> writes one bare (<a href="../stdlib/json.html">json</a>).</p>
 <p>Only the module that defines the type implements <code>Cast</code>, where the
@@ -609,18 +628,18 @@ representation itself: <code>impl Cast for Point {}</code> reads and writes
 A representation that holds a function or a reference crosses no
 data, so its implementation writes both methods. A type with no
 implementation is refused by the compiler wherever data would carry
-it: as a cast's target, as a cast's source when the target cannot hold
-it directly, as a read's target, or as a written value. A program
+it: as a cast’s target, as a cast’s source when the target cannot hold
+it directly, as a read’s target, or as a written value. A program
 never calls <code>to_value</code> or <code>from_value</code> itself.</p>
-<p>A writer's value has the bound <code>'a: Data</code>: no function, no reference,
+<p>A writer’s value has the bound <code>'a: Data</code>: no function, no reference,
 and no abstract type without <code>Cast</code>.</p>
 <h2 id="constructor-traits-collection"><a class="header" href="#constructor-traits-collection">Constructor Traits: <code>Collection</code></a></h2>
-<p>A trait's receiver can be a type <em>constructor</em> rather than a type.
+<p>A trait’s receiver can be a type <em>constructor</em> rather than a type.
 Writing <code>self&lt;'a&gt;</code> in a method signature — <code>self</code> applied to an
-element type — makes the trait a constructor trait: a receiver's type
+element type — makes the trait a constructor trait: a receiver’s type
 is decomposed on its outermost form, its last type parameter becomes
 <code>'a</code>, and what remains (<code>Array&lt;'_&gt;</code>, <code>Map&lt;string, '_&gt;</code>, <code>List&lt;'_&gt;</code>, a
-program's own <code>Tree&lt;'_&gt;</code>) selects the implementation. Core's
+program’s own <code>Tree&lt;'_&gt;</code>) selects the implementation. Core’s
 <code>Collection</code> is the one in the standard library:</p>
 <pre><code class="language-graphix">trait Collection {
     val fold: fn(self&lt;'a&gt;, init: 'b, f: fn(acc: 'b, x: 'a) -&gt; 'b throws 'e) -&gt; 'b throws 'e;
@@ -651,10 +670,10 @@ C::len(C::filter({"a" =&gt; 1, "b" =&gt; 20}, |v| v &gt; 5));
 C::sum({"a" =&gt; 1, "b" =&gt; 20})
 </code></pre>
 <p><code>use Collection::*</code> brings the methods in bare, and with them takes
-core's own <code>filter</code>, <code>count</code>, <code>all</code>, <code>min</code> and <code>max</code> away for the rest
+core’s own <code>filter</code>, <code>count</code>, <code>all</code>, <code>min</code> and <code>max</code> away for the rest
 of the block: those are functions of a value over time, not of a
 collection. The alias keeps both.</p>
-<p>An implementation's head names the constructor with the hole <code>'_</code> as
+<p>An implementation’s head names the constructor with the hole <code>'_</code> as
 its last parameter:</p>
 <pre><code class="language-graphix">type Bag&lt;'a&gt; = Abstract&lt;Array&lt;'a&gt;&gt;;
 impl Collection for Bag&lt;'_&gt; {
@@ -666,7 +685,7 @@ use Collection as C;
 // 2, through the defaults
 C::len(C::filter(Bag([1, 2, 3, 4]), |x| x &gt; 2))
 </code></pre>
-<p><code>'_</code> is legal only there. A program's own linear or tree structure
+<p><code>'_</code> is legal only there. A program’s own linear or tree structure
 implements the three methods as recursions — an activation per
 element, see <a href="../functions/recursion.html">Recursion</a> — and gets the
 rest.</p>
@@ -689,8 +708,8 @@ sqr({"a" =&gt; 2, "b" =&gt; 3})
 </code></pre>
 <p><code>'c: Collection</code> binds the constructor; <code>'c&lt;'a&gt;</code> applies it to the
 element, so <code>-&gt; 'c&lt;'a&gt;</code> returns the <em>same</em> container: an <code>Array</code> in
-yields an <code>Array</code> out, a <code>Map</code> a <code>Map</code> — checked, not widened to "some
-collection." The bound stays on <code>'c</code>, the constructor; the <code>&lt;'a&gt;</code> only
+yields an <code>Array</code> out, a <code>Map</code> a <code>Map</code> — checked, not widened to “some
+collection.” The bound stays on <code>'c</code>, the constructor; the <code>&lt;'a&gt;</code> only
 marks where it is applied. <code>'a: Number + Singleton</code> constrains the element
 to one numeric type, which <code>n * n</code> needs. (There
 is no <code>'c&lt;'a&gt;: Collection</code> quantifier form: the bound belongs on the
@@ -698,7 +717,7 @@ constructor <code>'c</code>, not on the application.)</p>
 <p>The receiver must have a last type parameter: a union of collections,
 a struct or a bare primitive is not a constructor, and an impl head
 whose last parameter is filled (<code>impl Collection for Bag&lt;i64&gt;</code>) is
-refused. Outside the trait's own package, a constructor trait's target
+refused. Outside the trait’s own package, a constructor trait’s target
 must be an <code>Abstract&lt;..&gt;</code> type (<code>type Bag&lt;'a&gt; = Abstract&lt;..&gt;</code>), just as
 for ordinary traits. A trait spells its receiver one way throughout —
 <code>self&lt;'a&gt;</code> in every signature, or <code>self</code> in every signature.</p>
@@ -722,7 +741,7 @@ size({1 =&gt; "a"})
 <h2 id="current-limits"><a class="header" href="#current-limits">Current limits</a></h2>
 <ul>
 <li>Traits take no type parameters and declare no associated types. The
-one argument a constructor trait's name takes, in a parameter's type,
+one argument a constructor trait’s name takes, in a parameter’s type,
 is the element.</li>
 <li>A constructor trait decomposes its receiver on the outermost form
 only, and a union of collections has no implementation (dispatch
@@ -739,11 +758,11 @@ forking them across worker threads.</li>
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
                             <a rel="prev" href="../udt/references.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
-                                <i class="fa fa-angle-left"></i>
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
                             <a rel="next prefetch" href="../udt/collection.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
-                                <i class="fa fa-angle-right"></i>
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
                         <div style="clear: both"></div>
@@ -753,16 +772,21 @@ forking them across worker threads.</li>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
                     <a rel="prev" href="../udt/references.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
-                        <i class="fa fa-angle-left"></i>
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
                     <a rel="next prefetch" href="../udt/collection.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
-                        <i class="fa fa-angle-right"></i>
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>
 
         </div>
 
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
 
 
 
@@ -771,16 +795,17 @@ forking them across worker threads.</li>
         </script>
 
 
-        <script src="../elasticlunr.min.js"></script>
-        <script src="../mark.min.js"></script>
-        <script src="../searcher.js"></script>
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
 
-        <script src="../clipboard.min.js"></script>
-        <script src="../highlight.js"></script>
-        <script src="../book.js"></script>
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-c22b7243.js"></script>
 
         <!-- Custom JS scripts -->
-        <script src="../theme/graphix-highlight.js"></script>
+        <script src="../theme/graphix-highlight-81bf9550.js"></script>
+
 
 
     </div>

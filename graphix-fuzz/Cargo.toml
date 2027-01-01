@@ -45,6 +45,7 @@ graphix-package-args = { version = "1.0.0", path = "../stdlib/graphix-package-ar
 graphix-package-list = { version = "1.0.0", path = "../stdlib/graphix-package-list" }
 graphix-package-sqlite = { version = "1.0.0", path = "../stdlib/graphix-package-sqlite" }
 graphix-package-hbs = { version = "1.0.0", path = "../stdlib/graphix-package-hbs" }
+graphix-package-audio = { version = "1.0.0", path = "../stdlib/graphix-package-audio" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }

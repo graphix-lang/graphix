@@ -523,7 +523,7 @@ enum StdlibState {
 /// Cargo.toml (`stdlib_packages_in_source`); this is only a bootstrap.
 const DEFAULT_PACKAGES: &[&str] = &[
     "core", "array", "str", "map", "sys", "http", "json", "toml", "pack", "xls",
-    "sqlite", "db", "list", "args", "hbs", "re", "rand", "tui", "gui",
+    "sqlite", "db", "list", "args", "hbs", "re", "rand", "tui", "gui", "audio",
 ];
 
 /// Old top-level stdlib packages merged into another package. On

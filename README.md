@@ -40,8 +40,8 @@ block(
 cargo install graphix-shell
 ```
 
-Building from source requires Rust, `clang`, OpenSSL, Kerberos, and
-`pkg-config` / `pkgconf` development packages (see the
+Building from source requires Rust, `clang`, OpenSSL, Kerberos, ALSA (Linux),
+and `pkg-config` / `pkgconf` development packages (see the
 [installation guide](https://graphix-lang.github.io/graphix/book/install.html)
 for Linux, macOS, and Windows prerequisites).
 

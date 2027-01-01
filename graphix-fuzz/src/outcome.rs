@@ -443,6 +443,7 @@ pub fn oracle_tier(code: &str) -> OracleTier {
         "xls::",
         "db::",
         "sqlite::",
+        "audio::",
     ];
     if async_markers.iter().any(|m| mentions(code, m)) {
         // FinalValues assumes the async values themselves settle
@@ -466,7 +467,7 @@ pub fn oracle_tier(code: &str) -> OracleTier {
         // `Collection` traversal visits it in key order
         let handles = [
             "stdin", "stdout", "stderr", "::open", "tcp::", "tls::", "watch::", "db::",
-            "sqlite::", "http::",
+            "sqlite::", "http::", "audio::",
         ];
         let orders = ["sort", "dedup", "map::fold_kv", "Collection::", "print", "dbg("];
         if handles.iter().any(|m| mentions(code, m))

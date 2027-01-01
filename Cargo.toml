@@ -54,6 +54,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 immutable-chunkmap = { version = "2.1.8", features = ["pool", "serde"] }
 imhm = "0.1.0"
 indexmap = "2"
+kira = { version = "0.12", default-features = false, features = ["cpal", "symphonia", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
 log = "0.4"
 memmap2 = "0.9"
 lsp-server = "0.10"
@@ -181,6 +182,7 @@ members = [
     "stdlib/graphix-package-pack",
     "stdlib/graphix-package-sqlite",
     "stdlib/graphix-package-hbs",
+    "stdlib/graphix-package-audio",
     "stdlib/graphix-tests",
     "ide/tree-sitter-graphix",
     "xtask"
