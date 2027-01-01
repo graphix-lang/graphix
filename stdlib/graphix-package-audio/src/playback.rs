@@ -1,7 +1,8 @@
 use crate::types::{
-    AudioError, LoopSpec, OutputTarget, PauseGuard, PauseTarget, SoundValue, SourceSpec,
-    StartTimeSpec, StatusVal, TweenSpec, ZERO_TWEEN, duration_to_frame, join_tags,
-    level_changed, make_tween, read_arg, validate_db, validate_pan, validate_rate,
+    AudioError, Level, LoopSpec, OutputTarget, PauseGuard, PauseTarget, SoundValue,
+    SourceSpec, StartTimeSpec, StatusVal, TweenSpec, ZERO_TWEEN, duration_to_frame,
+    join_tags, level_changed, make_tween, read_arg, validate_db, validate_pan,
+    validate_rate,
 };
 use anyhow::Result;
 use arcstr::literal;
@@ -94,7 +95,7 @@ impl Apply for Play {
         let all_tag = join_tags(&[
             vol_tag, rate_tag, pan_tag, start_tag, fade_tag, when_tag, out_tag, sound_tag,
         ]);
-        // CR claude for claude: [bug/high] A sound that fires while another argument is
+        // XCR claude for claude: [bug/high] A sound that fires while another argument is
         // still bottom is lost. The return here comes before `pending` is set, so
         // `audio::play(eng, sound)` with a sound that is ready before the engine, as
         // every `from_pcm` is with a real device, never plays. Before 68b719515 it
@@ -104,15 +105,20 @@ impl Apply for Play {
         // clear it only at a bottom sound or trigger. probe:
         // design/review-2027-01-01/repro/audio-27-play.gx, audio-27-clock-time.gx
         // (audio-27)
-        if all_tag.is_bottom() {
-            if sound_tag.is_bottom() {
-                self.pending = false;
-            }
-            return self.out.set_bottom_as(all_tag);
-        }
-
-        if sound_tag.is_fired() {
+        // 2027-01-01 gemini: Fixed: Play::update and ClockTimeNode::update now set
+        // pending on fired sound/trigger and clear it only on bottom sound/trigger
+        // before the all_tag.is_bottom() return, so events firing before the
+        // engine/clock exists are retained and run once the target arrives. Pins:
+        // graphix_package_audio::test::audio_play_and_clock_time_fire_before_target_arrives,
+        // graphix_shell
+        // audio_default_backend::linux_default_backend::default_backend_open_track_play_and_player.
+        if sound_tag.is_bottom() {
+            self.pending = false;
+        } else if sound_tag.is_fired() {
             self.pending = true;
+        }
+        if all_tag.is_bottom() {
+            return self.out.set_bottom_as(all_tag);
         }
 
         if !self.pending {
@@ -379,6 +385,7 @@ pub(crate) struct Player {
     poll_var: RtVar,
     in_flight: bool,
     pending_source: Option<Option<SourceSpec>>,
+    pending_stream: Option<Result<Mutex<DecodedStream>, AudioError>>,
     active_output: Option<OutputTarget>,
     /// Currently playing voice, if any.
     voice: Option<Arc<Mutex<ActiveVoice>>>,
@@ -387,14 +394,14 @@ pub(crate) struct Player {
     pause_guard: PauseGuard,
     out_is_err: bool,
     has_emitted: bool,
-    volume: Option<f64>,
-    rate: Option<f64>,
-    pan: Option<f64>,
-    paused: Option<bool>,
-    loop_spec: Option<LoopSpec>,
-    fade: Option<TweenSpec>,
-    when: Option<StartTimeSpec>,
-    progress: Option<Option<Duration>>,
+    volume: Level<f64>,
+    rate: Level<f64>,
+    pan: Level<f64>,
+    paused: Level<bool>,
+    loop_spec: Level<LoopSpec>,
+    fade: Level<TweenSpec>,
+    when: Level<StartTimeSpec>,
+    progress: Level<Option<Duration>>,
     slept: WakeBit,
     out: TagValue,
 }
@@ -406,6 +413,7 @@ impl Player {
             poll_var,
             in_flight: false,
             pending_source: None,
+            pending_stream: None,
             active_output: None,
             voice: None,
             last_state: None,
@@ -413,47 +421,97 @@ impl Player {
             pause_guard: PauseGuard::default(),
             out_is_err: false,
             has_emitted: false,
-            volume: None,
-            rate: None,
-            pan: None,
-            paused: None,
-            loop_spec: None,
-            fade: None,
-            when: None,
-            progress: None,
+            volume: Level::default(),
+            rate: Level::default(),
+            pan: Level::default(),
+            paused: Level::default(),
+            loop_spec: Level::default(),
+            fade: Level::default(),
+            when: Level::default(),
+            progress: Level::default(),
             slept: WakeBit::default(),
             out: TagValue::phantom(),
         }
     }
 
+    fn any_level_dirty(&self) -> bool {
+        self.volume.is_dirty()
+            || self.rate.is_dirty()
+            || self.pan.is_dirty()
+            || self.paused.is_dirty()
+            || self.loop_spec.is_dirty()
+            || self.fade.is_dirty()
+            || self.when.is_dirty()
+            || self.progress.is_dirty()
+    }
+
+    fn clear_level_dirty(&mut self) {
+        self.volume.clear_dirty();
+        self.rate.clear_dirty();
+        self.pan.clear_dirty();
+        self.paused.clear_dirty();
+        self.loop_spec.clear_dirty();
+        self.fade.clear_dirty();
+        self.when.clear_dirty();
+        self.progress.clear_dirty();
+    }
+
+    fn reset_levels(&mut self) {
+        self.volume.reset();
+        self.rate.reset();
+        self.pan.reset();
+        self.paused.reset();
+        self.loop_spec.reset();
+        self.fade.reset();
+        self.when.reset();
+        self.progress.reset();
+    }
+
     fn current_fade_duration(&self) -> Duration {
-        self.fade.as_ref().map_or(Duration::from_millis(15), TweenSpec::duration)
+        self.fade.get().map_or(Duration::from_millis(15), TweenSpec::duration)
     }
 
     fn resolve_fade(&self, output: &OutputTarget) -> Result<Tween, AudioError> {
-        match &self.fade {
+        match self.fade.get() {
             Some(spec) => spec.resolve(output.engine()),
             None => Ok(make_tween(Duration::from_millis(15))),
         }
     }
 
     fn resolve_when(&self, output: &OutputTarget) -> Result<StartTime, AudioError> {
-        match &self.when {
+        match self.when.get() {
             Some(spec) => spec.resolve(output.engine()),
             None => Ok(StartTime::Immediate),
         }
     }
 
+    fn effective_status(&self, v: &ActiveVoice) -> StatusVal {
+        let mut status = v.status();
+        if let Some(PendingPoll::State(target)) = self.pending_poll
+            && self.current_fade_duration().is_zero()
+            && v.state() != PlaybackState::Stopped
+        {
+            status.state = target.into();
+        }
+        status
+    }
+
     fn all_params_valid(&self, output: &OutputTarget, voice: &ActiveVoice) -> bool {
-        self.volume.is_some_and(|v| validate_db(v).is_ok())
-            && self.rate.is_some_and(|r| validate_rate(r).is_ok())
-            && self.pan.is_some_and(|p| validate_pan(p).is_ok())
-            && self.loop_spec.is_some_and(|ls| {
+        self.volume.copied().is_some_and(|v| validate_db(v).is_ok())
+            && !self.volume.is_dirty()
+            && self.rate.copied().is_some_and(|r| validate_rate(r).is_ok())
+            && !self.rate.is_dirty()
+            && self.pan.copied().is_some_and(|p| validate_pan(p).is_ok())
+            && !self.pan.is_dirty()
+            && !self.paused.is_dirty()
+            && self.loop_spec.copied().is_some_and(|ls| {
                 ls.resolve(voice.sample_rate(), voice.num_frames()).is_ok()
             })
+            && !self.loop_spec.is_dirty()
             && self.resolve_fade(output).is_ok()
             && self.resolve_when(output).is_ok()
-            && self.progress.is_some_and(|p| validate_progress(p).is_ok())
+            && self.progress.copied().is_some_and(|p| validate_progress(p).is_ok())
+            && !self.progress.is_dirty()
     }
 
     fn stop_voice(&mut self, ctx: &mut ExecCtx<'_>, tween: Tween) {
@@ -470,6 +528,7 @@ impl Player {
     }
 
     fn cancel_open(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.pending_stream = None;
         if self.in_flight {
             self.open_var.remint(ctx);
             self.in_flight = false;
@@ -492,7 +551,7 @@ impl Player {
         {
             return;
         }
-        let progress = self.progress.flatten();
+        let progress = self.progress.copied().flatten();
         if let Some(interval) = progress {
             ctx.rt.set_timer(self.poll_var.id, interval);
             return;
@@ -508,8 +567,8 @@ impl Player {
         match st {
             PlaybackState::Playing => {
                 let streaming = v.is_streaming();
-                if matches!(self.loop_spec, Some(LoopSpec::Off) | None) {
-                    let rate = self.rate.unwrap_or(1.0).max(0.01);
+                if matches!(self.loop_spec.copied(), Some(LoopSpec::Off) | None) {
+                    let rate = self.rate.copied().unwrap_or(1.0).max(0.01);
                     let rem = v.duration().saturating_sub(v.position());
                     let mut wait = Duration::try_from_secs_f64(rem.as_secs_f64() / rate)
                         .unwrap_or(Duration::from_millis(20))
@@ -570,7 +629,7 @@ impl Player {
         output: OutputTarget,
         source: Option<SourceSpec>,
         tag: Tag,
-    ) -> Option<TagValue> {
+    ) -> Result<Option<TagValue>, TagValue> {
         let stop_tween = self
             .active_output
             .as_ref()
@@ -582,7 +641,7 @@ impl Player {
             self.stop_voice(ctx, stop_tween);
             self.out_is_err = false;
             self.has_emitted = true;
-            return Some(TagValue::tagged(Value::from(StatusVal::stopped()), tag));
+            return Ok(Some(TagValue::tagged(Value::from(StatusVal::stopped()), tag)));
         };
 
         let (
@@ -593,15 +652,15 @@ impl Player {
             Some(loop_spec),
             Some(progress),
         ) = (
-            self.volume,
-            self.rate,
-            self.pan,
-            self.paused,
-            self.loop_spec,
-            self.progress,
+            self.volume.copied(),
+            self.rate.copied(),
+            self.pan.copied(),
+            self.paused.copied(),
+            self.loop_spec.copied(),
+            self.progress.copied(),
         )
         else {
-            return None;
+            return Ok(None);
         };
 
         let validated =
@@ -620,7 +679,7 @@ impl Player {
             Err(e) => {
                 self.stop_voice(ctx, stop_tween);
                 self.out_is_err = true;
-                return Some(TagValue::tagged(e.into_error(), tag));
+                return Err(TagValue::tagged(e.into_error(), tag));
             }
         };
 
@@ -635,7 +694,7 @@ impl Player {
                     Ok(r) => r,
                     Err(e) => {
                         self.out_is_err = true;
-                        return Some(TagValue::tagged(e.into_error(), tag));
+                        return Err(TagValue::tagged(e.into_error(), tag));
                     }
                 };
                 let data = (*sound.inner)
@@ -658,21 +717,21 @@ impl Player {
                         };
                         let status = self.activate_voice(ctx, voice, output, paused);
                         self.has_emitted = true;
-                        Some(TagValue::tagged(Value::from(status), tag))
+                        Ok(Some(TagValue::tagged(Value::from(status), tag)))
                     }
                     Err(e) => {
                         self.out_is_err = true;
-                        Some(TagValue::tagged(e.into_error(), tag))
+                        Err(TagValue::tagged(e.into_error(), tag))
                     }
                 }
             }
             SourceSpec::File(path) => {
                 self.spawn_stream(ctx, output, StreamSource::File(path));
-                None
+                Ok(None)
             }
             SourceSpec::Bytes(bytes) => {
                 self.spawn_stream(ctx, output, StreamSource::Bytes(bytes));
-                None
+                Ok(None)
             }
         }
     }
@@ -724,22 +783,34 @@ impl Player {
         &mut self,
         ctx: &mut ExecCtx<'_>,
         decoded: DecodedStream,
-    ) -> Result<StatusVal, AudioError> {
+    ) -> Result<StatusVal, (Option<DecodedStream>, AudioError)> {
+        let validated = (|| -> Result<_, AudioError> {
+            let db = validate_db(self.volume.copied().unwrap_or(0.0))?;
+            let rate = validate_rate(self.rate.copied().unwrap_or(1.0))?;
+            let pan = validate_pan(self.pan.copied().unwrap_or(0.0))?;
+            validate_progress(self.progress.copied().flatten())?;
+            let _ = self.resolve_fade(&decoded.output)?;
+            let region = self
+                .loop_spec
+                .copied()
+                .unwrap_or(LoopSpec::Off)
+                .resolve(decoded.sample_rate, decoded.num_frames)?;
+            let start_time = self.resolve_when(&decoded.output)?;
+            Ok((db, rate, pan, region, start_time))
+        })();
+        let (db, rate, pan, region, start_time) = match validated {
+            Ok(v) => v,
+            Err(e) => return Err((Some(decoded), e)),
+        };
         let DecodedStream { data, sample_rate, num_frames, duration, output } = decoded;
-        let db = validate_db(self.volume.unwrap_or(0.0))?;
-        let rate = validate_rate(self.rate.unwrap_or(1.0))?;
-        let pan = validate_pan(self.pan.unwrap_or(0.0))?;
-        let region =
-            self.loop_spec.unwrap_or(LoopSpec::Off).resolve(sample_rate, num_frames)?;
-        let start_time = self.resolve_when(&output)?;
         let data = data
             .volume(db)
             .playback_rate(rate)
             .panning(pan)
             .loop_region(region)
             .start_time(start_time);
-        let mut handle = output.play(data)?;
-        let initially_paused = self.paused == Some(true);
+        let mut handle = output.play(data).map_err(|e| (None, e))?;
+        let initially_paused = self.paused.copied() == Some(true);
         if initially_paused {
             handle.pause(ZERO_TWEEN);
         }
@@ -786,7 +857,11 @@ impl BuiltIn for Player {
 
 impl Apply for Player {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.voice.is_some() || self.in_flight || self.pending_source.is_some() {
+        if self.voice.is_some()
+            || self.in_flight
+            || self.pending_source.is_some()
+            || self.pending_stream.is_some()
+        {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         self.open_var.image_encode(buf)?;
@@ -795,14 +870,17 @@ impl Apply for Player {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_player::index as a;
-        // CR claude for claude: [bug/medium] A player whose arm wakes while an argument
+        // XCR claude for claude: [bug/medium] A player whose arm wakes while an argument
         // is bottom stays paused for good. `slept` is taken here, the bottom return
         // below comes before the branch that resumes the voice, and the next update no
         // longer knows that it woke. Before 68b719515 it resumed. Fix: take `slept`
         // only where the voice is resumed. probe:
         // design/review-2027-01-01/repro/audio-29.gx (audio-29)
-        let woke = self.slept.take();
-
+        // 2027-01-01 gemini: Fixed: moved self.slept.take() after the
+        // all_tag.is_bottom() return in Player::update (and ClockTicksNode::update) so
+        // waking while an argument is bottom preserves the wake and resumes once
+        // arguments return. Pin:
+        // lib_tests::audio::audio_player_waking_while_arg_bottom_resumes_on_return.
         let (vol_v, vol_tag) = read_arg(ctx, &mut from[a::volume]);
         let (rate_v, rate_tag) = read_arg(ctx, &mut from[a::rate]);
         let (pan_v, pan_tag) = read_arg(ctx, &mut from[a::pan]);
@@ -815,39 +893,51 @@ impl Apply for Player {
         let (out_v, out_tag) = read_arg(ctx, &mut from[a::output]);
         let (src_v, src_tag) = read_arg(ctx, &mut from[a::source]);
 
-        if let Some(Value::F64(v)) = vol_v {
-            self.volume = Some(v);
-        }
-        if let Some(Value::F64(r)) = rate_v {
-            self.rate = Some(r);
-        }
-        if let Some(Value::F64(p)) = pan_v {
-            self.pan = Some(p);
-        }
-        if let Some(Value::Bool(p)) = paused_v {
-            self.paused = Some(p);
-        }
-        if let Some(v) = &loop_v {
-            self.loop_spec = LoopSpec::from_value(v);
-        }
-        if let Some(v) = &fade_v {
-            self.fade = TweenSpec::from_value(v);
-        }
-        if let Some(v) = &when_v {
-            self.when = StartTimeSpec::from_value(v);
-        }
-        if let Some(v) = &progress_v {
-            self.progress = match v {
-                Value::Null => Some(None),
-                Value::Duration(d) => Some(Some(**d)),
+        self.volume.update(
+            match vol_v {
+                Some(Value::F64(v)) => Some(v),
                 _ => None,
-            };
-        }
+            },
+            vol_tag,
+        );
+        self.rate.update(
+            match rate_v {
+                Some(Value::F64(r)) => Some(r),
+                _ => None,
+            },
+            rate_tag,
+        );
+        self.pan.update(
+            match pan_v {
+                Some(Value::F64(p)) => Some(p),
+                _ => None,
+            },
+            pan_tag,
+        );
+        self.paused.update(
+            match paused_v {
+                Some(Value::Bool(p)) => Some(p),
+                _ => None,
+            },
+            paused_tag,
+        );
+        self.loop_spec.update(loop_v.as_ref().and_then(LoopSpec::from_value), loop_tag);
+        self.fade.update(fade_v.as_ref().and_then(TweenSpec::from_value), fade_tag);
+        self.when.update(when_v.as_ref().and_then(StartTimeSpec::from_value), when_tag);
+        self.progress.update(
+            match &progress_v {
+                Some(Value::Null) => Some(None),
+                Some(Value::Duration(d)) => Some(Some(**d)),
+                _ => None,
+            },
+            progress_tag,
+        );
 
         // A newly fired (or bottomed) source supersedes any stream whose
         // background decode happened to land in the same cycle.
-        let mut landed_stream: Option<Result<StatusVal, AudioError>> = None;
-        if src_tag.is_fired() {
+        let src_fired = src_tag.is_fired();
+        let mut just_landed_stream = false;
+        if src_fired {
             let _ = ctx.event.take_custom(&self.open_var.id);
             self.cancel_open(ctx);
             if let Some(src) = src_v.as_ref().and_then(SourceSpec::from_value) {
@@ -863,7 +953,8 @@ impl Apply for Player {
             && let Some(res) = outcome.0.lock().take()
         {
             self.in_flight = false;
-            landed_stream = Some(res.and_then(|d| self.finish_decoded_stream(ctx, d)));
+            self.pending_stream = Some(res.map(Mutex::new));
+            just_landed_stream = true;
         }
 
         let all_tag = join_tags(&[
@@ -879,21 +970,48 @@ impl Apply for Player {
             out_tag,
             src_tag,
         ]);
-        // CR claude for claude: [bug/medium] A stream that finishes opening in a cycle
+        // XCR claude for claude: [bug/medium] A stream that finishes opening in a cycle
         // where an argument is bottom is never reported. `landed_stream` has been taken
         // from the event, and this return drops it: a failed open says nothing, ever,
         // and a good one plays without giving a status. Before 68b719515 both were
         // reported. Fix: keep the outcome in the node until it can be given. probe:
         // design/review-2027-01-01/repro/audio-30.gx (audio-30)
+        // 2027-01-01 gemini: Fixed: stored landed async open outcomes in
+        // Player::pending_stream (and Open::pending_outcome) until all_tag is
+        // non-bottom so neither decoded streams nor open errors are dropped during
+        // bottom-argument cycles. Pin:
+        // lib_tests::audio::audio_stream_finishing_while_arg_bottom_reports_on_return.
         if all_tag.is_bottom() {
             return self.out.set_bottom_as(all_tag);
         }
 
-        if let Some(res) = landed_stream {
+        let any_dirty = self.any_level_dirty();
+
+        if self.pending_stream.is_some() {
+            let should_try = just_landed_stream
+                || !self.out_is_err
+                || self.out.tag().is_bottom()
+                || any_dirty;
+            if !should_try {
+                return self.out.ride();
+            }
+            let res = self.pending_stream.take().unwrap();
+            self.clear_level_dirty();
             return match res {
-                Ok(status) => {
-                    self.has_emitted = true;
-                    self.out.set(TagValue::fired(Value::from(status)))
+                Ok(decoded) => {
+                    match self.finish_decoded_stream(ctx, decoded.into_inner()) {
+                        Ok(status) => {
+                            self.has_emitted = true;
+                            self.out.set(TagValue::fired(Value::from(status)))
+                        }
+                        Err((retry, e)) => {
+                            if let Some(d) = retry {
+                                self.pending_stream = Some(Ok(Mutex::new(d)));
+                            }
+                            self.out_is_err = true;
+                            self.out.set(TagValue::fired(e.into_error()))
+                        }
+                    }
                 }
                 Err(e) => {
                     self.out_is_err = true;
@@ -902,9 +1020,13 @@ impl Apply for Player {
             };
         }
 
-        if woke && let Some(voice_arc) = self.voice.clone() {
+        let woke = self.slept.take();
+        if woke
+            && self.pending_source.is_none()
+            && let Some(voice_arc) = self.voice.clone()
+        {
             let fade = make_tween(self.current_fade_duration());
-            if self.paused != Some(true) {
+            if self.paused.copied() != Some(true) {
                 self.pause_guard.cancel();
                 let mut v = voice_arc.lock();
                 if v.state() != PlaybackState::Stopped {
@@ -915,7 +1037,7 @@ impl Apply for Player {
             self.arm_poll(ctx);
         }
 
-        if self.pending_source.is_some()
+        if let Some(source) = self.pending_source.clone()
             && let Some(output) = out_v.as_ref().and_then(OutputTarget::from_value)
             && self.volume.is_some()
             && self.rate.is_some()
@@ -926,11 +1048,26 @@ impl Apply for Player {
             && self.when.is_some()
             && self.progress.is_some()
         {
-            let source = self.pending_source.take().unwrap();
-            if let Some(tv) = self.start_source(ctx, output, source, all_tag.or_fired()) {
-                return self.out.set(tv);
+            let should_try = !self.out_is_err
+                || self.out.tag().is_bottom()
+                || src_fired
+                || level_changed(out_tag)
+                || any_dirty;
+            if !should_try {
+                return self.out.ride();
             }
-            return self.out.ride();
+            self.clear_level_dirty();
+            match self.start_source(ctx, output, source, all_tag.or_fired()) {
+                Ok(Some(tv)) => {
+                    self.pending_source = None;
+                    return self.out.set(tv);
+                }
+                Ok(None) => {
+                    self.pending_source = None;
+                    return self.out.ride();
+                }
+                Err(err_tv) => return self.out.set(err_tv),
+            }
         }
 
         let mut err: Option<(AudioError, Tag)> = None;
@@ -943,59 +1080,95 @@ impl Apply for Player {
         if let (Some(voice_arc), Some(out)) =
             (self.voice.clone(), self.active_output.clone())
         {
+            let fade_spec = self.fade.get().cloned();
+            let when_spec = self.when.get().cloned();
+            let resolve_when = || match &when_spec {
+                Some(spec) => spec.resolve(out.engine()),
+                None => Ok(StartTime::Immediate),
+            };
             let mut cached_tween: Option<Result<Tween, AudioError>> = None;
             let mut get_tween = || -> Result<Tween, AudioError> {
                 match &cached_tween {
                     Some(r) => r.clone(),
                     None => {
-                        let r = self.resolve_fade(&out);
+                        let r = match &fade_spec {
+                            Some(spec) => spec.resolve(out.engine()),
+                            None => Ok(make_tween(Duration::from_millis(15))),
+                        };
                         cached_tween = Some(r.clone());
                         r
                     }
                 }
             };
 
-            if level_changed(fade_tag)
-                && let Err(e) = get_tween()
-            {
-                record_err(e, fade_tag);
+            if self.fade.is_dirty() {
+                if let Err(e) = get_tween() {
+                    record_err(e, self.fade.tag());
+                }
+                self.fade.clear_dirty();
             }
-            if level_changed(when_tag)
-                && let Err(e) = self.resolve_when(&out)
-            {
-                record_err(e, when_tag);
+            if self.when.is_dirty() {
+                if let Err(e) = resolve_when() {
+                    record_err(e, self.when.tag());
+                }
+                self.when.clear_dirty();
             }
 
             let mut need_rearm = false;
-            if level_changed(vol_tag)
-                && let Some(vol) = self.volume
+            if self.volume.is_dirty()
+                && let Some(vol) = self.volume.copied()
             {
-                match validate_db(vol).and_then(|db| Ok((db, get_tween()?))) {
-                    Ok((db, tw)) => voice_arc.lock().set_volume(db, tw),
-                    Err(e) => record_err(e, vol_tag),
-                }
-            }
-            if level_changed(rate_tag)
-                && let Some(rate) = self.rate
-            {
-                match validate_rate(rate).and_then(|r| Ok((r, get_tween()?))) {
-                    Ok((r, tw)) => {
-                        voice_arc.lock().set_playback_rate(r, tw);
-                        need_rearm = true;
+                match validate_db(vol) {
+                    Err(e) => {
+                        record_err(e, self.volume.tag());
+                        self.volume.clear_dirty();
                     }
-                    Err(e) => record_err(e, rate_tag),
+                    Ok(db) => match get_tween() {
+                        Ok(tw) => {
+                            voice_arc.lock().set_volume(db, tw);
+                            self.volume.clear_dirty();
+                        }
+                        Err(e) => record_err(e, self.volume.tag()),
+                    },
                 }
             }
-            if level_changed(pan_tag)
-                && let Some(pan) = self.pan
+            if self.rate.is_dirty()
+                && let Some(rate) = self.rate.copied()
             {
-                match validate_pan(pan).and_then(|p| Ok((p, get_tween()?))) {
-                    Ok((p, tw)) => voice_arc.lock().set_panning(p, tw),
-                    Err(e) => record_err(e, pan_tag),
+                match validate_rate(rate) {
+                    Err(e) => {
+                        record_err(e, self.rate.tag());
+                        self.rate.clear_dirty();
+                    }
+                    Ok(r) => match get_tween() {
+                        Ok(tw) => {
+                            voice_arc.lock().set_playback_rate(r, tw);
+                            self.rate.clear_dirty();
+                            need_rearm = true;
+                        }
+                        Err(e) => record_err(e, self.rate.tag()),
+                    },
                 }
             }
-            if level_changed(loop_tag)
-                && let Some(ls) = self.loop_spec
+            if self.pan.is_dirty()
+                && let Some(pan) = self.pan.copied()
+            {
+                match validate_pan(pan) {
+                    Err(e) => {
+                        record_err(e, self.pan.tag());
+                        self.pan.clear_dirty();
+                    }
+                    Ok(p) => match get_tween() {
+                        Ok(tw) => {
+                            voice_arc.lock().set_panning(p, tw);
+                            self.pan.clear_dirty();
+                        }
+                        Err(e) => record_err(e, self.pan.tag()),
+                    },
+                }
+            }
+            if self.loop_spec.is_dirty()
+                && let Some(ls) = self.loop_spec.copied()
             {
                 let mut v = voice_arc.lock();
                 match ls.resolve(v.sample_rate(), v.num_frames()) {
@@ -1003,11 +1176,12 @@ impl Apply for Player {
                         v.set_loop_region(reg);
                         need_rearm = true;
                     }
-                    Err(e) => record_err(e, loop_tag),
+                    Err(e) => record_err(e, self.loop_spec.tag()),
                 }
+                self.loop_spec.clear_dirty();
             }
-            if level_changed(paused_tag)
-                && let Some(paused) = self.paused
+            if self.paused.is_dirty()
+                && let Some(paused) = self.paused.copied()
             {
                 if paused {
                     match get_tween() {
@@ -1020,20 +1194,22 @@ impl Apply for Player {
                             );
                             self.pending_poll =
                                 Some(PendingPoll::State(PlaybackState::Paused));
+                            self.paused.clear_dirty();
                             need_rearm = true;
                         }
-                        Err(e) => record_err(e, paused_tag),
+                        Err(e) => record_err(e, self.paused.tag()),
                     }
                 } else {
-                    match self.resolve_when(&out).and_then(|st| Ok((st, get_tween()?))) {
+                    match resolve_when().and_then(|st| Ok((st, get_tween()?))) {
                         Ok((start_time, tw)) => {
                             self.pause_guard.cancel();
                             voice_arc.lock().resume_at(start_time, tw);
                             self.pending_poll =
                                 Some(PendingPoll::State(PlaybackState::Playing));
+                            self.paused.clear_dirty();
                             need_rearm = true;
                         }
-                        Err(e) => record_err(e, paused_tag),
+                        Err(e) => record_err(e, self.paused.tag()),
                     }
                 }
             }
@@ -1046,13 +1222,14 @@ impl Apply for Player {
                 }
                 need_rearm = true;
             }
-            if level_changed(progress_tag)
-                && let Some(p) = self.progress
+            if self.progress.is_dirty()
+                && let Some(p) = self.progress.copied()
             {
                 match validate_progress(p) {
                     Ok(()) => need_rearm = true,
-                    Err(e) => record_err(e, progress_tag),
+                    Err(e) => record_err(e, self.progress.tag()),
                 }
+                self.progress.clear_dirty();
             }
             if need_rearm {
                 self.arm_poll(ctx);
@@ -1073,8 +1250,8 @@ impl Apply for Player {
             }
             let state_changed = self.last_state != Some(st);
             let was_pending = self.pending_poll;
-            let want_progress = self.progress.flatten().is_some();
-            if self.paused == Some(true)
+            let want_progress = self.progress.copied().flatten().is_some();
+            if self.paused.copied() == Some(true)
                 && matches!(
                     st,
                     PlaybackState::Playing
@@ -1133,7 +1310,7 @@ impl Apply for Player {
             if let (Some(out), Some(voice_arc)) = (&self.active_output, &self.voice) {
                 let v = voice_arc.lock();
                 if self.all_params_valid(out, &v) {
-                    let status = v.status();
+                    let status = self.effective_status(&v);
                     drop(v);
                     self.out_is_err = false;
                     return self
@@ -1146,7 +1323,7 @@ impl Apply for Player {
 
         if !self.in_flight && self.has_emitted && self.out.tag().is_bottom() {
             let status = match &self.voice {
-                Some(v) => v.lock().status(),
+                Some(v) => self.effective_status(&v.lock()),
                 None => StatusVal::stopped(),
             };
             return self.out.set(TagValue::tagged(Value::from(status), all_tag.firing()));
@@ -1188,6 +1365,7 @@ impl Apply for Player {
         self.pending_source = None;
         self.out_is_err = false;
         self.has_emitted = false;
+        self.reset_levels();
         self.out = TagValue::phantom();
     }
 }

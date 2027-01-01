@@ -140,17 +140,31 @@ fn validate_threshold(v: &Value) -> Result<f64, AudioError> {
     Ok(th)
 }
 
-// CR claude for claude: [bug/medium] A delay on a slow `Mock` engine kills the runtime.
+// XCR claude for claude: [bug/medium] A delay on a slow `Mock` engine kills the runtime.
 // 1 ms is under one frame below 1000 Hz, and kira then panics on a buffer of no frames;
 // with `Mock(u32:400)` that is the runtime thread, and the program ends with "runtime
 // did not respond". The check against the engine's own rate, which 68b719515 removed,
 // refused it. Fix: keep both checks, the fixed minimum and, where the rate is known,
 // one whole frame; or refuse a `Mock` rate under 1000 Hz. probe:
 // design/review-2027-01-01/repro/audio-31.gx (audio-31)
-fn validate_delay_time(d: Duration) -> Result<Duration, AudioError> {
+// 2027-01-01 gemini: Fixed: validate_delay_time now enforces both the fixed 1ms minimum
+// and at least one whole frame at EngineInner::sample_rate when known (Mock engines).
+// Pin: graphix_package_audio::test::delay_below_one_frame_at_mock_rate_refused.
+fn validate_delay_time(
+    d: Duration,
+    sample_rate: Option<u32>,
+) -> Result<Duration, AudioError> {
     if d < MIN_DELAY_TIME || d > MAX_DELAY_TIME {
         return Err(AudioError::static_msg(literal!(
             "delay time must be >= 1ms and <= 60s"
+        )));
+    }
+    // Kira's Delay::process chunks by `delay_time_frames`; 0 frames panics.
+    if let Some(sr) = sample_rate
+        && (d.as_secs_f64() * sr as f64) as usize == 0
+    {
+        return Err(AudioError::static_msg(literal!(
+            "delay time must be at least one frame at the engine sample rate"
         )));
     }
     Ok(d)
@@ -292,11 +306,12 @@ impl EffectSpec {
 pub(crate) struct ParamWatch {
     watch: RefWatch,
     bad: bool,
+    dirty: bool,
 }
 
 impl ParamWatch {
     fn bind(ctx: &mut ExecCtx<'_>, top_id: ExprId, cell: BindId) -> Self {
-        Self { watch: RefWatch::bind(ctx, top_id, cell), bad: false }
+        Self { watch: RefWatch::bind(ctx, top_id, cell), bad: false, dirty: false }
     }
 }
 
@@ -401,6 +416,7 @@ impl PendingEffect {
         mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
+        sample_rate: Option<u32>,
         sink: &mut S,
     ) -> Result<LiveEffect, (Self, AudioError)> {
         match &mut self {
@@ -408,11 +424,12 @@ impl PendingEffect {
                 let kind = *kind;
                 for p in params.iter_mut() {
                     p.bad = false;
+                    p.dirty = false;
                 }
                 if kind == EffectKind::Delay {
                     let parsed = (|| -> Result<_, AudioError> {
                         let time = delay.as_ref().expect("delay payload").0;
-                        let t = validate_delay_time(time)?;
+                        let t = validate_delay_time(time, sample_rate)?;
                         let fb =
                             validate_db(val_f64(param_val(params, 0)?, "feedback")?)?;
                         let mx = validate_mix(val_f64(param_val(params, 1)?, "mix")?)?;
@@ -431,7 +448,7 @@ impl PendingEffect {
                     let mut live_nested = Vec::with_capacity(effects.len());
                     let mut iter = effects.into_iter();
                     while let Some(sub) = iter.next() {
-                        match sub.build(ctx, top_id, &mut builder) {
+                        match sub.build(ctx, top_id, sample_rate, &mut builder) {
                             Ok(le) => live_nested.push(le),
                             Err((failed, e)) => {
                                 let mut restored: Vec<PendingEffect> = live_nested
@@ -574,88 +591,153 @@ pub(crate) enum EffectHandle {
     Volume(Mutex<VolumeControlHandle>),
 }
 
+enum ApplyParamOutcome {
+    Applied,
+    BadParam(AudioError),
+    BadTween(AudioError),
+}
+
 impl EffectHandle {
-    fn apply_param(&self, idx: usize, v: &Value, tween: Tween) -> Result<(), AudioError> {
+    fn apply_param(
+        &self,
+        idx: usize,
+        v: &Value,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
+    ) -> ApplyParamOutcome {
+        macro_rules! with_tween {
+            ($val:expr, $apply:expr) => {{
+                let val = match $val {
+                    Ok(x) => x,
+                    Err(e) => return ApplyParamOutcome::BadParam(e),
+                };
+                let tw = match tween() {
+                    Ok(tw) => tw,
+                    Err(e) => return ApplyParamOutcome::BadTween(e),
+                };
+                $apply(val, tw);
+                ApplyParamOutcome::Applied
+            }};
+        }
+        macro_rules! no_tween {
+            ($val:expr, $apply:expr) => {{
+                let val = match $val {
+                    Ok(x) => x,
+                    Err(e) => return ApplyParamOutcome::BadParam(e),
+                };
+                $apply(val);
+                ApplyParamOutcome::Applied
+            }};
+        }
         match (self, idx) {
-            (Self::Filter(h), 0) => h.lock().set_mode(parse_filter_mode(v)?),
-            (Self::Filter(h), 1) => h.lock().set_cutoff(
-                validate_positive("filter cutoff", val_f64(v, "cutoff")?)?,
-                tween,
+            (Self::Filter(h), 0) => {
+                no_tween!(parse_filter_mode(v), |m| h.lock().set_mode(m))
+            }
+            (Self::Filter(h), 1) => with_tween!(
+                val_f64(v, "cutoff").and_then(|x| validate_positive("filter cutoff", x)),
+                |c, tw| h.lock().set_cutoff(c, tw)
             ),
-            (Self::Filter(h), 2) => h.lock().set_resonance(
-                validate_unit("filter resonance", val_f64(v, "resonance")?)?,
-                tween,
+            (Self::Filter(h), 2) => with_tween!(
+                val_f64(v, "resonance")
+                    .and_then(|x| validate_unit("filter resonance", x)),
+                |r, tw| h.lock().set_resonance(r, tw)
             ),
             (Self::Filter(h), 3) => {
-                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+                with_tween!(val_f64(v, "mix").and_then(validate_mix), |m, tw| h
+                    .lock()
+                    .set_mix(m, tw))
             }
-            (Self::Reverb(h), 0) => h.lock().set_feedback(
-                validate_unit("reverb feedback", val_f64(v, "feedback")?)?,
-                tween,
+            (Self::Reverb(h), 0) => with_tween!(
+                val_f64(v, "feedback").and_then(|x| validate_unit("reverb feedback", x)),
+                |fb, tw| h.lock().set_feedback(fb, tw)
             ),
-            (Self::Reverb(h), 1) => h.lock().set_damping(
-                validate_unit("reverb damping", val_f64(v, "damping")?)?,
-                tween,
+            (Self::Reverb(h), 1) => with_tween!(
+                val_f64(v, "damping").and_then(|x| validate_unit("reverb damping", x)),
+                |d, tw| h.lock().set_damping(d, tw)
             ),
-            (Self::Reverb(h), 2) => h.lock().set_stereo_width(
-                validate_unit("reverb stereo_width", val_f64(v, "stereo_width")?)?,
-                tween,
+            (Self::Reverb(h), 2) => with_tween!(
+                val_f64(v, "stereo_width")
+                    .and_then(|x| validate_unit("reverb stereo_width", x)),
+                |sw, tw| h.lock().set_stereo_width(sw, tw)
             ),
             (Self::Reverb(h), 3) => {
-                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+                with_tween!(val_f64(v, "mix").and_then(validate_mix), |m, tw| h
+                    .lock()
+                    .set_mix(m, tw))
             }
             (Self::Delay(h), 0) => {
-                h.lock().set_feedback(validate_db(val_f64(v, "feedback")?)?, tween)
+                with_tween!(val_f64(v, "feedback").and_then(validate_db), |fb, tw| h
+                    .lock()
+                    .set_feedback(fb, tw))
             }
             (Self::Delay(h), 1) => {
-                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+                with_tween!(val_f64(v, "mix").and_then(validate_mix), |m, tw| h
+                    .lock()
+                    .set_mix(m, tw))
             }
-            (Self::Distortion(h), 0) => h.lock().set_kind(parse_distortion_kind(v)?),
+            (Self::Distortion(h), 0) => {
+                no_tween!(parse_distortion_kind(v), |k| h.lock().set_kind(k))
+            }
             (Self::Distortion(h), 1) => {
-                h.lock().set_drive(validate_drive(val_f64(v, "drive")?)?, tween)
+                with_tween!(val_f64(v, "drive").and_then(validate_drive), |d, tw| h
+                    .lock()
+                    .set_drive(d, tw))
             }
             (Self::Distortion(h), 2) => {
-                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+                with_tween!(val_f64(v, "mix").and_then(validate_mix), |m, tw| h
+                    .lock()
+                    .set_mix(m, tw))
             }
-            (Self::Eq(h), 0) => h.lock().set_kind(parse_eq_kind(v)?),
-            (Self::Eq(h), 1) => h.lock().set_frequency(
-                validate_positive("eq frequency", val_f64(v, "frequency")?)?,
-                tween,
+            (Self::Eq(h), 0) => no_tween!(parse_eq_kind(v), |k| h.lock().set_kind(k)),
+            (Self::Eq(h), 1) => with_tween!(
+                val_f64(v, "frequency")
+                    .and_then(|x| validate_positive("eq frequency", x)),
+                |f, tw| h.lock().set_frequency(f, tw)
             ),
             (Self::Eq(h), 2) => {
-                h.lock().set_gain(validate_db(val_f64(v, "gain")?)?, tween)
+                with_tween!(val_f64(v, "gain").and_then(validate_db), |g, tw| h
+                    .lock()
+                    .set_gain(g, tw))
             }
-            (Self::Eq(h), 3) => {
-                h.lock().set_q(validate_positive("eq q", val_f64(v, "q")?)?, tween)
-            }
-            (Self::Compressor(h), 0) => {
-                h.lock().set_threshold(validate_threshold(v)?, tween)
-            }
-            (Self::Compressor(h), 1) => h.lock().set_ratio(
-                validate_positive("compressor ratio", val_f64(v, "ratio")?)?,
-                tween,
+            (Self::Eq(h), 3) => with_tween!(
+                val_f64(v, "q").and_then(|x| validate_positive("eq q", x)),
+                |q, tw| h.lock().set_q(q, tw)
             ),
-            (Self::Compressor(h), 2) => {
-                h.lock().set_attack_duration(val_dur(v, "attack")?, tween)
-            }
-            (Self::Compressor(h), 3) => {
-                h.lock().set_release_duration(val_dur(v, "release")?, tween)
-            }
+            (Self::Compressor(h), 0) => with_tween!(validate_threshold(v), |th, tw| h
+                .lock()
+                .set_threshold(th, tw)),
+            (Self::Compressor(h), 1) => with_tween!(
+                val_f64(v, "ratio")
+                    .and_then(|x| validate_positive("compressor ratio", x)),
+                |r, tw| h.lock().set_ratio(r, tw)
+            ),
+            (Self::Compressor(h), 2) => with_tween!(val_dur(v, "attack"), |a, tw| h
+                .lock()
+                .set_attack_duration(a, tw)),
+            (Self::Compressor(h), 3) => with_tween!(val_dur(v, "release"), |r, tw| h
+                .lock()
+                .set_release_duration(r, tw)),
             (Self::Compressor(h), 4) => {
-                h.lock().set_makeup_gain(validate_db(val_f64(v, "makeup_gain")?)?, tween)
+                with_tween!(val_f64(v, "makeup_gain").and_then(validate_db), |mg, tw| h
+                    .lock()
+                    .set_makeup_gain(mg, tw))
             }
             (Self::Compressor(h), 5) => {
-                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+                with_tween!(val_f64(v, "mix").and_then(validate_mix), |m, tw| h
+                    .lock()
+                    .set_mix(m, tw))
             }
             (Self::Panning(h), 0) => {
-                h.lock().set_panning(validate_pan(val_f64(v, "pan")?)?, tween)
+                with_tween!(val_f64(v, "pan").and_then(validate_pan), |p, tw| h
+                    .lock()
+                    .set_panning(p, tw))
             }
             (Self::Volume(h), 0) => {
-                h.lock().set_volume(validate_db(val_f64(v, "volume")?)?, tween)
+                with_tween!(val_f64(v, "volume").and_then(validate_db), |db, tw| h
+                    .lock()
+                    .set_volume(db, tw))
             }
             _ => unreachable!("param index matches EffectKind::param_names"),
         }
-        Ok(())
     }
 }
 
@@ -718,12 +800,62 @@ impl LiveEffect {
     fn all_valid(&self) -> bool {
         match self {
             Self::Builtin { params, delay, .. } => {
-                params.iter().all(|p| !p.bad)
+                params.iter().all(|p| !p.bad && !p.dirty)
                     && delay
                         .as_ref()
                         .is_none_or(|(_, nested)| nested.iter().all(Self::all_valid))
             }
-            Self::Custom { .. } => true,
+            Self::Custom { handle, .. } => !handle.is_faulted(),
+        }
+    }
+
+    fn has_unfaulted_custom(&self) -> bool {
+        match self {
+            Self::Builtin { delay, .. } => delay
+                .as_ref()
+                .is_some_and(|(_, nested)| nested.iter().any(Self::has_unfaulted_custom)),
+            Self::Custom { handle, .. } => !handle.is_faulted(),
+        }
+    }
+
+    fn maintain_custom_background(&self) {
+        match self {
+            Self::Builtin { delay, .. } => {
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        e.maintain_custom_background();
+                    }
+                }
+            }
+            Self::Custom { handle, .. } => handle.maintain_background(),
+        }
+    }
+
+    fn apply_watched_param(
+        handle: &EffectHandle,
+        idx: usize,
+        pw: &mut ParamWatch,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
+        err: &mut Option<AudioError>,
+    ) {
+        if pw.dirty
+            && let Some(v) = pw.watch.value()
+        {
+            match handle.apply_param(idx, v, tween) {
+                ApplyParamOutcome::Applied => {
+                    pw.bad = false;
+                    pw.dirty = false;
+                }
+                ApplyParamOutcome::BadParam(e) => {
+                    pw.bad = true;
+                    pw.dirty = false;
+                    first_err(err, Err(e));
+                }
+                ApplyParamOutcome::BadTween(e) => {
+                    pw.bad = false;
+                    first_err(err, Err(e));
+                }
+            }
         }
     }
 
@@ -741,17 +873,10 @@ impl LiveEffect {
                 EffectSpec::Builtin { params: cells, delay: spec_delay, .. },
             ) => {
                 for (i, (pw, &cell)) in params.iter_mut().zip(cells.iter()).enumerate() {
-                    if pw.watch.rebind(ctx, top_id, cell)
-                        && let Some(v) = pw.watch.value()
-                    {
-                        match tween().and_then(|tw| handle.apply_param(i, v, tw)) {
-                            Ok(()) => pw.bad = false,
-                            Err(e) => {
-                                pw.bad = true;
-                                first_err(&mut err, Err(e));
-                            }
-                        }
+                    if pw.watch.rebind(ctx, top_id, cell) {
+                        pw.dirty = true;
                     }
+                    Self::apply_watched_param(handle, i, pw, tween, &mut err);
                 }
                 if let (Some((_, live_nested)), Some((_, spec_nested))) =
                     (delay.as_mut(), spec_delay.as_ref())
@@ -788,17 +913,10 @@ impl LiveEffect {
         match self {
             Self::Builtin { handle, params, delay, .. } => {
                 for (i, pw) in params.iter_mut().enumerate() {
-                    if pw.watch.poll(ctx, top_id)
-                        && let Some(v) = pw.watch.value()
-                    {
-                        match tween().and_then(|tw| handle.apply_param(i, v, tw)) {
-                            Ok(()) => pw.bad = false,
-                            Err(e) => {
-                                pw.bad = true;
-                                first_err(&mut err, Err(e));
-                            }
-                        }
+                    if pw.watch.poll(ctx, top_id) {
+                        pw.dirty = true;
                     }
+                    Self::apply_watched_param(handle, i, pw, tween, &mut err);
                 }
                 if let Some((_, nested)) = delay {
                     for e in nested {
@@ -885,6 +1003,39 @@ impl EffectChain {
         match &self.state {
             ChainState::Live(live) => live.iter().all(LiveEffect::all_valid),
             ChainState::Unset | ChainState::Pending(_) => true,
+        }
+    }
+
+    pub(crate) fn has_unfaulted_custom(&self) -> bool {
+        match &self.state {
+            ChainState::Live(live) => live.iter().any(LiveEffect::has_unfaulted_custom),
+            ChainState::Unset | ChainState::Pending(_) => false,
+        }
+    }
+
+    pub(crate) fn maintain_custom_background(&self) {
+        if let ChainState::Live(live) = &self.state {
+            for e in live {
+                e.maintain_custom_background();
+            }
+        }
+    }
+
+    /// Parse `#effects` and replace pending spec or validate/rebind when live,
+    /// marking `struct_bad` on parse errors too so invalid arrays stay bad.
+    pub(crate) fn set_spec_value(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        top_id: ExprId,
+        v: &Value,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
+    ) -> Result<(), AudioError> {
+        match EffectSpec::parse_array(v) {
+            Ok(specs) => self.set_spec(ctx, top_id, &specs, tween),
+            Err(e) => {
+                self.struct_bad = true;
+                Err(e)
+            }
         }
     }
 
@@ -980,12 +1131,13 @@ impl EffectChain {
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
+        sample_rate: Option<u32>,
         sink: &mut S,
     ) -> Result<(), AudioError> {
         if matches!(self.state, ChainState::Live(_) | ChainState::Unset) {
             return Ok(());
         }
-        let live = self.build_detached(ctx, top_id, sink)?;
+        let live = self.build_detached(ctx, top_id, sample_rate, sink)?;
         self.attach_live(live);
         Ok(())
     }
@@ -996,6 +1148,7 @@ impl EffectChain {
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
+        sample_rate: Option<u32>,
         sink: &mut S,
     ) -> Result<Vec<LiveEffect>, AudioError> {
         let prev = std::mem::take(&mut self.state);
@@ -1007,7 +1160,7 @@ impl EffectChain {
         let mut live = Vec::with_capacity(pending.len());
         let mut iter = pending.into_iter();
         while let Some(pe) = iter.next() {
-            match pe.build(ctx, top_id, sink) {
+            match pe.build(ctx, top_id, sample_rate, sink) {
                 Ok(le) => live.push(le),
                 Err((failed, e)) => {
                     let mut restored: Vec<PendingEffect> =
@@ -1140,6 +1293,47 @@ pub(crate) struct SendChain {
     struct_bad: bool,
 }
 
+impl WatchedSend {
+    fn apply(
+        &mut self,
+        track: Option<&Mutex<TrackHandle>>,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
+        err: &mut Option<AudioError>,
+    ) {
+        if !self.volume.dirty {
+            return;
+        }
+        let Some(v) = self.volume.watch.value() else { return };
+        let db = match val_f64(v, "send volume").and_then(validate_db) {
+            Ok(db) => db,
+            Err(e) => {
+                self.volume.bad = true;
+                self.volume.dirty = false;
+                first_err(err, Err(e));
+                return;
+            }
+        };
+        let tw = match tween() {
+            Ok(tw) => tw,
+            Err(e) => {
+                self.volume.bad = false;
+                first_err(err, Err(e));
+                return;
+            }
+        };
+        if let Some(tr) = track
+            && let Err(e) = tr.lock().set_send(self.send.id(), db, tw)
+        {
+            self.volume.bad = true;
+            self.volume.dirty = false;
+            first_err(err, Err(AudioError::msg(format_compact!("set send: {e}"))));
+            return;
+        }
+        self.volume.bad = false;
+        self.volume.dirty = false;
+    }
+}
+
 impl SendChain {
     pub(crate) fn is_unset(&self) -> bool {
         matches!(self.state, SendChainState::Unset)
@@ -1150,8 +1344,27 @@ impl SendChain {
             return false;
         }
         match &self.state {
-            SendChainState::Live(live) => live.iter().all(|w| !w.volume.bad),
+            SendChainState::Live(live) => {
+                live.iter().all(|w| !w.volume.bad && !w.volume.dirty)
+            }
             SendChainState::Unset | SendChainState::Pending(_) => true,
+        }
+    }
+
+    pub(crate) fn set_spec_value(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        top_id: ExprId,
+        v: &Value,
+        track: Option<&Mutex<TrackHandle>>,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
+    ) -> Result<(), AudioError> {
+        match SendSpec::parse_array(v) {
+            Ok(specs) => self.set_spec(ctx, top_id, &specs, track, tween),
+            Err(e) => {
+                self.struct_bad = true;
+                Err(e)
+            }
         }
     }
 
@@ -1180,22 +1393,10 @@ impl SendChain {
                         .iter_mut()
                         .find(|w| w.send == spec.send)
                         .expect("verified above");
-                    if w.volume.watch.rebind(ctx, top_id, spec.volume)
-                        && let Some(v) = w.volume.watch.value()
-                    {
-                        let res = (|| -> Result<(), AudioError> {
-                            let db = validate_db(val_f64(v, "send volume")?)?;
-                            let tw = tween()?;
-                            if let Some(tr) = track {
-                                tr.lock().set_send(w.send.id(), db, tw).map_err(|e| {
-                                    AudioError::msg(format_compact!("set send: {e}"))
-                                })?;
-                            }
-                            Ok(())
-                        })();
-                        w.volume.bad = res.is_err();
-                        first_err(&mut err, res);
+                    if w.volume.watch.rebind(ctx, top_id, spec.volume) {
+                        w.volume.dirty = true;
                     }
+                    w.apply(track, tween, &mut err);
                 }
                 match err {
                     Some(e) => Err(e),
@@ -1278,6 +1479,7 @@ impl SendChain {
                 })?;
             let db = validate_db(val_f64(v, "send volume")?)?;
             w.volume.bad = false;
+            w.volume.dirty = false;
             builder = builder.with_send(w.send.id(), db);
         }
         Ok(builder)
@@ -1302,19 +1504,10 @@ impl SendChain {
         let mut err: Option<AudioError> = None;
         if let SendChainState::Live(live) = &mut self.state {
             for w in live {
-                if w.volume.watch.poll(ctx, top_id)
-                    && let Some(v) = w.volume.watch.value()
-                {
-                    let res = (|| -> Result<(), AudioError> {
-                        let db = validate_db(val_f64(v, "send volume")?)?;
-                        let tw = tween()?;
-                        track.lock().set_send(w.send.id(), db, tw).map_err(|e| {
-                            AudioError::msg(format_compact!("set send: {e}"))
-                        })
-                    })();
-                    w.volume.bad = res.is_err();
-                    first_err(&mut err, res);
+                if w.volume.watch.poll(ctx, top_id) {
+                    w.volume.dirty = true;
                 }
+                w.apply(Some(track), tween, &mut err);
             }
         }
         match err {

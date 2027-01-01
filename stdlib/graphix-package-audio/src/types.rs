@@ -53,6 +53,67 @@ pub(crate) fn level_changed(tag: Tag) -> bool {
     !tag.is_bottom() && (tag.is_fired() || tag.moved())
 }
 
+/// Latest value of a level-controlled argument together with whether Kira still
+/// needs it applied. Stays dirty across bottom-argument cycles and failed
+/// `#fade`/`#when` resolutions until Kira accepts the update (or the value
+/// itself fails validation).
+#[derive(Debug, Clone)]
+pub(crate) struct Level<T> {
+    val: Option<T>,
+    dirty: bool,
+    tag: Tag,
+}
+
+impl<T> Default for Level<T> {
+    fn default() -> Self {
+        Self { val: None, dirty: false, tag: Tag::IDENTITY }
+    }
+}
+
+impl<T> Level<T> {
+    pub(crate) fn update(&mut self, val: Option<T>, tag: Tag) {
+        if let Some(v) = val {
+            self.val = Some(v);
+            if level_changed(tag) {
+                self.dirty = true;
+                self.tag = tag;
+            }
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.val.as_ref()
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.val.is_some()
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn tag(&self) -> Tag {
+        self.tag
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.val = None;
+        self.dirty = false;
+        self.tag = Tag::IDENTITY;
+    }
+}
+
+impl<T: Copy> Level<T> {
+    pub(crate) fn copied(&self) -> Option<T> {
+        self.val
+    }
+}
+
 /// Join production tags across all arguments of a builtin call.
 pub(crate) fn join_tags(tags: &[Tag]) -> Tag {
     tags.iter().copied().fold(Tag::IDENTITY, Tag::join)

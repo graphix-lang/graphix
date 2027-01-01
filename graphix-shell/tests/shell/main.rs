@@ -7,6 +7,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod audio_default_backend;
 mod block_type_image;
 mod block_types;
 mod bound_callee_assertion;

@@ -64,18 +64,25 @@ Three threads participate in a running audio graph:
     subscriptions).
   - For async `Open` (`Backend::Default`), `build_detached` hands the built
     `Vec<LiveEffect>` to `in_flight_effects` while `self.effects` stays
-    `Unset`; `#effects` updates arriving while in flight are stashed in
-    `in_flight_pending_fx` and applied via `set_spec` once `OpenOutcome`
-    attaches `in_flight_effects`.
+    `Unset`; `#effects` and other level updates arriving while in flight mark
+    their `Level<T>` dirty flags and apply once `OpenOutcome` attaches
+    `in_flight_effects`. If an `OpenOutcome` or `StreamOpenOutcome` lands in a
+    cycle where an argument is bottom, the outcome is stored until arguments
+    return.
   - When a `TrackNode` or `SendNode` switches to a new parent/engine (even
     while `#effects` is bottom), `demote_to_pending` transitions the chain
     back to `Pending` before inspecting arguments so the rebuilt bus always
     gets its effects.
   - On `Live` updates, `rebind` and `poll` walk every parameter and effect
     without early return, applying all valid updates, tracking per-parameter
-    validity (`ParamWatch::bad` / `struct_bad`), and reporting the first
-    error. Buses recover automatically to their handle (`out_is_err`) as soon
-    as all parameters are valid again.
+    validity (`ParamWatch::bad` / `ParamWatch::dirty` / `struct_bad`), and
+    reporting the first error. Each level control is stored in `Level<T>` with
+    a dirty bit cleared only once Kira accepts the update (or the value itself
+    fails validation), so changes arriving while another argument is bottom or
+    `#fade` is invalid apply automatically on recovery. Buses with live custom
+    effects poll `CustomEffectHandle::poll_maintenance` via `CustomPoll` (on
+    `Mock` via `mock_listeners`, on `Cpal` via a 1 s timer), and faulted custom
+    effects count as invalid so recovery never restores a silenced bus.
 - **Dense delivery, organic firing, and wake sync.**
   - All audio nodes read arguments with `read_arg` (preserving bottomness,
     `FIRED`, and `MOVED`). Any bottom argument makes the call bottom

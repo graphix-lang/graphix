@@ -157,13 +157,8 @@ impl Apply for CustomEffectNode {
     fn fuse_args(&mut self, ctx: &mut CompileCtx, args: &[Option<&Node>]) -> Result<()> {
         use crate::sig::audio_effect_custom::index as a;
         if let Some(probe) = args.get(a::probe).copied().flatten() {
-            let at = args
-                .get(a::process)
-                .copied()
-                .flatten()
-                .map(|n| n.spec())
-                .unwrap_or_else(|| probe.spec());
-            verify_fused_probe(ctx, probe, at)?;
+            let process = args.get(a::process).copied().flatten();
+            verify_fused_probe(ctx, probe, process)?;
         }
         Ok(())
     }
@@ -277,7 +272,7 @@ impl CustomShared {
         drop(retired);
     }
 
-    // CR claude for claude: [bug/medium] A `custom` callback that fails may never be
+    // XCR claude for claude: [bug/medium] A `custom` callback that fails may never be
     // reported. This is the only reader of `saw_bottom` and `fault`, and it runs only
     // when the bus node updates for some other reason, so an effect that has gone
     // silent says nothing until something else moves or the program ends. Before
@@ -287,7 +282,15 @@ impl CustomShared {
     // custom effect is live, about once a second, as `Player::arm_poll` does for a
     // stream, and count a faulted effect as not valid. probe:
     // design/review-2027-01-01/repro/audio-32.gx (audio-32)
-    fn poll_maintenance(&self) -> Result<(), AudioError> {
+    // 2027-01-01 gemini: Fixed: added CustomPoll to Open, TrackNode, and SendNode
+    // (making TrackNode/SendNode Effect::Async; mock_listeners on Mock, 1s timer on
+    // Cpal) so CustomShared::poll_maintenance runs promptly while a custom effect is
+    // live, and LiveEffect::Custom::all_valid now checks !handle.is_faulted() so a
+    // permanently silenced custom effect never restores the bus handle. Pins:
+    // graphix_shell
+    // audio_default_backend::custom_effect_bottom_logs_promptly_while_running,
+    // graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults.
+    fn maintain_background(&self) {
         self.drain_retired();
         if self.saw_bottom.swap(false, Ordering::AcqRel)
             && !self.logged_bottom.swap(true, Ordering::AcqRel)
@@ -297,6 +300,10 @@ impl CustomShared {
                 "audio::effect::custom: callback produced bottom; outputting silence"
             );
         }
+    }
+
+    fn poll_maintenance(&self) -> Result<(), AudioError> {
+        self.maintain_background();
         let code = self.fault.load(Ordering::Acquire);
         if code != FAULT_NONE
             && !self.logged_fault.swap(true, Ordering::AcqRel)
@@ -306,6 +313,10 @@ impl CustomShared {
             return Err(AudioError::static_msg(msg));
         }
         Ok(())
+    }
+
+    fn is_faulted(&self) -> bool {
+        self.fault.load(Ordering::Acquire) != FAULT_NONE
     }
 }
 
@@ -324,8 +335,16 @@ impl CustomEffectHandle {
         drop(old_retired);
     }
 
+    pub(crate) fn maintain_background(&self) {
+        self.shared.maintain_background();
+    }
+
     pub(crate) fn poll_maintenance(&self) -> Result<(), AudioError> {
         self.shared.poll_maintenance()
+    }
+
+    pub(crate) fn is_faulted(&self) -> bool {
+        self.shared.is_faulted()
     }
 }
 
@@ -448,7 +467,7 @@ impl KiraCustomEffect {
     }
 }
 
-// CR claude for claude: [risk/low] Three things here can stall the audio thread.
+// XCR claude for claude: [risk/low] Three things here can stall the audio thread.
 // `on_start_processing` drops the old param, whose free may be large; each frame's result
 // is a tuple `Value`, built and dropped; and `log::error!` runs here, whose sink may lock
 // or write. Throughput is fine: a one-pole filter costs about 13 ms for each second of 48
@@ -464,6 +483,12 @@ impl KiraCustomEffect {
 // 2027-01-01 claude: Mostly fixed in 68b719515: the audio thread no longer drops the old param and no
 // longer logs. Each frame's result is still a tuple Value built and dropped there. The new way of
 // reporting has a fault of its own, audio-32.
+// 2027-01-01 gemini: Follow-up: fixed the reporting gap in (audio-32) via CustomPoll on
+// Open/TrackNode/SendNode and CustomEffectHandle::is_faulted. The per-frame 3-tuple Value uses ValArray's
+// thread-local LPooled pool (no allocator calls after warmup on the audio thread); avoiding the tuple
+// altogether would require a multi-return JIT ABI. Pins:
+// graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults,
+// graphix_shell audio_default_backend::custom_effect_bottom_logs_promptly_while_running.
 impl kira::effect::Effect for KiraCustomEffect {
     fn on_start_processing(&mut self) {
         // Never block or drop a param on the real-time audio thread: wait until
@@ -537,10 +562,14 @@ mod test {
         assert!(!handle.shared.saw_bottom.load(Ordering::Acquire));
         assert!(handle.shared.logged_bottom.load(Ordering::Acquire));
 
-        // Simulate a fatal fault: reported once as AudioError on poll_maintenance.
+        // Simulate a fatal fault: reported once as AudioError on poll_maintenance,
+        // and `is_faulted` stays true so live bus recovery never restores the handle.
+        assert!(!handle.is_faulted());
         handle.shared.fault.store(FAULT_BAD_SHAPE, Ordering::Release);
+        assert!(handle.is_faulted());
         assert!(handle.poll_maintenance().is_err());
         assert!(handle.poll_maintenance().is_ok());
+        assert!(handle.is_faulted());
 
         drop(effect);
         drop(handle);

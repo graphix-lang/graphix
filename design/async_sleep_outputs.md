@@ -97,7 +97,8 @@ then hold no answer: the last one was the last run's.
 | netidx-admin ceremony events | detaches from the ceremony event stream (`paused`) | re-attaches |
 | `sys::args`, `sys::dirs::*` | nothing | — (produce at birth only) |
 | `audio::player` | cancels any in-flight stream open (drops decoded data before `play`), stops its poll timer, fades the active voice to a pause (guarded against Kira's pause/resume race) | resumes the voice if `#paused` is false, applies any `MOVED` level controls, re-arms polling |
-| `audio::open`, `audio::track`, `audio::send`, `audio::clock` | keep the live bus/clock running (an in-flight `open` is cancelled and its unattached effects released) | apply any `MOVED` level controls and `&` ref updates |
+| `audio::open`, `audio::track`, `audio::send` | keep the live bus running, stop any custom-effect poll timer/mock listener (an in-flight `open` is cancelled and its unattached effects released) | re-arm custom-effect polling if needed and apply any `MOVED` level controls and `&` ref updates |
+| `audio::clock` | keeps the live clock running | applies any `MOVED` level controls |
 | `audio::clock_ticks` | cancels its poll timer, unregisters its mock listener, clears its output | re-registers and re-arms polling |
 | `audio::play`, `audio::clock_time` | cancels pending trigger, clears output | fires only on next trigger |
 

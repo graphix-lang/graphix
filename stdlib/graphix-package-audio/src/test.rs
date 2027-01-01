@@ -1202,6 +1202,177 @@ run!(player_bad_volume_still_applies_same_cycle_pause, r#"{
     }
 }"#, prints(r#"[i64:100, i64:0, "Paused"]"#); FuseExpect::Jit);
 
+// `audio::play` and `audio::clock_time` retain a pending sound/trigger that
+// fires while the engine or clock is still bottom.
+run!(audio_play_and_clock_time_fire_before_target_arrives, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let mut go = false;
+    let eng = select go {
+        k@ true => audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, k ~ null)$,
+        false => never()
+    };
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 1.0))$;
+    let p = audio::play(eng, dc)$;
+    let clk = audio::clock(#speed: `Hz(10.0), #state: `Running, eng)$;
+    let t = audio::clock_time(clk, null);
+    seq {
+        go <- true;
+        until live(p) == null && live(t).ticks == u64:0;
+        let a = audio::mock_render(live(eng), u32:256)$;
+        let b = audio::mock_render(live(eng), u32:256)$;
+        (q((b[100]$).0), live(t).ticks)
+    }
+}"#, prints("[i64:100, u64:0]"); FuseExpect::Jit);
+
+// Levels changed while another argument is bottom or while `#fade` is invalid
+// apply as soon as the node becomes valid again.
+run!(audio_levels_changed_while_arg_bottom_or_fade_bad_apply_on_recovery, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+
+    let mut have = true;
+    let mut tvol = 0.0;
+    let tpaused = select have { true => false, false => never() };
+    let tr = audio::track(#volume: tvol, #paused: tpaused, #fade: duration:0.s, eng)$;
+    let pt = audio::play(once(tr), once(tr) ~ dc)$;
+
+    let mut ppaused = false;
+    let pvol = select have { true => 0.0, false => never() };
+    let st = audio::player(#loop: true, #volume: pvol, #paused: ppaused, #fade: duration:0.s, eng, dc)$;
+
+    let mut cstate: audio::ClockState = `Stopped;
+    let chz = select have { true => 10.0, false => never() };
+    let clk = audio::clock(#speed: `Hz(chz), #state: cstate, eng)$;
+    let mut ask: i64 = never();
+    let ct = audio::clock_time(clk, ask);
+
+    let eng2 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut easing: audio::Easing = `Linear;
+    let mut fvol = 0.0;
+    let mut fg = 0.0;
+    let ftr = audio::track(
+        #volume: fvol,
+        #fade: audio::tween(#duration: duration:0.s, #easing),
+        #effects: [audio::effect::volume(#volume: &fg)],
+        eng2
+    );
+    let pf = audio::play(once(ftr$), once(ftr$) ~ dc)$;
+    let is_ok = |r| select r { error as _ => false, _ => true };
+
+    seq {
+        let _ = audio::mock_render(pt ~ eng, u32:256)$;
+        let _ = audio::mock_render(pf ~ eng2, u32:256)$;
+        have <- false;
+        until live(have) == false;
+        { tvol <- -20.0; ppaused <- true; cstate <- `Running };
+        until live(tvol) == -20.0 && live(ppaused) == true && live(cstate) == `Running;
+        have <- true;
+        until live(have) == true;
+
+        easing <- `InPowi(i32:-1);
+        until !is_ok(live(ftr));
+        { fvol <- -20.0; fg <- -20.0 };
+        until live(fvol) == -20.0 && live(fg) == -20.0;
+        easing <- `Linear;
+        until is_ok(live(ftr));
+
+        let _ = audio::mock_render(eng, u32:512)$;
+        let b = audio::mock_render(eng, u32:512)$;
+        ask <- 1;
+        until live(ct).ticks == u64:10;
+        let _ = audio::mock_render(eng2, u32:512)$;
+        let c = audio::mock_render(eng2, u32:512)$;
+        (q((b[400]$).0), live(st).state, live(ct).ticks, q((c[400]$).0))
+    }
+}"#, prints(r#"[i64:10, "Paused", u64:10, i64:1]"#); FuseExpect::Jit);
+
+// A delay shorter than one frame at the engine's sample rate is refused cleanly.
+run!(delay_below_one_frame_at_mock_rate_refused, r#"{
+    let eng = audio::open(#backend: `Mock(u32:400), #fade: duration:0.s, null)$;
+    let bad = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::delay(#time: duration:1.ms)],
+        eng
+    );
+    let ok = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::delay(#time: duration:3.ms)],
+        eng
+    )$;
+    let dc = audio::from_pcm(#sample_rate: u32:400, array::init(400, |_| 1.0))$;
+    let p = audio::play(ok, dc)$;
+    let f = audio::mock_render(p ~ eng, u32:128)$;
+    let msg = select bad {
+        error as e => select e.0 { `AudioError(m) => m },
+        _ => "ok"
+    };
+    (msg, array::len(f))
+}"#, prints(r#"["delay time must be at least one frame at the engine sample rate", i64:128]"#); FuseExpect::Jit);
+
+// An invalid `#sends` or `#effects` array (parse error) stays in error across
+// unrelated level moves and recovers when the array becomes valid again.
+run!(invalid_effects_or_sends_parse_error_stands_on_unrelated_update, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let sn = audio::send(#fade: duration:0.s, eng)$;
+    let v1 = 0.0;
+    let v2 = 0.0;
+    let mut dup = false;
+    let mut vol = 0.0;
+    let tr = audio::track(
+        #volume: vol,
+        #fade: duration:0.s,
+        #sends: select dup { false => [(sn, &v1)], true => [(sn, &v1), (sn, &v2)] },
+        eng
+    );
+    let show = |t| select t {
+        error as e => select e.0 { `AudioError(m) => m },
+        _ => "ok"
+    };
+    seq {
+        until show(live(tr)) == "ok";
+        dup <- true;
+        until show(live(tr)) == "duplicate send target on track";
+        vol <- -1.0;
+        until live(vol) == -1.0;
+        let after_vol = show(live(tr));
+        dup <- false;
+        until show(live(tr)) == "ok";
+        (after_vol, show(live(tr)))
+    }
+}"#, prints(r#"["duplicate send target on track", "ok"]"#); FuseExpect::Jit);
+
+#[test]
+fn effect_custom_refusal_points_at_user_callback() -> Result<()> {
+    use graphix_package_core::testing::{Mode, RunFixture, predicate, run_fixture};
+    let code = r#"let result = {
+        let mut g = 0.5;
+        let k = g * 1.0;
+        audio::effect::custom(|s, _, l, r, _| (s, l * k, r * k))
+    }"#;
+    run_fixture(
+        move || RunFixture {
+            name: "effect_custom_refusal_points_at_user_callback",
+            files: vec![("/test.gx", arcstr::ArcStr::from(code))],
+            pred: predicate(|v| match v {
+                Err(e) => {
+                    let msg = format!("{e:?}");
+                    msg.contains("in module /test")
+                        && msg.contains("|s, _, l, r, _| (s, l * k, r * k)")
+                        && !msg.contains("/audio/effect")
+                        && !msg.contains("\"nop\"")
+                }
+                Ok(_) => false,
+            }),
+            expect: FuseExpect::None,
+            shape: None,
+            register: crate::TEST_REGISTER,
+        },
+        Mode::Jit,
+        false,
+    )
+}
+
 #[test]
 fn effect_custom_returns_error_when_fusion_disabled() -> Result<()> {
     use graphix_package_core::testing::{Mode, RunFixture, predicate, run_fixture};

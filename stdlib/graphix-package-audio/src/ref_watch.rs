@@ -53,15 +53,17 @@ impl RefWatch {
     /// Check whether the watched reference (or its dynamic place address) updated.
     /// Returns `true` iff a new non-bottom value differs from the last observed one.
     pub(crate) fn poll(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) -> bool {
-        if self.watch_cell && ctx.event.variables.contains_key(&self.cell) {
+        if self.watch_cell {
             let (new_root, new_path) = ctx.ref_target(self.cell);
-            let new_path = new_path.clone();
-            if new_root != self.root {
-                ctx.unref_var(self.root, top_id);
-                self.root = new_root;
-                ctx.ref_var(self.root, top_id);
+            if new_root != self.root || new_path != &self.path {
+                let new_path = new_path.clone();
+                if new_root != self.root {
+                    ctx.unref_var(self.root, top_id);
+                    self.root = new_root;
+                    ctx.ref_var(self.root, top_id);
+                }
+                self.path = new_path;
             }
-            self.path = new_path;
         }
         let cur = read_current(ctx, self.root, &self.path);
         match cur {

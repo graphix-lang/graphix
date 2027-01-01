@@ -587,6 +587,130 @@ run!(audio_levels_moved_across_sleep_apply_on_wake, r#"{
     }
 }"#, prints("[i64:100, i64:10, i64:100, i64:1]"); FuseExpect::Jit);
 
+// `open`, `track`, and `player` born with invalid levels recover when fixed,
+// and re-triggering `open` while `#volume` is invalid reopens once `#volume`
+// becomes valid with live effects.
+run!(audio_born_bad_and_retrigger_while_bad_recover, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let mut vol = math::nan;
+    let eng_bad = audio::open(#backend: `Mock(u32:1000), #volume: vol, #fade: duration:0.s, null);
+    let good = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut pvol = math::nan;
+    let st_bad = audio::player(#loop: true, #volume: pvol, #fade: duration:0.s, good, dc);
+    let mut tvol = math::nan;
+    let tr_bad = audio::track(#volume: tvol, #fade: duration:0.s, good);
+
+    let mut rvol = 0.0;
+    let mut rg = 0.0;
+    let mut trig = 1;
+    let eng_r = audio::open(
+        #backend: `Mock(u32:1000),
+        #volume: rvol,
+        #fade: duration:0.s,
+        #effects: [audio::effect::volume(#volume: &rg)],
+        trig
+    );
+    let is_ok = |r| select r { error as _ => false, _ => true };
+
+    seq {
+        until !is_ok(live(eng_bad)) && !is_ok(live(st_bad)) && !is_ok(live(tr_bad)) && is_ok(live(eng_r));
+        { vol <- 0.0; pvol <- 0.0; tvol <- 0.0 };
+        until is_ok(live(eng_bad)) && is_ok(live(st_bad)) && is_ok(live(tr_bad));
+
+        rvol <- math::nan;
+        until !is_ok(live(eng_r));
+        trig <- 2;
+        until live(trig) == 2;
+        rvol <- 0.0;
+        until is_ok(live(eng_r));
+        rg <- -20.0;
+        until live(rg) == -20.0;
+        let p = audio::play(live(eng_r)$, dc)$;
+        let _ = audio::mock_render(p ~ live(eng_r)$, u32:512)$;
+        let c = audio::mock_render(live(eng_r)$, u32:512)$;
+        (is_ok(live(tr_bad)), is_ok(live(eng_bad)), live(st_bad)$.state, q((c[400]$).0))
+    }
+}"#, prints(r#"[true, true, "Playing", i64:10]"#); FuseExpect::Jit);
+
+// A player arm waking while another argument is bottom still resumes once
+// that argument returns.
+run!(audio_player_waking_while_arg_bottom_resumes_on_return, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut on_ = true;
+    let mut have = true;
+    let vol = select have { true => 0.0, false => never() };
+    let st = select on_ {
+        k@ true => audio::player(
+            #loop: true,
+            #volume: vol,
+            #fade: duration:0.s,
+            eng,
+            once(k) ~ dc
+        )$.state,
+        false => never()
+    };
+    seq {
+        until live(st) == `Playing;
+        let _ = audio::mock_render(eng, u32:256)$;
+        on_ <- false;
+        until live(on_) == false;
+        let _ = audio::mock_render(eng, u32:512)$;
+        have <- false;
+        until live(have) == false;
+        on_ <- true;
+        until live(on_) == true;
+        have <- true;
+        until live(have) == true;
+        let _ = audio::mock_render(eng, u32:512)$;
+        let d = audio::mock_render(eng, u32:512)$;
+        (q((d[400]$).0), live(st))
+    }
+}"#, prints(r#"[i64:100, "Playing"]"#); FuseExpect::Jit);
+
+// A stream (valid or failing) that finishes opening while another argument is
+// bottom reports its status or error once that argument returns.
+#[tokio::test]
+async fn audio_stream_finishing_while_arg_bottom_reports_on_return() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wav_path = dir.path().join("tone.wav");
+    let samples: Vec<i16> = vec![16384; 2000];
+    std::fs::write(&wav_path, make_pcm16_wav(1000, 1, &samples))?;
+    let path_str = escape_path(wav_path.display());
+
+    let code = format!(
+        r#"{{
+            let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+            let mut have = true;
+            let mut go = false;
+            let pan = select have {{ true => 0.0, false => never() }};
+            let mut src: [null, audio::Source] = never();
+            let st1 = audio::player(#loop: true, #pan, #fade: duration:0.s, eng, src);
+            let mut bad: [null, audio::Source] = never();
+            let st2 = audio::player(#loop: true, #pan, #fade: duration:0.s, eng, bad);
+            let show = |r| select r {{
+                error as e => select e.0 {{ `AudioError(_) => "err" }},
+                s => "[s.state]"
+            }};
+            seq {{
+                {{ src <- `File("{path_str}"); bad <- `File("/nonexistent_audio_30.wav"); go <- true }};
+                until live(go);
+                have <- false;
+                until live(have) == false;
+                sys::time::timer(duration:200.ms, false);
+                have <- true;
+                until show(live(st1)) == "`Playing" && show(live(st2)) == "err";
+                (show(live(st1)), show(live(st2)))
+            }}
+        }}"#
+    );
+    let val = eval_modes(&code, crate::TEST_REGISTER).await?;
+    assert_eq!(val.map(|v| v.to_string()), Ok(r#"["`Playing", "err"]"#.to_string()));
+    Ok(())
+}
+
 // Custom JIT-compiled DSP effect with state and live `&param` tuning.
 run!(audio_custom_effect_lowpass_and_waveshaper, r#"{
     let q = |x: f64| cast<i64>(math::round(x * 100.0))$;

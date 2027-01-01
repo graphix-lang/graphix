@@ -438,20 +438,31 @@ fn cleanup_args(ctx: &mut ExecCtx<'_>, arg_ids: &[BindId]) {
     }
 }
 
-// CR claude for claude: [risk/low] A refused callback is reported at the library's
+// XCR claude for claude: [risk/low] A refused callback is reported at the library's
 // code, not the program's: "at: line: 60, column: 9 in module /audio/effect, in:
 // process". The message names the captured variable, but with two callbacks that
 // capture `k` it does not say which, and an editor has no place in the user's file to
 // mark. Fix: give the refusal the place of the callback's own definition, or of the
 // variable's use in it. probe: design/review-2027-01-01/repro/audio-04-let.gx
 // (audio-35)
+// 2027-01-01 gemini: Fixed: verify_fused_probe now resolves the user callback's
+// LambdaDef::origin.spec() via ctx.lambda_of / fn_forward_resolutions (instead of
+// /audio/effect's process param or synthetic NOP feeders), reporting build refusals
+// at the user's callback definition. Pin:
+// graphix_package_audio::test::effect_custom_refusal_points_at_user_callback.
 /// Verify at build time that a `#[native]`-fused probe node satisfies the
 /// purity invariants required for off-thread execution by [`StandaloneKernel`]:
 /// no I/O, no catch raises, no abstract value hooks, and no varying captures.
-pub fn verify_fused_probe(ctx: &CompileCtx, probe: &Node, at: &Expr) -> Result<()> {
+pub fn verify_fused_probe(
+    ctx: &CompileCtx,
+    probe: &Node,
+    process: Option<&Node>,
+) -> Result<()> {
     if ctx.fusion.disabled() || !ctx.fusion.available() {
         return Ok(());
     }
+    let fallback = process.map(|n| n.spec()).unwrap_or_else(|| probe.spec());
+    let at = process.and_then(|p| resolve_callback_spec(ctx, p)).unwrap_or(fallback);
     let Some(fk) = find_fused_kernel(probe) else {
         return Err(BuildOnlyRefusal::at(
             at,
@@ -489,6 +500,30 @@ pub fn verify_fused_probe(ctx: &CompileCtx, probe: &Node, at: &Expr) -> Result<(
         }
     }
     Ok(())
+}
+
+fn resolve_callback_spec<'a>(
+    ctx: &'a CompileCtx,
+    mut node: &'a Node,
+) -> Option<&'a Expr> {
+    loop {
+        if let Some(p) = node.as_prune() {
+            node = p.child();
+            continue;
+        }
+        match node.view() {
+            NodeView::ExplicitParens(ep) => node = &ep.n,
+            NodeView::Lambda(_) => return Some(node.spec()),
+            NodeView::Ref(r) => {
+                let def = ctx.lambda_of(r.id).or_else(|| {
+                    let lid = ctx.fn_forward_resolutions.get(&r.id)?;
+                    ctx.lambda_defs.get(lid)?.downcast_ref::<LambdaDef>()
+                })?;
+                return def.origin.spec().map(|s| s.as_ref());
+            }
+            _ => return None,
+        }
+    }
 }
 
 fn find_fused_kernel<'a>(mut node: &'a Node) -> Option<&'a FusedKernel> {
@@ -882,7 +917,7 @@ mod test {
 
         // `verify_fused_probe` must bail with `BuildOnlyRefusal` when fusion is
         // enabled and available yet the probe has no fused kernel.
-        let probe_err = verify_fused_probe(&state.cx, &node, node.spec()).unwrap_err();
+        let probe_err = verify_fused_probe(&state.cx, &node, Some(&node)).unwrap_err();
         assert!(
             crate::analysis::is_build_only_refusal(&probe_err),
             "expected BuildOnlyRefusal: {probe_err:?}"
@@ -895,7 +930,7 @@ mod test {
         // With fusion disabled, `verify_fused_probe` returns Ok(()).
         let state2 = GXRt::new_state().unwrap();
         state2.cx.fusion.disable();
-        verify_fused_probe(&state2.cx, &node, node.spec()).unwrap();
+        verify_fused_probe(&state2.cx, &node, Some(&node)).unwrap();
         {
             let mut view = state.view();
             let mut ectx = view.with_event(&mut ev);
