@@ -41,7 +41,12 @@ use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{any::Any, cell::RefCell, collections::BTreeMap, sync::Arc as SArc};
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{Arc as SArc, atomic::AtomicU64},
+};
 use triomphe::Arc;
 
 /// An outlined loop of a body being emitted: its function and the
@@ -189,6 +194,9 @@ pub(crate) struct EmitShared {
     helper_names: BTreeMap<FuncId, &'static str>,
     /// The table the helpers are declared in, every root's start.
     helper_table: Arc<Names>,
+    /// Incremented by [`KernelEntry::drop`] so [`Jit::sweep`] skips scanning
+    /// live records when nothing has been evicted or dropped.
+    pub(super) dropped_entries: SArc<AtomicU64>,
 }
 
 impl EmitShared {
@@ -199,7 +207,13 @@ impl EmitShared {
             Ok(names.func(sig, false))
         })?;
         let helper_names = helpers.ids.iter().map(|(n, id)| (*id, *n)).collect();
-        Ok(Self { isa, helpers, helper_names, helper_table: Arc::new(names) })
+        Ok(Self {
+            isa,
+            helpers,
+            helper_names,
+            helper_table: Arc::new(names),
+            dropped_entries: SArc::new(AtomicU64::new(0)),
+        })
     }
 
     /// Name every relocation target symbolically: a helper, a recorded
@@ -306,6 +320,9 @@ struct Caches {
     /// from; the entry holds the `Arc` so the key's address cannot be
     /// reused by a later allocation.
     by_kernel: BTreeMap<KernelKey, CachedBody>,
+    /// `func_id` and `thunk_id` for every entry in `by_kernel`, so `forget`
+    /// prunes only newly-minted transient ids instead of hashing all bodies.
+    cached_funcs: IntSet<u32>,
     /// The lambda kernels' signatures ([`crate::fusion::KernelCacheKey`]).
     kernels: BTreeMap<crate::fusion::KernelCacheKey, CachedKernelEntry>,
     /// Refcounted raw `LambdaId`s named by entries in `kernels` (own id or
@@ -320,6 +337,9 @@ struct Caches {
     scoped_count: usize,
     /// Number of entries in `kernels` tracking registered `AbstractId`s.
     abstract_keys: usize,
+    /// [`AbstractId::retire_epoch`] as of the last retired-abstract check (or
+    /// when `abstract_keys` became non-zero), so unchanged epochs skip scanning.
+    abstract_retire_epoch: u64,
 }
 
 fn bump_count<K: Eq + std::hash::Hash + nohash::IsEnabled>(
@@ -353,6 +373,30 @@ impl Caches {
 
     fn by_kernel(&self, key: &KernelKey) -> Option<&CachedBody> {
         self.by_kernel.get(key).or_else(|| self.base.as_ref()?.by_kernel(key))
+    }
+
+    fn insert_body(&mut self, key: KernelKey, body: CachedBody) {
+        self.cached_funcs.insert(body.func_id.as_u32());
+        self.cached_funcs.insert(body.thunk_id.as_u32());
+        if let Some(old) = self.by_kernel.insert(key, body) {
+            self.cached_funcs.remove(&old.func_id.as_u32());
+            self.cached_funcs.remove(&old.thunk_id.as_u32());
+        }
+    }
+
+    fn remove_body(&mut self, key: &KernelKey) {
+        if let Some(old) = self.by_kernel.remove(key) {
+            self.cached_funcs.remove(&old.func_id.as_u32());
+            self.cached_funcs.remove(&old.thunk_id.as_u32());
+        }
+    }
+
+    fn merge_abstract_epoch(&mut self, epoch: u64) {
+        if self.abstract_keys == 0 {
+            self.abstract_retire_epoch = epoch;
+        } else {
+            self.abstract_retire_epoch = self.abstract_retire_epoch.min(epoch);
+        }
     }
 
     fn kernel(&self, key: &crate::fusion::KernelCacheKey) -> Option<&LambdaCallInfo> {
@@ -390,6 +434,9 @@ impl Caches {
             self.scoped_count += 1;
         }
         if !entry.abstract_ids.is_empty() {
+            if self.abstract_keys == 0 {
+                self.abstract_retire_epoch = AbstractId::retire_epoch();
+            }
             self.abstract_keys += 1;
         }
     }
@@ -493,7 +540,9 @@ impl Caches {
     }
 
     fn has_retired_abstract(&self) -> bool {
+        let cur = AbstractId::retire_epoch();
         (self.abstract_keys > 0
+            && self.abstract_retire_epoch != cur
             && self
                 .kernels
                 .values()
@@ -522,11 +571,16 @@ pub(crate) struct Emission {
     /// The kernel signatures cached since [`Self::attempt`], which a
     /// region that fails forgets with its bodies.
     pub(super) attempt_kernels: Vec<crate::fusion::KernelCacheKey>,
+    /// All `names.funcs` ids below this watermark are cached bodies/thunks
+    /// surviving from the previous `forget`; only `pruned_up_to..names.next`
+    /// need transient-name cleanup.
+    pruned_up_to: u32,
 }
 
 impl Emission {
     pub(crate) fn new(shared: Arc<EmitShared>) -> Self {
         let names = Names::over(shared.helper_table.clone());
+        let pruned_up_to = names.next();
         let caches = Caches::default();
         Self {
             shared,
@@ -536,6 +590,7 @@ impl Emission {
             pending: Vec::new(),
             builder_ctx: FunctionBuilderContext::new(),
             attempt_kernels: Vec::new(),
+            pruned_up_to,
         }
     }
 
@@ -641,6 +696,7 @@ impl Emission {
             pending: Vec::new(),
             builder_ctx: FunctionBuilderContext::new(),
             attempt_kernels: Vec::new(),
+            pruned_up_to: 0,
         }
     }
 
@@ -656,10 +712,18 @@ impl Emission {
             pending,
             builder_ctx: _,
             attempt_kernels: _,
+            pruned_up_to: _,
         } = fork;
         let first = names.first;
         let to = self.names.next();
-        let Caches { base: _, by_kernel, kernels, .. } = caches;
+        let Caches {
+            base: _,
+            by_kernel,
+            kernels,
+            abstract_keys: fork_abs_keys,
+            abstract_retire_epoch: fork_abs_epoch,
+            ..
+        } = caches;
         // a kernel the task built that this one has: the task's calls go
         // to this one's body
         let mut same: LPooled<AHashMap<KernelKey, KernelKey>> = LPooled::take();
@@ -678,6 +742,9 @@ impl Emission {
                     self.caches.insert_kernel(key, entry);
                 }
             }
+        }
+        if fork_abs_keys > 0 && self.caches.abstract_keys > 0 {
+            self.caches.merge_abstract_epoch(fork_abs_epoch);
         }
         let mut moved: LPooled<AHashMap<u32, FuncId>> = LPooled::take();
         let mut kept: LPooled<Vec<(KernelKey, CachedBody)>> = LPooled::take();
@@ -708,7 +775,7 @@ impl Emission {
         for (key, mut cached) in kept.drain(..) {
             cached.func_id = renumber(cached.func_id);
             cached.thunk_id = renumber(cached.thunk_id);
-            self.caches.by_kernel.insert(key, cached);
+            self.caches.insert_body(key, cached);
         }
         self.names
             .funcs
@@ -752,10 +819,16 @@ impl Emission {
         while let Some(base) = self.caches.base.take() {
             match Arc::try_unwrap(base) {
                 Ok(mut base) => {
+                    let child_abs_keys = self.caches.abstract_keys;
+                    let child_abs_epoch = self.caches.abstract_retire_epoch;
                     base.by_kernel.append(&mut self.caches.by_kernel);
+                    base.cached_funcs.extend(self.caches.cached_funcs.drain());
                     let kernels = std::mem::take(&mut self.caches.kernels);
                     for (k, v) in kernels {
                         base.insert_kernel(k, v);
+                    }
+                    if child_abs_keys > 0 {
+                        base.merge_abstract_epoch(child_abs_epoch);
                     }
                     self.caches = base;
                 }
@@ -776,14 +849,33 @@ impl Emission {
 
     /// Forget the kernels of the definitions in `dead`, kernels whose
     /// resolutions name one, their bodies and their records. A cached body
-    /// that calls one keeps its code in its record tree.
+    /// that calls one keeps its code in its record tree. Returns whether any
+    /// cached kernel was evicted.
     pub(crate) fn forget(
         &mut self,
         dead: &IntSet<u64>,
         dead_handlers: &IntSet<BindId>,
         dead_tops: &IntSet<ExprId>,
         evict_scoped: bool,
-    ) {
+    ) -> bool {
+        let cur_abstract_epoch = AbstractId::retire_epoch();
+        let layered = self.caches.base.is_some()
+            || self
+                .names
+                .base
+                .as_ref()
+                .is_some_and(|b| !Arc::ptr_eq(b, &self.shared.helper_table));
+        if !layered
+            && dead.is_empty()
+            && dead_handlers.is_empty()
+            && dead_tops.is_empty()
+            && !(evict_scoped && self.caches.scoped_count > 0)
+            && !(self.caches.abstract_keys > 0
+                && self.caches.abstract_retire_epoch != cur_abstract_epoch)
+            && self.pruned_up_to == self.names.next
+        {
+            return false;
+        }
         self.thaw();
         debug_assert!(
             self.caches.base.is_none(),
@@ -791,10 +883,11 @@ impl Emission {
         );
         let caches = &mut self.caches;
         let check_scoped = evict_scoped && caches.scoped_count > 0;
-        let check_abstract = caches.abstract_keys > 0;
+        let check_abstract =
+            caches.abstract_keys > 0 && caches.abstract_retire_epoch != cur_abstract_epoch;
         let check_handlers = !dead_handlers.is_empty() || !dead_tops.is_empty();
+        let mut evicted = false;
         if !dead.is_empty() || check_handlers || check_scoped || check_abstract {
-            let mut evicted = false;
             let mut kernels: LPooled<AHashSet<KernelKey>> = LPooled::take();
             caches.kernels.retain(|(id, _, print, layout), entry| {
                 let gone = (!dead.is_empty()
@@ -815,16 +908,27 @@ impl Emission {
                 }
                 !gone
             });
+            if check_abstract {
+                caches.abstract_retire_epoch = cur_abstract_epoch;
+            }
             if evicted {
                 for entry in caches.kernels.values() {
                     kernels.remove(&kernel_abi::kernel_key(&entry.info.kernel));
                 }
                 let mut records = self.records.as_ref().map(|r| r.0.lock());
+                let cached_funcs = &mut caches.cached_funcs;
+                let names_funcs = &mut self.names.funcs;
                 caches.by_kernel.retain(|key, body| {
                     let gone = kernels.contains(key);
-                    if gone && let Some(records) = records.as_mut() {
-                        records.remove(&body.func_id);
-                        records.remove(&body.thunk_id);
+                    if gone {
+                        cached_funcs.remove(&body.func_id.as_u32());
+                        cached_funcs.remove(&body.thunk_id.as_u32());
+                        names_funcs.remove(&body.func_id.as_u32());
+                        names_funcs.remove(&body.thunk_id.as_u32());
+                        if let Some(records) = records.as_mut() {
+                            records.remove(&body.func_id);
+                            records.remove(&body.thunk_id);
+                        }
                     }
                     !gone
                 });
@@ -832,12 +936,18 @@ impl Emission {
             }
         }
         // only a cached body or its thunk is named after its link
-        let named: LPooled<AHashSet<u32>> = caches
-            .by_kernel
-            .values()
-            .flat_map(|b| [b.func_id.as_u32(), b.thunk_id.as_u32()])
-            .collect();
-        self.names.funcs.retain(|id, _| named.contains(id));
+        let pruned_up_to = self.pruned_up_to;
+        let next = self.names.next;
+        if pruned_up_to < next {
+            for id in pruned_up_to..next {
+                if !self.caches.cached_funcs.contains(&id) {
+                    self.names.funcs.remove(&id);
+                }
+            }
+            self.pruned_up_to = next;
+        }
+        debug_assert_eq!(self.names.funcs.len(), self.caches.cached_funcs.len());
+        evicted
     }
 
     /// Build the function `id` with `sig` through `emit`. A failed build
@@ -1081,7 +1191,7 @@ fn compile_region(
                     // that no record answers.
                     em.pending.truncate(mark);
                     for (key, _) in fresh.iter() {
-                        em.caches.by_kernel.remove(key);
+                        em.caches.remove_body(key);
                     }
                     Err(RegionError::Callee(e))
                 }
@@ -1134,7 +1244,7 @@ fn compile_region_inner(
                 let sig = kernel_signature(&*em.shared.isa, k)?;
                 let func = em.names.local(&sig);
                 let thunk = em.names.local(&trampoline_signature(&*em.shared.isa));
-                em.caches.by_kernel.insert(
+                em.caches.insert_body(
                     key,
                     CachedBody {
                         func_id: func,
@@ -1210,7 +1320,7 @@ fn compile_region_inner(
     );
     // Phase 3: the parent's wrapper.
     let (wrapper_id, func) = emit_wrapper(em, kernel, parent_fid)?;
-    let entry = KernelEntry::new();
+    let entry = KernelEntry::new(&em.shared.dropped_entries);
     em.pending.push(Pending {
         id: wrapper_id,
         func,

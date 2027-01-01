@@ -113,7 +113,9 @@ pub struct ZonkMemo {
     /// `usize::MAX` if no cycle was hit. Results tainted by an outer frame are
     /// not cached so later visits see the finalized remap.
     cycle_to: usize,
+    unbound_seen: u64,
     at_input_end: bool,
+    settled: bool,
     detach_unbound: bool,
     break_cycles: bool,
 }
@@ -135,7 +137,9 @@ impl ZonkMemo {
             cyclic_graphs: SmallVec::new(),
             visiting: SmallVec::new(),
             cycle_to: usize::MAX,
+            unbound_seen: 0,
             at_input_end: false,
+            settled: false,
             detach_unbound: false,
             break_cycles: false,
         }
@@ -145,6 +149,12 @@ impl ZonkMemo {
     /// the end of a top-level input.
     pub fn input_end() -> Self {
         Self { at_input_end: true, ..Self::new() }
+    }
+
+    /// Final zonk after `settle_input` has bound every remaining input-level
+    /// variable, so no referenced `SchemeGraph` can be remapped further.
+    pub fn settled() -> Self {
+        Self { at_input_end: true, settled: true, ..Self::new() }
     }
 
     /// Zonk for partial/failed environments (e.g. LSP error recovery),
@@ -158,6 +168,25 @@ impl ZonkMemo {
     /// breaks any remaining cycle so closed cells cannot retain reference cycles.
     pub(crate) fn for_close() -> Self {
         Self { break_cycles: true, ..Self::new() }
+    }
+
+    /// Whether this memo is an input-end zonk (`input_end()`, not `detach()` or
+    /// `for_close()`), so a walk that observes no changes and no unbound cells
+    /// leaves the walked structure permanently free of bound cells and
+    /// provisional `Settled` values.
+    pub fn is_final(&self) -> bool {
+        self.at_input_end && !self.detach_unbound && !self.break_cycles
+    }
+
+    /// Whether input-end settlement has already completed before this pass.
+    pub fn is_settled(&self) -> bool {
+        self.settled && self.is_final()
+    }
+
+    /// Monotonic count of unbound cells encountered without detaching during
+    /// this pass.
+    pub fn unbound_seen(&self) -> u64 {
+        self.unbound_seen
     }
 
     /// Zonk `binding` for the cell at `cell_addr` when closing its scope.
@@ -213,6 +242,38 @@ impl ZonkMemo {
         added
     }
 
+    /// Copy-on-write counterpart to [`Self::forward_slot_types`]: clones `src`
+    /// into `dst` only when a remapped slot address actually needs forwarding.
+    pub fn forward_slot_types_cow(
+        &self,
+        src: &AHashMap<usize, Type>,
+        dst: &mut Option<AHashMap<usize, Type>>,
+    ) {
+        if self.pinned_graphs.is_empty()
+            || (src.is_empty() && dst.as_ref().is_none_or(|d| d.is_empty()))
+        {
+            return;
+        }
+        for old in self.pinned_graphs.iter() {
+            let Some(remap) = self.schemes.get(&old.id()) else { continue };
+            if remap.is_identity(old) {
+                continue;
+            }
+            for i in 0..old.len() as u32 {
+                let Some(ns) = remap.try_map_slot(i) else { continue };
+                let from = old.slot_addr(i);
+                let to = remap.graph.slot_addr(ns);
+                let cur = dst.as_ref().unwrap_or(src);
+                if let Some(t) = cur.get(&from)
+                    && !cur.contains_key(&to)
+                {
+                    let t = t.clone();
+                    dst.get_or_insert_with(|| src.clone()).insert(to, t);
+                }
+            }
+        }
+    }
+
     /// Zonk external types inside `graph`, returning its `SchemeRemap` when it
     /// changed (including offset when mutually cyclic graphs are merged).
     pub fn zonk_scheme_remap(&mut self, graph: &Arc<SchemeGraph>) -> Option<SchemeRemap> {
@@ -243,6 +304,7 @@ impl ZonkMemo {
         let my_depth = self.visiting.len();
         let prev = mem::replace(&mut self.cycle_to, usize::MAX);
         let cyclic_mark = self.cyclic_graphs.len();
+        let before_unbound = self.unbound_seen;
         self.visiting.push(frame);
         let mut schemes = mem::take(&mut self.schemes);
         let ng = SchemeGraph::map_types(
@@ -330,7 +392,9 @@ impl ZonkMemo {
             return Some(ret);
         }
         self.visiting = prev_visiting;
-        if self.schemes.contains_key(&gid) {
+        if ng.is_none() && self.unbound_seen > before_unbound {
+            self.schemes.remove(&gid);
+        } else if self.schemes.contains_key(&gid) {
             self.pinned_graphs.push(graph.clone());
         }
         self.cycle_to = prev;
@@ -354,6 +418,7 @@ impl ZonkMemo {
                 }
                 let b = tv.binding();
                 if b.is_none() && !self.detach_unbound {
+                    self.unbound_seen += 1;
                     return None;
                 }
                 let my_depth = self.visiting.len();
@@ -426,10 +491,12 @@ impl ZonkMemo {
                 }
                 let my_depth = self.visiting.len();
                 let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+                let before_unbound = self.unbound_seen;
                 let out = t.cow_children(&mut |c| self.zonk_type(c));
                 let child_cycle = self.cycle_to;
                 self.cycle_to = prev.min(child_cycle);
                 if child_cycle >= my_depth
+                    && (out.is_some() || self.unbound_seen == before_unbound)
                     && let Some(key) = t.part_key()
                 {
                     self.pinned_types.push(t.clone());

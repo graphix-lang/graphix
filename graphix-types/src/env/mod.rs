@@ -515,8 +515,12 @@ impl Env {
             retain_set(&self.lexical.modules, |s| !scope_is_under(s, scope));
         self.lexical.block_names =
             retain(&self.lexical.block_names, |s, _| !scope_is_under(s, scope));
+        let removed_typedefs = drop_scopes(&mut self.lexical.typedefs, scope);
+        if removed_typedefs > 0 {
+            self.lexical.detach_typedefs_seeded();
+        }
         drop_scopes(&mut self.lexical.binds, scope)
-            + drop_scopes(&mut self.lexical.typedefs, scope)
+            + removed_typedefs
             + drop_scopes(&mut self.lexical.traits, scope)
     }
 

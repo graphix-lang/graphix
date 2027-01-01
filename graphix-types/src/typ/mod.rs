@@ -31,7 +31,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         self, LazyLock, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
     },
 };
 use triomphe::Arc;
@@ -235,6 +235,10 @@ static ABSTRACT_NAMES: LazyLock<Mutex<IntMap<AbstractId, (ArcStr, NamedBy)>>> =
 /// [`AbstractId::load_base_id`] to skip locking when none are active.
 static LOAD_BASES_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Monotonic counter incremented when a load-private abstract type leaves
+/// [`ABSTRACT_NAMES`], letting caches skip retired-id scans when unchanged.
+static ABSTRACT_RETIRE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 impl AbstractId {
     fn of_unnamed(scope: &ModPath, name: &str) -> Self {
         let path = format_compact!("{scope}::{name}");
@@ -348,6 +352,7 @@ impl AbstractId {
             if *count == 0 {
                 let had_base = base.is_some();
                 e.remove();
+                ABSTRACT_RETIRE_EPOCH.fetch_add(1, AtomicOrdering::Release);
                 if had_base {
                     LOAD_BASES_ACTIVE.fetch_sub(1, AtomicOrdering::Relaxed);
                 }
@@ -378,6 +383,12 @@ impl AbstractId {
         static ID: LazyLock<AbstractId> =
             LazyLock::new(|| AbstractId::of(&ModPath::from(["core"]), "Transparent"));
         *ID
+    }
+
+    /// Monotonic counter incremented whenever a load-private abstract type
+    /// retires from [`ABSTRACT_NAMES`].
+    pub fn retire_epoch() -> u64 {
+        ABSTRACT_RETIRE_EPOCH.load(AtomicOrdering::Acquire)
     }
 
     /// The type's declared name, if this process has minted the id.

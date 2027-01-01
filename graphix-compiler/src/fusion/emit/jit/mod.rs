@@ -53,7 +53,7 @@ use std::{
     ptr,
     sync::{
         Arc as SArc, OnceLock, Weak,
-        atomic::{AtomicPtr, AtomicUsize, Ordering},
+        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use triomphe::Arc;
@@ -417,14 +417,24 @@ pub(crate) struct KernelEntry {
     /// The wrapper's record, and through it the region's bodies: what an
     /// image writes for this kernel and a relocation installs.
     wrapper: OnceLock<Arc<BodyRecord>>,
+    /// Shared with the owning [`Jit`]; incremented on drop so [`Jit::sweep`]
+    /// skips scanning live records when nothing has dropped or evicted.
+    dropped: SArc<AtomicU64>,
+}
+
+impl Drop for KernelEntry {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl KernelEntry {
-    fn new() -> SArc<Self> {
+    fn new(dropped: &SArc<AtomicU64>) -> SArc<Self> {
         SArc::new(Self {
             fn_ptr: AtomicPtr::new(ptr::null_mut()),
             code: Mutex::new(None),
             wrapper: OnceLock::new(),
+            dropped: dropped.clone(),
         })
     }
 
@@ -488,6 +498,8 @@ pub struct Jit {
     relocate: bool,
     /// What every live generation's arena has committed.
     committed: SArc<AtomicUsize>,
+    /// Value of `shared.dropped_entries` at the last [`Self::sweep`].
+    swept_dropped: u64,
 }
 
 /// A batch whose functions compile on threads of their own.
@@ -519,6 +531,7 @@ impl Jit {
             entries: Vec::new(),
             relocate: false,
             committed,
+            swept_dropped: 0,
         })
     }
 
@@ -815,7 +828,12 @@ impl Jit {
     }
 
     /// Drop the code no kernel or emission record reaches.
-    pub(crate) fn sweep(&mut self) {
+    pub(crate) fn sweep(&mut self, evicted: bool) {
+        let dropped = self.shared.dropped_entries.load(Ordering::Acquire);
+        if !evicted && dropped == self.swept_dropped {
+            return;
+        }
+        self.swept_dropped = dropped;
         if let Some(g) = &mut self.generation {
             g.sweep();
             self.relocate |= g.mostly_dead();
@@ -886,7 +904,7 @@ impl Jit {
             &slot_table_words,
             &state_self_blocks,
         )?;
-        let entry = KernelEntry::new();
+        let entry = KernelEntry::new(&self.shared.dropped_entries);
         self.restored.push((wrapper.clone(), entry.clone()));
         Ok(WrappedKernel {
             entry,

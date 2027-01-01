@@ -373,6 +373,12 @@ pub struct Lexical {
     pub binds: Map<ModPath, Map<CompactString, BindId>>,
     pub modules: Set<ModPath>,
     pub typedefs: Map<ModPath, Map<CompactString, TypeDef>>,
+    /// Every entry in `typedefs` has `seeded == true`; replaced with a fresh
+    /// `false` cell whenever an unseeded typedef is inserted into `typedefs`,
+    /// and detached when entries are removed from a non-seeded map so seeding
+    /// a subset cannot mark a cloned superset clean.
+    #[doc(hidden)]
+    pub typedefs_seeded: Arc<AtomicBool>,
     pub traits: Map<ModPath, Map<CompactString, TraitId>>,
     /// The type names each statement list declares (a block, a module's
     /// body, a script), by its scope. A name there is its type before its
@@ -422,6 +428,16 @@ impl Lexical {
         let mut view = self.clone();
         view.load = self.load.called_in(site);
         view
+    }
+
+    pub(crate) fn mark_typedefs_unseeded(&mut self) {
+        self.typedefs_seeded = Arc::new(AtomicBool::new(false));
+    }
+
+    pub(crate) fn detach_typedefs_seeded(&mut self) {
+        if !self.typedefs_seeded.load(Ordering::Relaxed) {
+            self.typedefs_seeded = Arc::new(AtomicBool::new(false));
+        }
     }
 }
 
@@ -739,6 +755,7 @@ impl Env {
         t.lexical.modules = retain_set(&self.lexical.modules, whole);
         t.lexical.binds = retain(&self.lexical.binds, |k, _| kept(k));
         t.lexical.typedefs = retain(&self.lexical.typedefs, |k, _| kept(k));
+        t.lexical.detach_typedefs_seeded();
         t.lexical.traits = retain(&self.lexical.traits, |k, _| kept(k));
         t.lexical.block_names = retain(&self.lexical.block_names, |k, _| kept(k));
         for (l, ns) in names.iter().filter(|(l, _)| !whole(l)) {
@@ -830,8 +847,10 @@ impl Env {
             if let Some(binds) = self.lexical.binds.get_mut_cow(scope) {
                 binds.remove_cow(key);
             }
-            if let Some(defs) = self.lexical.typedefs.get_mut_cow(scope) {
-                defs.remove_cow(key);
+            if let Some(defs) = self.lexical.typedefs.get_mut_cow(scope)
+                && defs.remove_cow(key).is_some()
+            {
+                self.lexical.detach_typedefs_seeded();
             }
             if let Some(traits) = self.lexical.traits.get_mut_cow(scope) {
                 traits.remove_cow(key);
@@ -931,6 +950,7 @@ impl Env {
         }
         if let Some(defs) = view.lexical.typedefs.get_mut_cow(scope) {
             *defs = retain(defs, |k, _| declared(k));
+            view.lexical.detach_typedefs_seeded();
         }
         if let Some(traits) = view.lexical.traits.get_mut_cow(scope) {
             *traits = retain(traits, |k, _| declared(k));

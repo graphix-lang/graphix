@@ -699,3 +699,144 @@ fn emission_forget_evicts_scoped_retired_abstract_and_dead_handlers_and_rolls_ba
     assert!(em.kernel(&dead_top_key).is_none(), "dead top entry must evict");
     assert!(!em.has_transient_to_evict());
 }
+
+#[test]
+fn abstract_retire_epoch_and_emission_forget_noop_and_entry_drop_sweep() {
+    use crate::{
+        LambdaId,
+        fusion::{
+            KernelCacheKey,
+            lowering::{BodyPrint, CachedKernel, FnResolutions, QopCoverage},
+            sig_from_params,
+        },
+        typ::{DefFnType, FnType},
+    };
+    use smallvec::smallvec;
+
+    let jit = Jit::new().unwrap();
+    let mut em = jit.emission();
+    let pos = crate::SourcePosition::default();
+    let ori = Arc::new(crate::expr::Origin::default());
+
+    let mut env = crate::env::Env::default();
+    let load_scope = crate::expr::ModPath::from(["ep_mod"]);
+    let load = crate::env::LoadToken::new(
+        None,
+        load_scope.clone(),
+        literal!("/ep_mod#1"),
+        std::iter::empty(),
+        BindId::new(),
+    );
+    env.lexical.load = env.lexical.load.with_own(load.clone());
+    let _ = env
+        .deftype_in_block(
+            &load_scope,
+            "EpAbs",
+            Arc::from_iter([]),
+            &crate::expr::TypeDefBody::Abstract(None),
+            pos,
+            pos,
+            ori,
+        )
+        .unwrap();
+    let abs_id = match env
+        .lookup_typedef(&load_scope, &crate::expr::ModPath::from(["EpAbs"]))
+        .unwrap()
+        .unwrap()
+        .typ()
+    {
+        Type::Abstract { id, .. } => *id,
+        other => panic!("expected abstract type, got {other:?}"),
+    };
+    let key: KernelCacheKey = (
+        LambdaId::new(),
+        Arc::new(DefFnType::from_filled(FnType::default())),
+        BodyPrint::from_parts(QopCoverage::new(), FnResolutions::new()),
+        RegionLayout::empty(),
+    );
+    let info = Arc::new(CachedKernel {
+        kernel: Arc::new(sig_from_params(
+            literal!("ep_k"),
+            std::iter::empty(),
+            Type::Primitive(Typ::I64.into()),
+        )),
+        arg_types: Vec::new(),
+        captures: Vec::new(),
+        region_captures: Vec::new(),
+        transitive_region_slots: Some(Arc::from_iter(std::iter::empty())),
+        self_call: None,
+        apply_sites: IntMap::default(),
+    });
+
+    let epoch_before = AbstractId::retire_epoch();
+    em.cache_kernel(key.clone(), info.clone(), smallvec![abs_id]);
+    em.attempt_kernels.clear();
+    assert!(!em.has_transient_to_evict());
+    assert!(!em.forget(&IntSet::default(), &IntSet::default(), &IntSet::default(), true));
+    assert!(em.kernel(&key).is_some());
+
+    let _ = load.retire();
+    assert!(AbstractId::retire_epoch() > epoch_before);
+    assert!(em.has_transient_to_evict());
+    assert!(em.forget(&IntSet::default(), &IntSet::default(), &IntSet::default(), true));
+    assert!(em.kernel(&key).is_none());
+    assert!(!em.has_transient_to_evict());
+
+    // An abstract type retired while cached on a forked Emission must still
+    // evict after joining back into a parent with `abstract_keys == 0`.
+    let load2 = crate::env::LoadToken::new(
+        None,
+        load_scope.clone(),
+        literal!("/ep_mod#2"),
+        std::iter::empty(),
+        BindId::new(),
+    );
+    let mut env2 = crate::env::Env::default();
+    env2.lexical.load = env2.lexical.load.with_own(load2.clone());
+    let _ = env2
+        .deftype_in_block(
+            &load_scope,
+            "EpAbs2",
+            Arc::from_iter([]),
+            &crate::expr::TypeDefBody::Abstract(None),
+            pos,
+            pos,
+            Arc::new(crate::expr::Origin::default()),
+        )
+        .unwrap();
+    let abs_id2 = match env2
+        .lookup_typedef(&load_scope, &crate::expr::ModPath::from(["EpAbs2"]))
+        .unwrap()
+        .unwrap()
+        .typ()
+    {
+        Type::Abstract { id, .. } => *id,
+        other => panic!("expected abstract type, got {other:?}"),
+    };
+    let key2: KernelCacheKey = (
+        LambdaId::new(),
+        Arc::new(DefFnType::from_filled(FnType::default())),
+        BodyPrint::from_parts(QopCoverage::new(), FnResolutions::new()),
+        RegionLayout::empty(),
+    );
+    let mut fork = em.fork();
+    fork.cache_kernel(key2.clone(), info, smallvec![abs_id2]);
+    fork.attempt_kernels.clear();
+    let _ = load2.retire();
+    em.join(fork);
+    assert!(em.has_transient_to_evict());
+    assert!(em.forget(&IntSet::default(), &IntSet::default(), &IntSet::default(), true));
+    assert!(em.kernel(&key2).is_none());
+
+    // KernelEntry drop bumps dropped_entries so Jit::sweep(false) runs only after a drop.
+    let mut jit = jit;
+    let before_drop = jit.shared.dropped_entries.load(Ordering::Acquire);
+    let entry = KernelEntry::new(&jit.shared.dropped_entries);
+    jit.entries.push(SArc::downgrade(&entry));
+    jit.sweep(false);
+    assert_eq!(jit.entries.len(), 1);
+    drop(entry);
+    assert_eq!(jit.shared.dropped_entries.load(Ordering::Acquire), before_drop + 1);
+    jit.sweep(false);
+    assert_eq!(jit.entries.len(), 0);
+}

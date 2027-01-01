@@ -291,32 +291,34 @@ impl Around {
         mut map_t: impl FnMut(&mut C, &Type) -> Option<Type>,
         mut map_ft: impl FnMut(&mut C, &FnType) -> Option<FnType>,
     ) -> Option<Self> {
-        let mut changed = false;
-        let declared: SmallVec<[(ArcStr, Type); 4]> = self
-            .declared
-            .iter()
-            .map(|(n, t)| match map_t(cx, t) {
-                Some(u) => {
-                    changed = true;
-                    (n.clone(), u)
-                }
-                None => (n.clone(), t.clone()),
-            })
-            .collect();
-        let instances: SmallVec<[TypArc<FnType>; 2]> = self
-            .instances
-            .iter()
-            .map(|ft| match map_ft(cx, ft) {
-                Some(u) => {
-                    changed = true;
-                    TypArc::new(u)
-                }
-                None => ft.clone(),
-            })
-            .collect();
-        changed.then(|| Self {
-            declared: Arc::from_iter(declared),
-            instances: Arc::from_iter(instances),
+        let mut declared: Option<SmallVec<[(ArcStr, Type); 4]>> = None;
+        for (i, (n, t)) in self.declared.iter().enumerate() {
+            if let Some(u) = map_t(cx, t) {
+                let v = declared.get_or_insert_with(|| {
+                    self.declared.iter().cloned().collect()
+                });
+                v[i] = (n.clone(), u);
+            }
+        }
+        let mut instances: Option<SmallVec<[TypArc<FnType>; 2]>> = None;
+        for (i, ft) in self.instances.iter().enumerate() {
+            if let Some(u) = map_ft(cx, ft) {
+                let v = instances.get_or_insert_with(|| {
+                    self.instances.iter().cloned().collect()
+                });
+                v[i] = TypArc::new(u);
+            }
+        }
+        if declared.is_none() && instances.is_none() {
+            return None;
+        }
+        Some(Self {
+            declared: declared
+                .map(Arc::from_iter)
+                .unwrap_or_else(|| self.declared.clone()),
+            instances: instances
+                .map(Arc::from_iter)
+                .unwrap_or_else(|| self.instances.clone()),
         })
     }
 }
@@ -417,6 +419,9 @@ pub struct LambdaDef {
     /// The finalized zonked signature after `bounds::end` eliminates all bound
     /// `TVar`s. Read through [`LambdaDef::sig`].
     pub zonked_typ: OnceLock<TypArc<FnType>>,
+    /// Set once a final input-end zonk saw `sig()` free of bound and unbound
+    /// cells, so repeated zonks skip `sig().zonk_with` in O(1).
+    sig_clean: AtomicBool,
     /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
@@ -644,6 +649,7 @@ impl LambdaDef {
             typ,
             sealed_typ: OnceLock::new(),
             zonked_typ: OnceLock::new(),
+            sig_clean: AtomicBool::new(false),
             table,
             shared,
             known_facts: Mutex::new(known_facts),
@@ -708,6 +714,9 @@ pub struct SourceData {
 pub struct DefSource {
     data: OnceLock<SArc<SourceData>>,
     zonked: OnceLock<SArc<SourceData>>,
+    /// Set once a final input-end zonk saw `data` loaded with no changes and
+    /// no unbound cells, so repeated zonks skip in O(1).
+    zonked_clean: AtomicBool,
     imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
 }
 
@@ -715,28 +724,39 @@ impl DefSource {
     pub(crate) fn new(data: SourceData) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(SArc::new(data));
-        Self { data: cell, zonked: OnceLock::new(), imaged: None }
+        Self {
+            data: cell,
+            zonked: OnceLock::new(),
+            zonked_clean: AtomicBool::new(false),
+            imaged: None,
+        }
     }
 
     pub(crate) fn imaged(decoder: Weak<Mutex<ImageDecoder>>, ord: u32) -> Self {
         Self {
             data: OnceLock::new(),
             zonked: OnceLock::new(),
+            zonked_clean: AtomicBool::new(false),
             imaged: Some((decoder, ord)),
         }
     }
 
     pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
-        if self.zonked.get().is_some() {
+        if self.zonked.get().is_some()
+            || self.zonked_clean.load(AtomicOrdering::Acquire)
+        {
             return;
         }
         let Some(d) = self.data.get() else { return };
+        let before_unbound = memo.unbound_seen();
         if let Some(enclosing) = d.enclosing.zonked(memo) {
             let _ = self.zonked.set(SArc::new(SourceData {
                 body: d.body.clone(),
                 spec: d.spec.clone(),
                 enclosing,
             }));
+        } else if memo.is_final() && memo.unbound_seen() == before_unbound {
+            self.zonked_clean.store(true, AtomicOrdering::Release);
         }
     }
 
@@ -856,15 +876,21 @@ impl LambdaDef {
 
     pub(super) fn set_sealed_typ(&self, ft: TypArc<FnType>) {
         let _ = self.sealed_typ.set(ft);
+        self.sig_clean.store(false, AtomicOrdering::Release);
     }
 
     /// Zonk this definition's signature, check tables, enclosing context, and
     /// any held nested definitions' captured binds.
     pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
         if self.zonked_typ.get().is_none()
-            && let Some(z) = self.sig().zonk_with(memo)
+            && !self.sig_clean.load(AtomicOrdering::Acquire)
         {
-            let _ = self.zonked_typ.set(TypArc::new(z));
+            let before_unbound = memo.unbound_seen();
+            if let Some(z) = self.sig().zonk_with(memo) {
+                let _ = self.zonked_typ.set(TypArc::new(z));
+            } else if memo.is_final() && memo.unbound_seen() == before_unbound {
+                self.sig_clean.store(true, AtomicOrdering::Release);
+            }
         }
         self.table.zonk(memo);
         if let DefOrigin::Source { data, .. } = &self.origin {

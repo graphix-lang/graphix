@@ -41,7 +41,16 @@ pub fn check_and_fuse(
     flags: BitFlags<CFlag>,
     node: &mut Node,
 ) -> Result<()> {
-    check_and_fuse_with(ctx, flags, node, &|_| Ok(()), &|_, _| Ok(()))
+    check_and_fuse_inner(
+        ctx,
+        flags,
+        node,
+        ZonkScope::Since(BindId::from_inner(0), LambdaId::from_inner(0)),
+        &|_| Ok(()),
+        &|_, _| Ok(()),
+    )?;
+    ctx.apply_deferred();
+    Ok(())
 }
 
 pub(crate) fn check_and_fuse_with(
@@ -55,7 +64,7 @@ pub(crate) fn check_and_fuse_with(
         ctx,
         flags,
         node,
-        // CR claude for claude: [perf/medium] Marks of 0 make `check_and_fuse_inner`
+        // XCR claude for claude: [perf/medium] Marks of 0 make `check_and_fuse_inner`
         // zonk the type of every live binding, definition and builtin binding, twice,
         // and `GX::compile_callable` comes through here for every GUI and TUI handler.
         // A callable for `|c: i64| c + 1` costs 40 us in an empty program, about 1 ms
@@ -66,13 +75,25 @@ pub(crate) fn check_and_fuse_with(
         // `BindId::new()` and `LambdaId::new()` made beside its `Saved::take`, as
         // `Input` does. probe: design/review-2026-12-26/repro/c-ctx-callable-zonk.rs
         // and c-ctx-callable-zonk-stdlib.rs (c-ctx-02)
-        BindId::from_inner(0),
-        LambdaId::from_inner(0),
+        // 2027-01-01 gemini: Scoped check_and_fuse_with via ZonkMark (O(K) written keys
+        // instead of scanning all live maps twice) and made DefTable::zonk_cow /
+        // OuterKnown::Zonked::zonk lazy CoW with clean-zonked caching. Regression:
+        // callable_zonk_mark_scoping_rollback_and_polymorphic
+        // (tests/rt/callable_fusion.rs) and
+        // def_table_zonk_cow_is_noop_when_clean_and_respects_unbound
+        // (node/lambda/table.rs).
+        ZonkScope::Marked,
         before_end,
         verify,
     )?;
     ctx.apply_deferred();
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ZonkScope {
+    Since(BindId, LambdaId),
+    Marked,
 }
 
 /// Scoped write mark over the `CompileCtx` maps that hold types, so dynamic
@@ -389,8 +410,7 @@ fn check_and_fuse_inner(
     ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     node: &mut Node,
-    since: BindId,
-    since_lambda: LambdaId,
+    zonk: ZonkScope,
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
@@ -398,6 +418,7 @@ fn check_and_fuse_inner(
     let _level = typ::tvar::AtLevel::enter(typ::tvar::Level::TOP);
     let p = profile::phase(Phase::Typecheck0);
     let bounds = typ::bounds::Check::begin();
+    let z0 = matches!(zonk, ZonkScope::Marked).then(|| ZonkMark::begin(ctx));
     let checked = node
         .typecheck0(ctx)
         .and_then(|()| before_end(ctx))
@@ -407,7 +428,18 @@ fn check_and_fuse_inner(
     }
     if checked.is_ok() {
         let mut memo = typ::ZonkMemo::input_end();
-        zonk_checked(ctx, node, since, since_lambda, &mut memo);
+        match (zonk, z0) {
+            (ZonkScope::Since(since, since_lambda), _) => {
+                zonk_checked(ctx, node, since, since_lambda, &mut memo);
+            }
+            (ZonkScope::Marked, Some(mark)) => {
+                node.zonk(&mut memo);
+                let _ = mark.zonk(ctx, &mut memo);
+            }
+            (ZonkScope::Marked, None) => unreachable!(),
+        }
+    } else if let Some(mark) = z0 {
+        mark.discard(ctx);
     }
     if let Err(e) = checked
         .and_then(|()| check_attribute_targets(node, ctx))
@@ -438,15 +470,30 @@ fn check_and_fuse_inner(
     ctx.env.seed_typedef_refs();
     let _audit = typ::bounds::Build::begin();
     let p = profile::phase(Phase::Typecheck1);
+    let z1 = matches!(zonk, ZonkScope::Marked).then(|| ZonkMark::begin(ctx));
     node::lambda::elab_audit::enter();
     let res = node.typecheck1(ctx);
     ctx.pending_names.clear();
     ctx.pending_imports.clear();
     node::lambda::elab_audit::leave(0, "typecheck1", node.spec(), &res);
-    res?;
+    if let Err(e) = res {
+        if let Some(mark) = z1 {
+            mark.discard(ctx);
+        }
+        return Err(e);
+    }
     {
         let mut memo = typ::ZonkMemo::input_end();
-        zonk_checked(ctx, node, since, since_lambda, &mut memo);
+        match (zonk, z1) {
+            (ZonkScope::Since(since, since_lambda), _) => {
+                zonk_checked(ctx, node, since, since_lambda, &mut memo);
+            }
+            (ZonkScope::Marked, Some(mark)) => {
+                node.zonk(&mut memo);
+                let _ = mark.zonk(ctx, &mut memo);
+            }
+            (ZonkScope::Marked, None) => unreachable!(),
+        }
     }
     drop(p);
     info!("typecheck time {:?}", st.elapsed());
@@ -1055,8 +1102,7 @@ fn compile_top(
         ctx,
         flags,
         &mut node,
-        input.since,
-        input.since_lambda,
+        ZonkScope::Since(input.since, input.since_lambda),
         &|_| Ok(()),
         verify,
     ) {
@@ -1075,7 +1121,7 @@ fn compile_top(
         return Err(abandon_stmt(ctx, node, saved, input.since, expr::At::at(e, &spec)));
     }
     {
-        let mut memo = typ::ZonkMemo::input_end();
+        let mut memo = typ::ZonkMemo::settled();
         zonk_checked(ctx, &mut node, input.since, input.since_lambda, &mut memo);
     }
     #[cfg(debug_assertions)]

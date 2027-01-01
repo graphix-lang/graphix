@@ -4,8 +4,8 @@ use super::{
     lambda_def, var_varies,
 };
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, DefAssertion, DefAssertionKind, LambdaId,
-    LambdaInstanceId, Node, NodeView,
+    AddrSet, ApplyView, BindId, CompileCtx, DefAssertion, DefAssertionId,
+    DefAssertionKind, LambdaId, LambdaInstanceId, Node, NodeView,
     effects::{LambdaFacts, NoLoop, RecursionKind},
     expr::{At, Expr, ExprKind, NOP},
     fusion::{self, lowering},
@@ -82,7 +82,7 @@ impl TailLoops {
         let (a, call, why) = found;
         let mut pending = ctx.def_assertions.lock();
         let Some(key) =
-            pending.find_key(|p| p.id == a.id && p.kind == DefAssertionKind::TailLoop)
+            pending.find_key_for(a.id, |p| p.kind == DefAssertionKind::TailLoop)
         else {
             return;
         };
@@ -255,15 +255,31 @@ pub(super) fn check_def_assertions(
     }
     let covered: LPooled<IntSet<LambdaId>> =
         graph.instances.values().map(|g| g.id()).collect();
-    let keys = pending.keys_sorted();
+    let mut keys: LPooled<Vec<DefAssertionId>> = LPooled::take();
+    for &lid in covered.iter() {
+        keys.extend_from_slice(pending.for_lambda(lid));
+    }
+    keys.extend(pending.unpassed_pure().copied());
+    if keys.is_empty() {
+        return Ok(());
+    }
+    keys.sort_unstable();
+    keys.dedup();
     for key in keys.iter() {
         let Some(a) = pending.get(key) else { continue };
         let is_covered = covered.contains(&a.id);
-        let Some(d) = lambda_def(ctx, a.id).filter(|d| {
-            is_covered || (a.kind == DefAssertionKind::Pure && !d.pure_passed())
-        }) else {
+        let Some(d) = lambda_def(ctx, a.id) else {
             continue;
         };
+        if !is_covered {
+            if a.kind != DefAssertionKind::Pure {
+                continue;
+            }
+            if d.pure_passed() {
+                pending.mark_pure_passed(key);
+                continue;
+            }
+        }
         let d_facts = if is_covered {
             graph
                 .instances
@@ -296,13 +312,16 @@ pub(super) fn check_def_assertions(
             };
             return Err(err.at(&spec));
         }
-        if a.kind == DefAssertionKind::Pure {
-            d.mark_pure_passed();
-        }
+        let is_pure = a.kind == DefAssertionKind::Pure;
         // the program calls a core method where no call is written
         let runs = is_covered || d.trait_method.get().is_some();
-        if a.kind == DefAssertionKind::Pure && !a.said && runs && d_facts.io {
-            let (spec, flags) = (a.spec.clone(), a.flags);
+        let warn_site =
+            (is_pure && !a.said && runs && d_facts.io).then(|| (a.spec.clone(), a.flags));
+        if is_pure {
+            d.mark_pure_passed();
+            pending.mark_pure_passed(key);
+        }
+        if let Some((spec, flags)) = warn_site {
             if let Some(p) = pending.get_mut(key) {
                 p.said = true;
             }
