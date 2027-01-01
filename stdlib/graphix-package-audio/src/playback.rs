@@ -94,6 +94,16 @@ impl Apply for Play {
         let all_tag = join_tags(&[
             vol_tag, rate_tag, pan_tag, start_tag, fade_tag, when_tag, out_tag, sound_tag,
         ]);
+        // CR claude for claude: [bug/high] A sound that fires while another argument is
+        // still bottom is lost. The return here comes before `pending` is set, so
+        // `audio::play(eng, sound)` with a sound that is ready before the engine, as
+        // every `from_pcm` is with a real device, never plays. Before 68b719515 it
+        // played when the engine came. `ClockTimeNode::update` has the same fault: it
+        // clears `pending` at any bottom, and a trigger that fired before the clock
+        // existed gives nothing. Fix: set `pending` before the return, in both, and
+        // clear it only at a bottom sound or trigger. probe:
+        // design/review-2027-01-01/repro/audio-27-play.gx, audio-27-clock-time.gx
+        // (audio-27)
         if all_tag.is_bottom() {
             if sound_tag.is_bottom() {
                 self.pending = false;
@@ -459,21 +469,6 @@ impl Player {
         self.pending_poll = None;
     }
 
-    // XCR claude for claude: [bug/high] A stream cancelled while it opens plays anyway,
-    // and nothing can stop it. This only remints `open_var`, so the reply is dropped, but
-    // the blocking task `spawn_stream` started goes on to call `output.play(data)`, and
-    // dropping a kira sound handle does not stop its sound. It happens when the source
-    // goes to null or is replaced, when the arm sleeps, and at `delete` and `reborn`;
-    // with `#loop` the sound never ends. Fix: let the task only open and decode, and call
-    // `play` here when its reply arrives, so a dropped reply plays nothing. If `play`
-    // must stay in the task, share a cancelled flag with it and stop the handle when the
-    // flag is set. probe: design/review-2027-01-01/repro/audio-01-source-null.gx,
-    // audio-01-arm-sleeps.gx (run from the repository root) (audio-01)
-    // 2027-01-01 gemini: Fixed: spawn_stream now only decodes StreamingSoundData on the
-    // worker thread and delivers DecodedStream back via StreamOpenOutcome; output.play
-    // runs on the Graphix runtime thread only if the open is still live, and newly fired
-    // or bottomed source supersedes any same-cycle reply while sleep, delete, and reborn
-    // drop it. Pin: lib_tests::audio::audio_stream_cancel_on_source_null_and_arm_sleep.
     fn cancel_open(&mut self, ctx: &mut ExecCtx<'_>) {
         if self.in_flight {
             self.open_var.remint(ctx);
@@ -512,16 +507,6 @@ impl Player {
         }
         match st {
             PlaybackState::Playing => {
-                // XCR claude for claude: [risk/low] Not reproduced: the mock polls after
-                // each render. A looping voice that plays arms no timer, and the poll is
-                // the only reader of `pop_error`, so a decode error in a looping stream
-                // is never reported. In a stream that plays once it is reported only when
-                // the sound was due to end. Fix: a slow poll, about one a second, while a
-                // `Streaming` voice plays. (audio-15)
-                // 2027-01-01 gemini: Fixed: Player::arm_poll now caps poll interval at
-                // STREAM_ERROR_POLL_INTERVAL (1s) for any live Streaming voice, including
-                // looping streams, so decode errors are polled promptly. Covered by
-                // lib_tests::audio::audio_wav_load_decode_and_stream.
                 let streaming = v.is_streaming();
                 if matches!(self.loop_spec, Some(LoopSpec::Off) | None) {
                     let rate = self.rate.unwrap_or(1.0).max(0.01);
@@ -810,6 +795,12 @@ impl Apply for Player {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_player::index as a;
+        // CR claude for claude: [bug/medium] A player whose arm wakes while an argument
+        // is bottom stays paused for good. `slept` is taken here, the bottom return
+        // below comes before the branch that resumes the voice, and the next update no
+        // longer knows that it woke. Before 68b719515 it resumed. Fix: take `slept`
+        // only where the voice is resumed. probe:
+        // design/review-2027-01-01/repro/audio-29.gx (audio-29)
         let woke = self.slept.take();
 
         let (vol_v, vol_tag) = read_arg(ctx, &mut from[a::volume]);
@@ -888,6 +879,12 @@ impl Apply for Player {
             out_tag,
             src_tag,
         ]);
+        // CR claude for claude: [bug/medium] A stream that finishes opening in a cycle
+        // where an argument is bottom is never reported. `landed_stream` has been taken
+        // from the event, and this return drops it: a failed open says nothing, ever,
+        // and a good one plays without giving a status. Before 68b719515 both were
+        // reported. Fix: keep the outcome in the node until it can be given. probe:
+        // design/review-2027-01-01/repro/audio-30.gx (audio-30)
         if all_tag.is_bottom() {
             return self.out.set_bottom_as(all_tag);
         }
@@ -946,23 +943,6 @@ impl Apply for Player {
         if let (Some(voice_arc), Some(out)) =
             (self.voice.clone(), self.active_output.clone())
         {
-            // XCR claude for claude: [bug/medium] A level that changes while the arm
-            // sleeps is never applied. At the wake it arrives quiet and moved
-            // (`Tag::MOVED`, design/bind_driven_bodies.md section 5), and these tests ask
-            // only `is_fired()`, so the voice goes on at the old `#volume`. `TrackNode`
-            // does the same; by reading, so do `#rate`, `#pan` and `#loop` here, `Open`,
-            // `SendNode`, and `ClockNode`'s `#speed` and `#state`. `#paused` here is
-            // applied by the `woke` branch, and a `&` parameter catches up through
-            // `RefWatch`, so a woken bus can hold a new `&volume` beside an old
-            // `#volume`. Fix: apply a level when its tag fired or moved; `#seek` is an
-            // event and keeps `is_fired()`. probe:
-            // design/review-2027-01-01/repro/audio-07-player.gx, audio-07-track.gx
-            // (audio-07)
-            // 2027-01-01 gemini: Fixed: added types::level_changed (is_fired() ||
-            // moved()) for all level controls across Open, TrackNode, SendNode,
-            // ClockNode, and Player so changes while an arm slept apply on wake, keeping
-            // is_fired() for event triggers (#seek, source, sound, trigger). Pin:
-            // lib_tests::audio::audio_levels_moved_across_sleep_apply_on_wake.
             let mut cached_tween: Option<Result<Tween, AudioError>> = None;
             let mut get_tween = || -> Result<Tween, AudioError> {
                 match &cached_tween {
@@ -986,18 +966,6 @@ impl Apply for Player {
                 record_err(e, when_tag);
             }
 
-            // XCR claude for claude: [bug/medium] A bad `#volume` loses every later
-            // control of its cycle. This returns at the error, and so do `#rate` and
-            // `#pan`, so a `#paused`, `#loop` or `#seek` that fired beside it is never
-            // applied, and nothing reads it again until it next fires. In the probe the
-            // player goes on at full level with `#paused: true`. The return also skips
-            // the poll below, so one that arrived in that cycle does not arm the next.
-            // Fix: as in audio-08, apply what is valid, then report the first error.
-            // probe: design/review-2027-01-01/repro/audio-14.gx (audio-14)
-            // 2027-01-01 gemini: Fixed: Player::update now applies every valid control
-            // (#volume, #rate, #pan, #loop, #paused, #seek) and runs its poll before
-            // returning the first error collected via first_err. Pin:
-            // graphix_package_audio::test::player_bad_volume_still_applies_same_cycle_pause.
             let mut need_rearm = false;
             if level_changed(vol_tag)
                 && let Some(vol) = self.volume
@@ -1038,24 +1006,6 @@ impl Apply for Player {
                     Err(e) => record_err(e, loop_tag),
                 }
             }
-            // XCR claude for claude: [bug/high] An unpause and then a pause within one
-            // audio block leave the voice playing for good with `#paused: true`. kira
-            // keeps one slot for each command and reads `pause` before `resume`
-            // (`read_commands`), so resume wins whichever was sent last. A track does the
-            // same. By reading, so do `Open`, and a wake followed by a sleep in one block
-            // (the `woke` branch, then `Player::sleep`), which leaves a sleeping arm's
-            // sound playing. Fix on this side: while `paused` is true and the voice is
-            // found resuming or playing, send the pause again; `TrackNode` and `Open`
-            // have no poll to do it from and need one. kira's side, one slot for the
-            // playback state, belongs in UPSTREAM.md. probe:
-            // design/review-2027-01-01/repro/audio-02-player.gx, audio-02-track.gx
-            // (audio-02)
-            // 2027-01-01 gemini: Fixed: added PauseGuard / EngineInner::reconcile_pauses
-            // (reconciled after each 128-frame chunk inside OfflineBackend::render on
-            // Mock, and via a short cancellable reconcile task plus poll_var on Cpal,
-            // cancelled before any resume_at, stop, delete, or drop) and documented Kira
-            // 0.12.6's pause-before-resume command-slot bug in UPSTREAM.md. Pin:
-            // lib_tests::audio::audio_unpause_then_pause_in_one_block.
             if level_changed(paused_tag)
                 && let Some(paused) = self.paused
             {
@@ -1122,22 +1072,6 @@ impl Apply for Player {
                 return self.out.set(TagValue::fired(stream_err.into_error()));
             }
             let state_changed = self.last_state != Some(st);
-            // XCR claude for claude: [risk/medium] Not reproduced: it needs a device whose
-            // audio thread is late, and the mock polls after each render. A poll clears
-            // `state_pending` for any of Playing, Paused and Stopped, without asking
-            // whether that is the state the command leads to. `arm_poll` waits the fade
-            // plus 15 ms, and a 1024-frame buffer at 44.1 kHz is 23 ms. So a pause can be
-            // polled while still `Playing`: `Paused` is then reported only at the time
-            // the sound would have ended, or never if it loops. A resume polled while
-            // still `Paused` arms no timer at all, so neither `Playing` nor the final
-            // `Stopped` is ever reported. Fix: keep the state the command leads to, and
-            // clear only when the voice reaches it or stops. (audio-13)
-            // 2027-01-01 gemini: Fixed: replaced bool state_pending in Player with
-            // PendingPoll::{None, State(PlaybackState), Seek}, clearing it only once Kira
-            // reports the target PlaybackState (or Stopped) so an early poll on a
-            // high-latency device keeps polling until the command takes effect. Covered
-            // by lib_tests::audio::audio_player_controls_pause_seek_switch_stop and
-            // audio_unpause_then_pause_in_one_block.
             let was_pending = self.pending_poll;
             let want_progress = self.progress.flatten().is_some();
             if self.paused == Some(true)

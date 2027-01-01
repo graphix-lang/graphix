@@ -1,0 +1,25 @@
+// the player is paused while another argument is bottom
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut have = true;
+let mut paused = false;
+let vol = select have { true => 0.0, false => never() };
+let st = audio::player(#loop: true, #volume: vol, #paused, #fade: duration:0.s, eng, dc)$;
+
+seq {
+    let a = audio::mock_render(eng, u32:256)$;
+    have <- false;
+    until live(have) == false;
+    paused <- true;
+    until live(paused) == true;
+    have <- true;
+    until live(have) == true;
+    sys::time::timer(duration:20.ms, false);
+    let b = audio::mock_render(eng, u32:512)$;
+    let c = audio::mock_render(eng, u32:512)$;
+    println(
+        "player: paused [live(paused)], state [live(st).state] -> [c[400]$.0] (want 0)"
+    );
+    sys::exit(0)
+}

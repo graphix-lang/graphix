@@ -1,0 +1,25 @@
+// the callback gives bottom for every frame; is anything said?
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let z = 0;
+
+let tr = audio::track(
+    #fade: duration:0.s,
+    #effects: [
+        audio::effect::custom(#state: 0.0, |s, _, l, r, _| (s, l * cast<f64>(1 / z)$, r))
+    ],
+    eng
+)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let p = audio::play(tr, dc)$;
+
+seq {
+    let a = audio::mock_render(p ~ eng, u32:512)$;
+    let b = audio::mock_render(eng, u32:512)$;
+    sys::time::timer(duration:300.ms, false);
+    println("frame [b[100]$.0]; still running: has an error been logged by now?");
+    sys::time::timer(duration:300.ms, false);
+    println("exiting");
+    sys::exit(0)
+}

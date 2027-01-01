@@ -1,0 +1,27 @@
+// the clock is started while its speed is bottom
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let mut have = true;
+let mut state: audio::ClockState = `Stopped;
+let hz = select have { true => 10.0, false => never() };
+let clk = audio::clock(#speed: `Hz(hz), #state, eng)$;
+let mut ask: i64 = never();
+let t = audio::clock_time(clk, ask);
+
+seq {
+    let a = audio::mock_render(eng, u32:256)$;
+    have <- false;
+    until live(have) == false;
+    state <- `Running;
+    until live(state) == `Running;
+    have <- true;
+    until live(have) == true;
+    sys::time::timer(duration:20.ms, false);
+    let b = audio::mock_render(eng, u32:1000)$;
+    ask <- 1;
+    sys::time::timer(duration:20.ms, false);
+    println(
+        "clock: state [live(state)], ticks after 1 s [live(t).ticks] (want about 10)"
+    );
+    sys::exit(0)
+}

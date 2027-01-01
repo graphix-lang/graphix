@@ -333,20 +333,6 @@ pub(crate) fn analyze_bound_call(
     due
 }
 
-// XCR claude for claude: [structure/low] The list below knows `audio::effect::custom`'s
-// refusals by their text, "custom callback cannot ", so the compiler names one package's
-// feature, and rewording a message in fusion/standalone.rs quietly makes a build-only
-// refusal look like a check that missed something. `Apply::fuse_args` is likewise a hook
-// on every builtin with one user, `CustomEffectNode`. Fix: a typed mark on the error,
-// found by downcast, for all seven heads. An attribute beside `#[native]` that also asks
-// for purity could replace the hook; that is new surface, so ask Eric first. (audio-21)
-// 2027-01-01 gemini: Fixed: replaced BUILD_ONLY_REFUSALS string-prefix matching with
-// typed BuildOnlyRefusal error marker across all seven refusal heads, preserved
-// build_only across ProgramCompileErr and graphix-fuzz CompileErr, and checked
-// e.build_only in oracle.rs (left Apply::fuse_args unchanged without adding new surface
-// syntax). Pins:
-// graphix_compiler::fusion::standalone::test::standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel,
-// graphix_shell check_leaves_assertions_to_the_build, graphix_fuzz::test.
 /// Error marker for a refusal only a full build makes: a definition assertion
 /// (`#[sync]`, `#[async]`, `#[pure]`, `#[tail_recursive]`), `#[parallel]`,
 /// `#[native]`, or a standalone-kernel build check, which `--check`

@@ -1,0 +1,35 @@
+// the volume and a live effect parameter move while #fade is invalid; then #fade is fixed
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut easing: audio::Easing = `Linear;
+let mut vol = 0.0;
+let mut g = 0.0;
+
+let tr = audio::track(
+    #volume: vol,
+    #fade: audio::tween(#duration: duration:0.s, #easing),
+    #effects: [audio::effect::volume(#volume: &g)],
+    eng
+);
+
+let p = audio::play(once(tr$), once(tr$) ~ dc)$;
+
+seq {
+    let a = audio::mock_render(p ~ eng, u32:256)$;
+    easing <- `InPowi(i32:-1);
+    until live(easing) == `InPowi(i32:-1);
+    vol <- -20.0;
+    g <- -20.0;
+    until live(vol) == -20.0;
+    sys::time::timer(duration:20.ms, false);
+    easing <- `Linear;
+    until live(easing) == `Linear;
+    sys::time::timer(duration:20.ms, false);
+    let b = audio::mock_render(eng, u32:512)$;
+    let c = audio::mock_render(eng, u32:512)$;
+    println(
+        "fade valid again; track is [select live(tr) { error as e => "[e]", _ => "ok" }] (want ok); frame [c[400]$.0] (want 0.01)"
+    );
+    sys::exit(0)
+}

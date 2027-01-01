@@ -1,0 +1,9 @@
+// the clock arrives after the trigger
+let eng =
+    sys::time::timer(duration:50.ms, false) ~
+    audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let clk = audio::clock(#speed: `Hz(10.0), #state: `Running, eng)$;
+let t = audio::clock_time(clk, null);
+println("clock time [t.ticks] (want a value)");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

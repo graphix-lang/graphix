@@ -1,0 +1,36 @@
+// the arm wakes in a cycle where another argument is bottom
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut on_ = true;
+let mut have = true;
+let vol = select have { true => 0.0, false => never() };
+
+let st = select on_ {
+    k@ true => audio::player(
+        #loop: true,
+        #volume: vol,
+        #fade: duration:0.s,
+        eng,
+        once(k) ~ dc
+    )$.state,
+    false => never()
+};
+
+seq {
+    let a = audio::mock_render(eng, u32:256)$;
+    on_ <- false;
+    until live(on_) == false;
+    let b = audio::mock_render(eng, u32:512)$;
+    have <- false;
+    until live(have) == false;
+    on_ <- true;
+    until live(on_) == true;
+    have <- true;
+    until live(have) == true;
+    sys::time::timer(duration:20.ms, false);
+    let c = audio::mock_render(eng, u32:512)$;
+    let d = audio::mock_render(eng, u32:512)$;
+    println("awake again -> [d[400]$.0], state [live(st)] (want 1, Playing)");
+    sys::exit(0)
+}

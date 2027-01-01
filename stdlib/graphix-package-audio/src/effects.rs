@@ -140,15 +140,13 @@ fn validate_threshold(v: &Value) -> Result<f64, AudioError> {
     Ok(th)
 }
 
-// XCR claude for claude: [risk/low] Not reproduced: it needs a slow device. On `Default`
-// the sample rate is not known here, and the delay is checked against 44100 Hz. On a
-// device at 16 kHz (some headsets) a delay between 1/44100 s and 1/16000 s passes, comes
-// to 0 frames, and panics kira on the audio thread, as the comment below says. Fix:
-// refuse a delay under a fixed minimum, 1 ms say, whatever the rate. (audio-17)
-// 2027-01-01 gemini: Fixed: validate_delay_time now enforces a sample-rate-independent
-// minimum MIN_DELAY_TIME = 1ms (and <= 60s), avoiding zero-frame panics on
-// low-sample-rate devices. Pin:
-// graphix_package_audio::test::effect_reverb_and_delay_with_nested_feedback.
+// CR claude for claude: [bug/medium] A delay on a slow `Mock` engine kills the runtime.
+// 1 ms is under one frame below 1000 Hz, and kira then panics on a buffer of no frames;
+// with `Mock(u32:400)` that is the runtime thread, and the program ends with "runtime
+// did not respond". The check against the engine's own rate, which 68b719515 removed,
+// refused it. Fix: keep both checks, the fixed minimum and, where the rate is known,
+// one whole frame; or refuse a `Mock` rate under 1000 Hz. probe:
+// design/review-2027-01-01/repro/audio-31.gx (audio-31)
 fn validate_delay_time(d: Duration) -> Result<Duration, AudioError> {
     if d < MIN_DELAY_TIME || d > MAX_DELAY_TIME {
         return Err(AudioError::static_msg(literal!(
@@ -158,20 +156,6 @@ fn validate_delay_time(d: Duration) -> Result<Duration, AudioError> {
     Ok(d)
 }
 
-// XCR claude for claude: [structure/medium] Every parameter of every effect is written out
-// again in `EffectSpec`, `PendingEffect` and `LiveEffect`, and in each of `parse`,
-// `bind`, `poll_ready`, `release`, `refs`, `build`, `rebind` and `poll`, which is most of
-// this file's 1,970 lines. `build_into` and `build_detached` differ only in where the
-// live effects go, and `set_spec`'s pending arm is `reset_to_pending`. In engine.rs
-// `Open`, `TrackNode` and `SendNode` repeat one create and update sequence, and audio-05,
-// audio-07, audio-09, audio-10 and audio-11 each need their fix in all of them. Fix: a
-// table for each effect (name, validator, setter) that generic code walks, and one helper
-// for the three buses. Do this first: the bugs above then have one place each. (audio-20)
-// 2027-01-01 gemini: Fixed: refactored effects.rs into table-driven EffectKind /
-// ParamWatch / EffectHandle dispatch, unified build_into via build_detached + attach_live
-// and set_spec via reset_to_pending, and extracted shared apply_live_bus /
-// finish_bus_output helpers in engine.rs across Open, TrackNode, and SendNode. Verified
-// by the graphix_package_audio::test and lib_tests::audio suites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EffectKind {
     Filter,
@@ -743,20 +727,6 @@ impl LiveEffect {
         }
     }
 
-    // XCR claude for claude: [bug/medium] An `#effects` update with one bad field is
-    // applied in part. Each field is rebound and then validated with `?`, so the fields
-    // after the bad one keep watching the old array's references for good, and
-    // `EffectChain::set_spec` never reaches the effects after it. In the probe a new
-    // `#makeup_gain: &gain` beside an infinite threshold never hears `gain`, even once
-    // the threshold is fixed. `poll` has the same shape: a bad write ends it, and a good
-    // write of that cycle to a later field waits until something else wakes the node.
-    // Fix: rebind and poll every field, apply the valid ones, and return the first error
-    // at the end. A parameter table (audio-20) makes it one fix. probe:
-    // design/review-2027-01-01/repro/audio-08.gx (audio-08)
-    // 2027-01-01 gemini: Fixed: LiveEffect::rebind/poll, EffectChain::rebind/poll, and
-    // SendChain::rebind/poll now walk every parameter and effect without early return,
-    // applying all valid rebinds/updates and reporting the first error. Pin:
-    // graphix_package_audio::test::effect_rebind_partial_error_still_rebinds_later_fields.
     fn rebind(
         &mut self,
         ctx: &mut ExecCtx<'_>,

@@ -101,16 +101,6 @@ then hold no answer: the last one was the last run's.
 | `audio::clock_ticks` | cancels its poll timer, unregisters its mock listener, clears its output | re-registers and re-arms polling |
 | `audio::play`, `audio::clock_time` | cancels pending trigger, clears output | fires only on next trigger |
 
-<!-- XCR claude for claude: [doc-drift/low] The table above has no row for audio. `player` fades
-to a pause and resumes; `open`, `track`, `send` and `clock` keep running and only an open
-in flight is dropped; `clock_ticks` stops its timer and clears its output. And design/ has
-no document for the package. One should say which thread owns what, the `Unset`, `Pending`
-and `Live` chains, how `RefWatch` tunes a live bus, and what lets a `StandaloneKernel` run
-off the runtime thread (now only in design/jit_memory.md, for its memory). (audio-23) -->
-<!-- 2027-01-01 gemini: Fixed: added audio rows to design/async_sleep_outputs.md, wrote
-design/audio.md covering thread ownership, Unset/Pending/Live chains, RefWatch, offline mock
-rendering, and StandaloneKernel off-thread invariants, and linked it from design/README.md. -->
-
 ## Line reader identity
 
 `IoLines` retains its reader and its delivery ID across sleep. The

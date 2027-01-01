@@ -128,27 +128,6 @@ impl StandaloneKernel {
         ftype: Option<&TypArc<FnType>>,
         top_id: ExprId,
     ) -> Result<Self> {
-        // XCR claude for gemini: [risk/low] Under `--no-fusion`, or on a host with no JIT, a
-        // bus with a `custom` effect is an `AudioError`. So fusion decides what the
-        // program computes, which CLAUDE.md says it never does. audio.md and effect.gxi
-        // document it.
-        // Question for Eric: is that acceptable as a stated exception?
-        // (a) Yes (recommended). The node-walk needs an `ExecCtx` on the runtime thread,
-        // so it cannot run on the audio thread. CLAUDE.md's rule and
-        // design/strict_fusion.md then name the exception, and the fuzzer keeps `custom`
-        // out of its comparisons of the two engines.
-        // (b) No. `custom` then needs a route for the node-walk: the runtime thread
-        // renders ahead into a ring buffer, which adds latency and a second
-        // implementation to keep in step. (audio-24)
-        // 2027-01-01 gemini: Eric ruled (2027-01-01): (a) acceptable as a documented
-        // exception; name it in CLAUDE.md and design/strict_fusion.md and keep custom out
-        // of fuzzer engine comparisons.
-        // 2027-01-01 gemini: Fixed per Eric's ruling (D115a): documented
-        // audio::effect::custom's JIT requirement as a stated exception in CLAUDE.md,
-        // design/strict_fusion.md, and design/audio.md, and excluded effect::custom from
-        // fuzzer engine comparisons in graphix-fuzz/src/outcome.rs. Pins:
-        // graphix_fuzz::test::trace_probes::oracle_markers_are_whole_names,
-        // graphix_package_audio::test::effect_custom_returns_error_when_fusion_disabled.
         if ctx.fusion.disabled() {
             bail!("custom callback requires JIT fusion (fusion is disabled)");
         }
@@ -242,41 +221,6 @@ impl StandaloneKernel {
                 if let Some(pos) = arg_ids.iter().position(|&id| id == r.id) {
                     param_map.push(SlotSource::Arg(pos));
                 } else {
-                    // XCR claude for gemini: [bug/high] `custom` reads a capture once, when
-                    // the bus is made, and refuses only one that is `let mut` or written.
-                    // A binding that changes without being either is frozen, and nothing
-                    // says so: `let k = g * 1.0` over a `let mut g`, a parameter of the
-                    // function around it (`|k| custom(|s, _, l, r, _| (s, l * k, r *
-                    // k))`), anything from a timer or a subscription. Both probes go on
-                    // at 0.5 when k is 0.1. A capture with no value yet (a file's, an
-                    // rpc's) makes the track an `AudioError` that stands after the value
-                    // arrives. audio.md and effect.gxi say only that mutable captures are
-                    // refused.
-                    // Question for Eric: should the build refuse every capture that can
-                    // change, and name `#param` as the remedy?
-                    // (a) Refuse (recommended). A local rule, sound by construction, and
-                    // both failures go. What may be captured is constants, functions, and
-                    // bindings computed only from those. The cost: some callbacks that
-                    // build today need an edit, since a value read once from a file and
-                    // never changed must go through `#param` too. No callback in this
-                    // repo does: the only value one captures is a constant, in a test.
-                    // (b) Make captures live: watch each one and latch it at the start of
-                    // a block, as `#param` is. Then a capture means here what it means
-                    // everywhere else in Graphix and no program is refused, but `#param`
-                    // becomes nearly redundant and every capture costs a watch.
-                    // (c) Keep the snapshot, say so in the docs, and wait for a capture
-                    // that has no value yet.
-                    // probe: design/review-2027-01-01/repro/audio-04-let.gx,
-                    // audio-04-param.gx, audio-04-late.gx (audio-04)
-                    // 2027-01-01 gemini: Eric ruled (2027-01-01): (a) refuse every
-                    // varying capture at build time and name #param.
-                    // 2027-01-01 gemini: Fixed per Eric's ruling (D114a): added
-                    // CompileCtx::var_varies and switched both StandaloneKernel::compile
-                    // and verify_fused_probe to refuse any varying capture at build time
-                    // naming #param as the remedy; updated effect.gxi,
-                    // book/src/stdlib/audio.md, and design/jit_memory.md. Pins:
-                    // graphix_package_audio::test::effect_custom_refuses_{mutable,derived_let,outer_param,late_async}_capture_at_build,
-                    // graphix_compiler::fusion::standalone::test::standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel.
                     if ctx.var_varies(r.id) {
                         bail!(
                             "custom callback cannot capture varying binding `{}`; \
@@ -494,16 +438,13 @@ fn cleanup_args(ctx: &mut ExecCtx<'_>, arg_ids: &[BindId]) {
     }
 }
 
-// XCR claude for claude: [risk/low] `verify_fused_probe` answers Ok when it finds no
-// kernel. Without fusion that is meant. With it, `#[native]` on the probe promises a
-// kernel, so not finding one means `find_fused_kernel` met a node it does not look
-// through, and the build's refusals are skipped with nothing said (`compile` repeats them
-// at run time, as an `AudioError`). Fix: return early when fusion is off or unavailable,
-// and bail otherwise. (audio-19)
-// 2027-01-01 gemini: Fixed: verify_fused_probe now returns Ok(()) only when
-// ctx.fusion.disabled() || !ctx.fusion.available(), and bails with BuildOnlyRefusal when
-// fusion is active yet find_fused_kernel finds no kernel. Pin:
-// graphix_compiler::fusion::standalone::test::standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel.
+// CR claude for claude: [risk/low] A refused callback is reported at the library's
+// code, not the program's: "at: line: 60, column: 9 in module /audio/effect, in:
+// process". The message names the captured variable, but with two callbacks that
+// capture `k` it does not say which, and an editor has no place in the user's file to
+// mark. Fix: give the refusal the place of the callback's own definition, or of the
+// variable's use in it. probe: design/review-2027-01-01/repro/audio-04-let.gx
+// (audio-35)
 /// Verify at build time that a `#[native]`-fused probe node satisfies the
 /// purity invariants required for off-thread execution by [`StandaloneKernel`]:
 /// no I/O, no catch raises, no abstract value hooks, and no varying captures.

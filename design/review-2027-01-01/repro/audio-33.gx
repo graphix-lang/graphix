@@ -1,0 +1,28 @@
+// #sends becomes invalid, and then an unrelated level moves
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let sn = audio::send(#fade: duration:0.s, eng)$;
+let v1 = 0.0;
+let v2 = 0.0;
+let mut dup = false;
+let mut vol = 0.0;
+
+let tr = audio::track(
+    #volume: vol,
+    #fade: duration:0.s,
+    #sends: select dup { false => [(sn, &v1)], true => [(sn, &v1), (sn, &v2)] },
+    eng
+);
+
+let show = |t| select t { error as e => "[e]", _ => "ok" };
+
+seq {
+    sys::time::timer(duration:20.ms, false);
+    dup <- true;
+    sys::time::timer(duration:20.ms, false);
+    println("sends invalid: [show(live(tr))]");
+    vol <- -1.0;
+    sys::time::timer(duration:20.ms, false);
+    println("sends still invalid, volume moved: [show(live(tr))] (want the error)");
+    sys::exit(0)
+}

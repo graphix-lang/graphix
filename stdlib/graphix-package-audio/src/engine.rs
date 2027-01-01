@@ -30,6 +30,15 @@ use poolshark::local::LPooled;
 use std::time::Duration;
 use triomphe::Arc;
 
+// CR claude for claude: [test-gap/high] No test opens the `Default` backend, so `cargo
+// xtest` passes while no program can play a sound on a real device (audio-26). Three
+// fixes of 68b719515 run only there and have no test either (a pause polled too early,
+// a decode error in a looping stream, `#effects` changed while the device opens); I
+// checked those by hand. It needs no sound card: with `ALSA_CONFIG_PATH` naming
+// design/review-2027-01-01/repro/audio-null-device.conf, `Default` opens a null device.
+// Fix: a shell test, Linux only, that runs a few programs that way: open and play,
+// pause and resume, `#effects` changed while opening, and a looping stream that is cut
+// short. (audio-34)
 /// Max frames a single `mock_render` call may materialize into a Graphix array.
 const MAX_MOCK_RENDER_FRAMES: u32 = 4_800_000;
 
@@ -55,6 +64,19 @@ struct BusPause<'a> {
     target: PauseTarget,
 }
 
+// CR claude for claude: [bug/high] A level that changes while another argument is
+// bottom is never applied. `Open`, `TrackNode`, `SendNode`, `ClockNode` and `Player`
+// store the new value and return bottom, and when the other argument comes back this
+// level's tag is quiet, so nothing sends it to kira: a track told -20 dB still plays at
+// 0 dB, a paused player plays on, a started clock stands still. All three worked before
+// 68b719515. A bad `#fade` does the same: the levels and `&` parameters that fire
+// meanwhile are dropped, and since `ParamWatch::bad` is only cleared by another fire of
+// that parameter, the handle does not come back when the fade is good again (that half
+// is older). Fix: keep, with each level, whether it still has to be applied; set that
+// when it changes and clear it only when kira has taken it. One small type holding the
+// value and that flag would serve every level. probe:
+// design/review-2027-01-01/repro/audio-28-track.gx, audio-28-player.gx,
+// audio-28-clock.gx, audio-28-bad-fade.gx (audio-28)
 /// Shared live-parameter update sequence for `Open`, `TrackNode`, and `SendNode`.
 /// Validates `#fade` on change, resolves the tween lazily only when a command
 /// runs, applies every valid update without early return, and returns the first
@@ -88,27 +110,18 @@ fn apply_live_bus(
         }
     };
 
-    // XCR claude for claude: [bug/medium] An invalid `#fade` fires an error at
-    // every update, whether or not an input fired, which design/organic_firing.md
-    // forbids. The fade is resolved each time the node runs, and a failure is
-    // given as `TagValue::fired`. In the probe the track's result fires 11 times
-    // while a clock in the same statement ticks 10; with a valid fade it fires
-    // once. `SendNode` and `Open` have the same lines. Creation takes a bad fade
-    // without a word (`_fade`), so the first result is a good handle and the
-    // error comes later. Fix: validate the fade at creation and when it fires,
-    // and resolve it only where a tween is about to be used. probe:
-    // design/review-2027-01-01/repro/audio-10.gx (audio-10)
-    // 2027-01-01 gemini: Fixed: validate #fade with
-    // TweenSpec::validate_without_engine at creation and when changed across
-    // Open, TrackNode, SendNode, ClockNode, and Player, and resolve #fade lazily
-    // only when a command actually needs a Tween. Pin:
-    // graphix_package_audio::test::invalid_fade_refused_at_creation_and_fires_once.
     if level_changed(fade_tag)
         && let Err(e) = get_tween()
     {
         record_err(&mut err, e, fade_tag);
     }
 
+    // CR claude for claude: [bug/low] An invalid `#effects` or `#sends` array is
+    // forgotten at the next update. An error from `parse_array` (a send listed twice,
+    // effects nested too deep) never reaches the chain, so `struct_bad` is not set,
+    // `all_valid` is true, and the handle comes back while the argument is still wrong.
+    // Before 68b719515 the error stood. Fix: mark the chain bad for these too. probe:
+    // design/review-2027-01-01/repro/audio-33.gx (audio-33)
     if level_changed(fx_tag)
         && let Some(v) = fx_v
         && let Err(e) = EffectSpec::parse_array(v)
@@ -127,7 +140,7 @@ fn apply_live_bus(
         record_err(&mut err, e, *sends_tag);
     }
 
-    // XCR claude for claude: [bug/medium] A live parameter that goes out of range
+    // CR claude for claude: [bug/medium] A live parameter that goes out of range
     // once takes the handle away for good. This return and those beside it set
     // the node's output to the error. When the parameter is valid again the
     // update ends in `ride()`, so the error stands, `track(..)$` stays bottom,
@@ -144,6 +157,16 @@ fn apply_live_bus(
     // the live handle or status as soon as all arguments and watched refs become
     // valid again. Pin:
     // lib_tests::audio::audio_live_param_recovery_restores_handles_and_status.
+    // 2027-01-01 claude: Partly fixed in 68b719515: a live track, clock or player
+    // whose level or & parameter goes out of range and comes back gives its
+    // handle or status again. Two cases remain. An engine or a player whose level
+    // is bad when it is created never recovers: Open::launch_open and Player
+    // answer the error, and nothing tries again when the level becomes valid,
+    // though TrackNode does (audio-05-born-bad.gx). And when #trigger fires while
+    // the volume is bad, the recovery hands back the old engine with its effects
+    // still demoted, so writes to their references do nothing, and the open that
+    // was asked for never happens (audio-05-reopen.gx). Fix: leave pending_open,
+    // or the player's pending source, set until the open is really made.
     if let Err(e) = effects.poll_live(ctx, top_id, &mut get_tween) {
         record_err(&mut err, e, Tag::FIRED);
     }
@@ -205,6 +228,17 @@ fn finish_bus_output<'a>(
         }
         return out.ride();
     }
+    // CR claude for claude: [bug/critical] On a real device the opened engine never
+    // fires, so nothing plays. `Open` is bottom until the device is open, so this
+    // branch answers before `primary_fire` is looked at, with the tag of arguments that
+    // fired cycles ago: the handle arrives quietly. In the probe the track, both
+    // `play`s and the player on a new engine all stay bottom; before 68b719515 all four
+    // worked. `Mock` opens in the trigger's own cycle and takes another path, so no
+    // test sees it. Fix: look at `primary_fire` before this test. I tried it: the track
+    // and the player then work, and the two `play`s still stay silent, which is
+    // audio-27, so a real device needs both. probe:
+    // design/review-2027-01-01/repro/audio-26-real-device.gx (its first lines say how
+    // to run it without a sound card) (audio-26)
     if out.tag().is_bottom() {
         return out.set(TagValue::tagged(handle(), all_tag.firing()));
     }
@@ -490,22 +524,6 @@ impl Apply for Open {
             }
         }
 
-        // XCR claude for claude: [risk/medium] Not reproduced: it needs a real device,
-        // since `Mock` opens in the same cycle. While a `Default` open is in flight
-        // the chain is `Unset` (`build_detached` took it), so this holds and the next
-        // update binds the array again as `Pending`. When the open lands,
-        // `attach_live` replaces that chain without releasing its references, so they
-        // stay subscribed after the node is deleted, and an `#effects` given in the
-        // meantime is dropped with no error. Also, a refused `#effects` in the cycle
-        // the open lands returns before `take_custom`, and the engine is lost. Fix:
-        // keep the newest array while in flight and apply it with `set_spec` at the
-        // landing, and take the outcome before judging the arguments. (audio-16)
-        // 2027-01-01 gemini: Fixed: Open::update now takes OpenOutcome before judging
-        // arguments so a same-cycle bad #effects cannot drop the opened engine,
-        // stashes #effects updates arriving while a Default open is in flight in
-        // in_flight_pending_fx without binding duplicate Pending watches, and applies
-        // them via set_spec once attach_live runs. Covered by
-        // graphix_package_audio::test.
         if self.in_flight && !self.pending_open {
             if level_changed(fx_tag)
                 && let Some(v) = &fx_v
@@ -746,21 +764,6 @@ impl Apply for TrackNode {
             self.fade = TweenSpec::from_value(v);
         }
 
-        // XCR claude for claude: [bug/medium] A track that moves to a new parent while
-        // `#effects` is bottom is built without its effects. The chain goes back to
-        // pending only inside this `if let`, so it stays `Live` with the old track's
-        // handles: `poll_pending` calls a live chain ready, and `build_into` answers
-        // Ok for one and builds nothing. Later writes to the effects' references tune
-        // the old track. `SendNode` has the same code for a new engine. Fix: at a
-        // change of parent call `demote_to_pending` before looking at the arguments,
-        // as `Open` does at its trigger. What a bottom `#effects` should do here at
-        // all is audio-11; settle the two together. probe:
-        // design/review-2027-01-01/repro/audio-09.gx (audio-09)
-        // 2027-01-01 gemini: Fixed: TrackNode and SendNode call demote_to_pending on
-        // their EffectChain and SendChain whenever parent/engine identity changes
-        // before bottom checks, so rebuilding on the new parent keeps all effects and
-        // sends even if #effects/#sends is temporarily bottom. Pin:
-        // graphix_package_audio::test::track_and_send_parent_switch_while_effects_bottom_keeps_effects.
         let parent = out_v.as_ref().and_then(OutputTarget::from_value);
         if let Some(p) = &parent
             && self.parent.as_ref().is_some_and(|prev| !prev.same_as(p))
@@ -774,22 +777,6 @@ impl Apply for TrackNode {
             self.sends.demote_to_pending();
         }
 
-        // XCR claude for claude: [bug/medium] A bottom argument leaves the node's last
-        // result standing. design/dense_delivery.md, R3: a bottomed argument makes the
-        // call bottom. Here only a bottom `#output` does; for any other the last value
-        // read is kept and the node rides. `Open` and `SendNode` do the same, and
-        // `ClockNode` and `Player` by reading. In the probe `ask ~! vol` is bottom at the
-        // second ask, while the track, the send and the engine are all present. Fix: join
-        // the bottoms and answer `set_bottom_as`, keeping the bus and its state, so the
-        // handle comes back when the argument does. If a handle should outlive a bottom
-        // level, R3 has to name audio as its exception. probe:
-        // design/review-2027-01-01/repro/audio-11.gx (audio-11)
-        // 2027-01-01 gemini: Fixed: replaced seam_arg with types::read_arg (preserving
-        // full TagValue tags) across Open, TrackNode, SendNode, ClockNode, ClockTimeNode,
-        // ClockTicksNode, Play, Player, and CustomEffectNode so any bottom argument makes
-        // the call bottom via set_bottom_as while preserving live buses/voices and
-        // restoring output on return. Pin:
-        // graphix_package_audio::test::bottom_arg_bottoms_bus_and_restores_on_return.
         let all_tag =
             join_tags(&[vol_tag, paused_tag, fade_tag, fx_tag, sends_tag, out_tag]);
         if all_tag.is_bottom() {

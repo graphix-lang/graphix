@@ -1048,7 +1048,7 @@ run!(effect_custom_runtime_bottom_and_f32_overflow_sanitized, r#"{
     }
 }"#, prints("[i64:0, i64:0, i64:40, i64:40]"); FuseExpect::Jit; jit_only);
 
-// Regression pin for audio-08: partial error in `#effects` rebind still rebinds
+// Partial error in `#effects` rebind still rebinds
 // every later field so fixing the bad field + tuning later refs works.
 run!(effect_rebind_partial_error_still_rebinds_later_fields, r#"{
     let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
@@ -1074,7 +1074,7 @@ run!(effect_rebind_partial_error_still_rebinds_later_fields, r#"{
     }
 }"#, prints("[i64:50, i64:5]"); FuseExpect::Jit);
 
-// Regression pin for audio-09: moving a Track or Send to a new parent while
+// Moving a Track or Send to a new parent while
 // `#effects` is bottom demotes the effect chain and builds effects on the new parent.
 run!(track_and_send_parent_switch_while_effects_bottom_keeps_effects, r#"{
     let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
@@ -1101,7 +1101,7 @@ run!(track_and_send_parent_switch_while_effects_bottom_keeps_effects, r#"{
     }
 }"#, prints("[i64:10, i64:10]"); FuseExpect::Jit);
 
-// Regression pin for audio-10: invalid `#fade` fails at creation and never
+// Invalid `#fade` fails at creation and never
 // re-fires on unrelated updates.
 run!(invalid_fade_refused_at_creation_and_fires_once, r#"{
     let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
@@ -1118,7 +1118,33 @@ run!(invalid_fade_refused_at_creation_and_fires_once, r#"{
     select tick { 5 => (last, err_msg), _ => never() }
 }"#, prints(r#"[i64:1, "easing power must be >= 0"]"#); FuseExpect::Jit);
 
-// Regression pin for audio-11: any bottom argument bottoms the bus/clock/player
+// A `#fade` that goes bad on a live node fires one error, not one at every update.
+run!(fade_gone_bad_on_a_live_node_fires_once, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut easing: audio::Easing = `Linear;
+    let fade = audio::tween(#duration: duration:0.s, #easing: easing);
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut tick = 0;
+    let fires = (
+        count(audio::track(#fade: fade, eng)),
+        count(audio::send(#fade: fade, eng)),
+        count(audio::clock(#fade: fade, eng)),
+        count(audio::player(#fade: fade, #loop: true, eng, dc)),
+        tick
+    );
+    seq {
+        until live(fires) == (1, 1, 1, 1, 0);
+        easing <- `InPowi(i32:-1);
+        until live(fires) == (2, 2, 2, 2, 0);
+        tick <- 1;
+        tick <- 2;
+        tick <- 3;
+        until live(tick) == 3;
+        live(fires)
+    }
+}"#, prints("[i64:2, i64:2, i64:2, i64:2, i64:3]"); FuseExpect::Jit);
+
+// Any bottom argument bottoms the bus/clock/player
 // output (`~!` yields nothing) and restores the handle when the argument returns.
 run!(bottom_arg_bottoms_bus_and_restores_on_return, r#"{
     let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
@@ -1154,7 +1180,7 @@ run!(bottom_arg_bottoms_bus_and_restores_on_return, r#"{
     }
 }"#, prints("[[i64:1, i64:1, i64:1], [i64:2, i64:2, i64:2]]"); FuseExpect::Jit);
 
-// Regression pin for audio-14: invalid `#volume` in the same cycle as `#paused: true`
+// Invalid `#volume` in the same cycle as `#paused: true`
 // still applies `#paused` and recovers cleanly when `#volume` is fixed.
 run!(player_bad_volume_still_applies_same_cycle_pause, r#"{
     let q = |x: f64| cast<i64>(math::round(x * 100.0))$;

@@ -1,0 +1,28 @@
+// run from the repository root: the stream finishes opening while an argument is bottom
+let path = "design/review-2027-01-01/repro/audio-tone.wav";
+
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut have = true;
+let mut go = false;
+let pan = select have { true => 0.0, false => never() };
+let mut src: [null, audio::Source] = never();
+let st = audio::player(#loop: true, #pan, #fade: duration:0.s, eng, src);
+let mut bad: [null, audio::Source] = never();
+let st2 = audio::player(#loop: true, #pan, #fade: duration:0.s, eng, bad);
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+println("st: [show(st)]");
+println("st2: [show(st2)]");
+
+seq {
+    { src <- `File(path); bad <- `File("/nonexistent.wav"); go <- true };
+    until live(go);
+    have <- false;
+    until live(have) == false;
+    println("pan is gone");
+    sys::time::timer(duration:300.ms, false);
+    println("bringing pan back");
+    have <- true;
+    sys::time::timer(duration:300.ms, false);
+    println("pan is back (want: st Playing, st2 an error, both printed above)");
+    sys::exit(0)
+}

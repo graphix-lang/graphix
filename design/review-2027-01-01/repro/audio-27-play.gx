@@ -1,0 +1,14 @@
+// the engine arrives after the sound, as it does with a real device
+let eng =
+    sys::time::timer(duration:50.ms, false) ~
+    audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 1.0))$;
+let p = audio::play(eng, dc);
+
+seq {
+    let a = audio::mock_render(eng, u32:256)$;
+    let b = audio::mock_render(eng, u32:256)$;
+    println("frame 100 = [b[100]$.0] (want 1)");
+    sys::exit(0)
+}

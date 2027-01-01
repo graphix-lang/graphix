@@ -1,0 +1,22 @@
+// the volume is invalid when the engine is opened, then fixed
+let mut vol = math::nan;
+
+let eng = audio::open(#backend: `Mock(u32:1000), #volume: vol, #fade: duration:0.s, null);
+let good = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut pvol = math::nan;
+let st = audio::player(#loop: true, #volume: pvol, #fade: duration:0.s, good, dc);
+let mut tvol = math::nan;
+let tr = audio::track(#volume: tvol, #fade: duration:0.s, good);
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    vol <- 0.0;
+    pvol <- 0.0;
+    tvol <- 0.0;
+    sys::time::timer(duration:30.ms, false);
+    println(
+        "volumes valid: track [select live(tr) { error as e => "[e]", _ => "ok" }]; open [select live(eng) { error as e => "[e]", _ => "ok" }]; player [select live(st) { error as e => "[e]", s => "[s.state]" }] (want ok, ok, Playing)"
+    );
+    sys::exit(0)
+}

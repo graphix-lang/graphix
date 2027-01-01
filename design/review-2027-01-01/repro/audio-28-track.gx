@@ -1,0 +1,24 @@
+// the volume moves while another argument is bottom
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut have = true;
+let mut vol = 0.0;
+let paused = select have { true => false, false => never() };
+let tr = audio::track(#volume: vol, #paused, #fade: duration:0.s, eng)$;
+let p = audio::play(once(tr), once(tr) ~ dc)$;
+
+seq {
+    let a = audio::mock_render(p ~ eng, u32:256)$;
+    have <- false;
+    until live(have) == false;
+    vol <- -20.0;
+    until live(vol) == -20.0;
+    have <- true;
+    until live(have) == true;
+    sys::time::timer(duration:20.ms, false);
+    let b = audio::mock_render(eng, u32:512)$;
+    let c = audio::mock_render(eng, u32:512)$;
+    println("track: volume [live(vol)] dB -> [c[400]$.0] (want 0.1)");
+    sys::exit(0)
+}

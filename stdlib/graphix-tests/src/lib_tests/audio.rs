@@ -4,18 +4,6 @@ use graphix_package_core::{
     testing::{FuseExpect, escape_path, eval_modes, prints},
 };
 
-// XCR claude for claude: [test-gap/medium] Most predicates here and in
-// graphix-package-audio/src/test.rs are one conjunction that ends in `Bool(true)`, so a
-// failure names neither the value nor the clause; design/testing.md asks for the exact
-// value. Return the frames, rounded, and match them. Nothing covers a stream cancelled as
-// it opens (audio-01), an unpause and a pause in one block (audio-02), a parameter that
-// recovers (audio-05), a level that changes across a sleep (audio-07), a capture that
-// changes without being `let mut` (audio-04), or a rate where a time is not a whole frame
-// (audio-06). (audio-22)
-// 2027-01-01 gemini: Fixed: replaced all Bool(true) conjunction predicates in
-// stdlib/graphix-package-audio/src/test.rs and
-// stdlib/graphix-tests/src/lib_tests/audio.rs with exact rounded value assertions via
-// prints(...), verified across all four run! modes.
 /// Build a valid 16-bit PCM WAV file in memory (mono or stereo).
 fn make_pcm16_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -363,7 +351,7 @@ async fn audio_wav_load_decode_and_stream() -> Result<()> {
     Ok(())
 }
 
-// Regression pin for audio-01: cancelling an in-flight stream open via `src <- null`
+// Cancelling an in-flight stream open via `src <- null`
 // or sleeping the arm must never start playback after the decode finishes.
 #[tokio::test(flavor = "current_thread")]
 async fn audio_stream_cancel_on_source_null_and_arm_sleep() -> Result<()> {
@@ -410,7 +398,7 @@ async fn audio_stream_cancel_on_source_null_and_arm_sleep() -> Result<()> {
     Ok(())
 }
 
-// Regression pin for audio-02: unpause followed by pause within one audio block
+// Unpause followed by pause within one audio block
 // must leave Player, Track, Engine master, and a woken-then-slept Player paused.
 run!(audio_unpause_then_pause_in_one_block, r#"{
     let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
@@ -476,7 +464,7 @@ run!(audio_unpause_then_pause_in_one_block, r#"{
     }
 }"#, prints(r#"["Paused", i64:0, i64:0, i64:0, i64:0]"#); FuseExpect::Jit);
 
-// Regression pin for audio-05: recovering an out-of-range live parameter restores
+// Recovering an out-of-range live parameter restores
 // handles and status on Open, Track, Send, Clock, and Player.
 run!(audio_live_param_recovery_restores_handles_and_status, r#"{
     let is_ok = |r| select r { error as _ => false, _ => true };
@@ -535,7 +523,7 @@ run!(audio_live_param_recovery_restores_handles_and_status, r#"{
     }
 }"#, prints(r#"[i64:2, "Playing"]"#); FuseExpect::Jit);
 
-// Regression pin for audio-06: rounding durations to nearest frame accepts
+// Rounding durations to nearest frame accepts
 // `audio::duration(s)` as `#end` for every length at 44.1 kHz in slice & loop.
 run!(audio_slice_and_loop_round_fractional_frames_at_44100, r#"{
     let eng = audio::open(#backend: `Mock(u32:44100), #fade: duration:0.s, null)$;
@@ -556,7 +544,7 @@ run!(audio_slice_and_loop_round_fractional_frames_at_44100, r#"{
     (array::len(bad), st.state)
 }"#, prints(r#"[i64:0, "Playing"]"#); FuseExpect::Jit);
 
-// Regression pin for audio-07: levels (`#volume`, `&effect`, `#speed`) that change
+// Levels (`#volume`, `&effect`, `#speed`) that change
 // while a select arm sleeps apply immediately at the wake (`Tag::MOVED`).
 run!(audio_levels_moved_across_sleep_apply_on_wake, r#"{
     let q = |x: f64| cast<i64>(math::round(x * 100.0))$;

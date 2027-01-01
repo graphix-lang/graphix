@@ -277,6 +277,16 @@ impl CustomShared {
         drop(retired);
     }
 
+    // CR claude for claude: [bug/medium] A `custom` callback that fails may never be
+    // reported. This is the only reader of `saw_bottom` and `fault`, and it runs only
+    // when the bus node updates for some other reason, so an effect that has gone
+    // silent says nothing until something else moves or the program ends. Before
+    // 68b719515 the audio thread logged it at once. Also, by reading, after a fault the
+    // next update hands the working handle back, since a custom effect always counts as
+    // valid, though the effect is silent for good. Fix: have the node poll while a
+    // custom effect is live, about once a second, as `Player::arm_poll` does for a
+    // stream, and count a faulted effect as not valid. probe:
+    // design/review-2027-01-01/repro/audio-32.gx (audio-32)
     fn poll_maintenance(&self) -> Result<(), AudioError> {
         self.drain_retired();
         if self.saw_bottom.swap(false, Ordering::AcqRel)
@@ -438,7 +448,7 @@ impl KiraCustomEffect {
     }
 }
 
-// XCR claude for claude: [risk/low] Three things here can stall the audio thread.
+// CR claude for claude: [risk/low] Three things here can stall the audio thread.
 // `on_start_processing` drops the old param, whose free may be large; each frame's result
 // is a tuple `Value`, built and dropped; and `log::error!` runs here, whose sink may lock
 // or write. Throughput is fine: a one-pole filter costs about 13 ms for each second of 48
@@ -451,6 +461,9 @@ impl KiraCustomEffect {
 // CustomEffectHandle::poll_maintenance (never calling log::error! on the audio thread,
 // surfacing fatal faults as AudioError). Pin:
 // graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults.
+// 2027-01-01 claude: Mostly fixed in 68b719515: the audio thread no longer drops the old param and no
+// longer logs. Each frame's result is still a tuple Value built and dropped there. The new way of
+// reporting has a fault of its own, audio-32.
 impl kira::effect::Effect for KiraCustomEffect {
     fn on_start_processing(&mut self) {
         // Never block or drop a param on the real-time audio thread: wait until

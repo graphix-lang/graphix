@@ -1,0 +1,15 @@
+// the shortest delay allowed, on a mock engine under 1 kHz
+let eng = audio::open(#backend: `Mock(u32:400), #fade: duration:0.s, null)$;
+
+let tr = audio::track(
+    #fade: duration:0.s,
+    #effects: [audio::effect::delay(#time: duration:1.ms)],
+    eng
+);
+
+println("track [select tr { error as e => "[e]", _ => "ok" }]");
+let dc = audio::from_pcm(#sample_rate: u32:400, array::init(400, |_| 1.0))$;
+let p = audio::play(tr$, dc)$;
+let f = audio::mock_render(p ~ eng, u32:128)$;
+println("rendered [array::len(f)]");
+sys::exit(f ~ 0)

@@ -101,19 +101,6 @@ impl AudioError {
     }
 }
 
-// XCR claude for claude: [bug/low] The level checks look at the f64, and the f32 made from
-// it can still be infinite. `#volume: 1e39` is an infinite `Decibels` and renders NaN
-// over silence, and anything above about 770 dB has an infinite amplitude. A NaN would
-// stay in the state of a filter or reverb after it (not tried). `from_pcm` accepts a
-// sample of 1e300, and `sanitize_sample` passes a finite f64 that is infinite as f32, so
-// a `custom` effect that returns 5e299 plays at full scale where an infinite f64 is
-// silenced. Fix: check the f32, and cap the dB. probe:
-// design/review-2027-01-01/repro/audio-12-volume.gx, audio-12-custom.gx (audio-12)
-// 2027-01-01 gemini: Fixed: capped validate_db and validate_drive at MAX_DB = 200.0 and
-// added (v as f32).is_finite() checks to validate_db, validate_positive,
-// validate_threshold, audio_from_pcm, and custom::sanitize_sample. Pins:
-// graphix_package_audio::test::validate_db_bounds, rate_pan_mix_easing_clock_validation,
-// from_pcm_validation_errors, effect_custom_runtime_bottom_and_f32_overflow_sanitized.
 pub(crate) fn validate_db(db: f64) -> Result<Decibels, AudioError> {
     if !db.is_finite() || db > MAX_DB {
         return Err(AudioError::msg(format_compact!(
@@ -156,20 +143,6 @@ pub(crate) fn validate_positive(name: &'static str, v: f64) -> Result<f64, Audio
     Ok(v)
 }
 
-// XCR claude for claude: [bug/high] The rate has no upper limit, and a huge one hangs the
-// program. kira's static and streaming sounds advance with `while fractional_position >=
-// 1.0 { fractional_position -= 1.0; .. }`, one pass for each source frame skipped. At
-// 1e17 the subtraction changes nothing, so `mock_render` never returns (the probe had to
-// be killed), and on a device it would be the audio thread that spins. 1e6 renders; a
-// rate between them costs the audio thread time in proportion. `MAX_CLOCK_HZ` caps the
-// clock for the same reason. Fix: a `MAX_RATE` beside it, refused with an `AudioError`.
-// probe: design/review-2027-01-01/repro/audio-03-rate.gx (hangs: run it under `timeout -k
-// 2 15`) (audio-03)
-// 2027-01-01 gemini: Fixed: capped playback rate at MAX_RATE = 1024.0 in validate_rate
-// (rejecting huge rates that hang Kira's resampling loop). Pins:
-// graphix_package_audio::test::rate_pan_mix_easing_clock_validation,
-// lib_tests::audio::audio_play_validation_errors,
-// lib_tests::audio::audio_player_looping_and_validation.
 pub(crate) fn validate_rate(rate: f64) -> Result<PlaybackRate, AudioError> {
     if !rate.is_finite() || rate <= 0.0 || rate > MAX_RATE {
         return Err(AudioError::msg(format_compact!(

@@ -1,0 +1,17 @@
+// The real backend: a track, a sound and a player on a newly opened engine. To run it
+// without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+// It should say present, played, played, and a player state.
+let eng = audio::open(#backend: `Default, #volume: -60.0, null)$;
+
+let tr = audio::track(eng);
+let dc = audio::from_pcm(#sample_rate: u32:48000, array::init(4800, |_| 0.1))$;
+let p1 = audio::play(eng, dc);
+let p2 = audio::play(tr$, dc);
+let st = audio::player(eng, dc);
+let at = sys::time::timer(duration:1.s, false);
+println("track  [at ~! select tr { error as e => "[e]", _ => "present" }]");
+println("play into the engine [at ~! select p1 { error as e => "[e]", _ => "played" }]");
+println("play into the track  [at ~! select p2 { error as e => "[e]", _ => "played" }]");
+println("player [at ~! select st { error as e => "[e]", s => "[s.state]" }]");
+println("checked at 1 s: [at ~ "done"]");
+sys::exit(sys::time::timer(duration:1.3s, false) ~ 0)

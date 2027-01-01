@@ -1,0 +1,36 @@
+// #trigger fires while the volume is invalid; then the volume is fixed
+let mut vol = 0.0;
+
+let mut g = 0.0;
+let mut trig = 1;
+
+let eng_r = audio::open(
+    #backend: `Mock(u32:1000),
+    #volume: vol,
+    #fade: duration:0.s,
+    #effects: [audio::effect::volume(#volume: &g)],
+    trig
+);
+
+let eng = eng_r$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let p = audio::play(once(eng), dc)$;
+
+seq {
+    let a = audio::mock_render(p ~ eng, u32:256)$;
+    vol <- math::nan;
+    sys::time::timer(duration:20.ms, false);
+    trig <- 2;
+    sys::time::timer(duration:20.ms, false);
+    println("after the trigger: [select live(eng_r) { error as e => "[e]", _ => "ok" }]");
+    vol <- 0.0;
+    sys::time::timer(duration:20.ms, false);
+    g <- -20.0;
+    sys::time::timer(duration:20.ms, false);
+    let b = audio::mock_render(live(eng), u32:512)$;
+    let c = audio::mock_render(live(eng), u32:512)$;
+    println(
+        "engine [select live(eng_r) { error as e => "[e]", _ => "ok" }]; g = [live(g)] -> [c[400]$.0] (0.1 if the old engine's effect is live)"
+    );
+    sys::exit(0)
+}
