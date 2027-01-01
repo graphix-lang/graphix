@@ -1,0 +1,385 @@
+diff --git a/graphix-compiler/src/analysis/mod.rs b/graphix-compiler/src/analysis/mod.rs
+index 7a64fa5..aef0a44 100644
+--- a/graphix-compiler/src/analysis/mod.rs
++++ b/graphix-compiler/src/analysis/mod.rs
+@@ -1422,3 +1422,7 @@ fn may_be_function_excludes_nofun_bound() -> anyhow::Result<()> {
+         Ok(())
+     }
+ }
++
++pub(crate) fn probe_stateless(d: &LambdaDef) -> bool {
++    effects::def_known_facts(d).stateless
++}
+diff --git a/graphix-compiler/src/node/lambda/def.rs b/graphix-compiler/src/node/lambda/def.rs
+index eaab473..24acfc3 100644
+--- a/graphix-compiler/src/node/lambda/def.rs
++++ b/graphix-compiler/src/node/lambda/def.rs
+@@ -1521,3 +1521,9 @@ fn decode(_buf: &mut impl Buf) -> Result<Self, PackError> {
+         Err(PackError::Application(0))
+     }
+ }
++
++impl LambdaDef {
++    pub(crate) fn source_probe(&self) -> String {
++        format!("{:?} facts {:?}", self.source, self.known_facts.lock())
++    }
++}
+diff --git a/graphix-compiler/src/rt/gx.rs b/graphix-compiler/src/rt/gx.rs
+index 819d46d..8ce6926 100644
+--- a/graphix-compiler/src/rt/gx.rs
++++ b/graphix-compiler/src/rt/gx.rs
+@@ -1,6 +1,6 @@
+ use crate::rt::{JitUnavailable, ProgramImage, RegistrationImage};
+ use crate::{
+-    BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, Late, Node,
++    BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, LambdaId, Late, Node,
+     PrintFlag, Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
+     env::Bind,
+     expr::{
+@@ -448,6 +448,7 @@ struct CallableInt {
+     args: Box<[BindId]>,
+     /// The signature a call's arguments are checked against.
+     typ: FnType,
++    lambda: LambdaId,
+ }
+ 
+ /// The roots in compile order, each under the sequence number its first
+@@ -512,6 +513,10 @@ pub(super) struct GX {
+     ctx: Box<ExecState>,
+     nodes: Roots<Node>,
+     callables: IntMap<CallableId, CallableInt>,
++    /// PROTOTYPE: dropped callables asleep, by the lambda they call.
++    parked: IntMap<LambdaId, Vec<(CallableInt, Node)>>,
++    /// PROTOTYPE: lambdas ever compiled, for the hit-rate measurement.
++    seen: ahash::AHashSet<LambdaId>,
+     /// Calls whose arguments have not landed, oldest first: a call is
+     /// made in the cycle its first argument is delivered, which a write
+     /// already waiting on that variable puts off.
+@@ -583,6 +588,8 @@ pub(super) async fn new(mut cfg: GXConfig) -> Result<Self> {
+             ctx,
+             nodes: Roots::default(),
+             callables: IntMap::default(),
++            parked: IntMap::default(),
++            seen: Default::default(),
+             calls: VecDeque::new(),
+             held_answers: Vec::new(),
+             spin: 0,
+@@ -974,7 +981,14 @@ async fn do_cycle(
+             || !self.ctx.event.custom.lock().is_empty();
+         if !self.ctx.control.interrupted() {
+             crate::with_control(&control, || {
++                let (t0, n0) = (std::time::Instant::now(), self.ctx.rt.updated.len());
+                 self.update_nodes(quiet, &mut batch);
++                let el = t0.elapsed();
++                if crate::rt::probe::on() && el.as_micros() > 2000 {
++                    let parked: usize = self.parked.values().map(|v| v.len()).sum();
++                    let dead: usize = self.parked.iter().filter(|(id, _)| !self.ctx.cx.lambda_defs.contains_key(id)).map(|(_, v)| v.len()).sum();
++                    eprintln!("[cycle] {:.1} ms, {n0} roots scheduled, {} updates out, {} live callables, {parked} parked ({dead} whose lambda is gone)", el.as_secs_f64() * 1e3, batch.len(), self.callables.len());
++                }
+                 if self.ctx.control.interrupted() {
+                     return;
+                 }
+@@ -1931,8 +1945,34 @@ async fn load_program(
+     }
+ 
+     fn compile_callable(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
++        let t0 = std::time::Instant::now();
++        let r = self.compile_callable_inner(v, rt);
++        crate::rt::probe::add(&crate::rt::probe::CALLABLE_NS, t0.elapsed());
++        r
++    }
++
++    fn compile_callable_inner(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
++        use crate::rt::probe;
+         let lb =
+             v.downcast_ref::<LambdaDef>().ok_or_else(|| anyhow!("invalid lambda {v}"))?;
++        probe::CALLABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        if !self.seen.insert(lb.id) {
++            probe::SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++        if !lb.env.load.is_retired()
++            && let Some(free) = self.parked.get_mut(&lb.id)
++            && let Some((mut c, n)) = free.pop()
++        {
++            probe::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            let (eid, answer, typ) = (c.expr, ExprId::new(), c.typ.clone());
++            c.answer = answer;
++            let cid = CallableId::new();
++            self.callables.insert(cid, c);
++            self.nodes.insert(eid, n);
++            self.ctx.rt.updated.insert(eid, true);
++            let env = self.ctx.env.clone();
++            return Ok(Callable { expr: eid, answer, rt, env, id: cid, lambda: lb.id, typ });
++        }
+         let eid = ExprId::new();
+         // the call's own instance: typing the argument references with the
+         // definition's cells would merge this site's copy into them. A
+@@ -1992,13 +2032,26 @@ fn compile_callable(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
+         let cid = CallableId::new();
+         let answer = ExprId::new();
+         self.callables
+-            .insert(cid, CallableInt { expr: eid, answer, args, typ: ftype.clone() });
++            .insert(cid, CallableInt { expr: eid, answer, args, typ: ftype.clone(), lambda: lb.id });
++        if crate::analysis::probe_stateless(lb) {
++            probe::STATELESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        } else if probe::on() {
++            eprintln!("[stateful] {}", lb.source_probe());
++        }
+         self.nodes.insert(eid, n);
+         let env = self.ctx.env.clone();
+         Ok(Callable { expr: eid, answer, rt, env, id: cid, lambda: lb.id, typ: ftype })
+     }
+ 
+     fn compile_ref(&mut self, rt: GXHandle, id: BindId) -> Result<Ref> {
++        let t0 = std::time::Instant::now();
++        let r = self.compile_ref_inner(rt, id);
++        crate::rt::probe::add(&crate::rt::probe::REF_NS, t0.elapsed());
++        crate::rt::probe::REFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        r
++    }
++
++    fn compile_ref_inner(&mut self, rt: GXHandle, id: BindId) -> Result<Ref> {
+         let eid = ExprId::new();
+         let typ = self
+             .ctx
+@@ -2080,6 +2133,18 @@ fn delete_callable(&mut self, id: CallableId, sets: &mut Vec<EmbedderWrite>) {
+                 self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
+             }
+             if let Some(mut n) = self.nodes.remove(&c.expr) {
++                if crate::rt::probe::park() {
++                    self.ctx.rt.updated.remove(&c.expr);
++                    n.sleep(&mut self.ctx.view());
++                    if std::env::var_os("GX_PARK_NAIVE").is_none() {
++                        for a in c.args.iter() {
++                            let var = self.ctx.rt.var_of(*a);
++                            self.ctx.rt.store_insert(var, TagValue::phantom());
++                        }
++                    }
++                    self.parked.entry(c.lambda).or_default().push((c, n));
++                    return;
++                }
+                 n.delete(&mut self.ctx.view())
+             }
+             self.ctx.cx.fusion.forget_failures(c.expr);
+diff --git a/graphix-compiler/src/rt/mod.rs b/graphix-compiler/src/rt/mod.rs
+index 3c518fe..130a584 100644
+--- a/graphix-compiler/src/rt/mod.rs
++++ b/graphix-compiler/src/rt/mod.rs
+@@ -1405,3 +1405,45 @@ pub async fn start(self) -> Result<GXHandle> {
+ 
+ #[cfg(test)]
+ mod test;
++
++/// PROTOTYPE counters.
++pub mod probe {
++    use std::{
++        sync::{
++            LazyLock,
++            atomic::{AtomicU64, Ordering::Relaxed},
++        },
++        time::Duration,
++    };
++    pub static CALLABLE_NS: AtomicU64 = AtomicU64::new(0);
++    pub static CALLABLES: AtomicU64 = AtomicU64::new(0);
++    pub static SEEN: AtomicU64 = AtomicU64::new(0);
++    pub static HITS: AtomicU64 = AtomicU64::new(0);
++    pub static STATELESS: AtomicU64 = AtomicU64::new(0);
++    pub static REF_NS: AtomicU64 = AtomicU64::new(0);
++    pub static REFS: AtomicU64 = AtomicU64::new(0);
++    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("GX_PROBE").is_some());
++    static PARK: LazyLock<bool> = LazyLock::new(|| std::env::var_os("GX_PARK").is_some());
++    pub fn on() -> bool {
++        *ON
++    }
++    pub fn park() -> bool {
++        *PARK
++    }
++    pub fn add(c: &AtomicU64, d: Duration) {
++        c.fetch_add(d.as_nanos() as u64, Relaxed);
++    }
++    pub fn snap() -> [u64; 7] {
++        [&CALLABLE_NS, &CALLABLES, &SEEN, &HITS, &STATELESS, &REF_NS, &REFS].map(|c| c.load(Relaxed))
++    }
++    pub fn report(what: &str, took: Duration, was: [u64; 7]) {
++        if !on() || took.as_micros() < 500 {
++            return;
++        }
++        let d: Vec<u64> = snap().iter().zip(was).map(|(a, b)| a - b).collect();
++        eprintln!(
++            "[swap] {what}: {:.1} ms; {} callables {:.1} ms ({} seen before, {} reused, {} stateless of the new); {} refs {:.1} ms",
++            took.as_secs_f64() * 1e3, d[1], d[0] as f64 / 1e6, d[2], d[3], d[4], d[6], d[5] as f64 / 1e6,
++        );
++    }
++}
+diff --git a/stdlib/graphix-package-gui/src/widgets/mod.rs b/stdlib/graphix-package-gui/src/widgets/mod.rs
+index 3af7b23..90cd691 100644
+--- a/stdlib/graphix-package-gui/src/widgets/mod.rs
++++ b/stdlib/graphix-package-gui/src/widgets/mod.rs
+@@ -310,7 +310,9 @@ pub(crate) fn update(
+     ) -> Result<bool> {
+         let mut changed = false;
+         if id == self.r.id && self.r.last.as_ref() != Some(v) {
++            let (t0, was) = (std::time::Instant::now(), graphix_compiler::rt::probe::snap());
+             self.w = rt.block_on(compile(gx.clone(), v.clone()))?;
++            graphix_compiler::rt::probe::report("child", t0.elapsed(), was);
+             self.r.last = Some(v.clone());
+             changed = true;
+         }
+@@ -417,7 +419,9 @@ pub(crate) fn update(
+         let mut changed = false;
+         if id == self.r.id && self.r.last.as_ref() != Some(v) {
+             let (vals, shape) = S::items(v.clone())?;
++            let (t0, was) = (std::time::Instant::now(), graphix_compiler::rt::probe::snap());
+             rt.block_on(reconcile(&mut self.ws, vals, |v| T::compile(gx, v)))?;
++            graphix_compiler::rt::probe::report("children", t0.elapsed(), was);
+             self.shape = shape;
+             self.r.last = Some(v.clone());
+             changed = true;
+diff --git a/stdlib/graphix-tests/tests/callable_park.rs b/stdlib/graphix-tests/tests/callable_park.rs
+new file mode 100644
+index 0000000..00b048b
+--- /dev/null
++++ b/stdlib/graphix-tests/tests/callable_park.rs
+@@ -0,0 +1,142 @@
++//! Does a callable dropped and compiled again answer alike, parked or rebuilt?
++use anyhow::Result;
++use arcstr::{ArcStr, literal};
++use enumflags2::BitFlags;
++use graphix_compiler::{CFlag, expr::ExprId, rt::{Callable, GXEvent}};
++use graphix_package_core::testing;
++use netidx::publisher::Value;
++use netidx_value::ValArray;
++use std::{sync::Arc, time::Duration};
++use parking_lot::Mutex;
++use tokio::sync::mpsc;
++
++const TEST_REGISTER: &[&dyn graphix_package::Package] = graphix_package::package_refs!();
++
++const CASES: &[(&str, &str)] = &[
++    ("write", "|c: i64| on c { out <- c + g }"),
++    ("let_mut", "|c: i64| { let mut n = 0; on c { n <- n + 1 }; n }"),
++    ("let_mut_never", "|c: i64| { let mut m = never(); m <- c; m }"),
++    ("count", "|c: i64| count(c)"),
++    ("uniq", "|c: i64| uniq(c / 10)"),
++    ("take", "|c: i64| take(#n: 2, c)"),
++    ("skip", "|c: i64| skip(#n: 2, c)"),
++    ("hold", "|c: i64| hold(select c { 1 => 1, _ => never() })"),
++    ("once", "|c: i64| once(c)"),
++    ("map_slots", "|c: i64| array::map([1, 2], |x| count(c ~ x))"),
++    ("map_grow", "|c: i64| array::map(array::init(c, |i| i), |x| count(c ~ x))"),
++    ("fold", "|c: i64| array::fold([1, 2], 0, |acc, x| acc + x + count(c))"),
++    ("select_state", "|c: i64| select c { t@ 1 => count(t), n => count(n) + 100 }"),
++    ("nested_let_mut", "|c: i64| select c { 9 => 0, n => { let mut k = 0; on n { k <- k + n }; k } }"),
++    ("recursive", "|c: i64| { let rec f = |n: i64| select n { 0 => count(c), m => f(m - 1) }; f(2) }"),
++    ("bank", "|c: i64| c ~ late"),
++    ("bank_on", "|c: i64| c ~! late"),
++    ("level", "|c: i64| g + 1"),
++    ("constant", "|c: i64| 7"),
++    ("const_write", "|c: i64| { out <- 99; c }"),
++    ("any", "|c: i64| any(c, g)"),
++    ("seqq", "|c: i64| seqq c { let a = c + 1; a * 2 }"),
++    ("seq_state", "|c: i64| seq c { let a = count(c); a + g }"),
++    ("fresh", "|c: i64| fresh c { count(c) }"),
++    ("catch", "|c: i64| { catch(e) out <- e ~ -1; error(c ~ `X)? }"),
++    ("timer", "|c: i64| count(sys::time::timer(c ~ duration:10.ms, 3)$)"),
++    ("default", "|#d = count(g), c: i64| (c, d)"),
++    ("inner_fn", "|c: i64| { let f = |x: i64| { let mut s = 0; on x { s <- s + x }; s }; f(c) }"),
++    ("queue", "|c: i64| { let mut done = 0; let q = queue(#clock: done, c); q }"),
++];
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn transcripts() -> Result<()> {
++    for (name, src) in CASES {
++        match run(src).await {
++            Ok(t) => println!("CASE {name}: {t}"),
++            Err(e) => println!("CASE {name}: REFUSED {}", format!("{e:#}").replace('\n', " ")),
++        }
++    }
++    Ok(())
++}
++
++async fn run(src: &str) -> Result<String> {
++    let (tx, mut rx) = mpsc::channel(1000);
++    let mut flags = BitFlags::empty();
++    if std::env::var_os("GX_NOFUSE").is_some() {
++        flags |= CFlag::FusionDisabled
++    }
++    let cfg = testing::config(tx, TEST_REGISTER, vec![], |_| {})?.flags(flags);
++    let ctx = testing::TestCtx::start(cfg).await?;
++    let gx = ctx.rt.clone();
++    let seen: Arc<Mutex<Vec<(ExprId, Value)>>> = Arc::default();
++    let drain = tokio::spawn({
++        let seen = seen.clone();
++        async move {
++            while let Some(mut b) = rx.recv().await {
++                for e in b.drain(..) {
++                    if let GXEvent::Updated(id, v) = e {
++                        seen.lock().push((id, v))
++                    }
++                }
++            }
++        }
++    });
++    let g = gx.compile(literal!("let mut g: i64 = 10")).await?;
++    let l = gx.compile(literal!("let mut late: i64 = never()")).await?;
++    let o = gx.compile(literal!("let mut out: i64 = 0")).await?;
++    let outr = gx.compile(literal!("out")).await?;
++    let out_id = outr.exprs.last().unwrap().id;
++    let f = gx.compile(ArcStr::from(src)).await?;
++    let fid = f.exprs.last().unwrap().id;
++    gx.wait_idle().await?;
++    tokio::time::sleep(Duration::from_millis(5)).await;
++    let cb = seen.lock().iter().rev().find(|(i, _)| *i == fid).map(|(_, v)| v.clone());
++    let cb = cb.ok_or_else(|| anyhow::anyhow!("no callback value"))?;
++    let mut t = String::new();
++    let mut keep = vec![g, l, o, outr, f];
++    for round in 0..3 {
++        seen.lock().clear();
++        let c: Callable = gx.compile_callable(cb.clone()).await?;
++        let mut note = |t: &mut String, what: String, expr: ExprId| {
++            let mut s = seen.lock();
++            let got: Vec<String> = s
++                .drain(..)
++                .filter_map(|(i, v)| match i {
++                    i if i == expr => Some(format!("{v}")),
++                    i if i == out_id => Some(format!("out={v}")),
++                    _ => None,
++                })
++                .collect();
++            t.push_str(&format!(" {what}>{}", got.join(",")));
++        };
++        settle(&gx, src).await?;
++        note(&mut t, format!("| mount{round}"), c.expr);
++        for a in [1i64, 2, 1, 12] {
++            c.call(ValArray::from_iter_exact([Value::I64(a)].into_iter())).await?;
++            settle(&gx, src).await?;
++            note(&mut t, format!("call({a})"), c.expr);
++        }
++        if round == 0 {
++            keep.push(gx.compile(literal!("g <- 20")).await?);
++            settle(&gx, src).await?;
++            note(&mut t, "g=20".into(), c.expr);
++        }
++        let expr = c.expr;
++        drop(c);
++        if round == 1 {
++            keep.push(gx.compile(literal!("late <- 5")).await?);
++            keep.push(gx.compile(literal!("g <- 30")).await?);
++        }
++        settle(&gx, src).await?;
++        note(&mut t, "unmounted".into(), expr);
++    }
++    ctx.shutdown().await;
++    drain.abort();
++    Ok(t)
++}
++
++async fn settle(gx: &graphix_compiler::rt::GXHandle, src: &str) -> Result<()> {
++    gx.wait_idle().await?;
++    if src.contains("timer") {
++        tokio::time::sleep(Duration::from_millis(80)).await;
++    }
++    gx.wait_idle().await?;
++    tokio::time::sleep(Duration::from_millis(3)).await;
++    Ok(())
++}

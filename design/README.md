@@ -3,7 +3,8 @@
 Design as built. Every document here describes a rule the tree
 implements today and why; when a design changes, its document is
 rewritten in place. Proposals that were withdrawn and records of past
-arcs are in `git log`, not here. Each document opens with `Status:`
+arcs are in `git log`, not here. The one exception is the last table: work
+planned and not built yet. Each document opens with `Status:`
 (built date or current principle), `Pins:` (the tests and findings that
 hold it) and, where it absorbed an older document, `Supersedes:`.
 
@@ -91,3 +92,8 @@ hold it) and, where it absorbed an older document, `Supersedes:`.
 | `debugger.md` | a REPL attached to the running program over a socket, with debugger commands; phase 1 built (`print`, `list`, `watch`, `set`, `why`, the fused box), pause and node-level reasons designed |
 | `stdlib_notes.md` | notes on single packages |
 
+## Planned
+
+| doc | rule |
+|---|---|
+| `callable_reuse.md` | **not built:** a dropped callable sleeps under its lambda's id and is born again at the next compile, so a GUI screen that comes back compiles no handlers; what the prototype measured and the two traps it found |
