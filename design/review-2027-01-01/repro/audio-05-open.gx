@@ -1,0 +1,13 @@
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null);
+let mut vol = 0.0;
+let mut out = null;
+let eng2 = audio::open(#backend: `Mock(u32:1000), #volume: vol, #fade: duration:0.s, null);
+println("engine: [select eng2 { error as e => "[e]", _ => "ok" }]");
+seq {
+  vol <- math::nan;
+  sys::time::timer(duration:50.ms, false);
+  vol <- -6.0;
+  sys::time::timer(duration:50.ms, false);
+  println("volume valid again; engine is [select live(eng2) { error as e => "[e]", _ => "ok" }]  (want ok)");
+  sys::exit(0)
+}

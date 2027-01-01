@@ -1,0 +1,16 @@
+// run from the repository root
+// the source is replaced by null while the stream is still opening
+let path = "design/review-2027-01-01/repro/audio-tone.wav";
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut src: [audio::Source, null] = never();
+let st = audio::player(#loop: true, #fade: duration:0.s, eng, src)$;
+println("status [st.state]");
+seq {
+  src <- `File(path);
+  src <- null;
+  sys::time::timer(duration:500.ms, false);
+  let f = audio::mock_render(eng, u32:512)$;
+  let f = audio::mock_render(eng, u32:512)$;
+  println("source is null; player says [live(st).state]; frame 400 = [f[400]$]  (want silence)");
+  sys::exit(0)
+}

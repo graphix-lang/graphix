@@ -1,0 +1,22 @@
+// an argument goes to bottom: dense delivery says the call is bottom
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut ok = true;
+let vol = select ok { true => 0.0, false => never() };
+let tr = audio::track(#volume: vol, eng);
+let sn = audio::send(#volume: vol, eng);
+let op = audio::open(#backend: `Mock(u32:1000), #volume: vol, null);
+// a fire samples what stands: bottom pays nothing with ~!
+let mut ask: i64 = never();
+println("ask [ask]: vol [select (ask ~! vol) { _ => "present" }]");
+println("ask [ask]: track [select (ask ~! tr) { _ => "present" }]");
+println("ask [ask]: send [select (ask ~! sn) { _ => "present" }]");
+println("ask [ask]: open [select (ask ~! op) { _ => "present" }]");
+seq {
+  ask <- 1;
+  sys::time::timer(duration:60.ms, false);
+  ok <- false;
+  until live(ok) == false;
+  ask <- 2;
+  sys::time::timer(duration:60.ms, false);
+  sys::exit(0)
+}

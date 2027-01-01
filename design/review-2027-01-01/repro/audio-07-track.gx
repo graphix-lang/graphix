@@ -1,0 +1,29 @@
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut active = true;
+let mut vol = 0.0;
+let mut eff = 0.0;
+let tr = select active {
+  k@ true => audio::track(#volume: vol, #fade: duration:0.s, #effects: [audio::effect::volume(#volume: &eff)], once(k) ~ eng)$,
+  false => never()
+};
+let p = audio::play(once(tr), once(tr) ~ dc)$;
+seq {
+  let a = audio::mock_render(p ~ eng, u32:256)$;
+  active <- false;
+  until live(active) == false;
+  vol <- -20.0;
+  until live(vol) == -20.0;
+  active <- true;
+  until live(active) == true;
+  let b = audio::mock_render(eng, u32:512)$;
+  active <- false;
+  until live(active) == false;
+  eff <- -20.0;
+  until live(eff) == -20.0;
+  active <- true;
+  until live(active) == true;
+  let c = audio::mock_render(eng, u32:512)$;
+  println("track: [(a[200]$).0]; #volume moved asleep -> [(b[400]$).0] (want 0.1); & effect moved asleep too -> [(c[400]$).0] (want 0.01)");
+  sys::exit(0)
+}

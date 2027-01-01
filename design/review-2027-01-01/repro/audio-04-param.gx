@@ -1,0 +1,15 @@
+// the capture is a function's parameter
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut g = 0.5;
+let gain = |k: f64| audio::effect::custom(|s, _, l, r, _| (s, l * k, r * k));
+let tr = audio::track(#fade: duration:0.s, #effects: [gain(g)], eng)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 1.0))$;
+let p = audio::play(tr, dc)$;
+seq {
+  let a = audio::mock_render(p ~ eng, u32:128)$;
+  g <- 0.1;
+  until live(g) == 0.1;
+  let b = audio::mock_render(eng, u32:256)$;
+  println("g=0.5 -> [(a[100]$).0]; g=[live(g)] -> [(b[200]$).0]  (want 0.1)");
+  sys::exit(0)
+}

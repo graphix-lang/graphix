@@ -5,6 +5,14 @@ use graphix_package_core::{
 };
 use netidx::subscriber::Value;
 
+// CR claude for claude: [test-gap/medium] Most predicates here and in
+// graphix-package-audio/src/test.rs are one conjunction that ends in `Bool(true)`, so a
+// failure names neither the value nor the clause; design/testing.md asks for the exact
+// value. Return the frames, rounded, and match them. Nothing covers a stream cancelled as
+// it opens (audio-01), an unpause and a pause in one block (audio-02), a parameter that
+// recovers (audio-05), a level that changes across a sleep (audio-07), a capture that
+// changes without being `let mut` (audio-04), or a rate where a time is not a whole frame
+// (audio-06). (audio-22)
 /// Build a valid 16-bit PCM WAV file in memory (mono or stereo).
 fn make_pcm16_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;

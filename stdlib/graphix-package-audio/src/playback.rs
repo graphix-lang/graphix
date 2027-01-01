@@ -397,6 +397,16 @@ impl Player {
         self.state_pending = false;
     }
 
+    // CR claude for claude: [bug/high] A stream cancelled while it opens plays anyway,
+    // and nothing can stop it. This only remints `open_var`, so the reply is dropped, but
+    // the blocking task `spawn_stream` started goes on to call `output.play(data)`, and
+    // dropping a kira sound handle does not stop its sound. It happens when the source
+    // goes to null or is replaced, when the arm sleeps, and at `delete` and `reborn`;
+    // with `#loop` the sound never ends. Fix: let the task only open and decode, and call
+    // `play` here when its reply arrives, so a dropped reply plays nothing. If `play`
+    // must stay in the task, share a cancelled flag with it and stop the handle when the
+    // flag is set. probe: design/review-2027-01-01/repro/audio-01-source-null.gx,
+    // audio-01-arm-sleeps.gx (run from the repository root) (audio-01)
     fn cancel_open(&mut self, ctx: &mut ExecCtx<'_>) {
         if self.in_flight {
             self.open_var.remint(ctx);
@@ -434,6 +444,12 @@ impl Player {
         }
         match st {
             PlaybackState::Playing => {
+                // CR claude for claude: [risk/low] Not reproduced: the mock polls after
+                // each render. A looping voice that plays arms no timer, and the poll is
+                // the only reader of `pop_error`, so a decode error in a looping stream
+                // is never reported. In a stream that plays once it is reported only when
+                // the sound was due to end. Fix: a slow poll, about one a second, while a
+                // `Streaming` voice plays. (audio-15)
                 if matches!(self.loop_spec, Some(LoopSpec::Off) | None) {
                     let rate = self.rate.unwrap_or(1.0).max(0.01);
                     let rem = v.duration().saturating_sub(v.position());
@@ -851,6 +867,18 @@ impl Apply for Player {
         if self.voice.is_some()
             && let Some(out) = self.active_output.clone()
         {
+            // CR claude for claude: [bug/medium] A level that changes while the arm
+            // sleeps is never applied. At the wake it arrives quiet and moved
+            // (`Tag::MOVED`, design/bind_driven_bodies.md section 5), and these tests ask
+            // only `is_fired()`, so the voice goes on at the old `#volume`. `TrackNode`
+            // does the same; by reading, so do `#rate`, `#pan` and `#loop` here, `Open`,
+            // `SendNode`, and `ClockNode`'s `#speed` and `#state`. `#paused` here is
+            // applied by the `woke` branch, and a `&` parameter catches up through
+            // `RefWatch`, so a woken bus can hold a new `&volume` beside an old
+            // `#volume`. Fix: apply a level when its tag fired or moved; `#seek` is an
+            // event and keeps `is_fired()`. probe:
+            // design/review-2027-01-01/repro/audio-07-player.gx, audio-07-track.gx
+            // (audio-07)
             let any_tween_ctrl = vol_tag.is_fired()
                 || rate_tag.is_fired()
                 || pan_tag.is_fired()
@@ -866,6 +894,14 @@ impl Apply for Player {
                 ZERO_TWEEN
             };
 
+            // CR claude for claude: [bug/medium] A bad `#volume` loses every later
+            // control of its cycle. This returns at the error, and so do `#rate` and
+            // `#pan`, so a `#paused`, `#loop` or `#seek` that fired beside it is never
+            // applied, and nothing reads it again until it next fires. In the probe the
+            // player goes on at full level with `#paused: true`. The return also skips
+            // the poll below, so one that arrived in that cycle does not arm the next.
+            // Fix: as in audio-08, apply what is valid, then report the first error.
+            // probe: design/review-2027-01-01/repro/audio-14.gx (audio-14)
             if vol_tag.is_fired()
                 && let Some(vol) = self.volume
             {
@@ -913,6 +949,18 @@ impl Apply for Player {
                     }
                 }
             }
+            // CR claude for claude: [bug/high] An unpause and then a pause within one
+            // audio block leave the voice playing for good with `#paused: true`. kira
+            // keeps one slot for each command and reads `pause` before `resume`
+            // (`read_commands`), so resume wins whichever was sent last. A track does the
+            // same. By reading, so do `Open`, and a wake followed by a sleep in one block
+            // (the `woke` branch, then `Player::sleep`), which leaves a sleeping arm's
+            // sound playing. Fix on this side: while `paused` is true and the voice is
+            // found resuming or playing, send the pause again; `TrackNode` and `Open`
+            // have no poll to do it from and need one. kira's side, one slot for the
+            // playback state, belongs in UPSTREAM.md. probe:
+            // design/review-2027-01-01/repro/audio-02-player.gx, audio-02-track.gx
+            // (audio-02)
             if paused_tag.is_fired()
                 && let Some(paused) = self.paused
             {
@@ -958,6 +1006,16 @@ impl Apply for Player {
             let st = v.state();
             let status = v.status();
             let state_changed = self.last_state != Some(st);
+            // CR claude for claude: [risk/medium] Not reproduced: it needs a device whose
+            // audio thread is late, and the mock polls after each render. A poll clears
+            // `state_pending` for any of Playing, Paused and Stopped, without asking
+            // whether that is the state the command leads to. `arm_poll` waits the fade
+            // plus 15 ms, and a 1024-frame buffer at 44.1 kHz is 23 ms. So a pause can be
+            // polled while still `Playing`: `Paused` is then reported only at the time
+            // the sound would have ended, or never if it loops. A resume polled while
+            // still `Paused` arms no timer at all, so neither `Playing` nor the final
+            // `Stopped` is ever reported. Fix: keep the state the command leads to, and
+            // clear only when the voice reaches it or stops. (audio-13)
             let pending = self.state_pending;
             let want_progress = self.progress.flatten().is_some();
             if matches!(

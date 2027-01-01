@@ -1,0 +1,7 @@
+// hangs: run it under `timeout -k 2 15`
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(100, |_| 0.5))$;
+let p = audio::play(#rate: 1e17, eng, dc)$;
+let f = audio::mock_render(p ~ eng, u32:16)$;
+println("rendered [array::len(f)]");
+sys::exit(f ~ 0)

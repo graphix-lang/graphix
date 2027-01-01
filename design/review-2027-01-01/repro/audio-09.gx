@@ -1,0 +1,25 @@
+// the parent moves while #effects is bottom
+let e1 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let e2 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut which = 1;
+let mut ok = true;
+let parent = select which { 1 => e1, _ => e2 };
+let g = -20.0;
+let fx = select ok { true => [audio::effect::volume(#volume: &g)], false => never() };
+let tr = audio::track(#fade: duration:0.s, #effects: fx, parent)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let p = audio::play(tr, tr ~ dc)$;
+seq {
+  let a = audio::mock_render(p ~ e1, u32:256)$;
+  ok <- false;
+  until live(ok) == false;
+  which <- 2;
+  until live(which) == 2;
+  sys::time::timer(duration:50.ms, false);
+  ok <- true;
+  until live(ok) == true;
+  sys::time::timer(duration:50.ms, false);
+  let b = audio::mock_render(e2, u32:512)$;
+  println("on e1 [(a[200]$).0]; moved to e2 -> [(b[400]$).0] (want 0.1)");
+  sys::exit(0)
+}

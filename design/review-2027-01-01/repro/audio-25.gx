@@ -1,0 +1,21 @@
+// recursive functions called through data: the call names no binding
+let rec sum = |n: i64, acc: i64| -> i64 select n { 0 => acc, n => sum(n - 1, acc + n) };
+let rec fib = |n: i64| -> i64 select n { 0 => 0, 1 => 1, n => fib(n - 1) + fib(n - 2) };
+let rec ticks = |n: i64| -> i64 select n { 0 => count(n), n => ticks(n - 1) + count(n) };
+let mut which = 0;
+let fs = [sum, |n: i64, acc: i64| -> i64 acc - n];
+let gs = [fib, ticks];
+let mut x = 10;
+println("sum [fs[which]$(x, 0)] fib [gs[which]$(x)] ticks [gs[1]$(x)]");
+seq {
+  sys::time::timer(duration:30.ms, false);
+  x <- 12;
+  sys::time::timer(duration:30.ms, false);
+  which <- 1;
+  sys::time::timer(duration:30.ms, false);
+  x <- 5;
+  sys::time::timer(duration:30.ms, false);
+  which <- 0;
+  sys::time::timer(duration:30.ms, false);
+  sys::exit(0)
+}

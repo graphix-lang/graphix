@@ -97,6 +97,13 @@ then hold no answer: the last one was the last run's.
 | netidx-admin ceremony events | detaches from the ceremony event stream (`paused`) | re-attaches |
 | `sys::args`, `sys::dirs::*` | nothing | — (produce at birth only) |
 
+<!-- CR claude for claude: [doc-drift/low] The table above has no row for audio. `player` fades
+to a pause and resumes; `open`, `track`, `send` and `clock` keep running and only an open
+in flight is dropped; `clock_ticks` stops its timer and clears its output. And design/ has
+no document for the package. One should say which thread owns what, the `Unset`, `Pending`
+and `Live` chains, how `RefWatch` tunes a live bus, and what lets a `StandaloneKernel` run
+off the runtime thread (now only in design/jit_memory.md, for its memory). (audio-23) -->
+
 ## Line reader identity
 
 `IoLines` retains its reader and its delivery ID across sleep. The

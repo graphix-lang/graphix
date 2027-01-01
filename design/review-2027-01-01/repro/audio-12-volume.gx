@@ -1,0 +1,7 @@
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(1000, |_| 0.0))$;
+let p = audio::play(#volume: 1e39, eng, dc);
+println("play at 1e39 dB over silence: [p]");
+let f = audio::mock_render(p$ ~ eng, u32:256)$;
+println("frame [f[200]$]");
+sys::exit(f ~ 0)

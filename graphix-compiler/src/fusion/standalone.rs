@@ -127,6 +127,18 @@ impl StandaloneKernel {
         ftype: Option<&TypArc<FnType>>,
         top_id: ExprId,
     ) -> Result<Self> {
+        // CR claude for eric: [risk/low] Under `--no-fusion`, or on a host with no JIT, a
+        // bus with a `custom` effect is an `AudioError`. So fusion decides what the
+        // program computes, which CLAUDE.md says it never does. audio.md and effect.gxi
+        // document it.
+        // Question for Eric: is that acceptable as a stated exception?
+        // (a) Yes (recommended). The node-walk needs an `ExecCtx` on the runtime thread,
+        // so it cannot run on the audio thread. CLAUDE.md's rule and
+        // design/strict_fusion.md then name the exception, and the fuzzer keeps `custom`
+        // out of its comparisons of the two engines.
+        // (b) No. `custom` then needs a route for the node-walk: the runtime thread
+        // renders ahead into a ring buffer, which adds latency and a second
+        // implementation to keep in step. (audio-24)
         if ctx.fusion.disabled() {
             bail!("custom callback requires JIT fusion (fusion is disabled)");
         }
@@ -220,6 +232,32 @@ impl StandaloneKernel {
                 if let Some(pos) = arg_ids.iter().position(|&id| id == r.id) {
                     param_map.push(SlotSource::Arg(pos));
                 } else {
+                    // CR claude for eric: [bug/high] `custom` reads a capture once, when
+                    // the bus is made, and refuses only one that is `let mut` or written.
+                    // A binding that changes without being either is frozen, and nothing
+                    // says so: `let k = g * 1.0` over a `let mut g`, a parameter of the
+                    // function around it (`|k| custom(|s, _, l, r, _| (s, l * k, r *
+                    // k))`), anything from a timer or a subscription. Both probes go on
+                    // at 0.5 when k is 0.1. A capture with no value yet (a file's, an
+                    // rpc's) makes the track an `AudioError` that stands after the value
+                    // arrives. audio.md and effect.gxi say only that mutable captures are
+                    // refused.
+                    // Question for Eric: should the build refuse every capture that can
+                    // change, and name `#param` as the remedy?
+                    // (a) Refuse (recommended). A local rule, sound by construction, and
+                    // both failures go. What may be captured is constants, functions, and
+                    // bindings computed only from those. The cost: some callbacks that
+                    // build today need an edit, since a value read once from a file and
+                    // never changed must go through `#param` too. No callback in this
+                    // repo does: the only value one captures is a constant, in a test.
+                    // (b) Make captures live: watch each one and latch it at the start of
+                    // a block, as `#param` is. Then a capture means here what it means
+                    // everywhere else in Graphix and no program is refused, but `#param`
+                    // becomes nearly redundant and every capture costs a watch.
+                    // (c) Keep the snapshot, say so in the docs, and wait for a capture
+                    // that has no value yet.
+                    // probe: design/review-2027-01-01/repro/audio-04-let.gx,
+                    // audio-04-param.gx, audio-04-late.gx (audio-04)
                     let is_mut = ctx.var_written(r.id)
                         || ctx.env.by_id.get(&r.id).is_some_and(|b| b.mutable);
                     if is_mut {
@@ -439,6 +477,12 @@ fn cleanup_args(ctx: &mut ExecCtx<'_>, arg_ids: &[BindId]) {
     }
 }
 
+// CR claude for claude: [risk/low] `verify_fused_probe` answers Ok when it finds no
+// kernel. Without fusion that is meant. With it, `#[native]` on the probe promises a
+// kernel, so not finding one means `find_fused_kernel` met a node it does not look
+// through, and the build's refusals are skipped with nothing said (`compile` repeats them
+// at run time, as an `AudioError`). Fix: return early when fusion is off or unavailable,
+// and bail otherwise. (audio-19)
 /// Verify at build time that a `#[native]`-fused probe node satisfies the
 /// purity invariants required for off-thread execution by [`StandaloneKernel`]:
 /// no I/O, no catch raises, no abstract value hooks, and no mutable captures.

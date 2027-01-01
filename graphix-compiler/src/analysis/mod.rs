@@ -330,6 +330,13 @@ pub(crate) fn analyze_bound_call(
     due
 }
 
+// CR claude for claude: [structure/low] The list below knows `audio::effect::custom`'s
+// refusals by their text, "custom callback cannot ", so the compiler names one package's
+// feature, and rewording a message in fusion/standalone.rs quietly makes a build-only
+// refusal look like a check that missed something. `Apply::fuse_args` is likewise a hook
+// on every builtin with one user, `CustomEffectNode`. Fix: a typed mark on the error,
+// found by downcast, for all seven heads. An attribute beside `#[native]` that also asks
+// for purity could replace the hook; that is new surface, so ask Eric first. (audio-21)
 /// The heads of the refusals only a build makes: a definition
 /// assertion (`assertion_failure`), `#[parallel]` (`check_parallel`) or
 /// `#[native]`, which `--check` (`CFlag::CheckOnly`) leaves unverified.

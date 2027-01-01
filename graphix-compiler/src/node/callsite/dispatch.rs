@@ -469,6 +469,15 @@ impl CallSite {
         }
         if let Some(ApplyView::Lambda(g)) = self.callee.apply().map(|a| a.view()) {
             let _an_span = perfdbg::span(&perfdbg::ANALYZE_NS);
+            // CR claude for claude: [test-gap/low] The fallback to `f.bind_id()` serves
+            // every dynamic call whose callee is not a plain name (`fs[i]$(x)`,
+            // `s.f(x)`), not only `bind_standalone`: the analysis now knows such an
+            // instance's own binding, so a recursive one can become a native loop. Only
+            // the unit tests in fusion/standalone.rs reach it. The engines agree on three
+            // recursive functions called through an array (the probe, run fused and with
+            // `--no-fusion`), but nothing pins that and it has not soaked. Fix: a `run!`
+            // fixture over such calls, and let the next soak cover it. probe:
+            // design/review-2027-01-01/repro/audio-25.gx (audio-25)
             let self_bind = match self.fnode.view() {
                 NodeView::Ref(r) => Some(r.id),
                 _ => f.bind_id(),

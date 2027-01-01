@@ -1,0 +1,8 @@
+// an invalid #fade: how often does the track fire?
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let clock = sys::time::timer(duration:20.ms, 10);
+// the count is of the track's own result; the clock only runs the statement
+let r = (count(audio::track(#fade: audio::tween(#easing: `InPowi(i32:-1)), eng)), clock);
+let mut last = 0;
+last <- r.0;
+sys::exit({ println("ticks done: the track's result fired [sys::time::after_idle(duration:400.ms, 0) ~ last] times (want 1)"); sys::time::after_idle(duration:500.ms, 0) })

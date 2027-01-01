@@ -125,6 +125,11 @@ fn validate_drive(db: f64) -> Result<Decibels, AudioError> {
     Ok(Decibels(db as f32))
 }
 
+// CR claude for claude: [risk/low] Not reproduced: it needs a slow device. On `Default`
+// the sample rate is not known here, and the delay is checked against 44100 Hz. On a
+// device at 16 kHz (some headsets) a delay between 1/44100 s and 1/16000 s passes, comes
+// to 0 frames, and panics kira on the audio thread, as the comment below says. Fix:
+// refuse a delay under a fixed minimum, 1 ms say, whatever the rate. (audio-17)
 fn validate_delay_time(
     d: Duration,
     sample_rate: Option<u32>,
@@ -302,6 +307,15 @@ impl EffectSpec {
 }
 
 #[derive(Debug)]
+// CR claude for claude: [structure/medium] Every parameter of every effect is written out
+// again in `EffectSpec`, `PendingEffect` and `LiveEffect`, and in each of `parse`,
+// `bind`, `poll_ready`, `release`, `refs`, `build`, `rebind` and `poll`, which is most of
+// this file's 1,970 lines. `build_into` and `build_detached` differ only in where the
+// live effects go, and `set_spec`'s pending arm is `reset_to_pending`. In engine.rs
+// `Open`, `TrackNode` and `SendNode` repeat one create and update sequence, and audio-05,
+// audio-07, audio-09, audio-10 and audio-11 each need their fix in all of them. Fix: a
+// table for each effect (name, validator, setter) that generic code walks, and one helper
+// for the three buses. Do this first: the bugs above then have one place each. (audio-20)
 enum PendingEffect {
     Filter {
         mode: RefWatch,
@@ -951,6 +965,16 @@ impl LiveEffect {
         }
     }
 
+    // CR claude for claude: [bug/medium] An `#effects` update with one bad field is
+    // applied in part. Each field is rebound and then validated with `?`, so the fields
+    // after the bad one keep watching the old array's references for good, and
+    // `EffectChain::set_spec` never reaches the effects after it. In the probe a new
+    // `#makeup_gain: &gain` beside an infinite threshold never hears `gain`, even once
+    // the threshold is fixed. `poll` has the same shape: a bad write ends it, and a good
+    // write of that cycle to a later field waits until something else wakes the node.
+    // Fix: rebind and poll every field, apply the valid ones, and return the first error
+    // at the end. A parameter table (audio-20) makes it one fix. probe:
+    // design/review-2027-01-01/repro/audio-08.gx (audio-08)
     fn rebind(
         &mut self,
         ctx: &mut ExecCtx<'_>,

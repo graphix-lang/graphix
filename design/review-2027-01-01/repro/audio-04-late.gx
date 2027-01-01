@@ -1,0 +1,7 @@
+// the capture is a value that arrives after the bus is made (a file, an rpc..)
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let k = sys::time::timer(duration:100.ms, false) ~ 0.5;
+let tr = audio::track(#fade: duration:0.s, #effects: [audio::effect::custom(|s, _, l, r, _| (s, l * k, r * k))], eng);
+println("k = [k]");
+println("track = [tr]");
+sys::exit(sys::time::after_idle(duration:500.ms, 0))

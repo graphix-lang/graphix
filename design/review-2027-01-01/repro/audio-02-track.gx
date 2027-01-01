@@ -1,0 +1,16 @@
+// unpause and pause a track again inside one audio block
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut paused = true;
+let tr = audio::track(#paused: paused, #fade: duration:0.s, eng)$;
+let p = audio::play(tr, dc)$;
+seq {
+  let a = audio::mock_render(p ~ eng, u32:256)$;
+  paused <- false;
+  paused <- true;
+  until live(paused) == true;
+  let b = audio::mock_render(eng, u32:512)$;
+  let c = audio::mock_render(eng, u32:512)$;
+  println("paused: [(a[200]$).0]; unpaused and paused again -> [(c[400]$).0] (want 0)");
+  sys::exit(0)
+}

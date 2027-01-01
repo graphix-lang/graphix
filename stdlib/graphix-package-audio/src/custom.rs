@@ -296,6 +296,13 @@ fn sanitize_sample(x: f64) -> f32 {
     if x.is_finite() { x as f32 } else { 0.0 }
 }
 
+// CR claude for claude: [risk/low] Three things here can stall the audio thread.
+// `on_start_processing` drops the old param, whose free may be large; each frame's result
+// is a tuple `Value`, built and dropped; and `log::error!` runs here, whose sink may lock
+// or write. Throughput is fine: a one-pole filter costs about 13 ms for each second of 48
+// kHz audio (quick profile). Fix: hand the old param back through the inbox for the
+// runtime to drop, and report a failure through a flag the node polls, which would also
+// let the program see it as an `AudioError`. (audio-18)
 impl kira::effect::Effect for KiraCustomEffect {
     fn on_start_processing(&mut self) {
         // Never block the real-time audio thread; pick up contested writes on the next block.

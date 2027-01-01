@@ -1,0 +1,22 @@
+// #volume moves while the arm sleeps; what does the bus/player hold at the wake?
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(1000, |_| 1.0))$;
+let mut active = true;
+let mut vol = 0.0;
+let st = select active {
+  k@ true => audio::player(#loop: true, #volume: vol, #fade: duration:0.s, eng, once(k) ~ dc)$,
+  false => never()
+};
+seq {
+  until live(st).state == `Playing;
+  let a = audio::mock_render(eng, u32:256)$;
+  active <- false;
+  until live(active) == false;
+  vol <- -20.0;
+  until live(vol) == -20.0;
+  active <- true;
+  until live(active) == true;
+  let b = audio::mock_render(eng, u32:512)$;
+  println("player: vol 0 -> [(a[200]$).0]; woken at vol [live(vol)] -> [(b[400]$).0]  (want 0.1)");
+  sys::exit(0)
+}

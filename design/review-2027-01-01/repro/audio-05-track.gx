@@ -1,0 +1,22 @@
+// a live parameter goes out of range once, then is fixed: does the bus still work?
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut mix = 1.0;
+let tr_r = audio::track(#fade: duration:0.s, #effects: [audio::effect::filter(#mix: &mix, #cutoff: &400.0)], eng);
+let tr = tr_r$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(100, |_| 0.5))$;
+let mut trig: i64 = never();
+let shots = count(audio::play(tr, trig ~ dc)$);
+println("track result: [tr_r]");
+println("shots [shots]");
+seq {
+  trig <- 1;
+  until live(shots) == 1;
+  mix <- 1.5;
+  until live(mix) == 1.5;
+  mix <- 1.0;
+  until live(mix) == 1.0;
+  trig <- 2;
+  sys::time::timer(duration:300.ms, false);
+  println("after mix is back in range and trig fired again: shots = [live(shots)] (want 2)");
+  sys::exit(0)
+}

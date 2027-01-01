@@ -1,0 +1,15 @@
+// k is not `let mut`, but it moves. The callback captures it.
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut g = 0.5;
+let k = g * 1.0;
+let tr = audio::track(#fade: duration:0.s, #effects: [audio::effect::custom(|s, _, l, r, _| (s, l * k, r * k))], eng)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 1.0))$;
+let p = audio::play(tr, dc)$;
+seq {
+  let a = audio::mock_render(p ~ eng, u32:128)$;
+  g <- 0.1;
+  until live(k) == 0.1;
+  let b = audio::mock_render(eng, u32:256)$;
+  println("k=0.5 -> [(a[100]$).0]; k=[live(k)] -> [(b[200]$).0]  (want 0.1)");
+  sys::exit(0)
+}

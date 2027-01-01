@@ -1,0 +1,16 @@
+// a bad volume and a pause arrive in one cycle: the pause is lost
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(1000, |_| 1.0))$;
+let mut vol = 0.0;
+let mut paused = false;
+let st = audio::player(#loop: true, #volume: vol, #paused: paused, #fade: duration:0.s, eng, dc);
+seq {
+  let a = audio::mock_render(st ~ eng, u32:256)$;
+  { vol <- math::nan; paused <- true };
+  until live(paused) == true;
+  vol <- 0.0;
+  sys::time::timer(duration:30.ms, false);
+  let b = audio::mock_render(eng, u32:512)$;
+  println("playing: [(a[200]$).0]; paused = [live(paused)] -> [(b[400]$).0] (want 0)");
+  sys::exit(0)
+}

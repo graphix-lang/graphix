@@ -47,6 +47,14 @@ impl AudioError {
     }
 }
 
+// CR claude for claude: [bug/low] The level checks look at the f64, and the f32 made from
+// it can still be infinite. `#volume: 1e39` is an infinite `Decibels` and renders NaN
+// over silence, and anything above about 770 dB has an infinite amplitude. A NaN would
+// stay in the state of a filter or reverb after it (not tried). `from_pcm` accepts a
+// sample of 1e300, and `sanitize_sample` passes a finite f64 that is infinite as f32, so
+// a `custom` effect that returns 5e299 plays at full scale where an infinite f64 is
+// silenced. Fix: check the f32, and cap the dB. probe:
+// design/review-2027-01-01/repro/audio-12-volume.gx, audio-12-custom.gx (audio-12)
 pub(crate) fn validate_db(db: f64) -> Result<Decibels, AudioError> {
     if !db.is_finite() {
         return Err(AudioError::static_msg(literal!("volume (dB) must be finite")));
@@ -87,6 +95,15 @@ pub(crate) fn validate_positive(name: &'static str, v: f64) -> Result<f64, Audio
     Ok(v)
 }
 
+// CR claude for claude: [bug/high] The rate has no upper limit, and a huge one hangs the
+// program. kira's static and streaming sounds advance with `while fractional_position >=
+// 1.0 { fractional_position -= 1.0; .. }`, one pass for each source frame skipped. At
+// 1e17 the subtraction changes nothing, so `mock_render` never returns (the probe had to
+// be killed), and on a device it would be the audio thread that spins. 1e6 renders; a
+// rate between them costs the audio thread time in proportion. `MAX_CLOCK_HZ` caps the
+// clock for the same reason. Fix: a `MAX_RATE` beside it, refused with an `AudioError`.
+// probe: design/review-2027-01-01/repro/audio-03-rate.gx (hangs: run it under `timeout -k
+// 2 15`) (audio-03)
 pub(crate) fn validate_rate(rate: f64) -> Result<PlaybackRate, AudioError> {
     if !rate.is_finite() || rate <= 0.0 {
         return Err(AudioError::static_msg(literal!(

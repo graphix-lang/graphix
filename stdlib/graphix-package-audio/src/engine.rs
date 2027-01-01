@@ -243,6 +243,16 @@ impl Apply for Open {
 
         let mut fx_err: Option<AudioError> = None;
         if let Some(v) = &fx_v {
+            // CR claude for claude: [risk/medium] Not reproduced: it needs a real device,
+            // since `Mock` opens in the same cycle. While a `Default` open is in flight
+            // the chain is `Unset` (`build_detached` took it), so this holds and the next
+            // update binds the array again as `Pending`. When the open lands,
+            // `attach_live` replaces that chain without releasing its references, so they
+            // stay subscribed after the node is deleted, and an `#effects` given in the
+            // meantime is dropped with no error. Also, a refused `#effects` in the cycle
+            // the open lands returns before `take_custom`, and the engine is lost. Fix:
+            // keep the newest array while in flight and apply it with `set_spec` at the
+            // landing, and take the outcome before judging the arguments. (audio-16)
             let need_parse =
                 fx_tag.is_fired() || self.effects.is_unset() || self.pending_open;
             if need_parse {
@@ -508,6 +518,16 @@ impl Apply for TrackNode {
             };
         };
 
+        // CR claude for claude: [bug/medium] A bottom argument leaves the node's last
+        // result standing. design/dense_delivery.md, R3: a bottomed argument makes the
+        // call bottom. Here only a bottom `#output` does; for any other the last value
+        // read is kept and the node rides. `Open` and `SendNode` do the same, and
+        // `ClockNode` and `Player` by reading. In the probe `ask ~! vol` is bottom at the
+        // second ask, while the track, the send and the engine are all present. Fix: join
+        // the bottoms and answer `set_bottom_as`, keeping the bus and its state, so the
+        // handle comes back when the argument does. If a handle should outlive a bottom
+        // level, R3 has to name audio as its exception. probe:
+        // design/review-2027-01-01/repro/audio-11.gx (audio-11)
         let same_parent = self.parent.as_ref().is_some_and(|p| p.same_as(&parent));
         let need_create = !same_parent || self.track.is_none();
 
@@ -525,6 +545,16 @@ impl Apply for TrackNode {
             {
                 self.pending_create = true;
             }
+            // CR claude for claude: [bug/medium] A track that moves to a new parent while
+            // `#effects` is bottom is built without its effects. The chain goes back to
+            // pending only inside this `if let`, so it stays `Live` with the old track's
+            // handles: `poll_pending` calls a live chain ready, and `build_into` answers
+            // Ok for one and builds nothing. Later writes to the effects' references tune
+            // the old track. `SendNode` has the same code for a new engine. Fix: at a
+            // change of parent call `demote_to_pending` before looking at the arguments,
+            // as `Open` does at its trigger. What a bottom `#effects` should do here at
+            // all is audio-11; settle the two together. probe:
+            // design/review-2027-01-01/repro/audio-09.gx (audio-09)
             if let Some(v) = &fx_v {
                 if !same_parent || fx_tag.is_fired() || self.effects.is_unset() {
                     match EffectSpec::parse_array(v) {
@@ -626,6 +656,16 @@ impl Apply for TrackNode {
         }
 
         if let Some(tr) = &self.track {
+            // CR claude for claude: [bug/medium] An invalid `#fade` fires an error at
+            // every update, whether or not an input fired, which design/organic_firing.md
+            // forbids. The fade is resolved each time the node runs, and a failure is
+            // given as `TagValue::fired`. In the probe the track's result fires 11 times
+            // while a clock in the same statement ticks 10; with a valid fade it fires
+            // once. `SendNode` and `Open` have the same lines. Creation takes a bad fade
+            // without a word (`_fade`), so the first result is a good handle and the
+            // error comes later. Fix: validate the fade at creation and when it fires,
+            // and resolve it only where a tween is about to be used. probe:
+            // design/review-2027-01-01/repro/audio-10.gx (audio-10)
             let tween = match self
                 .fade
                 .as_ref()
@@ -665,6 +705,18 @@ impl Apply for TrackNode {
                     }
                 }
             }
+            // CR claude for claude: [bug/medium] A live parameter that goes out of range
+            // once takes the handle away for good. This return and those beside it set
+            // the node's output to the error. When the parameter is valid again the
+            // update ends in `ride()`, so the error stands, `track(..)$` stays bottom,
+            // and a later `play(tr, ..)` does nothing, while the bus itself runs on.
+            // `Open`, `ClockNode` (`#speed`) and `Player` (its status) do the same, and
+            // `SendNode` by reading. Only a fire of the output or engine argument brings
+            // the handle back. audio.md says a refused change keeps the running bus
+            // intact. Fix: while `self.track` stands and the output is an error, give the
+            // handle again at the first update where every parameter is valid. probe:
+            // design/review-2027-01-01/repro/audio-05-track.gx, audio-05-open.gx,
+            // audio-05-clock.gx, audio-05-player.gx (audio-05)
             if let Err(e) = self.effects.poll_live(ctx, self.top_id, tween) {
                 return self.out.set(TagValue::fired(e.into_error()));
             }

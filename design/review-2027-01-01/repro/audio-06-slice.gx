@@ -1,0 +1,8 @@
+let s = audio::from_pcm(#sample_rate: u32:44100, array::init(1000, |_| 0.5))$;
+let d = audio::duration(s);
+let n = array::filter_map(array::init(200, |i| i + 1000), |n| {
+  let s = audio::from_pcm(#sample_rate: u32:44100, array::init(n, |_| 0.5))$;
+  select audio::slice(#start: duration:0.s, #end: audio::duration(s), s) { error as e => `Keep("[n]: [e]"), _ => null }
+});
+println("dur [d] refused [array::len(n)] of 200, first: [n[0]]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

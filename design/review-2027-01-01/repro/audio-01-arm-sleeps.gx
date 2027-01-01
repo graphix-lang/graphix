@@ -1,0 +1,18 @@
+// run from the repository root
+// the arm sleeps while the stream is still opening
+let path = "design/review-2027-01-01/repro/audio-tone.wav";
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut tab: [`Music, `Other] = `Other;
+let st = select tab {
+  k@ `Music => audio::player(#loop: true, #fade: duration:0.s, eng, k ~ `File(path))$.state,
+  `Other => never()
+};
+seq {
+  tab <- `Music;
+  tab <- `Other;
+  sys::time::timer(duration:500.ms, false);
+  let f = audio::mock_render(eng, u32:512)$;
+  let f = audio::mock_render(eng, u32:512)$;
+  println("tab [live(tab)]; frame 400 = [f[400]$]  (want silence)");
+  sys::exit(0)
+}

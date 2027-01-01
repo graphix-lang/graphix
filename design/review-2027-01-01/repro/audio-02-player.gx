@@ -1,0 +1,15 @@
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(1000, |_| 1.0))$;
+let mut paused = true;
+let st = audio::player(#loop: true, #paused: paused, #fade: duration:0.s, eng, dc)$;
+seq {
+  let a = audio::mock_render(eng, u32:256)$;
+  paused <- false;
+  paused <- true;
+  until live(paused) == true;
+  let b = audio::mock_render(eng, u32:512)$;
+  sys::time::timer(duration:300.ms, false);
+  let c = audio::mock_render(eng, u32:2048)$;
+  println("0.3 s and 2048 frames later: paused = [live(paused)], state [live(st).state], frame = [(c[2000]$).0] (want 0)");
+  sys::exit(0)
+}

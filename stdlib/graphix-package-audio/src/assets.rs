@@ -120,6 +120,17 @@ pub(crate) fn audio_slice(
             "slice start exceeds sound duration"
         )));
     }
+    // CR claude for claude: [bug/medium] Times become frames by truncation, so a sound's
+    // own duration is often no valid end. `audio::slice(#end: audio::duration(s), s)` is
+    // refused for 101 of the 200 lengths from 1000 to 1199 frames at 44.1 kHz: the
+    // duration is a whole number of nanoseconds, so `end_f` lands just above or just
+    // below the frame count. Where it lands below, the cast drops the last frame. By the
+    // same arithmetic over lengths to 500,000 frames, none comes out exact at 44.1 kHz,
+    // and 28% do at 48 kHz. `LoopSpec::resolve` fails the same way in the probe, and
+    // `play`'s `#start` converts so too. The tests use 1000 Hz and whole milliseconds,
+    // where the product is exact. Fix: one function from a time to a frame that rounds to
+    // the nearest, used by all three. probe:
+    // design/review-2027-01-01/repro/audio-06-slice.gx, audio-06-loop.gx (audio-06)
     let rel_start = start_f as usize;
     let rel_end = match end {
         None => base_len,

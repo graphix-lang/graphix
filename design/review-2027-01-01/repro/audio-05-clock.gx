@@ -1,0 +1,13 @@
+// a clock's speed goes out of range once, then is fixed
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut hz = 2.0;
+let clk = audio::clock(#speed: `Hz(hz), eng);
+seq {
+  sys::time::timer(duration:30.ms, false);
+  hz <- -1.0;
+  sys::time::timer(duration:30.ms, false);
+  hz <- 4.0;
+  sys::time::timer(duration:30.ms, false);
+  println("speed valid again; clock is [select live(clk) { error as e => "[e]", _ => "ok" }] (want ok)");
+  sys::exit(0)
+}

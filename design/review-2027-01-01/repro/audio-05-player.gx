@@ -1,0 +1,14 @@
+// a player's volume goes out of range once, then is fixed
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(1000, |_| 1.0))$;
+let mut vol = 0.0;
+let st = audio::player(#loop: true, #volume: vol, #fade: duration:0.s, eng, dc);
+seq {
+  sys::time::timer(duration:30.ms, false);
+  vol <- math::nan;
+  sys::time::timer(duration:30.ms, false);
+  vol <- -6.0;
+  sys::time::timer(duration:30.ms, false);
+  println("volume valid again; status is [select live(st) { error as e => "[e]", s => "[s.state]" }] (want Playing)");
+  sys::exit(0)
+}

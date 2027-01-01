@@ -1,0 +1,5 @@
+let eng = audio::open(#backend: `Mock(u32:44100), null)$;
+let clip = audio::from_pcm(#sample_rate: u32:44100, array::init(1000, |_| 0.5))$;
+let st = audio::player(#loop: { start: duration:0.s, end: audio::duration(clip) }, eng, clip);
+println("loop to the clip's own end: [st]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))
