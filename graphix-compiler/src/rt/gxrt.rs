@@ -412,6 +412,8 @@ pub struct GXRt {
     /// The readers registered through each binding in `aliases`, which
     /// become its own when its join goes.
     pub(super) alias_reads: IntMap<BindId, Readers>,
+    /// Internal root expression ids of callables currently parked asleep.
+    pub(crate) parked_roots: IntSet<ExprId>,
 }
 
 impl GXRt {
@@ -469,6 +471,7 @@ impl GXRt {
             parked_boundaries: Vec::new(),
             aliases: VarAliases::default(),
             alias_reads: IntMap::default(),
+            parked_roots: IntSet::default(),
             tasks,
             timer_tasks,
             timers: IntMap::default(),
@@ -717,6 +720,27 @@ impl GXRt {
         self.ref_paths.remove(cell);
     }
 
+    #[inline]
+    pub fn is_parked(&self, root: &ExprId) -> bool {
+        !self.parked_roots.is_empty() && self.parked_roots.contains(root)
+    }
+
+    #[inline]
+    pub fn parked_roots_len(&self) -> usize {
+        self.parked_roots.len()
+    }
+
+    /// Whether `id` has at least one reader whose root is not parked asleep.
+    pub fn has_live_reader(&self, id: &BindId) -> bool {
+        let Some(readers) = self.by_ref.get(id) else {
+            return false;
+        };
+        if self.parked_roots.is_empty() {
+            return true;
+        }
+        readers.iter().any(|(r, _)| !self.parked_roots.contains(&r.root))
+    }
+
     fn notify_inner(&mut self, var: Var, mark: bool) {
         let id = var.id();
         let cycle = self.cycle;
@@ -724,7 +748,11 @@ impl GXRt {
             eprintln!("NOTIFY_SET {id:?} -> {:?}", self.by_ref.get(&id));
         }
         if let Some(refed) = self.by_ref.get(&id) {
+            let has_parked = !self.parked_roots.is_empty();
             for (r, _) in refed.iter() {
+                if has_parked && self.parked_roots.contains(&r.root) {
+                    continue;
+                }
                 self.updated.entry(r.root).or_default();
                 if mark {
                     r.mark(cycle);

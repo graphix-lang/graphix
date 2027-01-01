@@ -341,6 +341,12 @@ impl CachedVals {
         self.evaluated = Evaluated(false);
     }
 
+    pub fn reset(&mut self) {
+        self.values.fill(Value::Null);
+        self.tags.fill((Tag::STALE_BOTTOM, false));
+        self.evaluated = Evaluated(false);
+    }
+
     /// True if any arg slot is bottom — tainted or never delivered. The
     /// wrapper bottoms the invocation on this instead of calling `eval`,
     /// so builtin authors never see a bottomed or missing arg.
@@ -509,6 +515,8 @@ pub trait EvalCached: Debug + Default + Send + Sync + ImageState + 'static {
     const EQ_ARG: Option<usize> = None;
     /// See `graphix_compiler::BuiltIn::BUILT`.
     const BUILT: Option<Built> = None;
+    /// See `graphix_compiler::Apply::can_park`.
+    const CAN_PARK: bool = false;
 
     fn init(
         _ctx: &mut CompileCtx,
@@ -714,7 +722,13 @@ impl<T: EvalCached> Apply for CachedArgs<T> {
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
-        self.cached.evaluated = Evaluated(false);
+        self.woke_pending = false;
+        self.cached.reset();
+        self.last_result = TagValue::phantom();
+    }
+
+    fn can_park(&self) -> bool {
+        T::CAN_PARK
     }
 }
 
@@ -723,6 +737,8 @@ pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static 
 
     /// See `graphix_compiler::BuiltIn::BUILT`.
     const BUILT: Option<Built> = None;
+    /// See `graphix_compiler::Apply::can_park`.
+    const CAN_PARK: bool = false;
 
     const CALLS: Calls = Calls::Fifo;
 

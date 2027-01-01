@@ -576,7 +576,7 @@ impl<C: MapCollection> Update for MapQ<C> {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
         if woke && ctx.event.reborn() {
-            if !ctx.event.born() && !matches!(self.slots, MapSlots::Empty) {
+            if ctx.event.view != View::Step && !matches!(self.slots, MapSlots::Empty) {
                 let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
                 old.delete(ctx);
                 self.fork.redecide();

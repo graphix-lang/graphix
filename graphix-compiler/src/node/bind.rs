@@ -1229,6 +1229,10 @@ impl Bind {
 }
 
 impl Bind {
+    pub(crate) fn is_machine_state(&self) -> bool {
+        self.machine_state
+    }
+
     pub(crate) fn image_decode(
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
@@ -1929,7 +1933,11 @@ impl Update for Ref {
                         self.resident.tag()
                     );
                 }
-                self.resident.ride()
+                if ctx.event.reborn() {
+                    self.resident.set(TagValue::phantom())
+                } else {
+                    self.resident.ride()
+                }
             }
         };
         r

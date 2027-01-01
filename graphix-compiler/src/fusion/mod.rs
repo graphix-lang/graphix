@@ -1352,6 +1352,20 @@ impl FusionCtx {
         if !self.failure_tops.remove(&top_id) {
             return;
         }
+        self.drop_failure_stats(top_id);
+    }
+
+    /// Drop diagnostic fusion failure records for `top_id` without marking
+    /// `top_id` dead in the emission cache (used when parking a callable).
+    pub(crate) fn forget_failure_stats(&mut self, top_id: ExprId) {
+        self.sweep_retired_failures();
+        if !self.failure_tops.remove(&top_id) {
+            return;
+        }
+        self.drop_failure_stats(top_id);
+    }
+
+    fn drop_failure_stats(&mut self, top_id: ExprId) {
         let mut bound = self.bound_failures.lock();
         self.stats.failed.retain(|f| {
             if f.top_id == Some(top_id) {

@@ -1,7 +1,9 @@
 use crate::rt::{JitUnavailable, ProgramImage, RegistrationImage};
 use crate::{
-    BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, Late, Node,
-    PrintFlag, Saved, Scope, TagValue, View, WriteTarget, diagnostic_site,
+    BindId, CFlag, CustomBuiltinType, ExecState, FAILURE_TARGET, FusionStats, LambdaId,
+    Late, Node, PrintFlag, Saved, Scope, TagValue, View, WriteTarget,
+    branch::Stamp,
+    diagnostic_site,
     env::Bind,
     expr::{
         self, Expr, ExprId, ExprKind, Load, ModPath, Origin, Probes, ResolverRef,
@@ -60,7 +62,7 @@ use triomphe::Arc;
 
 use crate::rt::{
     Callable, CallableId, CompExp, CompRes, GXConfig, GXEvent, GXHandle, Ref, Settle,
-    ToGX, TraceEvent, TraceSegment, admit, gxrt::Via,
+    ToGX, TraceEvent, TraceSegment, admit, gxrt::Via, park,
 };
 
 static TRACE_EVENTS: std::sync::LazyLock<Pool<Vec<TraceEvent>>> =
@@ -443,11 +445,26 @@ struct CallInFlight {
 }
 
 struct CallableInt {
-    expr: ExprId,
+    /// Internal root id under which the node lives in `GX::nodes` and its
+    /// readers are registered in `GXRt::by_ref`.
+    root: ExprId,
+    /// Fresh external id exposed to the embedder per mount so dropped and
+    /// revived mounts never share event or in-flight-call identity.
+    public: ExprId,
     answer: ExprId,
     args: Box<[BindId]>,
     /// The signature a call's arguments are checked against.
     typ: FnType,
+    lambda: LambdaId,
+}
+
+fn evict_entry(ctx: &mut ExecState, c: CallableInt, mut n: Node) {
+    ctx.rt.parked_roots.remove(&c.root);
+    for a in c.args.iter() {
+        ctx.rt.store_remove(ctx.rt.var_of(*a));
+    }
+    n.delete(&mut ctx.view());
+    ctx.cx.fusion.forget_failures(c.root);
 }
 
 /// The roots in compile order, each under the sequence number its first
@@ -512,6 +529,11 @@ pub(super) struct GX {
     ctx: Box<ExecState>,
     nodes: Roots<Node>,
     callables: IntMap<CallableId, CallableInt>,
+    /// Internal root -> external `ExprId` for revived callables whose public
+    /// mount id differs from their internal root id.
+    public_ids: IntMap<ExprId, ExprId>,
+    /// Dropped callables held asleep for reuse on a later `compile_callable`.
+    parked: park::ParkedCallables<CallableInt>,
     /// Calls whose arguments have not landed, oldest first: a call is
     /// made in the cycle its first argument is delivered, which a write
     /// already waiting on that variable puts off.
@@ -552,6 +574,12 @@ pub(super) struct GX {
     debug: debug::Sessions,
 }
 
+impl Drop for GX {
+    fn drop(&mut self) {
+        self.clear_parked();
+    }
+}
+
 impl GX {
     /// The construction-time program's compile error, if it had one.
     pub(super) fn program_compiled(&self) -> Result<()> {
@@ -583,6 +611,8 @@ impl GX {
             ctx,
             nodes: Roots::default(),
             callables: IntMap::default(),
+            public_ids: IntMap::default(),
+            parked: park::ParkedCallables::default(),
             calls: VecDeque::new(),
             held_answers: Vec::new(),
             spin: 0,
@@ -763,10 +793,15 @@ impl GX {
             }
             if tv.is_fired() {
                 let v = tv.value_cloned();
+                let out = if self.public_ids.is_empty() {
+                    id
+                } else {
+                    self.public_ids.get(&id).copied().unwrap_or(id)
+                };
                 if let Some(tr) = self.trace.as_mut() {
-                    tr.record(self.ctx.rt.cycle, id, &v);
+                    tr.record(self.ctx.rt.cycle, out, &v);
                 }
-                batch.push(GXEvent::Updated(id, v))
+                batch.push(GXEvent::Updated(out, v))
             }
             self.readers_in_other_roots(i, quiet);
             if self.ctx.rt.updated.len() != known {
@@ -810,8 +845,10 @@ impl GX {
     fn deliver_late(&mut self) {
         let cycle = self.ctx.rt.cycle;
         for (root, b) in self.ctx.rt.late_pollers.drain(..) {
-            self.ctx.rt.updated.entry(root).or_insert(false);
-            b.mark(cycle);
+            if self.nodes.seq(&root).is_some() {
+                self.ctx.rt.updated.entry(root).or_insert(false);
+                b.mark(cycle);
+            }
         }
         for (root, b) in self.ctx.rt.parked_boundaries.drain(..) {
             if self.nodes.seq(&root).is_some() {
@@ -824,7 +861,9 @@ impl GX {
         }
         let mut late = Late::default();
         for (id, tv, r) in self.ctx.rt.late.drain(..) {
-            if self.ctx.event.variables.contains_key(&id) {
+            if self.nodes.seq(&r.root).is_none()
+                || self.ctx.event.variables.contains_key(&id)
+            {
                 continue;
             }
             let fires = late.entry(id).or_default();
@@ -1005,6 +1044,7 @@ impl GX {
             });
         }
         self.ctx.rt.in_program_cycle = false;
+        self.drain_evictions();
         if !self.ctx.control.interrupted() && self.debug.used() {
             self.debug_cycle(&mut batch, quiet, stepped)
         }
@@ -1202,8 +1242,12 @@ impl GX {
     /// Readers of `id` update this cycle.
     fn wake_readers(&mut self, id: &BindId) {
         let cycle = self.ctx.rt.cycle;
+        let has_parked = !self.ctx.rt.parked_roots.is_empty();
         if let Some(readers) = self.ctx.rt.by_ref.get(id) {
             for (r, _) in readers.iter() {
+                if has_parked && self.ctx.rt.parked_roots.contains(&r.root) {
+                    continue;
+                }
                 self.ctx.rt.updated.entry(r.root).or_insert(false);
                 r.mark(cycle);
             }
@@ -1255,7 +1299,7 @@ impl GX {
         if self.ctx.control.interrupted() {
             return;
         }
-        if matches!(via, Via::Reply) && !self.ctx.rt.by_ref.contains_key(&id) {
+        if matches!(via, Via::Reply) && !self.ctx.rt.has_live_reader(&id) {
             return;
         }
         let v = match u {
@@ -1344,7 +1388,7 @@ impl GX {
     }
 
     fn deliver_custom(&mut self, id: BindId, u: Box<dyn CustomBuiltinType>, via: Via) {
-        if matches!(via, Via::Reply) && !self.ctx.rt.by_ref.contains_key(&id) {
+        if matches!(via, Via::Reply) && !self.ctx.rt.has_live_reader(&id) {
             return;
         }
         self.ctx.event.custom.lock().insert(id, u);
@@ -1421,13 +1465,13 @@ impl GX {
                 }
                 ToGX::MatchShape { id, spec, res } => {
                     let outcome = self
-                        .nodes
-                        .get(&id)
+                        .node_by_public(&id)
                         .map(|n| crate::node_shape::match_node(n, &spec));
                     let _ = res.send(outcome);
                 }
                 ToGX::DescribeShape { id, res } => {
-                    let desc = self.nodes.get(&id).map(crate::node_shape::describe_node);
+                    let desc =
+                        self.node_by_public(&id).map(crate::node_shape::describe_node);
                     let _ = res.send(desc);
                 }
                 // the root's owner deletes the program: it is handed out once
@@ -1449,6 +1493,7 @@ impl GX {
                 }
                 ToGX::SetDeref { cell, v } => self.set_deref(cell, v, sets),
                 ToGX::EnvStats { res } => {
+                    self.drain_evictions();
                     self.ctx.view().release_references();
                     self.ctx.env.sweep_names();
                     if deleted {
@@ -1510,6 +1555,7 @@ impl GX {
             }
         }
         if deleted {
+            self.drain_evictions();
             self.ctx.view().release_references();
             self.ctx.env.sweep_names();
             self.scrub_dead_writes(sets);
@@ -1932,9 +1978,98 @@ impl GX {
         Ok(ProgramRoot { id, output, typ, warnings: vec![] })
     }
 
+    fn node_by_public(&self, id: &ExprId) -> Option<&Node> {
+        self.nodes.get(id).or_else(|| {
+            self.public_ids
+                .iter()
+                .find_map(|(root, pub_id)| (*pub_id == *id).then_some(root))
+                .and_then(|root| self.nodes.get(root))
+        })
+    }
+
+    fn drain_evictions(&mut self) {
+        if !self.ctx.control.callable_reuse() {
+            if !self.parked.is_empty() {
+                self.clear_parked();
+            }
+            let _ = self.ctx.control.take_module_retired();
+            let mut dead: LPooled<Vec<LambdaId>> = LPooled::take();
+            self.ctx.control.take_dead_lambdas(&mut dead);
+            return;
+        }
+        let retired = self.ctx.control.take_module_retired();
+        let mut dead: LPooled<Vec<LambdaId>> = LPooled::take();
+        self.ctx.control.take_dead_lambdas(&mut dead);
+        if self.parked.is_empty() {
+            return;
+        }
+        let ctx = &mut *self.ctx;
+        for id in dead.drain(..) {
+            self.parked.evict_lambda(id, |c, n| evict_entry(ctx, c, n));
+        }
+        if retired && !self.parked.is_empty() {
+            let mut to_evict: LPooled<Vec<(CallableInt, Node)>> = LPooled::take();
+            self.parked.retain(
+                |lid, node| {
+                    ctx.cx
+                        .lambda_defs
+                        .get(&lid)
+                        .and_then(|v| v.downcast_ref::<LambdaDef>())
+                        .is_some_and(|lb| !lb.env.load.is_retired())
+                        && park::can_park_callable(node, &ctx.cx)
+                },
+                |c, n| to_evict.push((c, n)),
+            );
+            for (c, n) in to_evict.drain(..) {
+                evict_entry(ctx, c, n);
+            }
+        }
+        ctx.control.set_has_parked(!self.parked.is_empty());
+    }
+
+    fn clear_parked(&mut self) {
+        if self.parked.is_empty() {
+            self.ctx.control.set_has_parked(false);
+            return;
+        }
+        let ctx = &mut *self.ctx;
+        self.parked.clear(|c, n| evict_entry(ctx, c, n));
+        ctx.control.set_has_parked(false);
+    }
+
     fn compile_callable(&mut self, v: Value, rt: GXHandle) -> Result<Callable> {
+        self.drain_evictions();
         let lb =
             v.downcast_ref::<LambdaDef>().ok_or_else(|| anyhow!("invalid lambda {v}"))?;
+        if self.ctx.control.callable_reuse()
+            && !lb.env.load.is_retired()
+            && self.ctx.cx.lambda_defs.contains_key(&lb.id)
+            && let Some((mut c, n)) = self.parked.pop(lb.id)
+        {
+            self.ctx.control.set_has_parked(!self.parked.is_empty());
+            let public = ExprId::new();
+            let answer = ExprId::new();
+            let cid = CallableId::new();
+            let typ = c.typ.clone();
+            let root = c.root;
+            c.public = public;
+            c.answer = answer;
+            self.ctx.rt.parked_roots.remove(&root);
+            self.public_ids.insert(root, public);
+            self.callables.insert(cid, c);
+            self.nodes.insert(root, n);
+            self.ctx.rt.updated.insert(root, true);
+            let env = self.ctx.env.clone();
+            return Ok(Callable {
+                expr: public,
+                answer,
+                rt,
+                env,
+                id: cid,
+                lambda: lb.id,
+                typ,
+            });
+        }
         let eid = ExprId::new();
         // the call's own instance: typing the argument references with the
         // definition's cells would merge this site's copy into them. A
@@ -1993,8 +2128,17 @@ impl GX {
         self.ctx.rt.updated.insert(eid, true);
         let cid = CallableId::new();
         let answer = ExprId::new();
-        self.callables
-            .insert(cid, CallableInt { expr: eid, answer, args, typ: ftype.clone() });
+        self.callables.insert(
+            cid,
+            CallableInt {
+                root: eid,
+                public: eid,
+                answer,
+                args,
+                typ: ftype.clone(),
+                lambda: lb.id,
+            },
+        );
         self.nodes.insert(eid, n);
         let env = self.ctx.env.clone();
         Ok(Callable { expr: eid, answer, rt, env, id: cid, lambda: lb.id, typ: ftype })
@@ -2033,7 +2177,7 @@ impl GX {
         crate::rt::check_args(&c.typ, &self.ctx.env, &args)?;
         self.calls.push_back(CallInFlight {
             arg: c.args.first().copied(),
-            expr: c.expr,
+            expr: c.public,
             answer: answered.then_some(c.answer),
         });
         let mut set = SETS.take();
@@ -2065,10 +2209,13 @@ impl GX {
     }
 
     /// Delete a callable: its calls are made, with nothing to answer,
-    /// next cycle, and its arguments' stored and pending values go.
+    /// next cycle, and its arguments' stored and pending values go. When
+    /// reuse is enabled and the callable's body is eligible, sleep and park
+    /// it for later revival instead of deleting its node graph.
     fn delete_callable(&mut self, id: CallableId, sets: &mut Vec<EmbedderWrite>) {
         if let Some(c) = self.callables.remove(&id) {
-            for call in self.calls.iter_mut().filter(|call| call.expr == c.expr) {
+            self.public_ids.remove(&c.root);
+            for call in self.calls.iter_mut().filter(|call| call.expr == c.public) {
                 call.arg = None
             }
             for w in sets.iter_mut() {
@@ -2079,12 +2226,48 @@ impl GX {
             sets.retain(|w| !matches!(w, EmbedderWrite::Call(set) if set.is_empty()));
             for a in c.args.iter() {
                 self.ctx.rt.forget_writes(*a);
-                self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
             }
-            if let Some(mut n) = self.nodes.remove(&c.expr) {
-                n.delete(&mut self.ctx.view())
+            self.ctx.rt.late.retain(|(_, _, r)| r.root != c.root);
+            self.ctx.rt.late_pollers.retain(|(root, _)| *root != c.root);
+            self.ctx.rt.parked_boundaries.retain(|(root, _)| *root != c.root);
+            self.ctx.rt.updated.remove(&c.root);
+            let Some(mut n) = self.nodes.remove(&c.root) else {
+                for a in c.args.iter() {
+                    self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
+                }
+                self.ctx.cx.fusion.forget_failures(c.root);
+                return;
+            };
+            let can_park = self.ctx.control.callable_reuse()
+                && !self.ctx.control.exited()
+                && !self.ctx.control.interrupted()
+                && self
+                    .ctx
+                    .cx
+                    .lambda_defs
+                    .get(&c.lambda)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .is_some_and(|lb| !lb.env.load.is_retired())
+                && park::can_park_callable(&n, &self.ctx.cx);
+            if can_park {
+                n.sleep(&mut self.ctx.view());
+                for a in c.args.iter() {
+                    let var = self.ctx.rt.var_of(*a);
+                    self.ctx.rt.store_put(var, Some((TagValue::phantom(), Stamp::NEVER)));
+                }
+                self.ctx.rt.parked_roots.insert(c.root);
+                self.ctx.cx.fusion.forget_failure_stats(c.root);
+                let lid = c.lambda;
+                let ctx = &mut *self.ctx;
+                self.parked.push(lid, c, n, |ev_c, ev_n| evict_entry(ctx, ev_c, ev_n));
+                ctx.control.set_has_parked(!self.parked.is_empty());
+            } else {
+                for a in c.args.iter() {
+                    self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
+                }
+                n.delete(&mut self.ctx.view());
+                self.ctx.cx.fusion.forget_failures(c.root);
             }
-            self.ctx.cx.fusion.forget_failures(c.expr);
         }
     }
 
@@ -2136,6 +2319,7 @@ impl GX {
         if self.ctx.control.interrupted() {
             return;
         }
+        self.clear_parked();
         self.debug.fail_pending_exited();
         while !self.ctx.control.interrupted() {
             sets.clear();

@@ -81,6 +81,10 @@ impl Apply for FilterErr {
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.out.clear();
     }
+
+    fn can_park(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -153,6 +157,10 @@ impl Apply for Once {
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.val = false;
         self.out = TagValue::phantom();
+    }
+
+    fn can_park(&self) -> bool {
+        true
     }
 }
 
@@ -271,6 +279,10 @@ impl<const TAKE: bool> Apply for Counted<TAKE> {
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.n = None;
         self.out.clear();
+    }
+
+    fn can_park(&self) -> bool {
+        true
     }
 }
 
@@ -629,6 +641,10 @@ impl Apply for Hold {
         self.triggered = 0;
         self.current = None;
         self.out = TagValue::phantom();
+    }
+
+    fn can_park(&self) -> bool {
+        true
     }
 }
 
@@ -1025,6 +1041,10 @@ impl Apply for Count {
         self.count = 0;
         self.out.clear();
     }
+
+    fn can_park(&self) -> bool {
+        true
+    }
 }
 
 /// The last value, as compared; the output; the argument type when it
@@ -1111,6 +1131,10 @@ impl Apply for Uniq {
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.0 = None;
         self.1 = TagValue::phantom();
+    }
+
+    fn can_park(&self) -> bool {
+        true
     }
 }
 

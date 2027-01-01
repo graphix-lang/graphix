@@ -455,6 +455,7 @@ impl Update for FusedKernel {
             self.run_gen = 0;
             self.bottom_mask.fill(0);
             self.ran = false;
+            self.resident = TagValue::phantom();
         }
         // the feeders are a fork point, as a call's arguments are
         let (tag, mut polled) =
@@ -497,7 +498,7 @@ impl Update for FusedKernel {
         record_fusion_invocation();
         let mut slots: LPooled<Vec<u64>> = LPooled::take();
         // slot 0: the context word
-        let wake = ctx.event.wake() || woke;
+        let wake = ctx.event.wake() || (woke && !ctx.event.born());
         self.run_gen = (self.run_gen + 1) & kernel_abi::CTX_GEN_MASK;
         if self.run_gen == 0 {
             self.run_gen = 1;

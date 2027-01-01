@@ -1126,6 +1126,11 @@ impl Select {
         vec![Because::Of { spec: self.spec.clone(), note, parts }]
     }
 
+    /// Whether this select belongs to the seq machine's world (`RunEvent | SeqStep`).
+    pub(crate) fn is_seq_world(&self) -> bool {
+        seq_world(self.flags)
+    }
+
     /// Why the select has no value: its argument has none, the arm it
     /// holds has none, or no arm is decided.
     pub(crate) fn explain<'a>(&'a self, cx: &mut Explain<'a>, out: &mut Vec<Because>) {

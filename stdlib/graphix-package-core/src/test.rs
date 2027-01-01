@@ -405,3 +405,127 @@ mod order_check_test {
         Ok(())
     }
 }
+
+mod callable_park_core_test {
+    use anyhow::{Context, Result};
+    use arcstr::ArcStr;
+    use enumflags2::BitFlags;
+    use graphix_compiler::{
+        CFlag, Scope,
+        expr::ModPath,
+        rt::{GXEvent, GXHandle},
+    };
+    use netidx_value::{ValArray, Value};
+    use std::time::Duration;
+    use tokio::{sync::mpsc as tmpsc, time::timeout};
+
+    async fn start_core(
+        disable_fusion: bool,
+        reuse: bool,
+    ) -> Result<(GXHandle, tmpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>)>
+    {
+        let (tx, rx) = tmpsc::channel(256);
+        let mut flags = BitFlags::from(CFlag::BindBuiltins);
+        if disable_fusion {
+            flags |= CFlag::FusionDisabled;
+        }
+        let cfg = crate::testing::config(tx, &[&crate::P], vec![], |ctx| {
+            ctx.control.set_callable_reuse(reuse);
+        })?
+        .flags(flags);
+        let ctx = crate::testing::TestCtx::start(cfg).await?;
+        Ok((ctx.rt, rx))
+    }
+
+    async fn lookup(gx: &GXHandle, name: &str) -> Result<Value> {
+        let env = gx.get_env().await?;
+        let r =
+            gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from([name])).await?;
+        r.last.clone().with_context(|| format!("{name} has no value"))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn core_builtins_opt_in_and_rebirth_match_fresh() -> Result<()> {
+        async fn run_case(
+            src: &str,
+            args: &[i64],
+            reuse: bool,
+            no_fuse: bool,
+        ) -> Result<(Vec<Value>, usize)> {
+            let (gx, mut rx) = start_core(no_fuse, reuse).await?;
+            let _m = gx.compile(ArcStr::from(src)).await?;
+            gx.wait_idle().await?;
+            let fv = lookup(&gx, "f").await?;
+            let mut out = Vec::new();
+            let mut parked_between = 0usize;
+            for round in 0..2 {
+                let c = gx.compile_callable(fv.clone()).await?;
+                let ans = c.answer;
+                gx.wait_idle().await?;
+                while rx.try_recv().is_ok() {}
+                for &a in args {
+                    c.call_answered(ValArray::from_iter_exact(
+                        [Value::I64(a)].into_iter(),
+                    ))?;
+                    let v = timeout(Duration::from_secs(5), async {
+                        while let Some(mut b) = rx.recv().await {
+                            for e in b.drain(..) {
+                                if let GXEvent::Updated(id, v) = e
+                                    && id == ans
+                                {
+                                    return Some(v);
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .await?
+                    .context("callable did not answer")?;
+                    out.push(v);
+                }
+                drop(c);
+                gx.wait_idle().await?;
+                if round == 0 {
+                    parked_between = gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?;
+                }
+            }
+            gx.shutdown().await;
+            Ok((out, parked_between))
+        }
+
+        let cases = [
+            ("count", "let f = |c: i64| count(c);", true),
+            ("uniq", "let f = |c: i64| uniq(c / 10);", true),
+            ("once", "let f = |c: i64| once(c);", true),
+            ("take", "let f = |c: i64| take(#n: 2, c);", true),
+            ("skip", "let f = |c: i64| skip(#n: 2, c);", true),
+            (
+                "hold",
+                "let f = |c: i64| hold(#clock: c, select c { 1 => 10, _ => never() });",
+                true,
+            ),
+            ("math_floor", "let f = |c: i64| math::floor(cast<f64>(c)$ + 0.5);", true),
+            ("filter_no_park", "let f = |c: i64| filter(c, |x| x > 1);", false),
+            ("seq_no_park", "let f = |c: i64| seq c { c + 1 };", false),
+        ];
+        for no_fuse in [false, true] {
+            for (name, src, expect_park) in cases {
+                let (fresh, parked_off) =
+                    run_case(src, &[1, 2, 12, 15], false, no_fuse).await?;
+                let (reused, parked_on) =
+                    run_case(src, &[1, 2, 12, 15], true, no_fuse).await?;
+                assert_eq!(parked_off, 0, "{name} parked with reuse off");
+                assert_eq!(
+                    parked_on,
+                    usize::from(expect_park),
+                    "{name} parking mismatch (no_fuse={no_fuse})"
+                );
+                assert_eq!(
+                    fresh, reused,
+                    "{name} revived answer diverged from fresh (no_fuse={no_fuse})"
+                );
+            }
+        }
+        Ok(())
+    }
+}

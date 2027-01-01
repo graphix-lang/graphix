@@ -354,6 +354,7 @@ impl<T: EvalCached, const START: usize, const END: usize> EvalCached
     const ORDER_ARG: Option<usize> = Some(START);
     const ORDERED: bool = T::ORDERED;
     const BUILT: Option<Built> = T::BUILT;
+    const CAN_PARK: bool = T::CAN_PARK;
 
     fn init(
         ctx: &mut CompileCtx,

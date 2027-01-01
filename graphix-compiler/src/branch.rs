@@ -807,9 +807,27 @@ impl<'a> RtView<'a> {
         self.mark_readers_var(self.var_of(id))
     }
 
+    #[inline]
+    fn parked_roots(&self) -> &IntSet<ExprId> {
+        let mut view: &RtView<'_> = self;
+        loop {
+            match view {
+                RtView::Root(r) => return &r.parked_roots,
+                RtView::Fork(f) => view = f.parent(),
+            }
+        }
+    }
+
     fn mark_readers_var(&mut self, var: Var) {
         let cycle = self.cycle();
-        self.each_reader(var, &mut |r| r.mark(cycle))
+        let parked = self.parked_roots();
+        let has_parked = !parked.is_empty();
+        self.each_reader(var, &mut |r| {
+            if has_parked && parked.contains(&r.root) {
+                return;
+            }
+            r.mark(cycle)
+        })
     }
 
     /// Whether `b` was marked this cycle.
@@ -1006,7 +1024,12 @@ impl<'a> RtView<'a> {
         self.store_insert_unmarked(var, tv);
         let cycle = self.cycle();
         let mut elsewhere = false;
+        let parked = self.parked_roots();
+        let has_parked = !parked.is_empty();
         self.each_reader(var, &mut |r| {
+            if has_parked && parked.contains(&r.root) {
+                return;
+            }
             r.mark(cycle);
             if r.root != root {
                 elsewhere = true

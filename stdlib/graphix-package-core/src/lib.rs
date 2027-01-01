@@ -206,6 +206,7 @@ macro_rules! fast_builtin {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Stateless($fast);
             const NAME: &str = $name;
+            const CAN_PARK: bool = true;
             $(const BUILT: Option<::graphix_compiler::arg::Built> = Some($built);)?
 
             fn eval(
@@ -272,6 +273,7 @@ macro_rules! typed_fast_builtin {
             const EFFECT: ::graphix_compiler::effects::Effect =
                 ::graphix_compiler::effects::Effect::Stateless($fast);
             const NAME: &str = $name;
+            const CAN_PARK: bool = true;
             $(const BUILT: Option<::graphix_compiler::arg::Built> = Some($built);)?
 
             fn init(

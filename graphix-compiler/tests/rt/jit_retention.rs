@@ -57,7 +57,9 @@ async fn dropped_definitions_leave_nothing() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_callables_leave_nothing() -> Result<()> {
+    // With reuse off, every compile fuses anew and dropped kernels leave no leak.
     let gx = runtime().await?;
+    gx.control().set_callable_reuse(false);
     let _h = gx.compile(literal!("let h = |x: i64| -> i64 x * 2 + 1")).await?;
     let env = gx.get_env().await?;
     let r = gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["h"])).await?;
@@ -67,7 +69,34 @@ async fn dropped_callables_leave_nothing() -> Result<()> {
         c.call(ValArray::from_iter_exact([Value::I64(i)].into_iter())).await?;
         Ok(())
     })
-    .await
+    .await?;
+    gx.shutdown().await;
+
+    // With reuse on, repeated drop+recompile revives the single fused instance
+    // without growing JIT retention, and dropping the definition evicts it.
+    let gx = runtime().await?;
+    let h_def = gx.compile(literal!("let h = |x: i64| -> i64 x * 2 + 1")).await?;
+    let env = gx.get_env().await?;
+    let r = gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["h"])).await?;
+    let h = r.last.clone().context("h has no value")?;
+    let mut early = 0;
+    for i in 0..300i64 {
+        let c = gx.compile_callable(h.clone()).await?;
+        c.call(ValArray::from_iter_exact([Value::I64(i)].into_iter())).await?;
+        drop(c);
+        gx.wait_idle().await?;
+        if i == 20 {
+            early = gx.fusion_stats().await?.retained;
+        }
+    }
+    let stats = gx.fusion_stats().await?;
+    assert_eq!(stats.fused, 1, "expected 1 compile + 299 revives: {stats:?}");
+    assert!(early > 0 && stats.retained <= early);
+    drop(h_def);
+    gx.wait_idle().await?;
+    assert_eq!(gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?, 0);
+    gx.shutdown().await;
+    Ok(())
 }
 
 /// The live program's next output, after `n` was set.
