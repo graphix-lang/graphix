@@ -842,31 +842,39 @@ fn abstract_retire_epoch_and_emission_forget_noop_and_entry_drop_sweep() {
 }
 
 #[test]
-fn drop_counter_drops_after_record_and_triggers_sweep() {
-    struct OrderProbe {
-        rec: Arc<BodyRecord>,
+fn counted_drop_drops_value_before_incrementing_counter() {
+    struct Probe {
         counter: SArc<AtomicU64>,
-        before: u64,
+        ran: SArc<AtomicU64>,
     }
-    impl Drop for OrderProbe {
+    impl Drop for Probe {
         fn drop(&mut self) {
             assert_eq!(
                 self.counter.load(Ordering::Acquire),
-                self.before,
-                "DropCounter must not bump before preceding record fields drop"
+                0,
+                "CountedDrop must drop its value before incrementing the counter"
             );
-            assert_eq!(Arc::count(&self.rec), 2);
+            self.ran.fetch_add(1, Ordering::Relaxed);
         }
     }
-    struct PinnedOwner {
-        _probe: OrderProbe,
-        _dropped: DropCounter,
-    }
 
+    let counter = SArc::new(AtomicU64::new(0));
+    let ran = SArc::new(AtomicU64::new(0));
+    let owned = CountedDrop::new(
+        Probe { counter: counter.clone(), ran: ran.clone() },
+        counter.clone(),
+    );
+    assert_eq!(owned.ran.load(Ordering::Relaxed), 0);
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+    drop(owned);
+    assert_eq!(ran.load(Ordering::Relaxed), 1);
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn kernel_entry_drop_releases_record_and_triggers_sweep() {
     let mut jit = Jit::new().unwrap();
 
-    // 1. KernelEntry drops its wrapper BodyRecord before DropCounter bumps dropped_entries,
-    //    allowing Jit::sweep(false) to reclaim the record from Generation::loaded.
     let w1 = record(RecordKind::Wrapper, None, vec![]);
     let (ptrs, code) = jit.install(std::slice::from_ref(&w1)).unwrap();
     let entry = KernelEntry::new(&jit.shared.dropped_entries);
@@ -883,19 +891,11 @@ fn drop_counter_drops_after_record_and_triggers_sweep() {
     assert_eq!(jit.retained(), 0);
     assert_eq!(jit.entries.len(), 0);
 
-    // 2. An off-entry owner holding a BodyRecord + trailing DropCounter drops the record
-    //    before incrementing dropped_entries, and Jit::sweep(false) reclaims it.
     let w2 = record(RecordKind::Wrapper, None, vec![]);
     let _ = jit.install(std::slice::from_ref(&w2)).unwrap();
     let before = jit.shared.dropped_entries.load(Ordering::Acquire);
-    let pinned = PinnedOwner {
-        _probe: OrderProbe {
-            rec: w2,
-            counter: jit.shared.dropped_entries.clone(),
-            before,
-        },
-        _dropped: DropCounter::new(&jit.shared.dropped_entries),
-    };
+    let pinned = CountedDrop::new(w2, jit.shared.dropped_entries.clone());
+    assert_eq!(Arc::count(&*pinned), 2);
     assert_eq!(jit.retained(), 1);
     jit.sweep(false);
     assert_eq!(jit.retained(), 1);

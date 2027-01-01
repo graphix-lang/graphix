@@ -50,6 +50,7 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
     collections::BTreeMap,
+    ops::Deref,
     ptr,
     sync::{
         Arc as SArc, OnceLock, Weak,
@@ -407,10 +408,20 @@ impl WrappedKernel {
     }
 }
 
-/// Increments [`EmitShared::dropped_entries`] on drop. Kept as the last field
-/// of [`KernelEntry`] (and any future off-entry owner of a [`BodyRecord`] tree)
-/// so the record drops before the counter advances and [`Jit::sweep`] never
-/// reads the new count while the record is still held.
+/// Increments [`EmitShared::dropped_entries`] on drop. Kept private to
+/// [`CountedDrop`] so every counted owner drops its payload before the
+/// counter advances.
+struct DropCounter(SArc<AtomicU64>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Owns a value and increments [`EmitShared::dropped_entries`] strictly after
+/// the value drops, so [`Jit::sweep`] never reads the new count while a
+/// [`BodyRecord`] tree is still held.
 // CR claude for claude: [risk/low] The count misses code that is freed after it. `drop`
 // runs before the fields go, so a sweep on another thread can read the new count while
 // `wrapper` still holds the record, keep the code, and store the count as swept. And
@@ -439,17 +450,34 @@ impl WrappedKernel {
 // owner type that holds the value and then the counter, with the drop order tested on
 // it once, used for KernelEntry's wrapper here and for what WrappedKernel::pin returns
 // when this merges with main.
-pub(crate) struct DropCounter(SArc<AtomicU64>);
+// 2027-01-01 gemini: Introduced generic CountedDrop<T> (with private DropCounter as its
+// second field after value: T, Deref<Target = T>, and no escape hatch) and changed
+// KernelEntry::wrapper to CountedDrop<OnceLock<Arc<BodyRecord>>> so field order on
+// KernelEntry cannot break drop ordering. Regression:
+// fusion::emit::jit::test::counted_drop_drops_value_before_incrementing_counter
+// (verified empirically to fail when CountedDrop's fields are swapped) and
+// fusion::emit::jit::test::kernel_entry_drop_releases_record_and_triggers_sweep
+// (graphix-compiler/src/fusion/emit/jit/test.rs). Remaining: StandaloneKernel and
+// WrappedKernel::pin live only on origin/main (0578166aa); on merge/rebase with main,
+// have WrappedKernel::pin return CountedDrop<Arc<BodyRecord>> for StandaloneKernel to
+// hold.
+pub(crate) struct CountedDrop<T> {
+    value: T,
+    /// Must remain after `value` so `value` drops before the counter advances.
+    _dropped: DropCounter,
+}
 
-impl DropCounter {
-    pub(crate) fn new(dropped: &SArc<AtomicU64>) -> Self {
-        Self(dropped.clone())
+impl<T> CountedDrop<T> {
+    pub(crate) fn new(value: T, dropped: SArc<AtomicU64>) -> Self {
+        Self { value, _dropped: DropCounter(dropped) }
     }
 }
 
-impl Drop for DropCounter {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Release);
+impl<T> Deref for CountedDrop<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
 
@@ -462,9 +490,7 @@ pub(crate) struct KernelEntry {
     code: Mutex<Option<Arc<CodeOwner>>>,
     /// The wrapper's record, and through it the region's bodies: what an
     /// image writes for this kernel and a relocation installs.
-    wrapper: OnceLock<Arc<BodyRecord>>,
-    /// Must remain the last field so `wrapper` drops before the counter bumps.
-    _dropped: DropCounter,
+    wrapper: CountedDrop<OnceLock<Arc<BodyRecord>>>,
 }
 
 impl KernelEntry {
@@ -472,8 +498,7 @@ impl KernelEntry {
         SArc::new(Self {
             fn_ptr: AtomicPtr::new(ptr::null_mut()),
             code: Mutex::new(None),
-            wrapper: OnceLock::new(),
-            _dropped: DropCounter::new(dropped),
+            wrapper: CountedDrop::new(OnceLock::new(), dropped.clone()),
         })
     }
 

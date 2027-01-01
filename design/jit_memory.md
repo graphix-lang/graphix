@@ -36,7 +36,7 @@ After each full link, `FusionCtx::link` forgets the following:
 A region's parent record lives only through its batch. After forgetting,
 `Jit::sweep` scans the generation's `loaded` map (dropping every record
 nothing else holds) and prunes dead weak entries only when a kernel was
-evicted or a `KernelEntry` (or other `DropCounter` holder) dropped since
+evicted or a `KernelEntry` (or other `CountedDrop` owner) dropped since
 the last sweep; when neither happened, the scan is skipped.
 `FusionStats::retained` counts what is left.
 
