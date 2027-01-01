@@ -259,3 +259,86 @@ fn env_decode_preserves_all_binder_variants_and_mutability() {
             && !lookup("meth").mutable
     );
 }
+
+#[test]
+fn lexical_decode_shared_typedef_nodes_stay_unseeded_and_seed() {
+    use crate::expr::{TypeDefBody, parser::parse_type};
+
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let pos = SourcePosition::default();
+    let ori = Arc::new(Origin::default());
+    env.deftype(
+        &root,
+        "A",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(parse_type("i64").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
+    env.deftype(
+        &root,
+        "U",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(parse_type("A").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori,
+    )
+    .unwrap();
+
+    let (a, b, empty) = (env.lexical.clone(), env.lexical.clone(), Lexical::default());
+    let mut enc = ImageEncoder::new();
+    let measured = EncodeImage::with(&mut enc, || {
+        super::lexical_len(&a) + super::lexical_len(&b) + super::lexical_len(&empty)
+    });
+    let mut buf = EncodeImage::with(&mut enc, || {
+        let mut buf = ImageBuf::with_capacity(measured);
+        super::lexical_encode(&a, &mut buf).unwrap();
+        super::lexical_encode(&b, &mut buf).unwrap();
+        super::lexical_encode(&empty, &mut buf).unwrap();
+        buf
+    });
+    assert_eq!(buf.len(), measured);
+    let offsets = enc.finish(&mut buf);
+    let image = buf.freeze();
+
+    let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
+    let (x, y, z) = DecodeImage::with(&mut dec, || {
+        let mut s = &image[..measured];
+        let x = super::lexical_decode(&mut s).unwrap();
+        let y = super::lexical_decode(&mut s).unwrap();
+        let z = super::lexical_decode(&mut s).unwrap();
+        assert!(!s.has_remaining());
+        (x, y, z)
+    });
+
+    assert!(z.typedefs_seeded.load(Ordering::Relaxed));
+    for lex in [&x, &y] {
+        let td = lex.typedefs.get(&root).unwrap().get("U").unwrap();
+        assert!(!td.seeded.load(Ordering::Relaxed));
+        assert!(!lex.typedefs_seeded.load(Ordering::Relaxed));
+        let Type::Ref(tr) = td.typ() else { panic!("expected Ref, got {}", td.typ()) };
+        assert!(tr.resolved().is_none());
+    }
+
+    let mut env_y = Env::default();
+    env_y.lexical = y;
+    env_y.seed_typedef_refs();
+    assert!(env_y.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    let td_y = env_y.lexical.typedefs.get(&root).unwrap().get("U").unwrap();
+    assert!(td_y.seeded.load(Ordering::Relaxed));
+    let Type::Ref(tr) = td_y.typ() else { panic!("expected Ref, got {}", td_y.typ()) };
+    assert!(tr.resolved().is_some());
+
+    let mut env_x = Env::default();
+    env_x.lexical = x;
+    env_x.seed_typedef_refs();
+    assert!(env_x.lexical.typedefs_seeded.load(Ordering::Relaxed));
+}

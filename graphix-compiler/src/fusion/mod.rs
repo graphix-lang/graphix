@@ -1137,13 +1137,14 @@ impl FusionCtx {
         self.with_jit(emit::Jit::link);
         match self.emission.get_mut() {
             EmissionSlot::Root(Some(em)) => {
-                em.forget(&self.dead, &self.dead_handlers, &self.dead_tops, true);
+                let evicted =
+                    em.forget(&self.dead, &self.dead_handlers, &self.dead_tops, true);
                 self.dead.clear();
                 self.dead_handlers.clear();
                 self.dead_tops.clear();
                 let mut jit = self.jit.lock();
                 if let JitSlot::Built(jit) = &mut *jit {
-                    jit.sweep();
+                    jit.sweep(evicted);
                 }
             }
             EmissionSlot::Root(None) => {
@@ -1152,7 +1153,7 @@ impl FusionCtx {
                 self.dead_tops.clear();
                 let mut jit = self.jit.lock();
                 if let JitSlot::Built(jit) = &mut *jit {
-                    jit.sweep();
+                    jit.sweep(false);
                 }
             }
             // CR claude for claude: [bug/low] A forked evaluation branch that binds a
@@ -1249,12 +1250,15 @@ impl FusionCtx {
                 let dead = std::mem::take(&mut self.dead);
                 let dead_handlers = std::mem::take(&mut self.dead_handlers);
                 let dead_tops = std::mem::take(&mut self.dead_tops);
-                if let EmissionSlot::Root(Some(em)) = self.emission.get_mut() {
-                    let evict_scoped = em.pending_is_empty();
-                    em.forget(&dead, &dead_handlers, &dead_tops, evict_scoped);
-                }
+                let evicted =
+                    if let EmissionSlot::Root(Some(em)) = self.emission.get_mut() {
+                        let evict_scoped = em.pending_is_empty();
+                        em.forget(&dead, &dead_handlers, &dead_tops, evict_scoped)
+                    } else {
+                        false
+                    };
                 if let JitSlot::Built(jit) = &mut *self.jit.lock() {
-                    jit.sweep();
+                    jit.sweep(evicted);
                 }
             }
         }

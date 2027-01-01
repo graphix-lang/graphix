@@ -435,6 +435,7 @@ pub(crate) fn lexical_len(lex: &Lexical) -> usize {
         binds,
         modules,
         typedefs,
+        typedefs_seeded: _,
         traits,
         block_names,
         load: _,
@@ -455,6 +456,7 @@ pub fn lexical_encode(lex: &Lexical, buf: &mut impl BufMut) -> Result<(), PackEr
         binds,
         modules,
         typedefs,
+        typedefs_seeded: _,
         traits,
         block_names,
         load,
@@ -482,14 +484,19 @@ pub fn lexical_encode(lex: &Lexical, buf: &mut impl BufMut) -> Result<(), PackEr
 
 #[doc(hidden)]
 pub fn lexical_decode(buf: &mut impl Buf) -> Result<Lexical, PackError> {
+    let binds = nested_decode(buf, &|_, _| ())?;
+    let modules = SharedSet::decode(buf)?.0;
+    let typedefs = nested_decode(buf, &|name, td: &TypeDef| {
+        if let crate::typ::Type::Abstract { id, .. } = td.def.typ() {
+            id.named(name);
+        }
+    })?;
+    let typedefs_seeded = Arc::new(AtomicBool::new(typedefs.is_empty()));
     Ok(Lexical {
-        binds: nested_decode(buf, &|_, _| ())?,
-        modules: SharedSet::decode(buf)?.0,
-        typedefs: nested_decode(buf, &|name, td: &TypeDef| {
-            if let crate::typ::Type::Abstract { id, .. } = td.def.typ() {
-                id.named(name);
-            }
-        })?,
+        binds,
+        modules,
+        typedefs,
+        typedefs_seeded,
         traits: nested_decode(buf, &|_, _| ())?,
         block_names: shared_map::map_decode(buf, &mut |buf| {
             let scope = ModPath::decode(buf)?;

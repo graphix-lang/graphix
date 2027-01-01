@@ -84,3 +84,130 @@ async fn held_runtime_does_not_poll_watch_channel() -> Result<()> {
     gx.shutdown().await;
     Ok(())
 }
+
+/// Compiling a callable visits as many map entries beside 5 unrelated
+/// definitions as beside 300, and leaves no `Type::TVar` in the context's maps
+/// or in the callable's nodes.
+#[tokio::test(flavor = "current_thread")]
+async fn compile_callable_zonk_cost_is_o1_and_leaves_no_tvars() -> Result<()> {
+    use std::fmt::Write as _;
+
+    async fn measure_for(
+        unrelated: usize,
+        disable_fusion: bool,
+    ) -> Result<Vec<(&'static str, usize)>> {
+        let ctx = GXRt::new_state()?;
+        let (tx, mut rx) = tmpsc::channel(256);
+        let mut flags = BitFlags::from(CFlag::BindBuiltins);
+        if disable_fusion {
+            flags |= CFlag::FusionDisabled;
+        }
+        let gx = GXConfig::builder(ctx, tx).flags(flags).build()?.start().await?;
+
+        let mut src = String::new();
+        for i in 0..unrelated {
+            writeln!(src, "let u{i} = |x: i64| -> i64 {{ let a = x + {i}; a * 2 }};")?;
+        }
+        writeln!(
+            src,
+            "trait Sh {{ val sh: fn(self) -> i64 }};\n\
+             impl Sh for i64 {{ let sh = |x| x * 10 }};\n\
+             impl Sh for string {{ let sh = |s| 99 }};\n\
+             let mut acc: i64 = 0;\n\
+             let simple = |x: i64| -> i64 x + 1;\n\
+             let contra = |v| {{ acc <- v; acc }};\n\
+             let nested_poly = |x: i64| {{ let id = |a| a; (id(x), id(\"ok\")) }};\n\
+             let defaulted = |#d = {{ let k = 10; let g = |y: i64| -> i64 y + k; g(5) }}, x: i64| -> i64 x + d;\n\
+             let union_trait = |x: [i64, string]| Sh::sh(x);\n\
+             let byref_cell = |x: i64| {{ let r = &mut (x + 1); *r }};\n\
+             let rec countdown = |#step = 1, n: i64| -> i64 select n {{ 0 => 0, _ => countdown(n - step) }};\n\
+             let with_catch = |x: [i64, null]| {{ let mut caught = 0; catch(e) caught <- e ~ 1; x? + 1 }};\n\
+             let mk = |k: i64| |x: i64| -> i64 x + k;\n\
+             let from_factory = mk(10);"
+        )?;
+        let _m = gx.compile(ArcStr::from(src)).await?;
+        let env = gx.get_env().await?;
+
+        let cases: &[(&'static str, Value, Value)] = &[
+            ("simple", Value::I64(4), Value::I64(5)),
+            ("contra", Value::I64(7), Value::I64(7)),
+            (
+                "nested_poly",
+                Value::I64(3),
+                crate::rep::tuple([Value::I64(3), Value::String(literal!("ok"))]),
+            ),
+            ("defaulted", Value::I64(2), Value::I64(17)),
+            ("union_trait", Value::I64(6), Value::I64(60)),
+            ("byref_cell", Value::I64(9), Value::I64(10)),
+            ("countdown", Value::I64(3), Value::I64(0)),
+            ("with_catch", Value::I64(4), Value::I64(5)),
+            ("from_factory", Value::I64(8), Value::I64(18)),
+        ];
+
+        let mut counts = Vec::with_capacity(cases.len());
+        let mut held = Vec::with_capacity(cases.len());
+        for &(name, ref arg, ref expected) in cases {
+            let r = gx
+                .compile_ref_by_name(&env, &Scope::root(), &ModPath::from([name]))
+                .await?;
+            let fv = r.last.clone().with_context(|| format!("{name} has no value"))?;
+            crate::input::ZONK_MAP_ENTRIES.with(|n| n.set(0));
+            let c = gx.compile_callable(fv).await?;
+            let zonked = crate::input::ZONK_MAP_ENTRIES.with(|n| n.get());
+            counts.push((name, zonked));
+            assert!(
+                !crate::typ::Type::Fn(crate::TypArc::new(c.typ.clone())).has_tvar(),
+                "callable `{name}` ftype retained a TVar: {:?}",
+                c.typ
+            );
+            // Verify zero TVars survive in any context map.
+            gx.with_ctx(|ctx| {
+                crate::input::assert_maps_zonked_since(
+                    &ctx.cx,
+                    BindId::from_inner(0),
+                    crate::LambdaId::from_inner(0),
+                );
+            })
+            .await?;
+            gx.wait_settled().await?;
+            while rx.try_recv().is_ok() {}
+            c.call(ValArray::from_iter_exact([arg.clone()].into_iter())).await?;
+            let cid = c.expr;
+            let got = timeout(Duration::from_secs(5), async {
+                while let Some(mut b) = rx.recv().await {
+                    for e in b.drain(..) {
+                        if let GXEvent::Updated(id, v) = e
+                            && id == cid
+                        {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
+            })
+            .await?
+            .with_context(|| format!("{name} callable did not answer"))?;
+            assert_eq!(&got, expected, "unexpected answer for callable `{name}`");
+            held.push(c);
+        }
+        drop(held);
+        gx.wait_settled().await?;
+        gx.shutdown().await;
+        Ok(counts)
+    }
+
+    for disable_fusion in [false, true] {
+        let small = measure_for(5, disable_fusion).await?;
+        let large = measure_for(300, disable_fusion).await?;
+        assert_eq!(small.len(), large.len());
+        for ((name_s, cnt_s), (name_l, cnt_l)) in small.iter().zip(large.iter()) {
+            assert_eq!(name_s, name_l);
+            assert_eq!(
+                cnt_s, cnt_l,
+                "compile_callable zonk work for `{name_s}` (fusion_disabled={disable_fusion}) \
+                 scaled with unrelated defs: small={cnt_s}, large={cnt_l}"
+            );
+        }
+    }
+    Ok(())
+}

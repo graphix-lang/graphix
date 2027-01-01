@@ -568,4 +568,52 @@ mod late_fires_tests {
         });
         assert!(audit3.effects.iter().any(|e| *e == "late_poller"));
     }
+
+    #[test]
+    fn def_assertions_indexed_by_lambda_and_unpassed_pure() {
+        let mut a = DefAssertions::default();
+        let l1 = LambdaId::new();
+        let l2 = LambdaId::new();
+        let spec = node::NOP.as_ref().clone();
+
+        a.push(DefAssertion {
+            id: l1,
+            kind: DefAssertionKind::Pure,
+            spec: spec.clone(),
+            flags: BitFlags::empty(),
+            said: false,
+        });
+        a.push(DefAssertion {
+            id: l1,
+            kind: DefAssertionKind::Sync,
+            spec: spec.clone(),
+            flags: BitFlags::empty(),
+            said: false,
+        });
+        assert_eq!(a.for_lambda(l1).len(), 2);
+        assert_eq!(a.unpassed_pure().count(), 1);
+        let pure_id = *a.unpassed_pure().next().unwrap();
+
+        let mut fork = a.fork();
+        fork.push(DefAssertion {
+            id: l2,
+            kind: DefAssertionKind::Pure,
+            spec,
+            flags: BitFlags::empty(),
+            said: false,
+        });
+        fork.mark_pure_passed(&pure_id);
+        a.join(fork);
+
+        assert_eq!(a.for_lambda(l1).len(), 2);
+        assert_eq!(a.for_lambda(l2).len(), 1);
+        assert_eq!(a.unpassed_pure().count(), 1);
+        let l2_pure = a.for_lambda(l2)[0];
+        assert_eq!(*a.unpassed_pure().next().unwrap(), l2_pure);
+
+        a.remove_for_lambda(l2);
+        assert!(a.for_lambda(l2).is_empty());
+        assert_eq!(a.unpassed_pure().count(), 0);
+        assert_eq!(a.iter().count(), 2);
+    }
 }

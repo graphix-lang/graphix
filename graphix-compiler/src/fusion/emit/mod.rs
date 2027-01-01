@@ -47,7 +47,7 @@ pub use self::call::CompositeSource;
 pub(crate) use self::call::{Called, emit_builtin_call_node, emit_lambda_call_node};
 pub(crate) use self::flow::{QopSink, emit_block_node, emit_qop_node};
 pub(crate) use self::jit::{
-    CodeOwner, Emission, Pending, Records, RegionError, WrapperFn,
+    CodeOwner, CountedDrop, Emission, Pending, Records, RegionError, WrapperFn,
     compile_kernel_with_callees_direct,
 };
 pub use self::jit::{

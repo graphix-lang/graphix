@@ -30,11 +30,15 @@ After each full link, `FusionCtx::link` forgets the following:
 - the definition's kernels and their cached bodies. A live body that
   calls one keeps the callee's code through its own record tree;
 - the evicted bodies' records;
-- `Names`, down to the cached bodies' ids.
+- `Names`, pruning newly minted ids from `pruned_up_to` down to the
+  cached bodies' ids (and removing evicted bodies' ids directly).
 
-A region's parent record lives only through its batch. Each link also
-sweeps from the generation's `loaded` map every record that nothing
-else holds. `FusionStats::retained` counts what is left.
+A region's parent record lives only through its batch. After forgetting,
+`Jit::sweep` scans the generation's `loaded` map (dropping every record
+nothing else holds) and prunes dead weak entries only when a kernel was
+evicted or a `KernelEntry` (or other `CountedDrop` owner) dropped since
+the last sweep; when neither happened, the scan is skipped.
+`FusionStats::retained` counts what is left.
 
 The memory eviction cannot reach is the generation's own:
 
@@ -80,15 +84,17 @@ A [`StandaloneKernel`](../graphix-compiler/src/fusion/standalone.rs) compiles
 a pure Graphix function for execution off the Graphix runtime thread (such as
 `audio::effect::custom` running inside Kira's real-time audio callback) without
 an `ExecCtx`. Instead of holding a movable `KernelEntry`, it pins the finalized
-`(WrapperFn, Arc<CodeOwner>, Arc<BodyRecord>)` tuple via `WrappedKernel::pin`
-and drops the entry. `Jit::relocate` never moves it, and the generation's
+`(WrapperFn, Arc<CodeOwner>, CountedDrop<Arc<BodyRecord>>)` tuple via
+`WrappedKernel::pin` and drops the entry. Its own drop counts as an entry's does, so
+the next sweep frees its code. `Jit::relocate` never moves it, and the generation's
 `CodeOwner` (along with every constant owned by the wrapper `BodyRecord` tree)
 stays alive until the last `StandaloneKernel` using it drops. Pure-record
 validation rejects `KernelConst::IoSite`, `KernelConst::QopSite`, abstract
 value hooks (`meets_abstract`), and varying captures before pinning.
 
 Pin: `graphix-compiler/src/fusion/standalone.rs`
-(`standalone_kernel_runs_off_thread_and_survives_relocation`).
+(`standalone_kernel_runs_off_thread_and_survives_relocation`,
+`dropping_a_standalone_kernel_frees_its_code`).
 
 ### The entry
 
@@ -101,8 +107,8 @@ relocation installs.
   shared by its clones (collection slots take the prototype's).
 - The hot path is one `Acquire` load of the pointer.
 - The `Jit` keeps a `std::sync::Weak` to every entry it set, pruned of
-  dead ones at each link. That is how a relocation finds the
-  survivors.
+  dead ones when `Jit::sweep` scans (after an eviction or drop) and
+  before relocation. That is how a relocation finds the survivors.
 
 ### The mark
 
@@ -125,7 +131,9 @@ A relocation is marked when either holds:
 - the current generation is mostly dead: its committed arena is at
   least 4MB and its live code (the code bytes of its `loaded` records,
   kept up to date at load and sweep) is under a quarter of that. This
-  is checked after each link's sweep (`Jit::forget`).
+  is checked on every `Jit::sweep` (after every link, even when no
+  eviction or drop occurred and the `loaded` scan is skipped, since
+  links alone commit pages).
 
 The quarter keeps the cost amortized. A relocation copies the live
 bytes, and at most a quarter of what was committed is live, so every
@@ -214,8 +222,8 @@ size while a fresh one cannot hold the batch; a
   its record and its entry repointed, so the old module drops. No movable
   `KernelEntry` runs outside a cycle's update pass, and a `FusedKernel`
   reads its entry at each call (`design/jit_memory.md`); off-thread
-  consumers (`fusion::standalone::StandaloneKernel`) pin `(WrapperFn,
-  Arc<CodeOwner>, Arc<BodyRecord>)` directly so relocation never unmaps
+  consumers (`fusion::standalone::StandaloneKernel`) pin their
+  code and its records directly so relocation never unmaps
   code still executing off-thread. Pins:
   `graphix-compiler/tests/rt/jit_retention.rs`,
   `graphix-shell/tests/shell/jit_arena_rotation.rs`,

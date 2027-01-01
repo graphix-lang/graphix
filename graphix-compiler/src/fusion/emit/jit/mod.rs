@@ -51,10 +51,11 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
     collections::BTreeMap,
+    ops::Deref,
     ptr,
     sync::{
         Arc as SArc, OnceLock, Weak,
-        atomic::{AtomicPtr, AtomicUsize, Ordering},
+        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use triomphe::Arc;
@@ -408,6 +409,45 @@ impl WrappedKernel {
     }
 }
 
+/// Increments [`EmitShared::dropped_entries`] on drop. Kept private to
+/// [`CountedDrop`] so every counted owner drops its payload before the
+/// counter advances.
+struct DropCounter(SArc<AtomicU64>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Owns a value and increments [`EmitShared::dropped_entries`] strictly after
+/// the value drops, so [`Jit::sweep`] never reads the new count while a
+/// [`BodyRecord`] tree is still held.
+pub(crate) struct CountedDrop<T> {
+    value: T,
+    /// Must remain after `value` so `value` drops before the counter advances.
+    dropped: DropCounter,
+}
+
+impl<T> CountedDrop<T> {
+    pub(crate) fn new(value: T, dropped: SArc<AtomicU64>) -> Self {
+        Self { value, dropped: DropCounter(dropped) }
+    }
+
+    /// An owner of `value` whose drop is counted where this one's is.
+    fn beside<U>(&self, value: U) -> CountedDrop<U> {
+        CountedDrop::new(value, self.dropped.0.clone())
+    }
+}
+
+impl<T> Deref for CountedDrop<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
 /// A region's entry point: placed when its pass links, moved by a
 /// relocation at a cycle's start (`design/jit_memory.md`).
 pub(crate) struct KernelEntry {
@@ -417,15 +457,15 @@ pub(crate) struct KernelEntry {
     code: Mutex<Option<Arc<CodeOwner>>>,
     /// The wrapper's record, and through it the region's bodies: what an
     /// image writes for this kernel and a relocation installs.
-    wrapper: OnceLock<Arc<BodyRecord>>,
+    wrapper: CountedDrop<OnceLock<Arc<BodyRecord>>>,
 }
 
 impl KernelEntry {
-    fn new() -> SArc<Self> {
+    fn new(dropped: &SArc<AtomicU64>) -> SArc<Self> {
         SArc::new(Self {
             fn_ptr: AtomicPtr::new(ptr::null_mut()),
             code: Mutex::new(None),
-            wrapper: OnceLock::new(),
+            wrapper: CountedDrop::new(OnceLock::new(), dropped.clone()),
         })
     }
 
@@ -463,7 +503,9 @@ impl WrappedKernel {
 
     /// Pin this kernel's machine code and record tree so it can execute safely
     /// off the Graphix thread even after `Jit::relocate` retires this generation.
-    pub(crate) fn pin(&self) -> (WrapperFn, Arc<CodeOwner>, Arc<BodyRecord>) {
+    pub(crate) fn pin(
+        &self,
+    ) -> (WrapperFn, Arc<CodeOwner>, CountedDrop<Arc<BodyRecord>>) {
         let code = self
             .entry
             .code
@@ -471,7 +513,7 @@ impl WrappedKernel {
             .clone()
             .expect("a kernel pins after its fusion pass links");
         let fn_ptr = unsafe { self.fn_ptr() };
-        let wrapper = self.wrapper().clone();
+        let wrapper = self.entry.wrapper.beside(self.wrapper().clone());
         (fn_ptr, code, wrapper)
     }
 }
@@ -503,6 +545,8 @@ pub struct Jit {
     relocate: bool,
     /// What every live generation's arena has committed.
     committed: SArc<AtomicUsize>,
+    /// Value of `shared.dropped_entries` at the last [`Self::sweep`].
+    swept_dropped: u64,
 }
 
 /// A batch whose functions compile on threads of their own.
@@ -534,6 +578,7 @@ impl Jit {
             entries: Vec::new(),
             relocate: false,
             committed,
+            swept_dropped: 0,
         })
     }
 
@@ -830,12 +875,16 @@ impl Jit {
     }
 
     /// Drop the code no kernel or emission record reaches.
-    pub(crate) fn sweep(&mut self) {
-        if let Some(g) = &mut self.generation {
-            g.sweep();
-            self.relocate |= g.mostly_dead();
+    pub(crate) fn sweep(&mut self, evicted: bool) {
+        let dropped = self.shared.dropped_entries.load(Ordering::Acquire);
+        if evicted || dropped != self.swept_dropped {
+            self.swept_dropped = dropped;
+            if let Some(g) = &mut self.generation {
+                g.sweep();
+            }
+            self.entries.retain(|e| e.strong_count() > 0);
         }
-        self.entries.retain(|e| e.strong_count() > 0);
+        self.relocate |= self.generation.as_ref().is_some_and(Generation::mostly_dead);
     }
 
     /// What every live generation's arena has committed.
@@ -901,7 +950,7 @@ impl Jit {
             &slot_table_words,
             &state_self_blocks,
         )?;
-        let entry = KernelEntry::new();
+        let entry = KernelEntry::new(&self.shared.dropped_entries);
         self.restored.push((wrapper.clone(), entry.clone()));
         Ok(WrappedKernel {
             entry,

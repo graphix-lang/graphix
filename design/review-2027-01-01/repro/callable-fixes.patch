@@ -1,0 +1,61 @@
+--- a/graphix-compiler/src/fusion/emit/jit/mod.rs
++++ b/graphix-compiler/src/fusion/emit/jit/mod.rs
+@@ -845,15 +845,14 @@
+     /// Drop the code no kernel or emission record reaches.
+     pub(crate) fn sweep(&mut self, evicted: bool) {
+         let dropped = self.shared.dropped_entries.load(Ordering::Acquire);
+-        if !evicted && dropped == self.swept_dropped {
+-            return;
++        if evicted || dropped != self.swept_dropped {
++            self.swept_dropped = dropped;
++            if let Some(g) = &mut self.generation {
++                g.sweep();
++            }
++            self.entries.retain(|e| e.strong_count() > 0);
+         }
+-        self.swept_dropped = dropped;
+-        if let Some(g) = &mut self.generation {
+-            g.sweep();
+-            self.relocate |= g.mostly_dead();
+-        }
+-        self.entries.retain(|e| e.strong_count() > 0);
++        self.relocate |= self.generation.as_ref().is_some_and(Generation::mostly_dead);
+     }
+ 
+     /// What every live generation's arena has committed.
+--- a/graphix-types/src/typ/zonk.rs
++++ b/graphix-types/src/typ/zonk.rs
+@@ -98,7 +98,7 @@
+ /// definition tables.
+ pub struct ZonkMemo {
+     cells: LPooled<AHashMap<usize, Option<Type>>>,
+-    nodes: LPooled<AHashMap<NodeKey, Option<Type>>>,
++    nodes: LPooled<AHashMap<NodeKey, (Option<Type>, bool)>>,
+     schemes: LPooled<SchemeRemapMap>,
+     /// Pin source allocations whose raw addresses are keyed in `nodes`/`schemes`
+     /// so pointer reuse (ABA) cannot collide within one zonk pass.
+@@ -485,8 +485,9 @@
+             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
+             t => {
+                 if let Some(key) = t.part_key()
+-                    && let Some(cached) = self.nodes.get(&key)
++                    && let Some((cached, unbound)) = self.nodes.get(&key)
+                 {
++                    self.unbound_seen += u64::from(*unbound);
+                     return cached.clone();
+                 }
+                 let my_depth = self.visiting.len();
+@@ -496,11 +497,11 @@
+                 let child_cycle = self.cycle_to;
+                 self.cycle_to = prev.min(child_cycle);
+                 if child_cycle >= my_depth
+-                    && (out.is_some() || self.unbound_seen == before_unbound)
+                     && let Some(key) = t.part_key()
+                 {
++                    let unbound = self.unbound_seen > before_unbound;
+                     self.pinned_types.push(t.clone());
+-                    self.nodes.insert(key, out.clone());
++                    self.nodes.insert(key, (out.clone(), unbound));
+                 }
+                 out
+             }

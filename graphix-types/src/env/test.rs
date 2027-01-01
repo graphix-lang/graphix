@@ -2188,3 +2188,111 @@ fn root_uses_do_not_pin_globs_or_installed_vecs_during_active_input() {
     );
     env.leave_input(o2);
 }
+
+#[test]
+fn seed_typedef_refs_dirty_flag_and_clone_isolation() {
+    let root = ModPath::root();
+    let mut env = Env::default();
+    let pos = SourcePosition::default();
+    let ori = Arc::new(Origin::default());
+
+    env.deftype(
+        &root,
+        "A",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(parse_type("i64").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
+    assert!(!env.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    env.seed_typedef_refs();
+    assert!(env.lexical.typedefs_seeded.load(Ordering::Relaxed));
+
+    // Defining a new typedef on a clone must dirty only that clone, leaving
+    // the original's seeded flag intact.
+    let mut fork = env.clone();
+    fork.deftype(
+        &root,
+        "B",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(parse_type("A").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
+    assert!(env.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    assert!(!fork.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    fork.seed_typedef_refs();
+    assert!(fork.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    assert!(
+        fork.lexical
+            .typedefs
+            .get(&root)
+            .unwrap()
+            .get("B")
+            .unwrap()
+            .seeded
+            .load(Ordering::Relaxed)
+    );
+
+    // Block-scoped typedef marks BlockTypes dirty until seeded.
+    let block = ModPath::from([CompactString::const_new("#do1")]);
+    let _ = env
+        .deftype_in_block(
+            &block,
+            "Blk",
+            Arc::from_iter([]),
+            &TypeDefBody::Alias(parse_type("A").unwrap()),
+            pos,
+            pos,
+            ori,
+        )
+        .unwrap();
+    assert!(!env.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    env.seed_typedef_refs();
+    assert!(env.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    assert!(
+        env.lexical
+            .typedefs
+            .get(&block)
+            .unwrap()
+            .get("Blk")
+            .unwrap()
+            .seeded
+            .load(Ordering::Relaxed)
+    );
+
+    // Removing an unseeded typedef from a clone and seeding the clone must not
+    // mark the original env seeded while its copy still holds that typedef.
+    let mut base = Env::default();
+    let ori2 = Arc::new(Origin::default());
+    base.deftype(
+        &root,
+        "Unseeded",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(parse_type("Missing").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori2,
+    )
+    .unwrap();
+    assert!(!base.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    let mut trimmed = base.clone();
+    trimmed.undeftype(&root, "Unseeded");
+    trimmed.seed_typedef_refs();
+    assert!(trimmed.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    assert!(!base.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    let iface = base.interface_view(&root, |_| true, |_| true, |_| false, |_| true);
+    iface.seed_typedef_refs();
+    assert!(iface.lexical.typedefs_seeded.load(Ordering::Relaxed));
+    assert!(!base.lexical.typedefs_seeded.load(Ordering::Relaxed));
+}

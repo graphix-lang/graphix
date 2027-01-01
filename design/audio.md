@@ -126,8 +126,8 @@ directly on Kira's audio thread with no `ExecCtx`:
     `BuildOnlyRefusal`.
 - **Off-thread execution.** `StandaloneKernel::compile` fuses the callback
   into a self-contained kernel, repeats the purity and `var_varies` checks,
-  snapshots constant captures once, and pins `(WrapperFn, Arc<CodeOwner>,
-  Arc<BodyRecord>)` so `Jit::relocate` never unmaps code running on the audio
+  snapshots constant captures once, and pins its code
+  and records so `Jit::relocate` never unmaps code running on the audio
   thread (`design/jit_memory.md`). `with_batch` installs the kernel's cloned
   `Env` and disables parallel loop forking for the audio block.
 - **Stated JIT exception (`design/strict_fusion.md`).** Because the node-walk

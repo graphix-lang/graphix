@@ -8,7 +8,7 @@ use crate::{
     expr::{Expr, ExprId},
     fusion::{
         self, FusionAttempt,
-        emit::{BodyRecord, CodeOwner, KernelConst, WrapperFn},
+        emit::{BodyRecord, CodeOwner, CountedDrop, KernelConst, WrapperFn},
         emit_helpers::{
             self, SELF_BLOCK_GEN, TagValue, free_self_block_tree, free_slot_chain,
             reclaim_self_block_tree, reclaim_slot_chain,
@@ -70,7 +70,7 @@ enum SlotSource {
 pub struct StandaloneKernel {
     fn_ptr: WrapperFn,
     _code: Arc<CodeOwner>,
-    _wrapper: Arc<BodyRecord>,
+    _wrapper: CountedDrop<Arc<BodyRecord>>,
     kernel: Arc<KernelSig>,
     env: Env,
     arity: usize,
@@ -615,6 +615,37 @@ mod test {
         let (final_st, last_l) = handle.join().unwrap();
         assert_eq!(final_st, Value::F64(4.0));
         assert!((last_l - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dropping_a_standalone_kernel_frees_its_code() {
+        let mut state = GXRt::new_state().unwrap();
+        if !state.cx.fusion.available() {
+            return;
+        }
+        let expr =
+            crate::expr::parser::parse_one("{ let k = 0.5; |x: f64| x * k }").unwrap();
+        let mut ev = Event::new();
+        let sk = {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            let mut node =
+                compile(&mut ectx, BitFlags::empty(), &Scope::root(), expr).unwrap();
+            let fv = node.update(&mut ectx).value_cloned();
+            let sk =
+                StandaloneKernel::compile(&mut ectx, &fv, None, ExprId::new()).unwrap();
+            drop(fv);
+            node.delete(&mut ectx);
+            ectx.apply_deferred();
+            sk
+        };
+        state.cx.fusion.link();
+        state.cx.fusion.link();
+        let pinned = state.cx.fusion.stats().retained;
+        std::thread::spawn(move || drop(sk)).join().unwrap();
+        state.cx.fusion.link();
+        let freed = state.cx.fusion.stats().retained;
+        assert!(freed < pinned, "{pinned} records while pinned, {freed} after the drop");
     }
 
     #[test]

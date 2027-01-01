@@ -519,9 +519,13 @@ impl Update for Lambda {
                     released.push(id);
                 });
             }
-            ctx.def_assertions
-                .lock()
-                .retain(|a| a.id != def.id && !released.contains(&a.id));
+            {
+                let mut pending = ctx.def_assertions.lock();
+                pending.remove_for_lambda(def.id);
+                for &id in released.iter() {
+                    pending.remove_for_lambda(id);
+                }
+            }
             ctx.fusion.forget_def(def.id);
             if def.captures.get().is_none() {
                 ctx.open_uses.lock().remove(&def.id);

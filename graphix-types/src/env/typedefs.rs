@@ -23,7 +23,7 @@ use std::{
     fmt, iter,
     sync::{
         Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use triomphe::Arc;
@@ -63,6 +63,16 @@ impl TypeDef {
     }
 }
 
+/// Seeding generations for [`BlockTypes`]: `dirty` increments whenever an
+/// unseeded block typedef is declared (or starts at 1 if restored with
+/// unseeded entries), and `seeded` advances to the `dirty` generation last
+/// confirmed completely seeded by [`Env::seed_typedef_refs`].
+#[derive(Debug, Default)]
+pub(super) struct BlockSeedGen {
+    dirty: AtomicU64,
+    seeded: AtomicU64,
+}
+
 /// The typedefs blocks declare, findable after their block
 /// (`design/env_independent_typerefs.md`, Block types): a block's typedef
 /// is in the lexical maps only while the block compiles, and a name
@@ -71,7 +81,7 @@ impl TypeDef {
 /// Each definition is held weakly. Global like the import tables: every
 /// copy of the env, a compile task's included, shares it.
 #[derive(Clone, Debug, Default)]
-pub struct BlockTypes(pub(super) Arc<RwLock<BlockRegistry>>);
+pub struct BlockTypes(pub(super) Arc<RwLock<BlockRegistry>>, Arc<BlockSeedGen>);
 
 #[derive(Debug, Default)]
 pub(super) struct BlockRegistry {
@@ -159,6 +169,7 @@ impl BlockTypes {
                 reg.entries += 1;
             }
         }
+        self.1.dirty.fetch_add(1, Ordering::Release);
         if reg.entries >= 2 * reg.swept_at.max(16) {
             reg.by_name.retain(|_, es| {
                 es.retain(|e| e.def.strong_count() > 0);
@@ -242,12 +253,30 @@ impl BlockTypes {
         entries: impl IntoIterator<Item = (CompactString, BlockType)>,
     ) -> Self {
         let mut reg = BlockRegistry::default();
+        let mut any_unseeded = false;
         for (n, e) in entries {
+            any_unseeded |= !e.seeded.load(Ordering::Relaxed);
             reg.by_name.entry(n).or_default().push(e);
             reg.entries += 1;
         }
         reg.swept_at = reg.entries;
-        Self(Arc::new(RwLock::new(reg)))
+        let seed_gen = BlockSeedGen {
+            dirty: AtomicU64::new(u64::from(any_unseeded)),
+            seeded: AtomicU64::new(0),
+        };
+        Self(Arc::new(RwLock::new(reg)), Arc::new(seed_gen))
+    }
+
+    fn dirty_gen(&self) -> u64 {
+        self.1.dirty.load(Ordering::Acquire)
+    }
+
+    fn seeded_gen(&self) -> u64 {
+        self.1.seeded.load(Ordering::Acquire)
+    }
+
+    fn mark_seeded(&self, seed_gen: u64) {
+        self.1.seeded.fetch_max(seed_gen, Ordering::Release);
     }
 }
 
@@ -565,10 +594,14 @@ impl Env {
             (new(), Arc::new(AtomicBool::new(false)))
         };
         let td_def = def.clone();
+        let needs_seed = !seeded.load(Ordering::Relaxed);
         let td = TypeDef { def, rep: rep.clone(), doc, seeded };
         let ide_td = self.ide.is_lsp().then(|| td.clone());
         let defs = self.lexical.typedefs.get_or_default_cow(scope.clone());
         defs.insert_cow(name.into(), td);
+        if needs_seed {
+            self.lexical.mark_typedefs_unseeded();
+        }
         // compared with the definition in scope, where a self-reference in
         // the representation resolves
         let mut deferred = None;
@@ -891,12 +924,62 @@ impl Env {
     /// instances expand their callers' types under their definitions'
     /// envs, and again before fusion for what elaboration registered.
     pub fn seed_typedef_refs(&self) {
-        self.seed_typedef_refs_under(&ModPath::root())
+        let lex_seeded = self.lexical.typedefs_seeded.load(Ordering::Acquire);
+        let block_gen = self.block_types.dirty_gen();
+        let block_clean = block_gen == self.block_types.seeded_gen();
+        if lex_seeded && block_clean {
+            return;
+        }
+        let _profile = profile::phase(Phase::SeedTypes);
+        let mut memo = crate::typ::SeedMemo::new();
+        if !lex_seeded {
+            let mut all_complete = true;
+            for (_, defs) in self.lexical.typedefs.into_iter() {
+                for (_, td) in defs.into_iter() {
+                    if td.seeded.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let complete = memo.visit_def(&td.def, self)
+                        & td.rep
+                            .as_ref()
+                            .is_none_or(|rep| rep.seed_refs_memo(self, &mut memo));
+                    if complete {
+                        td.seeded.store(true, Ordering::Relaxed);
+                    } else {
+                        all_complete = false;
+                    }
+                }
+            }
+            if all_complete {
+                self.lexical.typedefs_seeded.store(true, Ordering::Release);
+            }
+        }
+        if !block_clean {
+            let mut all_complete = true;
+            for (_, bt) in self.block_types.live_under(&ModPath::root()) {
+                if bt.seeded.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Some(def) = bt.def.upgrade() {
+                    if memo.visit_def(&def, self) {
+                        bt.seeded.store(true, Ordering::Relaxed);
+                    } else {
+                        all_complete = false;
+                    }
+                }
+            }
+            if all_complete {
+                self.block_types.mark_seeded(block_gen);
+            }
+        }
     }
 
     /// [`Self::seed_typedef_refs`] for the typedefs at `scope` and below:
     /// a module's own, in the module's env.
     pub fn seed_typedef_refs_under(&self, scope: &ModPath) {
+        if &*scope.0 == "/" {
+            return self.seed_typedef_refs();
+        }
         let _profile = profile::phase(Phase::SeedTypes);
         let mut memo = crate::typ::SeedMemo::new();
         let under =
@@ -980,11 +1063,13 @@ impl Env {
     /// representation stays: every compile of one source typedef
     /// registers the same one, and a live compile still constructs it.
     pub fn undeftype(&mut self, scope: &ModPath, name: &str) {
-        if let Some(defs) = self.lexical.typedefs.get_mut_cow(scope) {
-            defs.remove_cow(&CompactString::from(name));
+        if let Some(defs) = self.lexical.typedefs.get_mut_cow(scope)
+            && defs.remove_cow(&CompactString::from(name)).is_some()
+        {
             if defs.len() == 0 {
                 self.lexical.typedefs.remove_cow(scope);
             }
+            self.lexical.detach_typedefs_seeded();
         }
     }
 

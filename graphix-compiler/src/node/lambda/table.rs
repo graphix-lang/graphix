@@ -17,8 +17,8 @@ use crate::{
     },
     stack::ensure_sufficient,
     typ::{
-        FnType, ResolvedRef, RewriteMemo, RigidGroupId, SchemeGraphId, SchemeRemapMap,
-        TVar, Type, ZonkMemo,
+        FnType, ResolvedRef, RewriteMemo, RigidGroupId, SchemeRemapMap, TVar, Type,
+        ZonkMemo,
         bounds::{self, Taken},
         seal_reachable_cells_memo,
         tvar::current_level,
@@ -37,7 +37,13 @@ use netidx_core::{
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::sync::{Arc as SArc, OnceLock, Weak};
+use std::{
+    hash::Hash,
+    sync::{
+        Arc as SArc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use triomphe::Arc;
 
 /// Cached ground substitution of a [`DefTable`] for its last concrete
@@ -169,48 +175,92 @@ pub(super) enum OuterKnown {
     Zonked(SArc<ZonkedKnown>),
 }
 
+fn cow_map<K: Eq + Hash + Clone, V: Clone>(
+    src: &AHashMap<K, V>,
+    mut f: impl FnMut(&K, &V) -> Option<V>,
+) -> Option<AHashMap<K, V>> {
+    let mut out: Option<AHashMap<K, V>> = None;
+    for (k, v) in src.iter() {
+        if let Some(nv) = f(k, v) {
+            out.get_or_insert_with(|| src.clone()).insert(k.clone(), nv);
+        }
+    }
+    out
+}
+
+fn cow_slice<T: Clone>(
+    src: &[T],
+    mut f: impl FnMut(&T) -> Option<T>,
+) -> Option<Box<[T]>> {
+    let mut out: Option<Vec<T>> = None;
+    for (i, item) in src.iter().enumerate() {
+        if let Some(ni) = f(item) {
+            let v = out.get_or_insert_with(|| src.to_vec());
+            v[i] = ni;
+        }
+    }
+    out.map(Vec::into_boxed_slice)
+}
+
 impl OuterKnown {
     fn zonk(&self, memo: &mut ZonkMemo) -> Option<Self> {
         match self {
             Self::Zonked(zk) => {
-                let mut types = zk.types.clone();
-                let mut changed = false;
-                for t in types.values_mut() {
-                    changed |= t.zonk(memo);
-                }
-                let mut schemes = zk.schemes.clone();
-                let keys: SmallVec<[SchemeGraphId; 4]> =
-                    schemes.keys().copied().collect();
-                for k in keys {
-                    let cur = schemes[&k].clone();
+                let mut types: Option<AHashMap<usize, Type>> =
+                    cow_map(&zk.types, |_, t| t.zonk_with(memo));
+                let mut schemes: Option<SchemeRemapMap> = None;
+                for (&k, cur) in zk.schemes.iter() {
                     let nr = match memo.zonk_scheme_remap(&cur.graph) {
                         Some(next) => {
-                            changed = true;
                             for i in 0..cur.graph.len() as u32 {
-                                if let Some(t) =
-                                    types.get(&cur.graph.slot_addr(i)).cloned()
+                                let src_addr = cur.graph.slot_addr(i);
+                                let t = types
+                                    .as_ref()
+                                    .unwrap_or(&zk.types)
+                                    .get(&src_addr)
+                                    .cloned();
+                                if let Some(t) = t
                                     && let Some(ns) = next.try_map_slot(i)
                                 {
-                                    types.entry(next.graph.slot_addr(ns)).or_insert(t);
+                                    let dst = next.graph.slot_addr(ns);
+                                    let cur_types = types.as_ref().unwrap_or(&zk.types);
+                                    if !cur_types.contains_key(&dst) {
+                                        types
+                                            .get_or_insert_with(|| zk.types.clone())
+                                            .insert(dst, t);
+                                    }
                                 }
                             }
-                            cur.compose(&next)
+                            let composed = cur.compose(&next);
+                            if !composed.is_identity_key(k) {
+                                schemes
+                                    .get_or_insert_with(|| zk.schemes.clone())
+                                    .insert(k, composed.clone());
+                            }
+                            Some(composed)
                         }
-                        None => cur,
+                        None => None,
                     };
-                    if !nr.is_identity_key(k) {
-                        schemes.insert(k, nr.clone());
-                    }
-                    if let Some(zk_id) = memo.remapped_graph_id(k)
-                        && !nr.is_identity_key(zk_id)
-                        && !schemes.contains_key(&zk_id)
-                    {
-                        changed = true;
-                        schemes.insert(zk_id, nr);
+                    if let Some(zk_id) = memo.remapped_graph_id(k) {
+                        let effective = nr.as_ref().unwrap_or(cur);
+                        let cur_schemes = schemes.as_ref().unwrap_or(&zk.schemes);
+                        if !effective.is_identity_key(zk_id)
+                            && !cur_schemes.contains_key(&zk_id)
+                        {
+                            schemes
+                                .get_or_insert_with(|| zk.schemes.clone())
+                                .insert(zk_id, effective.clone());
+                        }
                     }
                 }
-                changed |= memo.forward_slot_types(&mut types);
-                changed.then(|| Self::Zonked(SArc::new(ZonkedKnown { types, schemes })))
+                memo.forward_slot_types_cow(&zk.types, &mut types);
+                if types.is_none() && schemes.is_none() {
+                    return None;
+                }
+                Some(Self::Zonked(SArc::new(ZonkedKnown {
+                    types: types.unwrap_or_else(|| zk.types.clone()),
+                    schemes: schemes.unwrap_or_else(|| zk.schemes.clone()),
+                })))
             }
             Self::Live(known) => {
                 let known = known.lock();
@@ -308,6 +358,15 @@ pub struct Tables {
 }
 
 impl Tables {
+    fn has_slot_refs(&self) -> bool {
+        self.table.has_copies()
+            || match &self.outer {
+                Some(OuterKnown::Live(_)) => true,
+                Some(OuterKnown::Zonked(zk)) => !zk.schemes.is_empty(),
+                None => false,
+            }
+    }
+
     /// Apply a nested lambda's freshly sealed scheme `(map, graphs)` to both
     /// its own table and its view of the enclosing instance's map, without
     /// mutating the enclosing instance's shared `Known`.
@@ -830,112 +889,47 @@ impl DefTable {
         }
     }
 
+    fn has_copies(&self) -> bool {
+        !self.copies.is_empty() || self.lambdas.values().any(|sub| sub.has_copies())
+    }
+
     pub(super) fn zonk_cow(&self, memo: &mut ZonkMemo) -> Option<Self> {
-        let mut changed = false;
-        let types: AHashMap<ExprId, Type> = self
-            .types
-            .iter()
-            .map(|(k, t)| match t.zonk_with(memo) {
-                Some(u) => {
-                    changed = true;
-                    (*k, u)
-                }
-                None => (*k, t.clone()),
+        let types = cow_map(&self.types, |_, t| t.zonk_with(memo));
+        let ftypes = cow_map(&self.ftypes, |_, ft| ft.zonk_with(memo).map(TypArc::new));
+        let aux = cow_map(&self.aux, |_, ts| cow_slice(ts, |t| t.zonk_with(memo)));
+        let formals = cow_slice(&self.formals, |t| t.zonk_with(memo));
+        let copies = cow_map(&self.copies, |_, ps| {
+            cow_slice(ps, |(addr, t)| {
+                let na = memo.remap_slot_addr(*addr);
+                let nt = t.zonk_with(memo);
+                (na.is_some() || nt.is_some())
+                    .then(|| (na.unwrap_or(*addr), nt.unwrap_or_else(|| t.clone())))
             })
-            .collect();
-        let ftypes: AHashMap<ExprId, TypArc<FnType>> = self
-            .ftypes
-            .iter()
-            .map(|(k, ft)| match ft.zonk_with(memo) {
-                Some(u) => {
-                    changed = true;
-                    (*k, TypArc::new(u))
-                }
-                None => (*k, ft.clone()),
-            })
-            .collect();
-        let aux: AHashMap<ExprId, Box<[Type]>> = self
-            .aux
-            .iter()
-            .map(|(k, ts)| {
-                let out: Box<[Type]> = ts
-                    .iter()
-                    .map(|t| match t.zonk_with(memo) {
-                        Some(u) => {
-                            changed = true;
-                            u
-                        }
-                        None => t.clone(),
-                    })
-                    .collect();
-                (*k, out)
-            })
-            .collect();
-        let formals: Box<[Type]> = self
-            .formals
-            .iter()
-            .map(|t| match t.zonk_with(memo) {
-                Some(u) => {
-                    changed = true;
-                    u
-                }
-                None => t.clone(),
-            })
-            .collect();
-        let copies: AHashMap<ExprId, Box<[(usize, Type)]>> = self
-            .copies
-            .iter()
-            .map(|(k, ps)| {
-                let out: Box<[(usize, Type)]> = ps
-                    .iter()
-                    .map(|(addr, t)| {
-                        let new_addr = match memo.remap_slot_addr(*addr) {
-                            Some(na) => {
-                                changed = true;
-                                na
-                            }
-                            None => *addr,
-                        };
-                        match t.zonk_with(memo) {
-                            Some(u) => {
-                                changed = true;
-                                (new_addr, u)
-                            }
-                            None => (new_addr, t.clone()),
-                        }
-                    })
-                    .collect();
-                (*k, out)
-            })
-            .collect();
-        let lambdas: AHashMap<ExprId, SArc<DefTable>> = self
-            .lambdas
-            .iter()
-            .map(|(k, t)| match t.zonk_cow(memo) {
-                Some(u) => {
-                    changed = true;
-                    (*k, SArc::new(u))
-                }
-                None => (*k, t.clone()),
-            })
-            .collect();
-        if !changed {
+        });
+        let lambdas = cow_map(&self.lambdas, |_, t| t.zonk_cow(memo).map(SArc::new));
+        if types.is_none()
+            && ftypes.is_none()
+            && aux.is_none()
+            && formals.is_none()
+            && copies.is_none()
+            && lambdas.is_none()
+        {
             return None;
         }
         Some(DefTable {
             discriminants: Mutex::new(AHashMap::default()),
             ground: Mutex::new(None),
-            types,
-            ftypes,
-            aux,
-            formals,
-            lambdas,
+            types: types.unwrap_or_else(|| self.types.clone()),
+            ftypes: ftypes.unwrap_or_else(|| self.ftypes.clone()),
+            aux: aux.unwrap_or_else(|| self.aux.clone()),
+            formals: formals.unwrap_or_else(|| self.formals.clone()),
+            lambdas: lambdas.unwrap_or_else(|| self.lambdas.clone()),
             typedefs: self.typedefs.clone(),
             facts: self.facts,
             calls_own: self.calls_own.clone(),
             calls_captured: self.calls_captured.clone(),
             captures: self.captures.clone(),
-            copies,
+            copies: copies.unwrap_or_else(|| self.copies.clone()),
             qop_takes: self.qop_takes.clone(),
             ref_binds: self.ref_binds.clone(),
         })
@@ -1550,6 +1544,7 @@ pub(crate) fn tables_decode(buf: &mut impl Buf) -> Result<DefTables, PackError> 
             Ok(DefTables {
                 tables: OnceLock::new(),
                 zonked: OnceLock::new(),
+                zonked_clean: AtomicBool::new(false),
                 imaged: Some((decoder, ord)),
                 imaged_captures: Some(captures.into_boxed_slice()),
             })
@@ -1572,16 +1567,20 @@ pub(super) fn decode_lazy<T: Clone + Send + Sync + 'static>(
 pub struct DefTables {
     tables: OnceLock<Tables>,
     zonked: OnceLock<Tables>,
+    /// Set once a final input-end zonk saw `tables` loaded with no changes
+    /// and no unbound cells, so repeated zonks skip in O(1).
+    zonked_clean: AtomicBool,
     imaged: Option<(Weak<Mutex<ImageDecoder>>, u32)>,
     imaged_captures: Option<Box<[Captured]>>,
 }
 
 impl DefTables {
     pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
-        if self.zonked.get().is_some() {
+        if self.zonked.get().is_some() || self.zonked_clean.load(Ordering::Acquire) {
             return;
         }
         let Some(ts) = self.tables.get() else { return };
+        let before_unbound = memo.unbound_seen();
         let z_table = ts.table.zonk_cow(memo);
         let z_outer = ts.outer.as_ref().and_then(|o| o.zonk(memo));
         if z_table.is_some() || z_outer.is_some() {
@@ -1589,6 +1588,11 @@ impl DefTables {
                 table: z_table.map(SArc::new).unwrap_or_else(|| ts.table.clone()),
                 outer: z_outer.or_else(|| ts.outer.clone()),
             });
+        } else if memo.is_final()
+            && memo.unbound_seen() == before_unbound
+            && (memo.is_settled() || !ts.has_slot_refs())
+        {
+            self.zonked_clean.store(true, Ordering::Release);
         }
     }
 
@@ -2104,5 +2108,88 @@ impl InstanceTypes {
     pub(crate) fn lambda(&self, id: ExprId) -> Option<Tables> {
         let table = self.tables.table.lambdas.get(&id)?.clone();
         Some(Tables { table, outer: Some(OuterKnown::Live(self.known.clone())) })
+    }
+}
+
+#[cfg(test)]
+mod zonk_test {
+    use super::*;
+    use netidx_value::Typ;
+
+    #[test]
+    fn def_table_zonk_cow_is_noop_when_clean_and_respects_unbound() {
+        let eid = ExprId::new();
+        let mut clean = DefTable::default();
+        clean.types.insert(eid, Type::Primitive(Typ::I64.into()));
+        let mut memo = ZonkMemo::input_end();
+        assert!(clean.zonk_cow(&mut memo).is_none());
+
+        let tables = DefTables::default();
+        tables.set(Tables { table: SArc::new(clean), outer: None });
+        tables.zonk(&mut memo);
+        assert!(tables.zonked.get().is_none());
+        assert!(tables.zonked_clean.load(Ordering::Relaxed));
+
+        // An unbound TVar must NOT mark `zonked_clean`, so binding it later
+        // and re-zonking still replaces it.
+        let tv = TVar::empty_named(arcstr::literal!("a"));
+        let mut open = DefTable::default();
+        open.types.insert(
+            eid,
+            Type::Tuple(crate::TypSlice::from_iter([
+                Type::TVar(tv.clone()),
+                Type::Primitive(Typ::I64.into()),
+            ])),
+        );
+        let open_tables = DefTables::default();
+        open_tables.set(Tables { table: SArc::new(open), outer: None });
+        let mut m1 = ZonkMemo::input_end();
+        open_tables.zonk(&mut m1);
+        assert!(open_tables.zonked.get().is_none());
+        assert!(!open_tables.zonked_clean.load(Ordering::Relaxed));
+
+        tv.bind(Type::Primitive(Typ::Bool.into()));
+        let mut m2 = ZonkMemo::input_end();
+        open_tables.zonk(&mut m2);
+        let z = open_tables.zonked.get().expect("bound TVar must zonk");
+        assert!(!z.table.types.get(&eid).unwrap().has_tvar());
+
+        // Tables with external slot refs (`copies`) stay uncached until settled.
+        let mut with_copies = DefTable::default();
+        with_copies
+            .copies
+            .insert(eid, Box::from([(42usize, Type::Primitive(Typ::I64.into()))]));
+        let copy_tables = DefTables::default();
+        copy_tables.set(Tables { table: SArc::new(with_copies), outer: None });
+        let mut m3 = ZonkMemo::input_end();
+        copy_tables.zonk(&mut m3);
+        assert!(!copy_tables.zonked_clean.load(Ordering::Acquire));
+        let mut m4 = ZonkMemo::settled();
+        copy_tables.zonk(&mut m4);
+        assert!(copy_tables.zonked_clean.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn outer_known_zonked_is_noop_when_clean() {
+        let mut types = AHashMap::default();
+        types.insert(1usize, Type::Primitive(Typ::I64.into()));
+        let ok = OuterKnown::Zonked(SArc::new(ZonkedKnown {
+            types,
+            schemes: SchemeRemapMap::default(),
+        }));
+        let mut memo = ZonkMemo::input_end();
+        assert!(ok.zonk(&mut memo).is_none());
+
+        let tv = TVar::empty_named(arcstr::literal!("b"));
+        tv.bind(Type::Primitive(Typ::Bool.into()));
+        let mut dirty_types = AHashMap::default();
+        dirty_types.insert(2usize, Type::TVar(tv));
+        let dirty = OuterKnown::Zonked(SArc::new(ZonkedKnown {
+            types: dirty_types,
+            schemes: SchemeRemapMap::default(),
+        }));
+        let z = dirty.zonk(&mut memo).expect("bound TVar in OuterKnown must zonk");
+        let OuterKnown::Zonked(zk) = z else { panic!("expected Zonked") };
+        assert_eq!(zk.types.get(&2usize), Some(&Type::Primitive(Typ::Bool.into())));
     }
 }

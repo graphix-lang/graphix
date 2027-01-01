@@ -18,6 +18,13 @@ use std::mem;
 use tokio::time::Instant;
 use triomphe::Arc;
 
+#[cfg(test)]
+thread_local! {
+    /// Map entries visited by [`zonk_ctx`] and [`ZonkMark::zonk`] on this thread.
+    pub(crate) static ZONK_MAP_ENTRIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Compile the expression into a node graph in the given context and
 /// scope, returning the root node.
 pub fn compile(
@@ -41,7 +48,16 @@ pub fn check_and_fuse(
     flags: BitFlags<CFlag>,
     node: &mut Node,
 ) -> Result<()> {
-    check_and_fuse_with(ctx, flags, node, &|_| Ok(()), &|_, _| Ok(()))
+    check_and_fuse_inner(
+        ctx,
+        flags,
+        node,
+        Some((BindId::from_inner(0), LambdaId::from_inner(0))),
+        &|_| Ok(()),
+        &|_, _| Ok(()),
+    )?;
+    ctx.apply_deferred();
+    Ok(())
 }
 
 pub(crate) fn check_and_fuse_with(
@@ -51,26 +67,9 @@ pub(crate) fn check_and_fuse_with(
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
-    check_and_fuse_inner(
-        ctx,
-        flags,
-        node,
-        // CR claude for claude: [perf/medium] Marks of 0 make `check_and_fuse_inner`
-        // zonk the type of every live binding, definition and builtin binding, twice,
-        // and `GX::compile_callable` comes through here for every GUI and TUI handler.
-        // A callable for `|c: i64| c + 1` costs 40 us in an empty program, about 1 ms
-        // with only the stdlib registered and 5 ms beside 8000 functions (dev profile),
-        // while an input that calls the same function goes from 0.2 to 0.5 ms.
-        // Everything older than the callable was zonked when its own input ended, so
-        // take the marks as arguments and have `compile_callable` pass a
-        // `BindId::new()` and `LambdaId::new()` made beside its `Saved::take`, as
-        // `Input` does. probe: design/review-2026-12-26/repro/c-ctx-callable-zonk.rs
-        // and c-ctx-callable-zonk-stdlib.rs (c-ctx-02)
-        BindId::from_inner(0),
-        LambdaId::from_inner(0),
-        before_end,
-        verify,
-    )?;
+    check_and_fuse_inner(ctx, flags, node, None, before_end, verify)?;
+    #[cfg(any(debug_assertions, test))]
+    assert_node_zonked(node);
     ctx.apply_deferred();
     Ok(())
 }
@@ -111,6 +110,16 @@ impl ZonkMark {
         let lambdas = ctx.lambda_defs.finish_writes(self.lambdas);
         let builtins = ctx.builtin_bindings.finish_writes(self.builtins);
         let trait_calls = ctx.open_uses.lock().finish_writes(self.trait_calls);
+        #[cfg(test)]
+        ZONK_MAP_ENTRIES.with(|n| {
+            n.set(
+                n.get()
+                    + binds.len()
+                    + lambdas.len()
+                    + builtins.len()
+                    + trait_calls.len(),
+            )
+        });
         ctx.env.zonk_binds(&binds, memo);
         for &id in lambdas.iter() {
             if let Some(def) = ctx
@@ -155,6 +164,17 @@ pub(crate) fn zonk_ctx(
     since_lambda: LambdaId,
     memo: &mut typ::ZonkMemo,
 ) {
+    #[cfg(test)]
+    ZONK_MAP_ENTRIES.with(|n| {
+        let binds = ctx.env.by_id.iter().filter(|(id, _)| **id >= since).count();
+        let lambdas =
+            ctx.lambda_defs.iter().filter(|(id, _)| **id >= since_lambda).count();
+        let builtins =
+            ctx.builtin_bindings.iter().filter(|(id, _)| **id >= since).count();
+        let open =
+            ctx.open_uses.lock().iter().filter(|(id, _)| **id >= since_lambda).count();
+        n.set(n.get() + binds + lambdas + builtins + open);
+    });
     ctx.env.zonk_since(since, memo);
     for (id, v) in ctx.lambda_defs.iter() {
         if *id >= since_lambda
@@ -208,8 +228,8 @@ fn zonk_checked(
     zonk_ctx(ctx, since, since_lambda, memo);
 }
 
-#[cfg(debug_assertions)]
-fn assert_node_zonked(node: &Node) {
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn assert_node_zonked(node: &Node) {
     stack::ensure_sufficient(|| {
         let t = node.typ();
         if let Some(tv) = t.first_tvar() {
@@ -239,17 +259,15 @@ fn assert_node_zonked(node: &Node) {
     })
 }
 
-#[cfg(debug_assertions)]
-fn assert_checked_zonked(
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn assert_maps_zonked_since(
     ctx: &CompileCtx,
-    node: &Node,
     since: BindId,
     since_lambda: LambdaId,
 ) {
-    assert_node_zonked(node);
     for (id, b) in ctx.env.by_id.iter() {
         if *id >= since {
-            debug_assert!(
+            assert!(
                 !b.typ.has_tvar(),
                 "BUG: Type::TVar survived zonk on bind `{}` ({id:?}): {:?}",
                 b.name,
@@ -262,13 +280,13 @@ fn assert_checked_zonked(
             && let Some(def) = v.downcast_ref::<node::lambda::LambdaDef>()
         {
             let sig = Type::Fn(def.sig().clone());
-            debug_assert!(
+            assert!(
                 !sig.has_tvar(),
                 "BUG: Type::TVar survived zonk on lambda {id:?} sig: {sig:?}",
             );
             for a in def.argspec.iter() {
                 if let Some(c) = &a.constraint {
-                    debug_assert!(
+                    assert!(
                         !c.has_tvar(),
                         "BUG: Type::TVar survived zonk on lambda {id:?} argspec: {c:?}",
                     );
@@ -287,7 +305,7 @@ fn assert_checked_zonked(
     for (id, info) in ctx.builtin_bindings.iter() {
         if *id >= since {
             let t = Type::Fn(info.typ.clone());
-            debug_assert!(
+            assert!(
                 !t.has_tvar(),
                 "BUG: Type::TVar survived zonk on builtin binding `{}` ({id:?}): {t:?}",
                 info.name,
@@ -297,13 +315,24 @@ fn assert_checked_zonked(
     for (id, calls) in ctx.open_uses.lock().iter() {
         if *id >= since_lambda {
             for u in calls.uses.iter() {
-                debug_assert!(
+                assert!(
                     !u.typ.has_tvar(),
                     "BUG: Type::TVar survived zonk on open use {id:?} {u:?}",
                 );
             }
         }
     }
+}
+
+#[cfg(debug_assertions)]
+fn assert_checked_zonked(
+    ctx: &CompileCtx,
+    node: &Node,
+    since: BindId,
+    since_lambda: LambdaId,
+) {
+    assert_node_zonked(node);
+    assert_maps_zonked_since(ctx, since, since_lambda);
     ctx.env.with_ide(|ide| {
         for b in ide.binds.iter() {
             debug_assert!(
@@ -385,12 +414,25 @@ fn assert_checked_zonked(
 /// What `verify` asks of the checked program, before it elaborates.
 pub(crate) type Verify<'a> = &'a dyn Fn(&CompileCtx, &Node) -> Result<()>;
 
+fn zonk_pass(
+    ctx: &mut CompileCtx,
+    node: &mut Node,
+    zonk_maps: Option<(BindId, LambdaId)>,
+) {
+    let mut memo = typ::ZonkMemo::input_end();
+    match zonk_maps {
+        Some((since, since_lambda)) => {
+            zonk_checked(ctx, node, since, since_lambda, &mut memo)
+        }
+        None => node.zonk(&mut memo),
+    }
+}
+
 fn check_and_fuse_inner(
     ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,
     node: &mut Node,
-    since: BindId,
-    since_lambda: LambdaId,
+    zonk_maps: Option<(BindId, LambdaId)>,
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
@@ -406,8 +448,7 @@ fn check_and_fuse_inner(
         let _ = typ::bounds::end(&ctx.env);
     }
     if checked.is_ok() {
-        let mut memo = typ::ZonkMemo::input_end();
-        zonk_checked(ctx, node, since, since_lambda, &mut memo);
+        zonk_pass(ctx, node, zonk_maps);
     }
     if let Err(e) = checked
         .and_then(|()| check_attribute_targets(node, ctx))
@@ -444,10 +485,7 @@ fn check_and_fuse_inner(
     ctx.pending_imports.clear();
     node::lambda::elab_audit::leave(0, "typecheck1", node.spec(), &res);
     res?;
-    {
-        let mut memo = typ::ZonkMemo::input_end();
-        zonk_checked(ctx, node, since, since_lambda, &mut memo);
-    }
+    zonk_pass(ctx, node, zonk_maps);
     drop(p);
     info!("typecheck time {:?}", st.elapsed());
     let tail_loops = analysis::analyze(node, ctx)?;
@@ -1055,8 +1093,7 @@ fn compile_top(
         ctx,
         flags,
         &mut node,
-        input.since,
-        input.since_lambda,
+        Some((input.since, input.since_lambda)),
         &|_| Ok(()),
         verify,
     ) {
@@ -1075,7 +1112,7 @@ fn compile_top(
         return Err(abandon_stmt(ctx, node, saved, input.since, expr::At::at(e, &spec)));
     }
     {
-        let mut memo = typ::ZonkMemo::input_end();
+        let mut memo = typ::ZonkMemo::settled();
         zonk_checked(ctx, &mut node, input.since, input.since_lambda, &mut memo);
     }
     #[cfg(debug_assertions)]

@@ -193,23 +193,70 @@ impl OpenUses {
 netidx_core::atomic_id!(DefAssertionId);
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DefAssertions(TrackedMap<DefAssertionId, DefAssertion>);
+pub(crate) struct DefAssertions {
+    entries: TrackedMap<DefAssertionId, DefAssertion>,
+    by_lambda: TrackedMap<LambdaId, Arc<SmallVec<[DefAssertionId; 2]>>>,
+    /// `DefAssertionKind::Pure` ids whose definition has not yet passed its
+    /// one-time purity check; drained on pass so `check_def_assertions` only
+    /// visits covered lambdas plus genuinely unchecked `#[pure]` definitions.
+    unpassed_pure: TrackedSet<DefAssertionId>,
+}
 
 impl DefAssertions {
     pub(crate) fn push(&mut self, a: DefAssertion) {
-        self.0.insert(DefAssertionId::new(), a);
+        let id = DefAssertionId::new();
+        let lid = a.id;
+        let is_pure = a.kind == DefAssertionKind::Pure;
+        self.entries.insert(id, a);
+        let mut list =
+            self.by_lambda.get(&lid).map(|v| (**v).clone()).unwrap_or_default();
+        list.push(id);
+        self.by_lambda.insert(lid, Arc::new(list));
+        if is_pure {
+            self.unpassed_pure.insert(id);
+        }
     }
 
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&DefAssertion) -> bool) {
-        self.0.retain(|_, a| keep(a));
+    pub(crate) fn remove_for_lambda(&mut self, lid: LambdaId) {
+        let Some(ids) = self.by_lambda.remove(&lid) else { return };
+        for id in ids.iter() {
+            self.entries.remove(id);
+            self.unpassed_pure.remove(id);
+        }
+    }
+
+    pub(crate) fn mark_pure_passed(&mut self, id: &DefAssertionId) {
+        self.unpassed_pure.remove(id);
+    }
+
+    pub(crate) fn for_lambda(&self, lid: LambdaId) -> &[DefAssertionId] {
+        self.by_lambda.get(&lid).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub(crate) fn unpassed_pure(&self) -> impl Iterator<Item = &DefAssertionId> {
+        self.unpassed_pure.iter()
+    }
+
+    fn unlink_lambda(&mut self, lid: LambdaId, id: DefAssertionId) {
+        let Some(cur) = self.by_lambda.get(&lid) else { return };
+        if !cur.contains(&id) {
+            return;
+        }
+        let mut next = (**cur).clone();
+        next.retain(|x| *x != id);
+        if next.is_empty() {
+            self.by_lambda.remove(&lid);
+        } else {
+            self.by_lambda.insert(lid, Arc::new(next));
+        }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &DefAssertion> {
-        self.0.iter().map(|(_, a)| a)
+        self.entries.iter().map(|(_, a)| a)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     pub(crate) fn extend(&mut self, iter: impl IntoIterator<Item = DefAssertion>) {
@@ -218,45 +265,49 @@ impl DefAssertions {
         }
     }
 
-    pub(crate) fn find_key(
+    pub(crate) fn find_key_for(
         &self,
+        lid: LambdaId,
         mut pred: impl FnMut(&DefAssertion) -> bool,
     ) -> Option<DefAssertionId> {
-        self.0.iter().find(|(_, a)| pred(a)).map(|(k, _)| *k)
-    }
-
-    pub(crate) fn keys_sorted(&self) -> LPooled<Vec<DefAssertionId>> {
-        let mut ks: LPooled<Vec<DefAssertionId>> =
-            self.0.iter().map(|(k, _)| *k).collect();
-        ks.sort_unstable();
-        ks
+        self.for_lambda(lid)
+            .iter()
+            .copied()
+            .find(|k| self.entries.get(k).is_some_and(&mut pred))
     }
 
     pub(crate) fn to_vec_sorted(&self) -> Vec<DefAssertion> {
         let mut pairs: LPooled<Vec<(DefAssertionId, DefAssertion)>> =
-            self.0.iter().map(|(k, a)| (*k, a.clone())).collect();
+            self.entries.iter().map(|(k, a)| (*k, a.clone())).collect();
         pairs.sort_by_key(|(k, _)| *k);
         pairs.drain(..).map(|(_, a)| a).collect()
     }
 
     pub(crate) fn get(&self, id: &DefAssertionId) -> Option<&DefAssertion> {
-        self.0.get(id)
+        self.entries.get(id)
     }
 
     pub(crate) fn get_mut(&mut self, id: &DefAssertionId) -> Option<&mut DefAssertion> {
-        self.0.get_mut(id)
+        self.entries.get_mut(id)
     }
 
     pub(crate) fn remove(&mut self, id: &DefAssertionId) -> Option<DefAssertion> {
-        self.0.remove(id)
+        let removed = self.entries.remove(id)?;
+        self.unpassed_pure.remove(id);
+        self.unlink_lambda(removed.id, *id);
+        Some(removed)
     }
 
     pub(crate) fn fork(&self) -> Self {
-        Self(self.0.fork())
+        Self {
+            entries: self.entries.fork(),
+            by_lambda: self.by_lambda.fork(),
+            unpassed_pure: self.unpassed_pure.fork(),
+        }
     }
 
     pub(crate) fn join(&mut self, fork: Self) {
-        self.0.join_with(fork.0, |mine, theirs| match (mine, theirs) {
+        self.entries.join_with(fork.entries, |mine, theirs| match (mine, theirs) {
             (Some(a), Some(b)) => Some(DefAssertion {
                 kind: if a.kind == DefAssertionKind::TailLoop
                     || b.kind == DefAssertionKind::TailLoop
@@ -270,6 +321,19 @@ impl DefAssertions {
             }),
             _ => None,
         });
+        let entries = &self.entries;
+        self.by_lambda.join_with(fork.by_lambda, |mine, theirs| {
+            let mut merged: SmallVec<[DefAssertionId; 2]> = SmallVec::new();
+            for list in [mine, theirs].into_iter().flatten() {
+                for &id in list.iter() {
+                    if entries.contains_key(&id) && !merged.contains(&id) {
+                        merged.push(id);
+                    }
+                }
+            }
+            (!merged.is_empty()).then(|| Arc::new(merged))
+        });
+        self.unpassed_pure.join(fork.unpassed_pure);
     }
 }
 
@@ -1297,14 +1361,14 @@ impl CompileCtx {
 
     pub(crate) fn push_def_assertion(&self, a: DefAssertion) {
         let mut pending = self.def_assertions.lock();
-        if !pending.iter().any(|p| p.id == a.id && p.kind == a.kind) {
+        if pending.find_key_for(a.id, |p| p.kind == a.kind).is_none() {
             pending.push(a);
         }
     }
 
     #[allow(dead_code)]
     pub(crate) fn remove_def_assertions_for(&self, id: LambdaId) {
-        self.def_assertions.lock().retain(|a| a.id != id);
+        self.def_assertions.lock().remove_for_lambda(id);
     }
 
     /// Run `f`, a forked task's work, on this thread under the profile
