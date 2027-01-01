@@ -482,6 +482,15 @@ pub fn lexical_encode(lex: &Lexical, buf: &mut impl BufMut) -> Result<(), PackEr
     })
 }
 
+// CR claude for claude: [risk/low] `nested_decode` shows each entry once per distinct
+// map node, however many snapshots share it, so `all_seeded` sees only what this
+// snapshot decodes first. A snapshot whose typedef nodes an earlier one decoded gets
+// `typedefs_seeded` true while it holds an unseeded typedef, and
+// `Env::seed_typedef_refs` under it then returns at once. The wrong flag is reproduced;
+// no program was found that misbehaves, since a new typedef clears the flag. Fix: write
+// the flag in the image, which the encoder knows, or start a decoded snapshot at false
+// and let the first seed set it. Not in callable-fixes.patch. probe:
+// design/review-2027-01-01/repro/callable-03-image-seeded.rs (callable-03)
 #[doc(hidden)]
 pub fn lexical_decode(buf: &mut impl Buf) -> Result<Lexical, PackError> {
     let all_seeded = AtomicBool::new(true);

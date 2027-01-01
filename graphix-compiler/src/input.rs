@@ -90,6 +90,12 @@ pub(crate) fn check_and_fuse_with(
     Ok(())
 }
 
+// CR claude for claude: [structure/low] The scope and its `Option<ZonkMark>` travel
+// apart, so `check_and_fuse_inner` has two `unreachable!()` arms for a `Marked` with no
+// mark, and the begin, zonk and discard steps are written out once for each check
+// phase. Let a scope begin into a value that is either the two ids or the mark, with
+// `zonk` and `discard` on it. If (callable-04) ends in no zonk of the maps for a
+// callable, the enum goes instead. (callable-08)
 #[derive(Clone, Copy)]
 enum ZonkScope {
     Since(BindId, LambdaId),

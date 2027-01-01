@@ -84,6 +84,16 @@ async fn dropping_or_failed_callable_forgets_its_fusion_failures() -> Result<()>
     Ok(())
 }
 
+// CR claude for claude: [test-gap/medium] This test passes with the scoped zonk
+// switched off (`mark.discard(ctx)` for both `mark.zonk(ctx, &mut memo)` in
+// `check_and_fuse_inner`), and nothing fails if the full scan comes back, so it guards
+// neither half of (c-ctx-02), whose note cites it. With the zonk off, a full scan after
+// each callable found nothing left to zonk in 692 callables of the rt, GUI and TUI
+// tests; the same scan does find work before about half of ordinary inputs. The binds
+// inside a callable zonk their own entries under marks of their own. So either the zonk
+// of the maps is not needed here and can go, leaving `node.zonk`, or a callable that
+// needs it belongs in this test. For the cost, count the entries zonked for a callable
+// in a small program and in a large one, and compare. (callable-04)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callable_zonk_mark_scoping_rollback_and_polymorphic() -> Result<()> {
     for disable_fusion in [false, true] {

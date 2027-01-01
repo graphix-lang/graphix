@@ -32,6 +32,12 @@ After each full link, `FusionCtx::link` forgets the following:
 - the evicted bodies' records;
 - `Names`, down to the cached bodies' ids.
 
+<!-- CR claude for claude: [doc-drift/low] A link no longer always sweeps:
+     `Jit::sweep` scans only when a kernel was evicted or a `KernelEntry`
+     dropped since the last sweep, and `Names` is pruned only from
+     `pruned_up_to`. Say so here, and under The mark, where the mostly-dead
+     check is said to follow each link's sweep: true again once
+     (callable-01) is fixed. (callable-07) -->
 A region's parent record lives only through its batch. Each link also
 sweeps from the generation's `loaded` map every record that nothing
 else holds. `FusionStats::retained` counts what is left.

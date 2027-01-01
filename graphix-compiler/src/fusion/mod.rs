@@ -1083,6 +1083,9 @@ impl FusionCtx {
     pub(crate) fn clear_pass_caches(&self) {
         let mut f = self.fingerprints.lock();
         f.generation += 1;
+        // CR claude for claude: [style/low] `clear` already returns at once on an empty
+        // hash map, so both `is_empty` checks do nothing. Call `clear` alone, as
+        // `clear_fingerprints` does. (callable-09)
         if !f.by_instance.is_empty() {
             f.by_instance.clear();
         }

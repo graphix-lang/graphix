@@ -422,6 +422,14 @@ pub(crate) struct KernelEntry {
     dropped: SArc<AtomicU64>,
 }
 
+// CR claude for claude: [risk/low] The count misses code that is freed after it. `drop`
+// runs before the fields go, so a sweep on another thread can read the new count while
+// `wrapper` still holds the record, keep the code, and store the count as swept. And
+// `WrappedKernel::pin`, which `audio::effect::custom` uses on main (0578166aa), holds
+// the record with no entry, so letting go of it counts nothing. Either way the code
+// stays until some other kernel drops. Found by reading, not reproduced. Fix: count
+// from a guard that is the last field of `KernelEntry`, and give `StandaloneKernel` one
+// too. Not in callable-fixes.patch. (callable-05)
 impl Drop for KernelEntry {
     fn drop(&mut self) {
         self.dropped.fetch_add(1, Ordering::Release);
@@ -827,6 +835,17 @@ impl Jit {
         self.in_flight.is_some()
     }
 
+    // CR claude for claude: [bug/medium] The early return skips `mostly_dead` as well
+    // as the scan. A generation also becomes mostly dead with nothing dropped, since
+    // each link commits at least a page for a few hundred bytes of code, so a program
+    // that only adds callables never relocates. At 6000 live callables this holds 24000
+    // KiB and has relocated 0 times, where a55678702 holds 3544 KiB after 6, and it
+    // goes on growing by 4 KiB a callable until the arena is full. Fix: ask
+    // `mostly_dead`, which is two loads, at every sweep, and skip only the scan.
+    // design/review-2027-01-01/repro/callable-fixes.patch does that and gives
+    // a55678702's numbers back; the compiler's lib and rt tests pass with it, the full
+    // gate was not run. probe:
+    // design/review-2027-01-01/repro/callable-01-arena-growth.rs (callable-01)
     /// Drop the code no kernel or emission record reaches.
     pub(crate) fn sweep(&mut self, evicted: bool) {
         let dropped = self.shared.dropped_entries.load(Ordering::Acquire);

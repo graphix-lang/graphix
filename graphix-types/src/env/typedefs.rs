@@ -63,6 +63,10 @@ impl TypeDef {
     }
 }
 
+// CR claude for claude: [doc-drift/low] `BlockSeedGen` was put between this comment and
+// `BlockTypes`, which it describes, so `BlockTypes` has no doc and `BlockSeedGen` has
+// the wrong one. Move `BlockSeedGen` above the comment, with a line of its own on what
+// `dirty` and `seeded` count. (callable-06)
 /// The typedefs blocks declare, findable after their block
 /// (`design/env_independent_typerefs.md`, Block types): a block's typedef
 /// is in the lexical maps only while the block compiles, and a name
