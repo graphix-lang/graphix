@@ -1253,14 +1253,13 @@ impl FusionCtx {
                 let dead = std::mem::take(&mut self.dead);
                 let dead_handlers = std::mem::take(&mut self.dead_handlers);
                 let dead_tops = std::mem::take(&mut self.dead_tops);
-                let evicted = if let EmissionSlot::Root(Some(em)) =
-                    self.emission.get_mut()
-                {
-                    let evict_scoped = em.pending_is_empty();
-                    em.forget(&dead, &dead_handlers, &dead_tops, evict_scoped)
-                } else {
-                    false
-                };
+                let evicted =
+                    if let EmissionSlot::Root(Some(em)) = self.emission.get_mut() {
+                        let evict_scoped = em.pending_is_empty();
+                        em.forget(&dead, &dead_handlers, &dead_tops, evict_scoped)
+                    } else {
+                        false
+                    };
                 if let JitSlot::Built(jit) = &mut *self.jit.lock() {
                     jit.sweep(evicted);
                 }

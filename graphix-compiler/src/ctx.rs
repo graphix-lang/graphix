@@ -270,9 +270,10 @@ impl DefAssertions {
         lid: LambdaId,
         mut pred: impl FnMut(&DefAssertion) -> bool,
     ) -> Option<DefAssertionId> {
-        self.for_lambda(lid).iter().copied().find(|k| {
-            self.entries.get(k).is_some_and(&mut pred)
-        })
+        self.for_lambda(lid)
+            .iter()
+            .copied()
+            .find(|k| self.entries.get(k).is_some_and(&mut pred))
     }
 
     pub(crate) fn to_vec_sorted(&self) -> Vec<DefAssertion> {

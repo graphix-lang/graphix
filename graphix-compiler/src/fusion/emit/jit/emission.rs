@@ -883,8 +883,8 @@ impl Emission {
         );
         let caches = &mut self.caches;
         let check_scoped = evict_scoped && caches.scoped_count > 0;
-        let check_abstract =
-            caches.abstract_keys > 0 && caches.abstract_retire_epoch != cur_abstract_epoch;
+        let check_abstract = caches.abstract_keys > 0
+            && caches.abstract_retire_epoch != cur_abstract_epoch;
         let check_handlers = !dead_handlers.is_empty() || !dead_tops.is_empty();
         let mut evicted = false;
         if !dead.is_empty() || check_handlers || check_scoped || check_abstract {

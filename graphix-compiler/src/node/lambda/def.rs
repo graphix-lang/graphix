@@ -294,18 +294,16 @@ impl Around {
         let mut declared: Option<SmallVec<[(ArcStr, Type); 4]>> = None;
         for (i, (n, t)) in self.declared.iter().enumerate() {
             if let Some(u) = map_t(cx, t) {
-                let v = declared.get_or_insert_with(|| {
-                    self.declared.iter().cloned().collect()
-                });
+                let v = declared
+                    .get_or_insert_with(|| self.declared.iter().cloned().collect());
                 v[i] = (n.clone(), u);
             }
         }
         let mut instances: Option<SmallVec<[TypArc<FnType>; 2]>> = None;
         for (i, ft) in self.instances.iter().enumerate() {
             if let Some(u) = map_ft(cx, ft) {
-                let v = instances.get_or_insert_with(|| {
-                    self.instances.iter().cloned().collect()
-                });
+                let v = instances
+                    .get_or_insert_with(|| self.instances.iter().cloned().collect());
                 v[i] = TypArc::new(u);
             }
         }
@@ -742,8 +740,7 @@ impl DefSource {
     }
 
     pub(crate) fn zonk(&self, memo: &mut ZonkMemo) {
-        if self.zonked.get().is_some()
-            || self.zonked_clean.load(AtomicOrdering::Acquire)
+        if self.zonked.get().is_some() || self.zonked_clean.load(AtomicOrdering::Acquire)
         {
             return;
         }

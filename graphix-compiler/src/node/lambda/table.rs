@@ -890,8 +890,7 @@ impl DefTable {
     }
 
     fn has_copies(&self) -> bool {
-        !self.copies.is_empty()
-            || self.lambdas.values().any(|sub| sub.has_copies())
+        !self.copies.is_empty() || self.lambdas.values().any(|sub| sub.has_copies())
     }
 
     pub(super) fn zonk_cow(&self, memo: &mut ZonkMemo) -> Option<Self> {
@@ -2135,10 +2134,13 @@ mod zonk_test {
         // and re-zonking still replaces it.
         let tv = TVar::empty_named(arcstr::literal!("a"));
         let mut open = DefTable::default();
-        open.types.insert(eid, Type::Tuple(crate::TypSlice::from_iter([
-            Type::TVar(tv.clone()),
-            Type::Primitive(Typ::I64.into()),
-        ])));
+        open.types.insert(
+            eid,
+            Type::Tuple(crate::TypSlice::from_iter([
+                Type::TVar(tv.clone()),
+                Type::Primitive(Typ::I64.into()),
+            ])),
+        );
         let open_tables = DefTables::default();
         open_tables.set(Tables { table: SArc::new(open), outer: None });
         let mut m1 = ZonkMemo::input_end();
@@ -2154,7 +2156,9 @@ mod zonk_test {
 
         // Tables with external slot refs (`copies`) stay uncached until settled.
         let mut with_copies = DefTable::default();
-        with_copies.copies.insert(eid, Box::from([(42usize, Type::Primitive(Typ::I64.into()))]));
+        with_copies
+            .copies
+            .insert(eid, Box::from([(42usize, Type::Primitive(Typ::I64.into()))]));
         let copy_tables = DefTables::default();
         copy_tables.set(Tables { table: SArc::new(with_copies), outer: None });
         let mut m3 = ZonkMemo::input_end();
