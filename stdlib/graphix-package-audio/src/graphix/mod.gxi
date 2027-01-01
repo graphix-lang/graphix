@@ -1,11 +1,21 @@
+mod effect;
+
 /// An open audio engine managing playback on an output device or offline mock backend.
 type Engine;
 
-/// A mixer bus (sub-track) whose volume and pause state apply to everything routed into it.
+/// A mixer bus (sub-track) whose volume, effects, sends, and pause state apply to
+/// everything routed into it.
 type Track;
+
+/// A shared effect return bus (e.g. a shared reverb or delay) that any number of
+/// tracks can route audio into at independent send levels.
+type Send;
 
 /// A pre-decoded in-memory sound clip, cheap to clone and replay concurrently.
 type Sound;
+
+/// A sample-accurate audio clock owned by an `Engine` for beat-synced scheduling.
+type Clock;
 
 /// Any destination that accepts tracks or sounds: the engine's master bus or a sub-track.
 type Output = [Engine, Track];
@@ -32,32 +42,126 @@ type Pcm = [Array<f64>, Array<(f64, f64)>];
 type Loop = [bool, { start: duration, end: [null, duration] }];
 
 /// Playback state of an active `player`.
-type State = [`Playing, `Pausing, `Paused, `Resuming, `Stopping, `Stopped];
+type State = [
+    `Playing,
+    `Pausing,
+    `Paused,
+    `WaitingToResume,
+    `Resuming,
+    `Stopping,
+    `Stopped
+];
 
 /// Current status reported by `player`.
 type Status = { duration: [null, duration], position: duration, state: State };
 
+/// Tick rate of a `Clock`.
+type ClockSpeed = [`Bpm(f64), `Hz(f64), `Period(duration)];
+
+/// Running state of a `Clock`:
+/// - `` `Stopped ``: paused and reset to tick 0.
+/// - `` `Running ``: ticking at `#speed`.
+/// - `` `Paused ``: paused while retaining the current tick position.
+type ClockState = [`Stopped, `Running, `Paused];
+
+/// An instant in time on a `Clock` (`ticks` whole ticks plus `fraction` in `[0.0, 1.0)`).
+type ClockTime = { clock: Clock, fraction: f64, ticks: u64 };
+
+/// When an audio event or tween starts:
+/// - `` `Immediate ``: right away.
+/// - `` `Delayed(d) ``: after wall-clock duration `d`.
+/// - `` `At(clock_time) ``: at an exact `ClockTime`.
+/// - `` `After({ clock, ticks }) ``: `ticks` ticks after `clock`'s current time when scheduled.
+/// - `` `NextBeat({ clock, every }) ``: snapped to the next multiple of `every` ticks on `clock`.
+type StartTime = [
+    `Immediate,
+    `Delayed(duration),
+    `At(ClockTime),
+    `After({ clock: Clock, ticks: f64 }),
+    `NextBeat({ clock: Clock, every: u64 })
+];
+
+/// Interpolation curve for a `Tween`.
+type Easing = [
+    `Linear,
+    `InPowi(i32),
+    `OutPowi(i32),
+    `InOutPowi(i32),
+    `InPowf(f64),
+    `OutPowf(f64),
+    `InOutPowf(f64)
+];
+
+/// Smooth parameter transition: either a bare `duration` (immediate linear fade)
+/// or a full `{ start_time, duration, easing }` record (see `tween`).
+type Tween = [duration, { duration: duration, easing: Easing, start_time: StartTime }];
+
+/// Silence level in decibels (-60.0 dB), matching Kira's silence floor.
+val silence: f64;
+
+/// Construct a `Tween` (defaults: `` `Immediate ``, 15 ms, `` `Linear ``).
+val tween: fn(?#start_time: StartTime, ?#duration: duration, ?#easing: Easing) -> Tween;
+
+/// Convert decibels to linear amplitude (`10^(db / 20)`). Values at or below -60 dB return 0.0.
+val db_to_amp: fn(db: f64) -> f64;
+
+/// Convert linear amplitude to decibels (`20 * log10(amp)`). Values <= 0.0 return -60.0 dB.
+val amp_to_db: fn(amp: f64) -> f64;
+
 /// Open an audio engine when `trigger` fires.
-/// `#volume` (linear gain, default 1.0) and `#paused` (default false) update the
-/// master track smoothly over `#fade` (default 15 ms) without reopening the device
-/// or re-emitting the `Engine` handle.
+/// `#volume` (dB, default 0.0) and `#paused` (default false) update smoothly over
+/// `#fade` (default 15 ms) without reopening the device or re-emitting the `Engine` handle.
+/// `#effects` run on the engine's main track (covering both dry tracks and send returns);
+/// changing `#effects` structurally after open returns `` `AudioError ``.
 val open: fn(
     ?#backend: Backend,
     ?#volume: f64,
     ?#paused: bool,
-    ?#fade: duration,
+    ?#fade: Tween,
+    ?#effects: Array<effect::Effect>,
     trigger: Any
 ) -> Result<Engine, `AudioError(string)>;
 
 /// Create a mixer sub-track routed into `output` (an `Engine` or parent `Track`).
-/// `#volume` (default 1.0) and `#paused` (default false) update the track smoothly
-/// over `#fade` (default 15 ms) without recreating or re-emitting the `Track` handle.
+/// `#volume` (dB, default 0.0) and `#paused` (default false) update smoothly over
+/// `#fade` (default 15 ms) without recreating or re-emitting the `Track` handle.
+/// `#effects` and `#sends` (pairs of `(Send, &db)`) are configured on creation;
+/// `&T` parameters tune live, while structural changes return `` `AudioError ``.
 val track: fn(
     ?#volume: f64,
     ?#paused: bool,
-    ?#fade: duration,
+    ?#fade: Tween,
+    ?#effects: Array<effect::Effect>,
+    ?#sends: Array<(Send, &f64)>,
     output: Output
 ) -> Result<Track, `AudioError(string)>;
+
+/// Create a shared send bus owned by `engine` whose output mixes into the engine's main track.
+/// `#volume` (dB, default 0.0) updates smoothly over `#fade` (default 15 ms).
+/// Structural changes to `#effects` after creation return `` `AudioError ``.
+val send: fn(
+    ?#volume: f64,
+    ?#fade: Tween,
+    ?#effects: Array<effect::Effect>,
+    engine: Engine
+) -> Result<Send, `AudioError(string)>;
+
+/// Create an audio clock owned by `engine` (defaults: `` `Bpm(120.0) ``, `` `Stopped ``, fade 0 s).
+/// `#speed` updates smoothly over `#fade`; `#state` starts, pauses, or stops-and-resets the clock.
+val clock: fn(
+    ?#speed: ClockSpeed,
+    ?#state: ClockState,
+    ?#fade: Tween,
+    engine: Engine
+) -> Result<Clock, `AudioError(string)>;
+
+/// Sample `clock`'s current `ClockTime` whenever `trigger` fires.
+val clock_time: fn(clock: Clock, trigger: Any) -> ClockTime;
+
+/// Emit `clock`'s `ClockTime` whenever its whole tick count advances (including tick 0 on start).
+/// Uses lock-free polling at `#poll` (default 5 ms) on `` `Default `` and deterministic
+/// updates on `` `Mock ``.
+val clock_ticks: fn(?#poll: duration, clock: Clock) -> ClockTime;
 
 /// Load and decode an audio file (WAV, OGG, MP3, FLAC) into memory as a reusable `Sound`.
 val load: fn(path: string) -> Result<Sound, `AudioError(string)>;
@@ -83,27 +187,26 @@ val duration: fn(sound: Sound) -> duration;
 /// Sample rate (in Hz) of a pre-decoded `Sound`.
 val sample_rate: fn(sound: Sound) -> u32;
 
-/// Convert decibels to linear gain (`10^(db / 20)`). Values at or below -60 dB return 0.0.
-val db: fn(db: f64) -> f64;
-
 /// Fire-and-forget overlapping sound playback.
-/// Launches a new voice each time `sound` fires, reading `output`, `#volume`,
-/// `#rate`, `#pan`, `#start`, and `#fade_in` as standing levels so moving parameters
+/// Launches a new voice each time `sound` fires, reading `output`, `#volume` (dB, default 0.0),
+/// `#rate`, `#pan`, `#start`, `#fade_in`, and `#when` as standing levels so moving parameters
 /// (e.g. `#pan: ship_x`) never trigger extra shots.
 val play: fn(
     ?#volume: f64,
     ?#rate: f64,
     ?#pan: f64,
     ?#start: duration,
-    ?#fade_in: duration,
+    ?#fade_in: Tween,
+    ?#when: StartTime,
     output: Output,
     sound: Sound
 ) -> Result<null, `AudioError(string)>;
 
 /// Reactive player for music, streams, and continuous or looping sounds.
 /// Starts a new voice whenever `source` fires (`null` fades out and stops).
-/// Changes to `#volume`, `#rate`, `#pan`, `#paused`, and `#loop` update the active
-/// voice smoothly over `#fade` without restarting playback.
+/// `#when` schedules both new sources and unpausing (`#paused: true -> false`).
+/// Changes to `#volume` (dB, default 0.0), `#rate`, `#pan`, `#paused`, and `#loop`
+/// update the active voice smoothly over `#fade` without restarting playback.
 /// `#seek` seeks to the given timestamp each time a non-null duration fires.
 /// `#progress` optionally polls playback position at the given interval while active.
 val player: fn(
@@ -113,14 +216,15 @@ val player: fn(
     ?#paused: bool,
     ?#loop: Loop,
     ?#seek: [null, duration],
-    ?#fade: duration,
+    ?#fade: Tween,
+    ?#when: StartTime,
     ?#progress: [null, duration],
     output: Output,
     source: [null, Source]
 ) -> Result<Status, `AudioError(string)>;
 
 /// Render `frames` stereo frames from an engine opened with `` `Mock(sample_rate) ``.
-/// Advances offline audio time and notifies any active players on that engine.
+/// Advances offline audio time and notifies any active players and clock watchers on that engine.
 val mock_render: fn(
     engine: Engine,
     frames: u32

@@ -4,15 +4,19 @@
 )]
 
 mod assets;
+mod clock;
+mod effects;
 mod engine;
 mod playback;
+mod ref_watch;
 mod types;
 
 use assets::{
-    audio_db, audio_decode, audio_duration, audio_from_pcm, audio_load,
-    audio_sample_rate, audio_slice,
+    audio_amp_to_db, audio_db_to_amp, audio_decode, audio_duration, audio_from_pcm,
+    audio_load, audio_sample_rate, audio_slice,
 };
-use engine::{MockRender, Open, TrackNode};
+use clock::{ClockNode, ClockTicksNode, ClockTimeNode};
+use engine::{MockRender, Open, SendNode, TrackNode};
 use playback::{Play, Player};
 
 #[cfg(test)]
@@ -22,13 +26,18 @@ graphix_derive::defpackage! {
     builtins => [
         Open,
         TrackNode,
+        SendNode,
+        ClockNode,
+        ClockTimeNode,
+        ClockTicksNode,
         audio_load,
         audio_decode,
         audio_from_pcm,
         audio_slice,
         audio_duration,
         audio_sample_rate,
-        audio_db,
+        audio_db_to_amp,
+        audio_amp_to_db,
         Play,
         Player,
         MockRender,

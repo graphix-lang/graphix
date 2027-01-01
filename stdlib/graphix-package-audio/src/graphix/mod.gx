@@ -1,38 +1,71 @@
+mod effect;
+let silence = -60.0;
+
+let tween = |#start_time = `Immediate, #duration = duration:15.ms, #easing = `Linear| {
+    duration,
+    easing,
+    start_time
+};
+
+let db_to_amp = 'audio_db_to_amp;
+let amp_to_db = 'audio_amp_to_db;
+
 let open = |
     #backend = `Default,
-    #volume = 1.0,
+    #volume = 0.0,
     #paused = false,
     #fade = duration:15.ms,
+    #effects = [],
     trigger
 | 'audio_open;
 
-let track = |#volume = 1.0, #paused = false, #fade = duration:15.ms, output| 'audio_track;
+let track = |
+    #volume = 0.0,
+    #paused = false,
+    #fade = duration:15.ms,
+    #effects = [],
+    #sends = [],
+    output
+| 'audio_track;
+
+let send = |#volume = 0.0, #fade = duration:15.ms, #effects = [], engine| 'audio_send;
+
+let clock = |
+    #speed = `Bpm(120.0),
+    #state = `Stopped,
+    #fade = duration:0.s,
+    engine
+| 'audio_clock;
+
+let clock_time = 'audio_clock_time;
+let clock_ticks = |#poll = duration:5.ms, clock| 'audio_clock_ticks;
 let load = 'audio_load;
 let decode = 'audio_decode;
 let from_pcm = |#sample_rate = u32:44100, samples| 'audio_from_pcm;
 let slice = |#start, #end = null, sound| 'audio_slice;
 let duration = 'audio_duration;
 let sample_rate = 'audio_sample_rate;
-let db = 'audio_db;
 
 let play = |
-    #volume = 1.0,
+    #volume = 0.0,
     #rate = 1.0,
     #pan = 0.0,
     #start = duration:0.s,
     #fade_in = duration:0.s,
+    #when = `Immediate,
     output,
     sound
 | 'audio_play;
 
 let player = |
-    #volume = 1.0,
+    #volume = 0.0,
     #rate = 1.0,
     #pan = 0.0,
     #paused = false,
     #loop = false,
     #seek = null,
     #fade = duration:15.ms,
+    #when = `Immediate,
     #progress = null,
     output,
     source

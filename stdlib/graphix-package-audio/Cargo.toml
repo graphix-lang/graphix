@@ -36,5 +36,8 @@ poolshark = { workspace = true }
 tokio = { workspace = true }
 triomphe = { workspace = true }
 
+[dev-dependencies]
+graphix-package-array = { version = "1.0.0", path = "../graphix-package-array" }
+
 [build-dependencies]
 graphix-ast-pack = { version = "1.0.0", path = "../../graphix-ast-pack" }

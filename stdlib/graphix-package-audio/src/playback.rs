@@ -1,6 +1,6 @@
 use crate::types::{
-    AudioError, LoopSpec, OutputTarget, SoundValue, SourceSpec, StatusVal, ZERO_TWEEN,
-    linear_to_db, make_tween, validate_pan, validate_rate,
+    AudioError, LoopSpec, OutputTarget, SoundValue, SourceSpec, StartTimeSpec, StatusVal,
+    TweenSpec, ZERO_TWEEN, make_tween, validate_db, validate_pan, validate_rate,
 };
 use anyhow::Result;
 use arcstr::literal;
@@ -15,7 +15,7 @@ use graphix_compiler::{
 };
 use graphix_package_core::{RtVar, seam_arg};
 use kira::{
-    Decibels, Panning, PlaybackRate, Tween,
+    Decibels, Panning, PlaybackRate, StartTime, Tween,
     sound::{
         FromFileError, PlaybackState, Region,
         static_sound::StaticSoundHandle,
@@ -81,6 +81,7 @@ impl Apply for Play {
         let (pan_v, _) = seam_arg(ctx, &mut from[a::pan]);
         let (start_v, _) = seam_arg(ctx, &mut from[a::start]);
         let (fade_v, _) = seam_arg(ctx, &mut from[a::fade_in]);
+        let (when_v, _) = seam_arg(ctx, &mut from[a::when]);
         let (out_v, out_tag) = seam_arg(ctx, &mut from[a::output]);
         let (sound_v, sound_tag) = seam_arg(ctx, &mut from[a::sound]);
 
@@ -102,7 +103,8 @@ impl Apply for Play {
             Some(Value::F64(rate)),
             Some(Value::F64(pan)),
             Some(Value::Duration(start)),
-            Some(Value::Duration(fade_in)),
+            Some(fade_in),
+            Some(when),
             Some(output),
             Some(Value::Abstract(sound_abs)),
         ) = (
@@ -110,7 +112,8 @@ impl Apply for Play {
             rate_v,
             pan_v,
             start_v,
-            fade_v,
+            fade_v.as_ref().and_then(TweenSpec::from_value),
+            when_v.as_ref().and_then(StartTimeSpec::from_value),
             out_v.as_ref().and_then(OutputTarget::from_value),
             sound_v,
         )
@@ -126,23 +129,27 @@ impl Apply for Play {
         let tag = sound_tag.join(out_tag).or_fired();
 
         let res = (|| -> Result<(), AudioError> {
-            let db = linear_to_db(vol)?;
+            let db = validate_db(vol)?;
             let rate = validate_rate(rate)?;
             let pan = validate_pan(pan)?;
             let start = *start;
-            let fade_in = *fade_in;
             if start >= sound.inner.duration() {
                 return Err(AudioError::static_msg(literal!(
                     "start position exceeds sound duration"
                 )));
             }
-            let mut data =
-                (*sound.inner).clone().volume(db).playback_rate(rate).panning(pan);
+            let start_time = when.resolve(output.engine())?;
+            let mut data = (*sound.inner)
+                .clone()
+                .volume(db)
+                .playback_rate(rate)
+                .panning(pan)
+                .start_time(start_time);
             if start > Duration::ZERO {
                 data = data.start_position(start.as_secs_f64());
             }
-            if fade_in > Duration::ZERO {
-                data = data.fade_in_tween(make_tween(fade_in));
+            if !fade_in.is_zero_immediate() {
+                data = data.fade_in_tween(fade_in.resolve(output.engine())?);
             }
             let _handle = output.play(data)?;
             Ok(())
@@ -258,10 +265,10 @@ impl ActiveVoice {
         }
     }
 
-    fn resume(&mut self, tween: Tween) {
+    fn resume_at(&mut self, start_time: StartTime, tween: Tween) {
         match self {
-            Self::Static { handle, .. } => handle.resume(tween),
-            Self::Streaming { handle, .. } => handle.resume(tween),
+            Self::Static { handle, .. } => handle.resume_at(start_time, tween),
+            Self::Streaming { handle, .. } => handle.resume_at(start_time, tween),
         }
     }
 
@@ -329,7 +336,8 @@ pub(crate) struct Player {
     pan: Option<f64>,
     paused: Option<bool>,
     loop_spec: Option<LoopSpec>,
-    fade: Option<Duration>,
+    fade: Option<TweenSpec>,
+    when: Option<StartTimeSpec>,
     progress: Option<Option<Duration>>,
     slept: WakeBit,
     out: TagValue,
@@ -352,23 +360,38 @@ impl Player {
             paused: None,
             loop_spec: None,
             fade: None,
+            when: None,
             progress: None,
             slept: WakeBit::default(),
             out: TagValue::phantom(),
         }
     }
 
-    fn current_fade(&self) -> Duration {
-        self.fade.unwrap_or(Duration::from_millis(15))
+    fn current_fade_duration(&self) -> Duration {
+        self.fade.as_ref().map_or(Duration::from_millis(15), TweenSpec::duration)
     }
 
-    fn stop_voice(&mut self, ctx: &mut ExecCtx<'_>, fade: Duration) {
+    fn resolve_fade(&self, output: &OutputTarget) -> Result<Tween, AudioError> {
+        match &self.fade {
+            Some(spec) => spec.resolve(output.engine()),
+            None => Ok(make_tween(Duration::from_millis(15))),
+        }
+    }
+
+    fn resolve_when(&self, output: &OutputTarget) -> Result<StartTime, AudioError> {
+        match &self.when {
+            Some(spec) => spec.resolve(output.engine()),
+            None => Ok(StartTime::Immediate),
+        }
+    }
+
+    fn stop_voice(&mut self, ctx: &mut ExecCtx<'_>, tween: Tween) {
         ctx.rt.cancel_timer(self.poll_var.id);
         if let Some(out) = self.active_output.take() {
             out.engine().unregister_mock_listener(self.poll_var.id);
         }
         if let Some(mut v) = self.voice.take() {
-            v.stop(make_tween(fade));
+            v.stop(tween);
         }
         self.last_state = None;
         self.state_pending = false;
@@ -390,7 +413,10 @@ impl Player {
             return;
         }
         let st = v.state();
-        if !st.is_advancing() && !self.state_pending {
+        if !st.is_advancing()
+            && !self.state_pending
+            && st != PlaybackState::WaitingToResume
+        {
             return;
         }
         let progress = self.progress.flatten();
@@ -400,7 +426,7 @@ impl Player {
         }
         if self.state_pending {
             let wait = self
-                .current_fade()
+                .current_fade_duration()
                 .saturating_add(Duration::from_millis(15))
                 .max(Duration::from_millis(10));
             ctx.rt.set_timer(self.poll_var.id, wait);
@@ -418,18 +444,19 @@ impl Player {
                     ctx.rt.set_timer(self.poll_var.id, wait);
                 }
             }
+            PlaybackState::WaitingToResume => {
+                ctx.rt.set_timer(self.poll_var.id, Duration::from_millis(20));
+            }
             PlaybackState::Pausing
             | PlaybackState::Resuming
             | PlaybackState::Stopping => {
                 let wait = self
-                    .current_fade()
+                    .current_fade_duration()
                     .saturating_add(Duration::from_millis(15))
                     .max(Duration::from_millis(10));
                 ctx.rt.set_timer(self.poll_var.id, wait);
             }
-            PlaybackState::Paused
-            | PlaybackState::WaitingToResume
-            | PlaybackState::Stopped => {}
+            PlaybackState::Paused | PlaybackState::Stopped => {}
         }
     }
 
@@ -463,11 +490,15 @@ impl Player {
         source: Option<SourceSpec>,
         tag: Tag,
     ) -> Option<TagValue> {
-        let fade = self.current_fade();
+        let stop_tween = self
+            .active_output
+            .as_ref()
+            .and_then(|o| self.resolve_fade(o).ok())
+            .unwrap_or_else(|| make_tween(self.current_fade_duration()));
         self.cancel_open(ctx);
 
         let Some(source) = source else {
-            self.stop_voice(ctx, fade);
+            self.stop_voice(ctx, stop_tween);
             return Some(TagValue::tagged(Value::from(StatusVal::stopped()), tag));
         };
 
@@ -490,23 +521,25 @@ impl Player {
             return None;
         };
 
-        let validated = (|| -> Result<(Decibels, PlaybackRate, Panning), AudioError> {
-            let db = linear_to_db(vol)?;
-            let rate = validate_rate(rate)?;
-            let pan = validate_pan(pan)?;
-            validate_progress(progress)?;
-            Ok((db, rate, pan))
-        })();
+        let validated =
+            (|| -> Result<(Decibels, PlaybackRate, Panning, StartTime), AudioError> {
+                let db = validate_db(vol)?;
+                let rate = validate_rate(rate)?;
+                let pan = validate_pan(pan)?;
+                validate_progress(progress)?;
+                let start_time = self.resolve_when(&output)?;
+                Ok((db, rate, pan, start_time))
+            })();
 
-        let (db, rate, pan) = match validated {
+        let (db, rate, pan, start_time) = match validated {
             Ok(v) => v,
             Err(e) => {
-                self.stop_voice(ctx, fade);
+                self.stop_voice(ctx, stop_tween);
                 return Some(TagValue::tagged(e.into_error(), tag));
             }
         };
 
-        self.stop_voice(ctx, fade);
+        self.stop_voice(ctx, stop_tween);
 
         match source {
             SourceSpec::Static(sound) => {
@@ -522,7 +555,8 @@ impl Player {
                     .volume(db)
                     .playback_rate(rate)
                     .panning(pan)
-                    .loop_region(region);
+                    .loop_region(region)
+                    .start_time(start_time);
                 match output.play(data) {
                     Ok(mut handle) => {
                         if paused {
@@ -549,6 +583,7 @@ impl Player {
                     rate,
                     pan,
                     loop_spec,
+                    start_time,
                     paused,
                 );
                 None
@@ -562,6 +597,7 @@ impl Player {
                     rate,
                     pan,
                     loop_spec,
+                    start_time,
                     paused,
                 );
                 None
@@ -579,6 +615,7 @@ impl Player {
         rate: PlaybackRate,
         pan: Panning,
         loop_spec: LoopSpec,
+        start_time: StartTime,
         paused: bool,
     ) {
         let id = self.open_var.id;
@@ -605,8 +642,12 @@ impl Player {
                 let sample_rate =
                     ((num_frames as f64 / duration.as_secs_f64()).round() as u32).max(1);
                 let region = loop_spec.resolve(sample_rate, num_frames)?;
-                let data =
-                    data.volume(db).playback_rate(rate).panning(pan).loop_region(region);
+                let data = data
+                    .volume(db)
+                    .playback_rate(rate)
+                    .panning(pan)
+                    .loop_region(region)
+                    .start_time(start_time);
                 let mut handle = output.play(data)?;
                 if paused {
                     handle.pause(ZERO_TWEEN);
@@ -685,6 +726,7 @@ impl Apply for Player {
         let (loop_v, loop_tag) = seam_arg(ctx, &mut from[a::r#loop]);
         let (seek_v, seek_tag) = seam_arg(ctx, &mut from[a::seek]);
         let (fade_v, fade_tag) = seam_arg(ctx, &mut from[a::fade]);
+        let (when_v, when_tag) = seam_arg(ctx, &mut from[a::when]);
         let (progress_v, progress_tag) = seam_arg(ctx, &mut from[a::progress]);
         let (out_v, out_tag) = seam_arg(ctx, &mut from[a::output]);
         let (src_v, src_tag) = seam_arg(ctx, &mut from[a::source]);
@@ -704,8 +746,11 @@ impl Apply for Player {
         if let Some(v) = &loop_v {
             self.loop_spec = LoopSpec::from_value(v);
         }
-        if let Some(Value::Duration(d)) = fade_v {
-            self.fade = Some(*d);
+        if let Some(v) = &fade_v {
+            self.fade = TweenSpec::from_value(v);
+        }
+        if let Some(v) = &when_v {
+            self.when = StartTimeSpec::from_value(v);
         }
         if let Some(v) = &progress_v {
             self.progress = match v {
@@ -716,12 +761,12 @@ impl Apply for Player {
         }
 
         if woke && self.voice.is_some() {
-            let fade = self.current_fade();
+            let fade = make_tween(self.current_fade_duration());
             if let Some(v) = &mut self.voice
                 && self.paused != Some(true)
                 && v.state() != PlaybackState::Stopped
             {
-                v.resume(make_tween(fade));
+                v.resume_at(StartTime::Immediate, fade);
                 self.state_pending = true;
             }
             self.arm_poll(ctx);
@@ -741,6 +786,7 @@ impl Apply for Player {
             && self.paused.is_some()
             && self.loop_spec.is_some()
             && self.fade.is_some()
+            && self.when.is_some()
             && self.progress.is_some()
         {
             let source = self.pending_source.take().unwrap();
@@ -752,6 +798,7 @@ impl Apply for Player {
                 .join(paused_tag)
                 .join(loop_tag)
                 .join(fade_tag)
+                .join(when_tag)
                 .join(progress_tag)
                 .or_fired();
             if let Some(tv) = self.start_source(ctx, output, source, tag) {
@@ -768,10 +815,8 @@ impl Apply for Player {
             self.in_flight = false;
             return match res {
                 Ok((mut voice, output)) => {
-                    // Apply latest standing controls that may have moved while
-                    // the stream was opening on the blocking thread.
                     if let Some(vol) = self.volume
-                        && let Ok(db) = linear_to_db(vol)
+                        && let Ok(db) = validate_db(vol)
                     {
                         voice.set_volume(db, ZERO_TWEEN);
                     }
@@ -803,13 +848,28 @@ impl Apply for Player {
             };
         }
 
-        let tween = make_tween(self.current_fade());
+        if self.voice.is_some()
+            && let Some(out) = self.active_output.clone()
+        {
+            let any_tween_ctrl = vol_tag.is_fired()
+                || rate_tag.is_fired()
+                || pan_tag.is_fired()
+                || paused_tag.is_fired();
+            let tween = if any_tween_ctrl {
+                match self.resolve_fade(&out) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return self.out.set(TagValue::fired(e.into_error()));
+                    }
+                }
+            } else {
+                ZERO_TWEEN
+            };
 
-        if self.voice.is_some() {
             if vol_tag.is_fired()
                 && let Some(vol) = self.volume
             {
-                match linear_to_db(vol) {
+                match validate_db(vol) {
                     Ok(db) => self.voice.as_mut().unwrap().set_volume(db, tween),
                     Err(e) => {
                         return self.out.set(TagValue::tagged(e.into_error(), vol_tag));
@@ -856,11 +916,18 @@ impl Apply for Player {
             if paused_tag.is_fired()
                 && let Some(paused) = self.paused
             {
-                let v = self.voice.as_mut().unwrap();
                 if paused {
-                    v.pause(tween);
+                    self.voice.as_mut().unwrap().pause(tween);
                 } else {
-                    v.resume(tween);
+                    let start_time = match self.resolve_when(&out) {
+                        Ok(st) => st,
+                        Err(e) => {
+                            return self
+                                .out
+                                .set(TagValue::tagged(e.into_error(), paused_tag));
+                        }
+                    };
+                    self.voice.as_mut().unwrap().resume_at(start_time, tween);
                 }
                 self.state_pending = true;
                 self.arm_poll(ctx);
@@ -885,7 +952,7 @@ impl Apply for Player {
         let polled = ctx.event.variables.contains_key(&self.poll_var.id);
         if polled && let Some(v) = self.voice.as_mut() {
             if let Some(err) = v.pop_error() {
-                self.stop_voice(ctx, Duration::ZERO);
+                self.stop_voice(ctx, ZERO_TWEEN);
                 return self.out.set(TagValue::fired(err.into_error()));
             }
             let st = v.state();
@@ -900,7 +967,7 @@ impl Apply for Player {
                 self.state_pending = false;
             }
             if st == PlaybackState::Stopped {
-                self.stop_voice(ctx, Duration::ZERO);
+                self.stop_voice(ctx, ZERO_TWEEN);
                 return self.out.set(TagValue::fired(Value::from(status)));
             }
             self.arm_poll(ctx);
@@ -915,7 +982,7 @@ impl Apply for Player {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.cancel_open(ctx);
-        self.stop_voice(ctx, Duration::ZERO);
+        self.stop_voice(ctx, ZERO_TWEEN);
         self.open_var.release(ctx);
         self.poll_var.release(ctx);
         self.pending_source = None;
@@ -926,15 +993,15 @@ impl Apply for Player {
         self.pending_source = None;
         self.cancel_open(ctx);
         ctx.rt.cancel_timer(self.poll_var.id);
-        let fade = self.current_fade();
+        let fade = make_tween(self.current_fade_duration());
         if let Some(v) = &mut self.voice {
-            v.pause(make_tween(fade));
+            v.pause(fade);
         }
     }
 
     fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         self.cancel_open(ctx);
-        self.stop_voice(ctx, Duration::ZERO);
+        self.stop_voice(ctx, ZERO_TWEEN);
         self.slept = WakeBit::default();
         self.pending_source = None;
         self.out = TagValue::phantom();

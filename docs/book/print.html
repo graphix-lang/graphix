@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-dfb1bbf9.js";
+            window.path_to_searchindex_js = "searchindex-c5e99eca.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-4bc638ab.js"></script>
@@ -7256,7 +7256,7 @@ module is always imported with an implicit use statement.</p>
 <li><code>list</code> immutable singly-linked lists with structural sharing</li>
 <li><code>args</code> command-line argument parsing with subcommands</li>
 <li><code>hbs</code> handlebars template rendering</li>
-<li><code>audio</code> real-time audio playback, mixer tracks, file/byte decoding, and procedural PCM buffers</li>
+<li><code>audio</code> real-time audio playback, mixer/send tracks, live-tunable effects, clocks/tweens, decoding, and procedural PCM buffers</li>
 </ul>
 <h2 id="conventions"><a class="header" href="#conventions">Conventions</a></h2>
 <p>The value a function operates on is its first positional argument:
@@ -11418,17 +11418,30 @@ let page = hbs::render(
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="audio"><a class="header" href="#audio">audio</a></h1>
-<p>The <code>audio</code> module provides real-time audio playback, mixer buses, file and
-byte decoding (WAV, OGG, MP3, FLAC), procedural PCM buffers, and an offline
-mock renderer for headless tests.</p>
-<pre><code class="language-graphix">/// An open audio engine managing playback on an output device or offline mock backend.
+<p>The <code>audio</code> module provides real-time audio playback, mixer and send buses,
+live-tunable effects, sample-accurate clocks and tweens, file and byte decoding
+(WAV, OGG, MP3, FLAC), procedural PCM buffers, and an offline mock renderer for
+headless tests.</p>
+<p>All gain and volume levels are in <strong>decibels (<code>f64</code>)</strong>, where <code>0.0</code> is unity
+gain and <code>audio::silence</code> (<code>-60.0</code>) is silence.</p>
+<pre><code class="language-graphix">mod effect;
+
+/// An open audio engine managing playback on an output device or offline mock backend.
 type Engine;
 
-/// A mixer bus (sub-track) whose volume and pause state apply to everything routed into it.
+/// A mixer bus (sub-track) whose volume, effects, sends, and pause state apply to
+/// everything routed into it.
 type Track;
+
+/// A shared effect return bus (e.g. a shared reverb or delay) that any number of
+/// tracks can route audio into at independent send levels.
+type Send;
 
 /// A pre-decoded in-memory sound clip, cheap to clone and replay concurrently.
 type Sound;
+
+/// A sample-accurate audio clock owned by an `Engine` for beat-synced scheduling.
+type Clock;
 
 /// Any destination that accepts tracks or sounds: the engine's master bus or a sub-track.
 type Output = [Engine, Track];
@@ -11455,32 +11468,126 @@ type Pcm = [Array&lt;f64&gt;, Array&lt;(f64, f64)&gt;];
 type Loop = [bool, { start: duration, end: [null, duration] }];
 
 /// Playback state of an active `player`.
-type State = [`Playing, `Pausing, `Paused, `Resuming, `Stopping, `Stopped];
+type State = [
+    `Playing,
+    `Pausing,
+    `Paused,
+    `WaitingToResume,
+    `Resuming,
+    `Stopping,
+    `Stopped
+];
 
 /// Current status reported by `player`.
 type Status = { duration: [null, duration], position: duration, state: State };
 
+/// Tick rate of a `Clock`.
+type ClockSpeed = [`Bpm(f64), `Hz(f64), `Period(duration)];
+
+/// Running state of a `Clock`:
+/// - `` `Stopped ``: paused and reset to tick 0.
+/// - `` `Running ``: ticking at `#speed`.
+/// - `` `Paused ``: paused while retaining the current tick position.
+type ClockState = [`Stopped, `Running, `Paused];
+
+/// An instant in time on a `Clock` (`ticks` whole ticks plus `fraction` in `[0.0, 1.0)`).
+type ClockTime = { clock: Clock, fraction: f64, ticks: u64 };
+
+/// When an audio event or tween starts:
+/// - `` `Immediate ``: right away.
+/// - `` `Delayed(d) ``: after wall-clock duration `d`.
+/// - `` `At(clock_time) ``: at an exact `ClockTime`.
+/// - `` `After({ clock, ticks }) ``: `ticks` ticks after `clock`'s current time when scheduled.
+/// - `` `NextBeat({ clock, every }) ``: snapped to the next multiple of `every` ticks on `clock`.
+type StartTime = [
+    `Immediate,
+    `Delayed(duration),
+    `At(ClockTime),
+    `After({ clock: Clock, ticks: f64 }),
+    `NextBeat({ clock: Clock, every: u64 })
+];
+
+/// Interpolation curve for a `Tween`.
+type Easing = [
+    `Linear,
+    `InPowi(i32),
+    `OutPowi(i32),
+    `InOutPowi(i32),
+    `InPowf(f64),
+    `OutPowf(f64),
+    `InOutPowf(f64)
+];
+
+/// Smooth parameter transition: either a bare `duration` (immediate linear fade)
+/// or a full `{ start_time, duration, easing }` record (see `tween`).
+type Tween = [duration, { duration: duration, easing: Easing, start_time: StartTime }];
+
+/// Silence level in decibels (-60.0 dB), matching Kira's silence floor.
+val silence: f64;
+
+/// Construct a `Tween` (defaults: `` `Immediate ``, 15 ms, `` `Linear ``).
+val tween: fn(?#start_time: StartTime, ?#duration: duration, ?#easing: Easing) -&gt; Tween;
+
+/// Convert decibels to linear amplitude (`10^(db / 20)`). Values at or below -60 dB return 0.0.
+val db_to_amp: fn(db: f64) -&gt; f64;
+
+/// Convert linear amplitude to decibels (`20 * log10(amp)`). Values &lt;= 0.0 return -60.0 dB.
+val amp_to_db: fn(amp: f64) -&gt; f64;
+
 /// Open an audio engine when `trigger` fires.
-/// `#volume` (linear gain, default 1.0) and `#paused` (default false) update the
-/// master track smoothly over `#fade` (default 15 ms) without reopening the device
-/// or re-emitting the `Engine` handle.
+/// `#volume` (dB, default 0.0) and `#paused` (default false) update smoothly over
+/// `#fade` (default 15 ms) without reopening the device or re-emitting the `Engine` handle.
+/// `#effects` run on the engine's main track (covering both dry tracks and send returns);
+/// changing `#effects` structurally after open returns `` `AudioError ``.
 val open: fn(
     ?#backend: Backend,
     ?#volume: f64,
     ?#paused: bool,
-    ?#fade: duration,
+    ?#fade: Tween,
+    ?#effects: Array&lt;effect::Effect&gt;,
     trigger: Any
 ) -&gt; Result&lt;Engine, `AudioError(string)&gt;;
 
 /// Create a mixer sub-track routed into `output` (an `Engine` or parent `Track`).
-/// `#volume` (default 1.0) and `#paused` (default false) update the track smoothly
-/// over `#fade` (default 15 ms) without recreating or re-emitting the `Track` handle.
+/// `#volume` (dB, default 0.0) and `#paused` (default false) update smoothly over
+/// `#fade` (default 15 ms) without recreating or re-emitting the `Track` handle.
+/// `#effects` and `#sends` (pairs of `(Send, &amp;db)`) are configured on creation;
+/// `&amp;T` parameters tune live, while structural changes return `` `AudioError ``.
 val track: fn(
     ?#volume: f64,
     ?#paused: bool,
-    ?#fade: duration,
+    ?#fade: Tween,
+    ?#effects: Array&lt;effect::Effect&gt;,
+    ?#sends: Array&lt;(Send, &amp;f64)&gt;,
     output: Output
 ) -&gt; Result&lt;Track, `AudioError(string)&gt;;
+
+/// Create a shared send bus owned by `engine` whose output mixes into the engine's main track.
+/// `#volume` (dB, default 0.0) updates smoothly over `#fade` (default 15 ms).
+/// Structural changes to `#effects` after creation return `` `AudioError ``.
+val send: fn(
+    ?#volume: f64,
+    ?#fade: Tween,
+    ?#effects: Array&lt;effect::Effect&gt;,
+    engine: Engine
+) -&gt; Result&lt;Send, `AudioError(string)&gt;;
+
+/// Create an audio clock owned by `engine` (defaults: `` `Bpm(120.0) ``, `` `Stopped ``, fade 0 s).
+/// `#speed` updates smoothly over `#fade`; `#state` starts, pauses, or stops-and-resets the clock.
+val clock: fn(
+    ?#speed: ClockSpeed,
+    ?#state: ClockState,
+    ?#fade: Tween,
+    engine: Engine
+) -&gt; Result&lt;Clock, `AudioError(string)&gt;;
+
+/// Sample `clock`'s current `ClockTime` whenever `trigger` fires.
+val clock_time: fn(clock: Clock, trigger: Any) -&gt; ClockTime;
+
+/// Emit `clock`'s `ClockTime` whenever its whole tick count advances (including tick 0 on start).
+/// Uses lock-free polling at `#poll` (default 5 ms) on `` `Default `` and deterministic
+/// updates on `` `Mock ``.
+val clock_ticks: fn(?#poll: duration, clock: Clock) -&gt; ClockTime;
 
 /// Load and decode an audio file (WAV, OGG, MP3, FLAC) into memory as a reusable `Sound`.
 val load: fn(path: string) -&gt; Result&lt;Sound, `AudioError(string)&gt;;
@@ -11506,27 +11613,26 @@ val duration: fn(sound: Sound) -&gt; duration;
 /// Sample rate (in Hz) of a pre-decoded `Sound`.
 val sample_rate: fn(sound: Sound) -&gt; u32;
 
-/// Convert decibels to linear gain (`10^(db / 20)`). Values at or below -60 dB return 0.0.
-val db: fn(db: f64) -&gt; f64;
-
 /// Fire-and-forget overlapping sound playback.
-/// Launches a new voice each time `sound` fires, reading `output`, `#volume`,
-/// `#rate`, `#pan`, `#start`, and `#fade_in` as standing levels so moving parameters
+/// Launches a new voice each time `sound` fires, reading `output`, `#volume` (dB, default 0.0),
+/// `#rate`, `#pan`, `#start`, `#fade_in`, and `#when` as standing levels so moving parameters
 /// (e.g. `#pan: ship_x`) never trigger extra shots.
 val play: fn(
     ?#volume: f64,
     ?#rate: f64,
     ?#pan: f64,
     ?#start: duration,
-    ?#fade_in: duration,
+    ?#fade_in: Tween,
+    ?#when: StartTime,
     output: Output,
     sound: Sound
 ) -&gt; Result&lt;null, `AudioError(string)&gt;;
 
 /// Reactive player for music, streams, and continuous or looping sounds.
 /// Starts a new voice whenever `source` fires (`null` fades out and stops).
-/// Changes to `#volume`, `#rate`, `#pan`, `#paused`, and `#loop` update the active
-/// voice smoothly over `#fade` without restarting playback.
+/// `#when` schedules both new sources and unpausing (`#paused: true -&gt; false`).
+/// Changes to `#volume` (dB, default 0.0), `#rate`, `#pan`, `#paused`, and `#loop`
+/// update the active voice smoothly over `#fade` without restarting playback.
 /// `#seek` seeks to the given timestamp each time a non-null duration fires.
 /// `#progress` optionally polls playback position at the given interval while active.
 val player: fn(
@@ -11536,43 +11642,152 @@ val player: fn(
     ?#paused: bool,
     ?#loop: Loop,
     ?#seek: [null, duration],
-    ?#fade: duration,
+    ?#fade: Tween,
+    ?#when: StartTime,
     ?#progress: [null, duration],
     output: Output,
     source: [null, Source]
 ) -&gt; Result&lt;Status, `AudioError(string)&gt;;
 
 /// Render `frames` stereo frames from an engine opened with `` `Mock(sample_rate) ``.
-/// Advances offline audio time and notifies any active players on that engine.
+/// Advances offline audio time and notifies any active players and clock watchers on that engine.
 val mock_render: fn(
     engine: Engine,
     frames: u32
 ) -&gt; Result&lt;Array&lt;(f64, f64)&gt;, `AudioError(string)&gt;
 </code></pre>
-<h2 id="reactive-buses-and-playback"><a class="header" href="#reactive-buses-and-playback">Reactive buses and playback</a></h2>
+<h2 id="effects-audioeffect"><a class="header" href="#effects-audioeffect">Effects (<code>audio::effect</code>)</a></h2>
+<pre><code class="language-graphix">/// Filter mode for `effect::filter`.
+type FilterMode = [`LowPass, `BandPass, `HighPass, `Notch];
+
+/// Waveshaper kind for `effect::distortion`.
+type DistortionKind = [`HardClip, `SoftClip];
+
+/// Equalizer band shape for `effect::eq`.
+type EqKind = [`Bell, `LowShelf, `HighShelf];
+
+type Filter = { mode: &amp;FilterMode, cutoff: &amp;f64, resonance: &amp;f64, mix: &amp;f64 };
+type Reverb = { feedback: &amp;f64, damping: &amp;f64, stereo_width: &amp;f64, mix: &amp;f64 };
+type Delay = { time: duration, feedback: &amp;f64, mix: &amp;f64, effects: Array&lt;Effect&gt; };
+type Distortion = { kind: &amp;DistortionKind, drive: &amp;f64, mix: &amp;f64 };
+type Eq = { kind: &amp;EqKind, frequency: &amp;f64, gain: &amp;f64, q: &amp;f64 };
+
+type Compressor = {
+    threshold: &amp;f64,
+    ratio: &amp;f64,
+    attack: &amp;duration,
+    release: &amp;duration,
+    makeup_gain: &amp;f64,
+    mix: &amp;f64
+};
+
+type Panning = { pan: &amp;f64 };
+type Volume = { volume: &amp;f64 };
+
+/// Audio effect applied in order on an `Engine`, `Track`, or `Send` bus.
+/// Parameters typed as `&amp;T` tune live without rebuilding the bus; plain values
+/// (`delay.#time`, `delay.#effects`) are structural and fixed when the bus is created.
+type Effect = [
+    `Filter(Filter),
+    `Reverb(Reverb),
+    `Delay(Delay),
+    `Distortion(Distortion),
+    `Eq(Eq),
+    `Compressor(Compressor),
+    `Panning(Panning),
+    `Volume(Volume)
+];
+
+/// State-variable filter (defaults: `` `LowPass ``, 1000 Hz, resonance 0.0, mix 1.0).
+val filter: fn(
+    ?#mode: &amp;FilterMode,
+    ?#cutoff: &amp;f64,
+    ?#resonance: &amp;f64,
+    ?#mix: &amp;f64
+) -&gt; Effect;
+
+/// Freeverb stereo reverb (defaults: feedback 0.9, damping 0.1, stereo_width 1.0, mix 0.5).
+val reverb: fn(
+    ?#feedback: &amp;f64,
+    ?#damping: &amp;f64,
+    ?#stereo_width: &amp;f64,
+    ?#mix: &amp;f64
+) -&gt; Effect;
+
+/// Stereo delay line with optional feedback-loop `#effects`
+/// (defaults: 500 ms, -6 dB feedback, mix 0.5, no feedback effects).
+/// `#time` and `#effects` are structural; `#feedback`, `#mix`, and refs inside
+/// `#effects` tune live.
+val delay: fn(
+    ?#time: duration,
+    ?#feedback: &amp;f64,
+    ?#mix: &amp;f64,
+    ?#effects: Array&lt;Effect&gt;
+) -&gt; Effect;
+
+/// Waveshaper distortion (defaults: `` `HardClip ``, drive 0 dB, mix 1.0).
+val distortion: fn(?#kind: &amp;DistortionKind, ?#drive: &amp;f64, ?#mix: &amp;f64) -&gt; Effect;
+
+/// Parametric EQ band (defaults: `` `Bell ``, 500 Hz, gain 0 dB, q 1.0).
+val eq: fn(?#kind: &amp;EqKind, ?#frequency: &amp;f64, ?#gain: &amp;f64, ?#q: &amp;f64) -&gt; Effect;
+
+/// Dynamic range compressor
+/// (defaults: threshold 0 dB, ratio 1.0, attack 10 ms, release 100 ms,
+/// makeup_gain 0 dB, mix 1.0).
+val compressor: fn(
+    ?#threshold: &amp;f64,
+    ?#ratio: &amp;f64,
+    ?#attack: &amp;duration,
+    ?#release: &amp;duration,
+    ?#makeup_gain: &amp;f64,
+    ?#mix: &amp;f64
+) -&gt; Effect;
+
+/// Stereo panning effect (default: 0.0 center, -1.0 hard left, 1.0 hard right).
+val panning: fn(?#pan: &amp;f64) -&gt; Effect;
+
+/// Gain effect in decibels (default: 0.0 dB).
+val volume: fn(?#volume: &amp;f64) -&gt; Effect
+</code></pre>
+<h2 id="reactive-buses-effects-sends-and-clocks"><a class="header" href="#reactive-buses-effects-sends-and-clocks">Reactive buses, effects, sends, and clocks</a></h2>
 <ul>
 <li><code>audio::open</code> opens an output device (or <code>`Mock(sample_rate)</code> for
-offline rendering). Later changes to <code>#volume</code> and <code>#paused</code> update the
-master bus smoothly without reopening the device or re-emitting the <code>Engine</code>
-handle.</li>
-<li><code>audio::track</code> creates a mixer bus under an <code>Engine</code> or parent <code>Track</code>
-(for example separate Music and SFX buses whose volumes bind directly to UI
-sliders).</li>
+offline rendering). <code>#volume</code> and <code>#effects</code> run on the engine’s main track
+(covering both dry sub-tracks and send returns), and <code>#paused</code> pauses the
+engine’s root bus smoothly over <code>#fade</code> without reopening the device or
+re-emitting the <code>Engine</code> handle.</li>
+<li><code>audio::track</code> creates a mixer bus under an <code>Engine</code> or parent <code>Track</code> with
+optional <code>#effects</code> and post-fader <code>#sends</code> (<code>Array&lt;(Send, &amp;f64)&gt;</code>).</li>
+<li><code>audio::send</code> creates a shared effect return bus (such as a shared reverb or
+delay) owned by an <code>Engine</code> that any number of tracks can route into at
+independent live-tunable dB send levels.</li>
+<li><strong>Tunable vs structural effect parameters</strong>: fields typed as <code>&amp;T</code> inside
+<code>audio::effect</code> structs (and the <code>&amp;f64</code> level in <code>#sends</code>) are subscribed
+directly and tune live over <code>#fade</code> with zero struct or array reallocation.
+Plain fields (<code>effect::delay.#time</code>, <code>effect::delay.#effects</code>) and bus chains
+(<code>#effects</code>, <code>#sends</code>) are structural; changing them structurally after bus
+creation returns <code>`AudioError</code> while keeping the running bus intact.</li>
+<li><code>audio::clock</code> creates a sample-accurate musical clock (<code>Bpm</code>, <code>Hz</code>, or
+<code>Period</code>) controlled by <code>#state</code> (<code>`Stopped</code>, <code>`Running</code>, <code>`Paused</code>).
+Pass <code>StartTime</code> values (<code>`Delayed</code>, <code>`At</code>, <code>`After</code>, <code>`NextBeat</code>)
+to <code>#when</code> on <code>audio::play</code> and <code>audio::player</code> (governing both launch and
+unpausing) or inside <code>audio::tween(...)</code> for clock-scheduled fades and easing
+curves. <code>audio::clock_time</code> samples a clock on demand and <code>audio::clock_ticks</code>
+emits each whole-tick advance.</li>
 <li><code>audio::play</code> triggers overlapping one-shot sound effects each time its
-<code>sound</code> argument fires; <code>#volume</code>, <code>#rate</code>, <code>#pan</code>, <code>#start</code>, and <code>#fade_in</code>
-are read as standing levels so live game values such as <code>#pan: ship_x</code> do
-not trigger extra shots.</li>
+<code>sound</code> argument fires; standing parameters (<code>#volume</code>, <code>#rate</code>, <code>#pan</code>,
+<code>#start</code>, <code>#fade_in</code>, <code>#when</code>) never trigger extra shots when they move.</li>
 <li><code>audio::player</code> drives continuous, looping, or streaming playback
 (<code>Sound</code>, <code>`File(path)</code>, or <code>`Bytes(data)</code>; <code>null</code> fades out and
 stops). Updating <code>#volume</code>, <code>#rate</code>, <code>#pan</code>, <code>#paused</code>, or <code>#loop</code> mutates
-the live voice smoothly without restarting it, and <code>#seek</code> jumps whenever a
-non-null duration fires.</li>
+the live voice smoothly over <code>#fade</code> without restarting it, and <code>#seek</code> jumps
+whenever a non-null duration fires.</li>
 </ul>
 <h2 id="procedural-pcm-and-offline-rendering"><a class="header" href="#procedural-pcm-and-offline-rendering">Procedural PCM and offline rendering</a></h2>
 <pre><code class="language-graphix">let (dur, sr, peak) = seq {
     try {
         let eng = audio::open(#backend: `Mock(u32:44100), null)?;
-        let sfx = audio::track(#volume: audio::db(-6.0), eng)?;
+        let sfx = audio::track(#volume: -6.0, eng)?;
         let samples = array::init(
             4410,
             |i| { let t = cast&lt;f64&gt;(i)$ / 44100.0; math::sin(math::tau * 440.0 * t) }

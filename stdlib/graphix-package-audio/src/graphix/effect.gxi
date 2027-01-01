@@ -1,0 +1,91 @@
+/// Filter mode for `effect::filter`.
+type FilterMode = [`LowPass, `BandPass, `HighPass, `Notch];
+
+/// Waveshaper kind for `effect::distortion`.
+type DistortionKind = [`HardClip, `SoftClip];
+
+/// Equalizer band shape for `effect::eq`.
+type EqKind = [`Bell, `LowShelf, `HighShelf];
+
+type Filter = { mode: &FilterMode, cutoff: &f64, resonance: &f64, mix: &f64 };
+type Reverb = { feedback: &f64, damping: &f64, stereo_width: &f64, mix: &f64 };
+type Delay = { time: duration, feedback: &f64, mix: &f64, effects: Array<Effect> };
+type Distortion = { kind: &DistortionKind, drive: &f64, mix: &f64 };
+type Eq = { kind: &EqKind, frequency: &f64, gain: &f64, q: &f64 };
+
+type Compressor = {
+    threshold: &f64,
+    ratio: &f64,
+    attack: &duration,
+    release: &duration,
+    makeup_gain: &f64,
+    mix: &f64
+};
+
+type Panning = { pan: &f64 };
+type Volume = { volume: &f64 };
+
+/// Audio effect applied in order on an `Engine`, `Track`, or `Send` bus.
+/// Parameters typed as `&T` tune live without rebuilding the bus; plain values
+/// (`delay.#time`, `delay.#effects`) are structural and fixed when the bus is created.
+type Effect = [
+    `Filter(Filter),
+    `Reverb(Reverb),
+    `Delay(Delay),
+    `Distortion(Distortion),
+    `Eq(Eq),
+    `Compressor(Compressor),
+    `Panning(Panning),
+    `Volume(Volume)
+];
+
+/// State-variable filter (defaults: `` `LowPass ``, 1000 Hz, resonance 0.0, mix 1.0).
+val filter: fn(
+    ?#mode: &FilterMode,
+    ?#cutoff: &f64,
+    ?#resonance: &f64,
+    ?#mix: &f64
+) -> Effect;
+
+/// Freeverb stereo reverb (defaults: feedback 0.9, damping 0.1, stereo_width 1.0, mix 0.5).
+val reverb: fn(
+    ?#feedback: &f64,
+    ?#damping: &f64,
+    ?#stereo_width: &f64,
+    ?#mix: &f64
+) -> Effect;
+
+/// Stereo delay line with optional feedback-loop `#effects`
+/// (defaults: 500 ms, -6 dB feedback, mix 0.5, no feedback effects).
+/// `#time` and `#effects` are structural; `#feedback`, `#mix`, and refs inside
+/// `#effects` tune live.
+val delay: fn(
+    ?#time: duration,
+    ?#feedback: &f64,
+    ?#mix: &f64,
+    ?#effects: Array<Effect>
+) -> Effect;
+
+/// Waveshaper distortion (defaults: `` `HardClip ``, drive 0 dB, mix 1.0).
+val distortion: fn(?#kind: &DistortionKind, ?#drive: &f64, ?#mix: &f64) -> Effect;
+
+/// Parametric EQ band (defaults: `` `Bell ``, 500 Hz, gain 0 dB, q 1.0).
+val eq: fn(?#kind: &EqKind, ?#frequency: &f64, ?#gain: &f64, ?#q: &f64) -> Effect;
+
+/// Dynamic range compressor
+/// (defaults: threshold 0 dB, ratio 1.0, attack 10 ms, release 100 ms,
+/// makeup_gain 0 dB, mix 1.0).
+val compressor: fn(
+    ?#threshold: &f64,
+    ?#ratio: &f64,
+    ?#attack: &duration,
+    ?#release: &duration,
+    ?#makeup_gain: &f64,
+    ?#mix: &f64
+) -> Effect;
+
+/// Stereo panning effect (default: 0.0 center, -1.0 hard left, 1.0 hard right).
+val panning: fn(?#pan: &f64) -> Effect;
+
+/// Gain effect in decibels (default: 0.0 dB).
+val volume: fn(?#volume: &f64) -> Effect

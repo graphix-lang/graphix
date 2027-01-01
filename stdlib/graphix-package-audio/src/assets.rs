@@ -4,7 +4,7 @@ use compact_str::format_compact;
 use graphix_compiler::rep;
 use graphix_derive::builtin;
 use kira::{
-    Frame,
+    Decibels, Frame,
     sound::static_sound::{StaticSoundData, StaticSoundSettings},
 };
 use netidx_value::{PBytes, Value};
@@ -152,12 +152,23 @@ pub(crate) fn audio_sample_rate(sound: &SoundValue) -> u32 {
 }
 
 #[builtin]
-pub(crate) fn audio_db(db: f64) -> f64 {
+pub(crate) fn audio_db_to_amp(db: f64) -> f64 {
     if db == 0.0 {
         1.0
-    } else if db <= -60.0 {
+    } else if db <= Decibels::SILENCE.0 as f64 {
         0.0
     } else {
         10.0_f64.powf(db / 20.0)
+    }
+}
+
+#[builtin]
+pub(crate) fn audio_amp_to_db(amp: f64) -> f64 {
+    if amp <= 0.0 {
+        Decibels::SILENCE.0 as f64
+    } else if amp == 1.0 {
+        0.0
+    } else {
+        (20.0 * amp.log10()).max(Decibels::SILENCE.0 as f64)
     }
 }

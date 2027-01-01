@@ -1,7 +1,7 @@
 let (dur, sr, peak) = seq {
     try {
         let eng = audio::open(#backend: `Mock(u32:44100), null)?;
-        let sfx = audio::track(#volume: audio::db(-6.0), eng)?;
+        let sfx = audio::track(#volume: -6.0, eng)?;
         let samples = array::init(
             4410,
             |i| { let t = cast<f64>(i)$ / 44100.0; math::sin(math::tau * 440.0 * t) }

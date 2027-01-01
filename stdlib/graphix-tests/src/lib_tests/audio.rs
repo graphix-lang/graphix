@@ -81,9 +81,9 @@ run!(audio_play_standing_params_do_not_retrigger, r#"{
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
 
-// Reactive `#volume` and `#paused` on `open` update the master bus without re-emitting `Engine`.
+// Reactive `#volume` (in dB) and `#paused` on `open` update the master bus without re-emitting `Engine`.
 run!(audio_open_reactive_volume_and_pause, r#"{
-    let mut vol = 1.0;
+    let mut vol = 0.0;
     let mut paused = false;
     let eng = audio::open(
         #backend: `Mock(u32:1000),
@@ -97,8 +97,8 @@ run!(audio_open_reactive_volume_and_pause, r#"{
     let started = audio::play(eng, dc)$;
     seq {
         let f1 = audio::mock_render(started ~ eng, u32:256)$;
-        vol <- 0.5;
-        until live(vol) == 0.5;
+        vol <- -6.0;
+        until live(vol) == -6.0;
         let f2 = audio::mock_render(eng, u32:256)$;
         paused <- true;
         until live(paused) == true;
@@ -106,37 +106,38 @@ run!(audio_open_reactive_volume_and_pause, r#"{
         paused <- false;
         until live(paused) == false;
         let f4 = audio::mock_render(eng, u32:256)$;
+        let half = 0.8 * audio::db_to_amp(-6.0);
         math::abs((f1[200]$).0 - 0.8) < 0.02
-            && math::abs((f2[200]$).0 - 0.4) < 0.02
+            && math::abs((f2[200]$).0 - half) < 0.02
             && math::abs((f3[200]$).0) < 0.001
-            && math::abs((f4[200]$).0 - 0.4) < 0.02
+            && math::abs((f4[200]$).0 - half) < 0.02
             && live(eng_fires) == 1
     }
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
 
-// Nested mixer tracks multiply gains and inherit parent pause without re-emitting Track handles.
+// Nested mixer tracks add dB gains and inherit parent pause without re-emitting Track handles.
 run!(audio_nested_tracks_reactive_gain_and_pause, r#"{
     let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
     let mut parent_paused = false;
-    let mut child_vol = 0.5;
-    let parent = audio::track(#volume: 0.5, #paused: parent_paused, #fade: duration:0.s, eng)$;
+    let mut child_vol = -6.0;
+    let parent = audio::track(#volume: -6.0, #paused: parent_paused, #fade: duration:0.s, eng)$;
     let child = audio::track(#volume: child_vol, #fade: duration:0.s, parent)$;
     let child_fires = count(child);
     let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(2000, |_| 1.0))$;
     let started = audio::play(child, dc)$;
     seq {
         let f1 = audio::mock_render(started ~ eng, u32:256)$;
-        child_vol <- 1.0;
-        until live(child_vol) == 1.0;
+        child_vol <- 0.0;
+        until live(child_vol) == 0.0;
         let f2 = audio::mock_render(eng, u32:256)$;
         parent_paused <- true;
         until live(parent_paused) == true;
         let f3 = audio::mock_render(eng, u32:256)$;
-        // 0.5 * 0.5 = 0.25, then 0.5 * 1.0 = 0.5, then paused = 0.0
-        math::abs((f1[200]$).0 - 0.25) < 0.02
-            && math::abs((f2[200]$).0 - 0.5) < 0.02
+        // -6 dB + -6 dB = -12 dB, then -6 dB + 0 dB = -6 dB, then paused = 0.0
+        math::abs((f1[200]$).0 - audio::db_to_amp(-12.0)) < 0.02
+            && math::abs((f2[200]$).0 - audio::db_to_amp(-6.0)) < 0.02
             && math::abs((f3[200]$).0) < 0.001
             && live(child_fires) == 1
     }
@@ -196,13 +197,13 @@ run!(audio_player_plays_to_stopped, r#"{
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
 
-// Reactive `player`: live `#volume`, `#paused`, `#seek`, source switch, and `null` stop.
+// Reactive `player`: live `#volume` (in dB), `#paused`, `#seek`, source switch, and `null` stop.
 run!(audio_player_controls_pause_seek_switch_stop, r#"{
     let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
     // Ramp from 0.0 to 1.0 over 1000 frames (1 second)
     let ramp = audio::from_pcm(#sample_rate: u32:1000, array::init(1000, |i| cast<f64>(i)$ / 1000.0))$;
     let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(500, |_| 0.9))$;
-    let mut vol = 1.0;
+    let mut vol = 0.0;
     let mut paused = false;
     let mut seek: [duration, null] = null;
     let mut src: [audio::Source, null] = ramp;
@@ -227,13 +228,13 @@ run!(audio_player_controls_pause_seek_switch_stop, r#"{
         until live(paused) == true;
         let f_paused = audio::mock_render(eng, u32:256)$;
         until live(status).state == `Paused;
-        // Resume at half volume
-        vol <- 0.5;
+        // Resume at -6 dB (~half amplitude)
+        vol <- -6.0;
         paused <- false;
         until live(paused) == false;
         let f_resumed = audio::mock_render(eng, u32:256)$;
         until live(status).state == `Playing;
-        // Switch source to dc (0.9 * 0.5 = 0.45)
+        // Switch source to dc (0.9 * db_to_amp(-6.0) ~= 0.451)
         src <- dc;
         until live(src) == dc;
         let f_dc = audio::mock_render(eng, u32:256)$;
@@ -245,7 +246,7 @@ run!(audio_player_controls_pause_seek_switch_stop, r#"{
             && math::abs((f_mid[16]$).0 - 0.516) < 0.05
             && math::abs((f_paused[200]$).0) < 0.001
             && (f_resumed[200]$).0 > 0.30 && (f_resumed[200]$).0 < 0.43
-            && math::abs((f_dc[200]$).0 - 0.45) < 0.03
+            && math::abs((f_dc[200]$).0 - 0.9 * audio::db_to_amp(-6.0)) < 0.03
             && math::abs((f_stopped[200]$).0) < 0.001
             && live(status).duration == null
     }
@@ -317,7 +318,7 @@ run!(audio_player_sleep_and_wake_in_select, r#"{
 run!(audio_play_validation_errors, r#"{
     let eng = audio::open(#backend: `Mock(u32:1000), null)$;
     let clip = audio::from_pcm(#sample_rate: u32:1000, [0.5, 0.5, 0.5, 0.5])$;
-    let e1 = audio::play(#volume: -1.0, eng, clip);
+    let e1 = audio::play(#volume: math::nan, eng, clip);
     let e2 = audio::play(#rate: 0.0, eng, clip);
     let e3 = audio::play(#pan: math::nan, eng, clip);
     let e4 = audio::play(#start: duration:10.ms, eng, clip);

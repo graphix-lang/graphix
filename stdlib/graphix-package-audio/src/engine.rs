@@ -1,12 +1,15 @@
-use crate::types::{
-    AudioError, BackendSpec, EngineInner, EngineValue, Manager, OutputTarget, TrackInner,
-    TrackValue, ZERO_TWEEN, linear_to_db, make_tween,
+use crate::{
+    effects::{EffectChain, EffectSpec, LiveEffect, SendChain, SendSpec},
+    types::{
+        AudioError, BackendSpec, EngineInner, EngineValue, Manager, OutputTarget,
+        SendInner, SendValue, TrackInner, TrackValue, TweenSpec, ZERO_TWEEN, validate_db,
+    },
 };
 use anyhow::Result;
 use arcstr::literal;
 use compact_str::format_compact;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, CustomBuiltinType, ExecCtx, FAILURE_TARGET, Node, Scope,
+    Apply, BuiltIn, CompileCtx, CustomBuiltinType, ExecCtx, Node, Refs, Scope, Tag,
     TagValue,
     effects::Effect,
     expr::ExprId,
@@ -15,8 +18,11 @@ use graphix_compiler::{
     typ::FnType,
 };
 use graphix_package_core::{RtVar, seam_arg};
-use kira::track::TrackBuilder;
-use netidx_core::pack::PackError;
+use kira::{
+    StartTime, Tween,
+    track::{MainTrackBuilder, SendTrackBuilder, TrackBuilder},
+};
+use netidx_core::pack::{Pack, PackError};
 use netidx_value::{ValArray, Value};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
@@ -26,6 +32,14 @@ use triomphe::Arc;
 /// Max frames a single `mock_render` call may materialize into a Graphix array.
 const MAX_MOCK_RENDER_FRAMES: u32 = 4_800_000;
 
+fn default_fade() -> TweenSpec {
+    TweenSpec::Duration(Duration::from_millis(15))
+}
+
+fn resume_tween(tween: Tween) -> (StartTime, Tween) {
+    (tween.start_time, Tween { start_time: StartTime::Immediate, ..tween })
+}
+
 #[derive(Debug)]
 struct OpenOutcome(Mutex<Option<Result<EngineValue, AudioError>>>);
 
@@ -34,33 +48,43 @@ impl CustomBuiltinType for OpenOutcome {}
 #[derive(Debug)]
 pub(crate) struct Open {
     var: RtVar,
+    top_id: ExprId,
     engine: Option<EngineValue>,
     in_flight: bool,
+    in_flight_effects: Option<Vec<LiveEffect>>,
     pending_open: bool,
     backend: Option<BackendSpec>,
     volume: Option<f64>,
     paused: Option<bool>,
-    fade: Option<Duration>,
+    fade: Option<TweenSpec>,
+    effects: EffectChain,
     out: TagValue,
 }
 
 impl Open {
-    fn new(var: RtVar) -> Self {
+    fn new(var: RtVar, top_id: ExprId) -> Self {
         Self {
             var,
+            top_id,
             engine: None,
             in_flight: false,
+            in_flight_effects: None,
             pending_open: false,
             backend: None,
             volume: None,
             paused: None,
             fade: None,
+            effects: EffectChain::default(),
             out: TagValue::phantom(),
         }
     }
 
-    fn current_fade(&self) -> Duration {
-        self.fade.unwrap_or(Duration::from_millis(15))
+    fn release_in_flight_effects(&mut self, ctx: &mut ExecCtx<'_>) {
+        if let Some(live) = self.in_flight_effects.take() {
+            let mut tmp = EffectChain::default();
+            tmp.attach_live(live);
+            tmp.release(ctx, self.top_id);
+        }
     }
 
     fn launch_open(
@@ -69,31 +93,50 @@ impl Open {
         backend: BackendSpec,
         volume: f64,
         paused: bool,
-        tag: graphix_compiler::Tag,
+        tag: Tag,
     ) -> Option<TagValue> {
-        let db = match linear_to_db(volume) {
+        let db = match validate_db(volume) {
             Ok(db) => db,
             Err(e) => return Some(TagValue::tagged(e.into_error(), tag)),
         };
         if self.in_flight {
             self.var.remint(ctx);
             self.in_flight = false;
+            self.release_in_flight_effects(ctx);
         }
         self.engine = None;
+        let sample_rate = match backend {
+            BackendSpec::Mock(sr) => Some(sr),
+            BackendSpec::Default => None,
+        };
+        let mut main_builder = MainTrackBuilder::new().volume(db);
+        let live_effects =
+            match self.effects.build_detached(&mut main_builder, sample_rate) {
+                Ok(live) => live,
+                Err(e) => return Some(TagValue::tagged(e.into_error(), tag)),
+            };
         match backend {
-            BackendSpec::Mock(sr) => match EngineInner::open_mock(sr, db, paused) {
-                Ok(eng) => {
-                    self.engine = Some(eng.clone());
-                    Some(TagValue::tagged(Value::from(eng), tag))
+            BackendSpec::Mock(sr) => {
+                match EngineInner::open_mock(sr, main_builder, paused) {
+                    Ok(eng) => {
+                        self.effects.attach_live(live_effects);
+                        self.engine = Some(eng.clone());
+                        Some(TagValue::tagged(Value::from(eng), tag))
+                    }
+                    Err(e) => {
+                        self.effects.attach_live(live_effects);
+                        self.effects.demote_to_pending();
+                        Some(TagValue::tagged(e.into_error(), tag))
+                    }
                 }
-                Err(e) => Some(TagValue::tagged(e.into_error(), tag)),
-            },
+            }
             BackendSpec::Default => {
                 let id = self.var.id;
                 self.in_flight = true;
+                self.in_flight_effects = Some(live_effects);
                 ctx.rt.spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        EngineInner::open_cpal(db, paused)
+                        EngineInner::open_cpal(main_builder, paused)
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -125,7 +168,7 @@ impl BuiltIn for Open {
         _from: &'c [Node],
         top_id: ExprId,
     ) -> Result<Box<dyn Apply>> {
-        Ok(Box::new(Self::new(RtVar::new(ctx, top_id))))
+        Ok(Box::new(Self::new(RtVar::new(ctx, top_id), top_id)))
     }
 
     fn image_decode(
@@ -136,16 +179,33 @@ impl BuiltIn for Open {
         if from.len() != crate::sig::audio_open::ARITY {
             return Err(PackError::InvalidFormat);
         }
-        Ok(Box::new(Self::new(RtVar::image_decode(ctx, buf)?)))
+        let var = RtVar::image_decode(ctx, buf)?;
+        let top_id = ExprId::decode(buf)?;
+        Ok(Box::new(Self::new(var, top_id)))
     }
 }
 
 impl Apply for Open {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.engine.is_some() || self.in_flight || self.pending_open {
+        if self.engine.is_some()
+            || self.in_flight
+            || self.pending_open
+            || !self.effects.is_unset()
+            || self.in_flight_effects.is_some()
+        {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
-        self.var.image_encode(buf)
+        self.var.image_encode(buf)?;
+        self.top_id.encode(buf)
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        self.effects.refs(refs);
+        if let Some(live) = &self.in_flight_effects {
+            for e in live {
+                e.refs(refs);
+            }
+        }
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
@@ -154,6 +214,7 @@ impl Apply for Open {
         let (vol_v, vol_tag) = seam_arg(ctx, &mut from[a::volume]);
         let (paused_v, paused_tag) = seam_arg(ctx, &mut from[a::paused]);
         let (fade_v, fade_tag) = seam_arg(ctx, &mut from[a::fade]);
+        let (fx_v, fx_tag) = seam_arg(ctx, &mut from[a::effects]);
         let (trig_v, trig_tag) = seam_arg(ctx, &mut from[a::trigger]);
 
         if let Some(v) = &backend_v {
@@ -165,17 +226,65 @@ impl Apply for Open {
         if let Some(Value::Bool(p)) = paused_v {
             self.paused = Some(p);
         }
-        if let Some(Value::Duration(d)) = fade_v {
-            self.fade = Some(*d);
+        if let Some(v) = &fade_v {
+            self.fade = TweenSpec::from_value(v);
         }
 
         if trig_tag.is_fired() && trig_v.is_some() {
             self.pending_open = true;
+            if self.effects.is_live() {
+                self.effects.demote_to_pending();
+            }
+        }
+
+        let mut fx_err: Option<AudioError> = None;
+        if let Some(v) = &fx_v {
+            let need_parse =
+                fx_tag.is_fired() || self.effects.is_unset() || self.pending_open;
+            if need_parse {
+                match EffectSpec::parse_array(v) {
+                    Ok(specs) => {
+                        if self.pending_open {
+                            self.effects.reset_to_pending(ctx, self.top_id, &specs);
+                        } else if let Some(eng) = &self.engine {
+                            let tween = match self
+                                .fade
+                                .as_ref()
+                                .unwrap_or(&default_fade())
+                                .resolve(&eng.inner)
+                            {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    return self.out.set(TagValue::tagged(
+                                        e.into_error(),
+                                        fx_tag.or_fired(),
+                                    ));
+                                }
+                            };
+                            if let Err(e) =
+                                self.effects.set_spec(ctx, self.top_id, &specs, tween)
+                            {
+                                fx_err = Some(e);
+                            }
+                        } else if let Err(e) =
+                            self.effects.set_spec(ctx, self.top_id, &specs, ZERO_TWEEN)
+                        {
+                            fx_err = Some(e);
+                        }
+                    }
+                    Err(e) => fx_err = Some(e),
+                }
+            }
+        }
+
+        if let Some(e) = fx_err {
+            return self.out.set(TagValue::tagged(e.into_error(), fx_tag.or_fired()));
         }
 
         if self.pending_open
             && let (Some(backend), Some(vol), Some(paused), Some(_fade)) =
-                (self.backend, self.volume, self.paused, self.fade)
+                (self.backend, self.volume, self.paused, self.fade.as_ref())
+            && self.effects.poll_pending(ctx, self.top_id).0
         {
             self.pending_open = false;
             let tag = trig_tag
@@ -183,6 +292,7 @@ impl Apply for Open {
                 .join(vol_tag)
                 .join(paused_tag)
                 .join(fade_tag)
+                .join(fx_tag)
                 .or_fired();
             if let Some(tv) = self.launch_open(ctx, backend, vol, paused, tag) {
                 return self.out.set(tv);
@@ -195,12 +305,17 @@ impl Apply for Open {
             && let Some(res) = outcome.0.lock().take()
         {
             self.in_flight = false;
+            let in_flight_fx = self.in_flight_effects.take();
             return match res {
                 Ok(eng) => {
+                    if let Some(live) = in_flight_fx {
+                        self.effects.attach_live(live);
+                        let _ = self.effects.poll_live(ctx, self.top_id, ZERO_TWEEN);
+                    }
                     if let Some(vol) = self.volume
-                        && let Ok(db) = linear_to_db(vol)
+                        && let Ok(db) = validate_db(vol)
                     {
-                        eng.inner.master.lock().set_volume(db, ZERO_TWEEN);
+                        eng.inner.set_main_volume(db, ZERO_TWEEN);
                     }
                     if self.paused == Some(true) {
                         eng.inner.master.lock().pause(ZERO_TWEEN);
@@ -208,19 +323,34 @@ impl Apply for Open {
                     self.engine = Some(eng.clone());
                     self.out.set(TagValue::fired(Value::from(eng)))
                 }
-                Err(e) => self.out.set(TagValue::fired(e.into_error())),
+                Err(e) => {
+                    if let Some(live) = in_flight_fx {
+                        self.effects.attach_live(live);
+                        self.effects.demote_to_pending();
+                    }
+                    self.out.set(TagValue::fired(e.into_error()))
+                }
             };
         }
 
         if let Some(eng) = &self.engine {
-            let tween = make_tween(self.current_fade());
+            let tween =
+                match self.fade.as_ref().unwrap_or(&default_fade()).resolve(&eng.inner) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return self.out.set(TagValue::fired(e.into_error()));
+                    }
+                };
+            if let Err(e) = self.effects.poll_live(ctx, self.top_id, tween) {
+                return self.out.set(TagValue::fired(e.into_error()));
+            }
             if vol_tag.is_fired()
                 && let Some(vol) = self.volume
             {
-                match linear_to_db(vol) {
-                    Ok(db) => eng.inner.master.lock().set_volume(db, tween),
+                match validate_db(vol) {
+                    Ok(db) => eng.inner.set_main_volume(db, tween),
                     Err(e) => {
-                        log::error!(target: FAILURE_TARGET, "audio::open: {e:?}");
+                        return self.out.set(TagValue::tagged(e.into_error(), vol_tag));
                     }
                 }
             }
@@ -231,7 +361,8 @@ impl Apply for Open {
                 if paused {
                     master.pause(tween);
                 } else {
-                    master.resume(tween);
+                    let (st, tw) = resume_tween(tween);
+                    master.resume_at(st, tw);
                 }
             }
         }
@@ -240,6 +371,8 @@ impl Apply for Open {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.effects.release(ctx, self.top_id);
+        self.release_in_flight_effects(ctx);
         self.var.release(ctx);
         self.in_flight = false;
         self.pending_open = false;
@@ -251,6 +384,7 @@ impl Apply for Open {
         if self.in_flight {
             self.var.remint(ctx);
             self.in_flight = false;
+            self.release_in_flight_effects(ctx);
         }
     }
 
@@ -259,6 +393,8 @@ impl Apply for Open {
             self.var.remint(ctx);
             self.in_flight = false;
         }
+        self.effects.release(ctx, self.top_id);
+        self.release_in_flight_effects(ctx);
         self.pending_open = false;
         self.engine = None;
         self.out = TagValue::phantom();
@@ -267,28 +403,32 @@ impl Apply for Open {
 
 #[derive(Debug)]
 pub(crate) struct TrackNode {
+    top_id: ExprId,
     parent: Option<OutputTarget>,
     track: Option<TrackValue>,
+    pending_create: bool,
     volume: Option<f64>,
     paused: Option<bool>,
-    fade: Option<Duration>,
+    fade: Option<TweenSpec>,
+    effects: EffectChain,
+    sends: SendChain,
     out: TagValue,
 }
 
 impl TrackNode {
-    fn new() -> Self {
+    fn new(top_id: ExprId) -> Self {
         Self {
+            top_id,
             parent: None,
             track: None,
+            pending_create: false,
             volume: None,
             paused: None,
             fade: None,
+            effects: EffectChain::default(),
+            sends: SendChain::default(),
             out: TagValue::phantom(),
         }
-    }
-
-    fn current_fade(&self) -> Duration {
-        self.fade.unwrap_or(Duration::from_millis(15))
     }
 }
 
@@ -302,29 +442,39 @@ impl BuiltIn for TrackNode {
         _resolved: Option<&'d FnType>,
         _scope: &'b Scope,
         _from: &'c [Node],
-        _top_id: ExprId,
+        top_id: ExprId,
     ) -> Result<Box<dyn Apply>> {
-        Ok(Box::new(Self::new()))
+        Ok(Box::new(Self::new(top_id)))
     }
 
     fn image_decode(
         _ctx: &mut ExecCtx<'_>,
         from: &[Node],
-        _buf: &mut &[u8],
+        buf: &mut &[u8],
     ) -> Result<Box<dyn Apply>, PackError> {
         if from.len() != crate::sig::audio_track::ARITY {
             return Err(PackError::InvalidFormat);
         }
-        Ok(Box::new(Self::new()))
+        let top_id = ExprId::decode(buf)?;
+        Ok(Box::new(Self::new(top_id)))
     }
 }
 
 impl Apply for TrackNode {
-    fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.track.is_some() {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        if self.track.is_some()
+            || self.pending_create
+            || !self.effects.is_unset()
+            || !self.sends.is_unset()
+        {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
-        Ok(())
+        self.top_id.encode(buf)
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        self.effects.refs(refs);
+        self.sends.refs(refs);
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
@@ -332,6 +482,8 @@ impl Apply for TrackNode {
         let (vol_v, vol_tag) = seam_arg(ctx, &mut from[a::volume]);
         let (paused_v, paused_tag) = seam_arg(ctx, &mut from[a::paused]);
         let (fade_v, fade_tag) = seam_arg(ctx, &mut from[a::fade]);
+        let (fx_v, fx_tag) = seam_arg(ctx, &mut from[a::effects]);
+        let (sends_v, sends_tag) = seam_arg(ctx, &mut from[a::sends]);
         let (out_v, out_tag) = seam_arg(ctx, &mut from[a::output]);
 
         if let Some(Value::F64(v)) = vol_v {
@@ -340,8 +492,8 @@ impl Apply for TrackNode {
         if let Some(Value::Bool(p)) = paused_v {
             self.paused = Some(p);
         }
-        if let Some(Value::Duration(d)) = fade_v {
-            self.fade = Some(*d);
+        if let Some(v) = &fade_v {
+            self.fade = TweenSpec::from_value(v);
         }
 
         let Some(parent) = out_v.as_ref().and_then(OutputTarget::from_value) else {
@@ -356,46 +508,171 @@ impl Apply for TrackNode {
         let need_create = !same_parent || self.track.is_none();
 
         if need_create {
+            if !same_parent {
+                self.track = None;
+                self.pending_create = true;
+            }
+            if out_tag.is_fired()
+                || vol_tag.is_fired()
+                || paused_tag.is_fired()
+                || fade_tag.is_fired()
+                || fx_tag.is_fired()
+                || sends_tag.is_fired()
+            {
+                self.pending_create = true;
+            }
+            if let Some(v) = &fx_v {
+                if !same_parent || fx_tag.is_fired() || self.effects.is_unset() {
+                    match EffectSpec::parse_array(v) {
+                        Ok(specs) => {
+                            self.effects.reset_to_pending(ctx, self.top_id, &specs);
+                        }
+                        Err(e) => {
+                            self.pending_create = false;
+                            self.parent = Some(parent);
+                            return self.out.set(TagValue::tagged(
+                                e.into_error(),
+                                fx_tag.or_fired(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(v) = &sends_v {
+                if !same_parent || sends_tag.is_fired() || self.sends.is_unset() {
+                    match SendSpec::parse_array(v) {
+                        Ok(specs) => {
+                            self.sends.reset_to_pending(ctx, self.top_id, &specs);
+                        }
+                        Err(e) => {
+                            self.pending_create = false;
+                            self.parent = Some(parent);
+                            return self.out.set(TagValue::tagged(
+                                e.into_error(),
+                                sends_tag.or_fired(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
+            let (sends_ready, sends_changed) = self.sends.poll_pending(ctx, self.top_id);
+            if fx_changed || sends_changed {
+                self.pending_create = true;
+            }
+            if !self.pending_create {
+                return self.out.ride();
+            }
             let (Some(vol), Some(paused), Some(_fade)) =
-                (self.volume, self.paused, self.fade)
+                (self.volume, self.paused, self.fade.as_ref())
             else {
                 return self.out.ride();
             };
-            let tag = out_tag.join(vol_tag).join(paused_tag).join(fade_tag).or_fired();
-            let db = match linear_to_db(vol) {
+            if !fx_ready || !sends_ready {
+                return self.out.ride();
+            }
+            self.pending_create = false;
+            self.parent = Some(parent.clone());
+            let tag = out_tag
+                .join(vol_tag)
+                .join(paused_tag)
+                .join(fade_tag)
+                .join(fx_tag)
+                .join(sends_tag)
+                .or_fired();
+            let db = match validate_db(vol) {
                 Ok(db) => db,
                 Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
             };
             let builder =
                 TrackBuilder::new().volume(db).sound_capacity(256).sub_track_capacity(64);
+            let mut builder = match self.sends.apply_to_builder(builder, parent.engine())
+            {
+                Ok(b) => b,
+                Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
+            };
+            if let Err(e) =
+                self.effects.build_into(&mut builder, parent.engine().sample_rate)
+            {
+                return self.out.set(TagValue::tagged(e.into_error(), tag));
+            }
             match parent.add_sub_track(builder) {
                 Ok(mut handle) => {
                     if paused {
                         handle.pause(ZERO_TWEEN);
                     }
+                    self.sends.mark_live();
                     let tv = TrackValue {
                         inner: Arc::new(TrackInner {
                             handle: Mutex::new(handle),
                             engine: parent.engine().clone(),
                         }),
                     };
-                    self.parent = Some(parent);
                     self.track = Some(tv.clone());
                     return self.out.set(TagValue::tagged(Value::from(tv), tag));
                 }
-                Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
+                Err(e) => {
+                    self.effects.demote_to_pending();
+                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                }
             }
         }
 
         if let Some(tr) = &self.track {
-            let tween = make_tween(self.current_fade());
+            let tween = match self
+                .fade
+                .as_ref()
+                .unwrap_or(&default_fade())
+                .resolve(&tr.inner.engine)
+            {
+                Ok(t) => t,
+                Err(e) => return self.out.set(TagValue::fired(e.into_error())),
+            };
+            if fx_tag.is_fired()
+                && let Some(v) = &fx_v
+            {
+                match EffectSpec::parse_array(v).and_then(|specs| {
+                    self.effects.set_spec(ctx, self.top_id, &specs, tween)
+                }) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        return self.out.set(TagValue::tagged(e.into_error(), fx_tag));
+                    }
+                }
+            }
+            if sends_tag.is_fired()
+                && let Some(v) = &sends_v
+            {
+                match SendSpec::parse_array(v).and_then(|specs| {
+                    self.sends.set_spec(
+                        ctx,
+                        self.top_id,
+                        &specs,
+                        Some(&tr.inner.handle),
+                        tween,
+                    )
+                }) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        return self.out.set(TagValue::tagged(e.into_error(), sends_tag));
+                    }
+                }
+            }
+            if let Err(e) = self.effects.poll_live(ctx, self.top_id, tween) {
+                return self.out.set(TagValue::fired(e.into_error()));
+            }
+            if let Err(e) =
+                self.sends.poll_live(ctx, self.top_id, &tr.inner.handle, tween)
+            {
+                return self.out.set(TagValue::fired(e.into_error()));
+            }
             if vol_tag.is_fired()
                 && let Some(vol) = self.volume
             {
-                match linear_to_db(vol) {
+                match validate_db(vol) {
                     Ok(db) => tr.inner.handle.lock().set_volume(db, tween),
                     Err(e) => {
-                        log::error!(target: FAILURE_TARGET, "audio::track: {e:?}");
+                        return self.out.set(TagValue::tagged(e.into_error(), vol_tag));
                     }
                 }
             }
@@ -406,7 +683,8 @@ impl Apply for TrackNode {
                 if paused {
                     h.pause(tween);
                 } else {
-                    h.resume(tween);
+                    let (st, tw) = resume_tween(tween);
+                    h.resume_at(st, tw);
                 }
             }
             if out_tag.is_fired() {
@@ -417,16 +695,251 @@ impl Apply for TrackNode {
         self.out.ride()
     }
 
-    fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.effects.release(ctx, self.top_id);
+        self.sends.release(ctx, self.top_id);
+        self.pending_create = false;
         self.track = None;
         self.parent = None;
     }
 
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
-    fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.effects.release(ctx, self.top_id);
+        self.sends.release(ctx, self.top_id);
+        self.pending_create = false;
         self.track = None;
         self.parent = None;
+        self.out = TagValue::phantom();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SendNode {
+    top_id: ExprId,
+    engine: Option<EngineValue>,
+    send: Option<SendValue>,
+    pending_create: bool,
+    volume: Option<f64>,
+    fade: Option<TweenSpec>,
+    effects: EffectChain,
+    out: TagValue,
+}
+
+impl SendNode {
+    fn new(top_id: ExprId) -> Self {
+        Self {
+            top_id,
+            engine: None,
+            send: None,
+            pending_create: false,
+            volume: None,
+            fade: None,
+            effects: EffectChain::default(),
+            out: TagValue::phantom(),
+        }
+    }
+}
+
+impl BuiltIn for SendNode {
+    const EFFECT: Effect = Effect::Sync;
+    const NAME: &str = crate::sig::audio_send::NAME;
+
+    fn init<'a, 'b, 'c, 'd>(
+        _ctx: &'a mut CompileCtx,
+        _typ: &'a FnType,
+        _resolved: Option<&'d FnType>,
+        _scope: &'b Scope,
+        _from: &'c [Node],
+        top_id: ExprId,
+    ) -> Result<Box<dyn Apply>> {
+        Ok(Box::new(Self::new(top_id)))
+    }
+
+    fn image_decode(
+        _ctx: &mut ExecCtx<'_>,
+        from: &[Node],
+        buf: &mut &[u8],
+    ) -> Result<Box<dyn Apply>, PackError> {
+        if from.len() != crate::sig::audio_send::ARITY {
+            return Err(PackError::InvalidFormat);
+        }
+        let top_id = ExprId::decode(buf)?;
+        Ok(Box::new(Self::new(top_id)))
+    }
+}
+
+impl Apply for SendNode {
+    fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
+        if self.send.is_some() || self.pending_create || !self.effects.is_unset() {
+            return Err(PackError::Application(image::NOT_QUIESCENT));
+        }
+        self.top_id.encode(buf)
+    }
+
+    fn refs(&self, refs: &mut Refs) {
+        self.effects.refs(refs);
+    }
+
+    fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
+        use crate::sig::audio_send::index as a;
+        let (vol_v, vol_tag) = seam_arg(ctx, &mut from[a::volume]);
+        let (fade_v, fade_tag) = seam_arg(ctx, &mut from[a::fade]);
+        let (fx_v, fx_tag) = seam_arg(ctx, &mut from[a::effects]);
+        let (eng_v, eng_tag) = seam_arg(ctx, &mut from[a::engine]);
+
+        if let Some(Value::F64(v)) = vol_v {
+            self.volume = Some(v);
+        }
+        if let Some(v) = &fade_v {
+            self.fade = TweenSpec::from_value(v);
+        }
+
+        let Some(eng) = eng_v.as_ref().and_then(|v| match v {
+            Value::Abstract(a) => a.downcast_ref::<EngineValue>().cloned(),
+            _ => None,
+        }) else {
+            return if eng_tag.is_bottom() {
+                self.out.set_bottom_as(eng_tag)
+            } else {
+                self.out.ride()
+            };
+        };
+
+        let same_engine = self.engine.as_ref().is_some_and(|e| e == &eng);
+        let need_create = !same_engine || self.send.is_none();
+
+        if need_create {
+            if !same_engine {
+                self.send = None;
+                self.pending_create = true;
+            }
+            if eng_tag.is_fired()
+                || vol_tag.is_fired()
+                || fade_tag.is_fired()
+                || fx_tag.is_fired()
+            {
+                self.pending_create = true;
+            }
+            if let Some(v) = &fx_v {
+                if !same_engine || fx_tag.is_fired() || self.effects.is_unset() {
+                    match EffectSpec::parse_array(v) {
+                        Ok(specs) => {
+                            self.effects.reset_to_pending(ctx, self.top_id, &specs);
+                        }
+                        Err(e) => {
+                            self.pending_create = false;
+                            self.engine = Some(eng);
+                            return self.out.set(TagValue::tagged(
+                                e.into_error(),
+                                fx_tag.or_fired(),
+                            ));
+                        }
+                    }
+                }
+            }
+            let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
+            if fx_changed {
+                self.pending_create = true;
+            }
+            if !self.pending_create {
+                return self.out.ride();
+            }
+            let (Some(vol), Some(_fade)) = (self.volume, self.fade.as_ref()) else {
+                return self.out.ride();
+            };
+            if !fx_ready {
+                return self.out.ride();
+            }
+            self.pending_create = false;
+            self.engine = Some(eng.clone());
+            let tag = eng_tag.join(vol_tag).join(fade_tag).join(fx_tag).or_fired();
+            let db = match validate_db(vol) {
+                Ok(db) => db,
+                Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
+            };
+            let mut builder = SendTrackBuilder::new().volume(db);
+            if let Err(e) = self.effects.build_into(&mut builder, eng.inner.sample_rate) {
+                return self.out.set(TagValue::tagged(e.into_error(), tag));
+            }
+            match eng.inner.add_send_track(builder) {
+                Ok(handle) => {
+                    let id = handle.id();
+                    let sv = SendValue {
+                        inner: Arc::new(SendInner {
+                            id,
+                            handle: Mutex::new(handle),
+                            engine: eng.inner.clone(),
+                        }),
+                    };
+                    self.send = Some(sv.clone());
+                    return self.out.set(TagValue::tagged(Value::from(sv), tag));
+                }
+                Err(e) => {
+                    self.effects.demote_to_pending();
+                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                }
+            }
+        }
+
+        if let Some(sv) = &self.send {
+            let tween = match self
+                .fade
+                .as_ref()
+                .unwrap_or(&default_fade())
+                .resolve(&sv.inner.engine)
+            {
+                Ok(t) => t,
+                Err(e) => return self.out.set(TagValue::fired(e.into_error())),
+            };
+            if fx_tag.is_fired()
+                && let Some(v) = &fx_v
+            {
+                match EffectSpec::parse_array(v).and_then(|specs| {
+                    self.effects.set_spec(ctx, self.top_id, &specs, tween)
+                }) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        return self.out.set(TagValue::tagged(e.into_error(), fx_tag));
+                    }
+                }
+            }
+            if let Err(e) = self.effects.poll_live(ctx, self.top_id, tween) {
+                return self.out.set(TagValue::fired(e.into_error()));
+            }
+            if vol_tag.is_fired()
+                && let Some(vol) = self.volume
+            {
+                match validate_db(vol) {
+                    Ok(db) => sv.inner.handle.lock().set_volume(db, tween),
+                    Err(e) => {
+                        return self.out.set(TagValue::tagged(e.into_error(), vol_tag));
+                    }
+                }
+            }
+            if eng_tag.is_fired() {
+                return self.out.set(TagValue::tagged(Value::from(sv.clone()), eng_tag));
+            }
+        }
+
+        self.out.ride()
+    }
+
+    fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.effects.release(ctx, self.top_id);
+        self.pending_create = false;
+        self.send = None;
+        self.engine = None;
+    }
+
+    fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
+
+    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.effects.release(ctx, self.top_id);
+        self.pending_create = false;
+        self.send = None;
+        self.engine = None;
         self.out = TagValue::phantom();
     }
 }

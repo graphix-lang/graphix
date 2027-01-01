@@ -4,20 +4,28 @@ use compact_str::format_compact;
 use graphix_compiler::{BindId, rep};
 use graphix_package_core::Reaped;
 use kira::{
-    AudioManager, AudioManagerSettings, Decibels, Easing, Panning, PlaybackRate,
-    StartTime, Tween,
+    AudioManager, AudioManagerSettings, Capacities, Decibels, Easing, Mix, Panning,
+    PlaybackRate, StartTime, Tween,
     backend::{Backend, Renderer, cpal::CpalBackend},
+    clock::{ClockHandle, ClockId, ClockSpeed, ClockTime},
     sound::{
         EndPosition, PlaybackPosition, PlaybackState, Region, SoundData,
         static_sound::StaticSoundData,
     },
-    track::{TrackBuilder, TrackHandle},
+    track::{
+        MainTrackBuilder, SendTrackBuilder, SendTrackHandle, SendTrackId, TrackBuilder,
+        TrackHandle,
+    },
 };
 use netidx_derive::IntoValue;
 use netidx_value::Value;
 use parking_lot::Mutex;
 use std::{fmt, time::Duration};
 use triomphe::Arc;
+
+/// Max allowed clock tick frequency (Hz) so Kira's `while tick_timer >= 1.0`
+/// loop cannot hang the audio thread or `mock_render`.
+const MAX_CLOCK_HZ: f64 = 10_000.0;
 
 #[derive(Debug, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
@@ -39,20 +47,44 @@ impl AudioError {
     }
 }
 
-pub(crate) fn linear_to_db(gain: f64) -> Result<Decibels, AudioError> {
-    if !gain.is_finite() || gain < 0.0 {
-        return Err(AudioError::static_msg(literal!(
-            "volume must be a finite number >= 0.0"
-        )));
+pub(crate) fn validate_db(db: f64) -> Result<Decibels, AudioError> {
+    if !db.is_finite() {
+        return Err(AudioError::static_msg(literal!("volume (dB) must be finite")));
     }
-    if gain == 0.0 {
-        return Ok(Decibels::SILENCE);
-    }
-    if gain == 1.0 {
+    if db == 0.0 {
         return Ok(Decibels::IDENTITY);
     }
-    let db = (20.0 * gain.log10()) as f32;
-    Ok(Decibels(db.max(Decibels::SILENCE.0)))
+    if db <= Decibels::SILENCE.0 as f64 {
+        return Ok(Decibels::SILENCE);
+    }
+    Ok(Decibels(db as f32))
+}
+
+pub(crate) fn validate_mix(mix: f64) -> Result<Mix, AudioError> {
+    if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+        return Err(AudioError::static_msg(literal!(
+            "mix must be a finite number in [0.0, 1.0]"
+        )));
+    }
+    Ok(Mix(mix as f32))
+}
+
+pub(crate) fn validate_unit(name: &'static str, v: f64) -> Result<f64, AudioError> {
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(AudioError::msg(format_compact!(
+            "{name} must be a finite number in [0.0, 1.0]"
+        )));
+    }
+    Ok(v)
+}
+
+pub(crate) fn validate_positive(name: &'static str, v: f64) -> Result<f64, AudioError> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(AudioError::msg(format_compact!(
+            "{name} must be a finite number > 0.0"
+        )));
+    }
+    Ok(v)
 }
 
 pub(crate) fn validate_rate(rate: f64) -> Result<PlaybackRate, AudioError> {
@@ -94,6 +126,315 @@ impl BackendSpec {
             ("Default", []) => Some(Self::Default),
             ("Mock", [Value::U32(sr)]) => Some(Self::Mock(*sr)),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClockSpeedSpec {
+    Bpm(f64),
+    Hz(f64),
+    Period(Duration),
+}
+
+impl ClockSpeedSpec {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        let (tag, args) = rep::variant(v)?;
+        match (tag.as_str(), args) {
+            ("Bpm", [Value::F64(bpm)]) => Some(Self::Bpm(*bpm)),
+            ("Hz", [Value::F64(hz)]) => Some(Self::Hz(*hz)),
+            ("Period", [Value::Duration(d)]) => Some(Self::Period(**d)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<ClockSpeed, AudioError> {
+        let speed = match self {
+            Self::Bpm(bpm) => {
+                if !bpm.is_finite() || bpm <= 0.0 {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock bpm must be a finite number > 0.0"
+                    )));
+                }
+                ClockSpeed::TicksPerMinute(bpm)
+            }
+            Self::Hz(hz) => {
+                if !hz.is_finite() || hz <= 0.0 {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock hz must be a finite number > 0.0"
+                    )));
+                }
+                ClockSpeed::TicksPerSecond(hz)
+            }
+            Self::Period(d) => {
+                if d.is_zero() {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock period must be > 0"
+                    )));
+                }
+                ClockSpeed::SecondsPerTick(d.as_secs_f64())
+            }
+        };
+        let hz = speed.as_ticks_per_second();
+        if !hz.is_finite() || hz <= 0.0 || hz > MAX_CLOCK_HZ {
+            return Err(AudioError::msg(format_compact!(
+                "clock speed exceeds maximum ({MAX_CLOCK_HZ} Hz)"
+            )));
+        }
+        Ok(speed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClockStateSpec {
+    Stopped,
+    Running,
+    Paused,
+}
+
+impl ClockStateSpec {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        let (tag, args) = rep::variant(v)?;
+        match (tag.as_str(), args) {
+            ("Stopped", []) => Some(Self::Stopped),
+            ("Running", []) => Some(Self::Running),
+            ("Paused", []) => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum StartTimeSpec {
+    Immediate,
+    Delayed(Duration),
+    At { clock: ClockValue, ticks: u64, fraction: f64 },
+    After { clock: ClockValue, ticks: f64 },
+    NextBeat { clock: ClockValue, every: u64 },
+}
+
+impl StartTimeSpec {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        let (tag, args) = rep::variant(v)?;
+        match (tag.as_str(), args) {
+            ("Immediate", []) => Some(Self::Immediate),
+            ("Delayed", [Value::Duration(d)]) => Some(Self::Delayed(**d)),
+            ("At", [rec]) => {
+                let fields = rep::struct_fields(rec)?;
+                let clock = match rep::field_named(fields, "clock")?.1 {
+                    Value::Abstract(a) => a.downcast_ref::<ClockValue>()?.clone(),
+                    _ => return None,
+                };
+                let ticks = match rep::field_named(fields, "ticks")?.1 {
+                    Value::U64(t) => *t,
+                    _ => return None,
+                };
+                let fraction = match rep::field_named(fields, "fraction")?.1 {
+                    Value::F64(f) => *f,
+                    _ => return None,
+                };
+                Some(Self::At { clock, ticks, fraction })
+            }
+            ("After", [rec]) => {
+                let fields = rep::struct_fields(rec)?;
+                let clock = match rep::field_named(fields, "clock")?.1 {
+                    Value::Abstract(a) => a.downcast_ref::<ClockValue>()?.clone(),
+                    _ => return None,
+                };
+                let ticks = match rep::field_named(fields, "ticks")?.1 {
+                    Value::F64(t) => *t,
+                    _ => return None,
+                };
+                Some(Self::After { clock, ticks })
+            }
+            ("NextBeat", [rec]) => {
+                let fields = rep::struct_fields(rec)?;
+                let clock = match rep::field_named(fields, "clock")?.1 {
+                    Value::Abstract(a) => a.downcast_ref::<ClockValue>()?.clone(),
+                    _ => return None,
+                };
+                let every = match rep::field_named(fields, "every")?.1 {
+                    Value::U64(e) => *e,
+                    _ => return None,
+                };
+                Some(Self::NextBeat { clock, every })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_immediate(&self) -> bool {
+        matches!(self, Self::Immediate)
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        engine: &Arc<EngineInner>,
+    ) -> Result<StartTime, AudioError> {
+        match self {
+            Self::Immediate => Ok(StartTime::Immediate),
+            Self::Delayed(d) => Ok(StartTime::Delayed(*d)),
+            Self::At { clock, ticks, fraction } => {
+                if !clock.same_engine(engine) {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock belongs to a different engine"
+                    )));
+                }
+                if !fraction.is_finite() || !(0.0..1.0).contains(fraction) {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock time fraction must be in [0.0, 1.0)"
+                    )));
+                }
+                Ok(StartTime::ClockTime(ClockTime {
+                    clock: clock.id(),
+                    ticks: *ticks,
+                    fraction: *fraction,
+                }))
+            }
+            Self::After { clock, ticks } => {
+                if !clock.same_engine(engine) {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock belongs to a different engine"
+                    )));
+                }
+                if !ticks.is_finite() || *ticks < 0.0 {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock offset ticks must be finite and >= 0.0"
+                    )));
+                }
+                let cur = clock.time();
+                let next = cur + *ticks;
+                Ok(StartTime::ClockTime(next))
+            }
+            Self::NextBeat { clock, every } => {
+                if !clock.same_engine(engine) {
+                    return Err(AudioError::static_msg(literal!(
+                        "clock belongs to a different engine"
+                    )));
+                }
+                if *every == 0 {
+                    return Err(AudioError::static_msg(literal!(
+                        "next beat interval must be >= 1"
+                    )));
+                }
+                let cur = clock.time();
+                let ticking = clock.ticking();
+                let target_ticks = if !ticking && cur.ticks == 0 && cur.fraction == 0.0 {
+                    0
+                } else {
+                    cur.ticks
+                        .checked_div(*every)
+                        .and_then(|q| q.checked_add(1))
+                        .and_then(|q| q.checked_mul(*every))
+                        .ok_or_else(|| {
+                            AudioError::static_msg(literal!("next beat tick overflow"))
+                        })?
+                };
+                Ok(StartTime::ClockTime(ClockTime {
+                    clock: clock.id(),
+                    ticks: target_ticks,
+                    fraction: 0.0,
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum EasingSpec {
+    Linear,
+    InPowi(i32),
+    OutPowi(i32),
+    InOutPowi(i32),
+    InPowf(f64),
+    OutPowf(f64),
+    InOutPowf(f64),
+}
+
+impl EasingSpec {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        let (tag, args) = rep::variant(v)?;
+        match (tag.as_str(), args) {
+            ("Linear", []) => Some(Self::Linear),
+            ("InPowi", [Value::I32(p)]) => Some(Self::InPowi(*p)),
+            ("OutPowi", [Value::I32(p)]) => Some(Self::OutPowi(*p)),
+            ("InOutPowi", [Value::I32(p)]) => Some(Self::InOutPowi(*p)),
+            ("InPowf", [Value::F64(p)]) => Some(Self::InPowf(*p)),
+            ("OutPowf", [Value::F64(p)]) => Some(Self::OutPowf(*p)),
+            ("InOutPowf", [Value::F64(p)]) => Some(Self::InOutPowf(*p)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<Easing, AudioError> {
+        match self {
+            Self::Linear => Ok(Easing::Linear),
+            Self::InPowi(p) if p >= 0 => Ok(Easing::InPowi(p)),
+            Self::OutPowi(p) if p >= 0 => Ok(Easing::OutPowi(p)),
+            Self::InOutPowi(p) if p >= 0 => Ok(Easing::InOutPowi(p)),
+            Self::InPowi(_) | Self::OutPowi(_) | Self::InOutPowi(_) => {
+                Err(AudioError::static_msg(literal!("easing power must be >= 0")))
+            }
+            Self::InPowf(p) if p.is_finite() && p >= 0.0 => Ok(Easing::InPowf(p)),
+            Self::OutPowf(p) if p.is_finite() && p >= 0.0 => Ok(Easing::OutPowf(p)),
+            Self::InOutPowf(p) if p.is_finite() && p >= 0.0 => Ok(Easing::InOutPowf(p)),
+            Self::InPowf(_) | Self::OutPowf(_) | Self::InOutPowf(_) => {
+                Err(AudioError::static_msg(literal!(
+                    "easing power must be finite and >= 0.0"
+                )))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TweenSpec {
+    Duration(Duration),
+    Full { start_time: StartTimeSpec, duration: Duration, easing: EasingSpec },
+}
+
+impl TweenSpec {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        match v {
+            Value::Duration(d) => Some(Self::Duration(**d)),
+            _ => {
+                let fields = rep::struct_fields(v)?;
+                let duration = match rep::field_named(fields, "duration")?.1 {
+                    Value::Duration(d) => **d,
+                    _ => return None,
+                };
+                let easing =
+                    EasingSpec::from_value(rep::field_named(fields, "easing")?.1)?;
+                let start_time =
+                    StartTimeSpec::from_value(rep::field_named(fields, "start_time")?.1)?;
+                Some(Self::Full { start_time, duration, easing })
+            }
+        }
+    }
+
+    pub(crate) fn duration(&self) -> Duration {
+        match self {
+            Self::Duration(d) | Self::Full { duration: d, .. } => *d,
+        }
+    }
+
+    pub(crate) fn is_zero_immediate(&self) -> bool {
+        match self {
+            Self::Duration(d) => d.is_zero(),
+            Self::Full { start_time, duration, .. } => {
+                start_time.is_immediate() && duration.is_zero()
+            }
+        }
+    }
+
+    pub(crate) fn resolve(&self, engine: &Arc<EngineInner>) -> Result<Tween, AudioError> {
+        match self {
+            Self::Duration(d) => Ok(make_tween(*d)),
+            Self::Full { start_time, duration, easing } => Ok(Tween {
+                start_time: start_time.resolve(engine)?,
+                duration: *duration,
+                easing: easing.validate()?,
+            }),
         }
     }
 }
@@ -228,6 +569,7 @@ pub(crate) enum StateVal {
     Playing,
     Pausing,
     Paused,
+    WaitingToResume,
     Resuming,
     Stopping,
     Stopped,
@@ -238,7 +580,8 @@ impl From<PlaybackState> for StateVal {
         match s {
             PlaybackState::Playing => Self::Playing,
             PlaybackState::Pausing => Self::Pausing,
-            PlaybackState::Paused | PlaybackState::WaitingToResume => Self::Paused,
+            PlaybackState::Paused => Self::Paused,
+            PlaybackState::WaitingToResume => Self::WaitingToResume,
             PlaybackState::Resuming => Self::Resuming,
             PlaybackState::Stopping => Self::Stopping,
             PlaybackState::Stopped => Self::Stopped,
@@ -258,6 +601,14 @@ impl StatusVal {
     pub(crate) fn stopped() -> Self {
         Self { duration: None, position: Duration::ZERO, state: StateVal::Stopped }
     }
+}
+
+#[derive(Debug, Clone, IntoValue)]
+#[value(shape = "graphix_compiler::rep::GraphixShape")]
+pub(crate) struct ClockTimeVal {
+    pub(crate) clock: ClockValue,
+    pub(crate) fraction: f64,
+    pub(crate) ticks: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -313,45 +664,92 @@ impl OfflineBackend {
             renderer.process(&mut out[offset * 2..(offset + n) * 2], 2);
             offset += n;
         }
+        // Flush updated clock atomics so `clock.time()` reflects rendered frames.
+        renderer.on_start_processing();
     }
 }
 
 pub(crate) enum Manager {
-    /// Held to keep the cpal output stream alive until drop.
-    #[allow(dead_code)]
     Cpal(AudioManager<CpalBackend>),
     Mock(AudioManager<OfflineBackend>),
+}
+
+impl Manager {
+    fn set_main_volume(&mut self, db: Decibels, tween: Tween) {
+        match self {
+            Self::Cpal(m) => m.main_track().set_volume(db, tween),
+            Self::Mock(m) => m.main_track().set_volume(db, tween),
+        }
+    }
+
+    fn add_send_track(
+        &mut self,
+        builder: SendTrackBuilder,
+    ) -> Result<SendTrackHandle, AudioError> {
+        let res = match self {
+            Self::Cpal(m) => m.add_send_track(builder),
+            Self::Mock(m) => m.add_send_track(builder),
+        };
+        res.map_err(|e| AudioError::msg(format_compact!("add send track: {e}")))
+    }
+
+    fn add_clock(&mut self, speed: ClockSpeed) -> Result<ClockHandle, AudioError> {
+        let res = match self {
+            Self::Cpal(m) => m.add_clock(speed),
+            Self::Mock(m) => m.add_clock(speed),
+        };
+        res.map_err(|e| AudioError::msg(format_compact!("add clock: {e}")))
+    }
+}
+
+fn default_capacities() -> Capacities {
+    Capacities {
+        sub_track_capacity: 128,
+        send_track_capacity: 64,
+        clock_capacity: 32,
+        ..Default::default()
+    }
 }
 
 /// Shared state behind an `audio::Engine`.
 /// Field order drops `master` before `manager` (whose cpal stream drops on a
 /// blocking thread via `Reaped`).
+/// `Engine.#volume` and `Engine.#effects` live on Kira's `MainTrack` (covering
+/// both dry sub-tracks and send returns); `master` is an internal unity sub-track
+/// that implements `Engine.#paused`.
 pub(crate) struct EngineInner {
     pub(crate) master: Mutex<TrackHandle>,
     pub(crate) manager: Reaped<Mutex<Manager>>,
     pub(crate) is_mock: bool,
+    pub(crate) sample_rate: Option<u32>,
     pub(crate) mock_listeners: Mutex<Vec<BindId>>,
 }
 
 impl fmt::Debug for EngineInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EngineInner").field("is_mock", &self.is_mock).finish()
+        f.debug_struct("EngineInner")
+            .field("is_mock", &self.is_mock)
+            .field("sample_rate", &self.sample_rate)
+            .finish()
     }
 }
 
 impl EngineInner {
     pub(crate) fn open_cpal(
-        volume: Decibels,
+        main_track_builder: MainTrackBuilder,
         paused: bool,
     ) -> Result<EngineValue, AudioError> {
-        let mut mgr = AudioManager::<CpalBackend>::new(AudioManagerSettings::default())
-            .map_err(|e| {
-            AudioError::msg(format_compact!("open audio device: {e}"))
-        })?;
+        let settings = AudioManagerSettings {
+            capacities: default_capacities(),
+            main_track_builder,
+            ..Default::default()
+        };
+        let mut mgr = AudioManager::<CpalBackend>::new(settings)
+            .map_err(|e| AudioError::msg(format_compact!("open audio device: {e}")))?;
         let mut master = mgr
             .add_sub_track(
                 TrackBuilder::new()
-                    .volume(volume)
+                    .volume(Decibels::IDENTITY)
                     .sound_capacity(256)
                     .sub_track_capacity(128),
             )
@@ -364,6 +762,7 @@ impl EngineInner {
                 master: Mutex::new(master),
                 manager: Reaped::new(Mutex::new(Manager::Cpal(mgr))),
                 is_mock: false,
+                sample_rate: None,
                 mock_listeners: Mutex::new(Vec::new()),
             }),
         })
@@ -371,13 +770,15 @@ impl EngineInner {
 
     pub(crate) fn open_mock(
         sample_rate: u32,
-        volume: Decibels,
+        main_track_builder: MainTrackBuilder,
         paused: bool,
     ) -> Result<EngineValue, AudioError> {
         if sample_rate == 0 {
             return Err(AudioError::static_msg(literal!("mock sample_rate must be > 0")));
         }
         let settings = AudioManagerSettings {
+            capacities: default_capacities(),
+            main_track_builder,
             backend_settings: OfflineBackendSettings { sample_rate },
             ..Default::default()
         };
@@ -386,7 +787,7 @@ impl EngineInner {
         let mut master = mgr
             .add_sub_track(
                 TrackBuilder::new()
-                    .volume(volume)
+                    .volume(Decibels::IDENTITY)
                     .sound_capacity(256)
                     .sub_track_capacity(128),
             )
@@ -399,9 +800,25 @@ impl EngineInner {
                 master: Mutex::new(master),
                 manager: Reaped::new(Mutex::new(Manager::Mock(mgr))),
                 is_mock: true,
+                sample_rate: Some(sample_rate),
                 mock_listeners: Mutex::new(Vec::new()),
             }),
         })
+    }
+
+    pub(crate) fn set_main_volume(&self, db: Decibels, tween: Tween) {
+        self.manager.lock().set_main_volume(db, tween);
+    }
+
+    pub(crate) fn add_send_track(
+        &self,
+        builder: SendTrackBuilder,
+    ) -> Result<SendTrackHandle, AudioError> {
+        self.manager.lock().add_send_track(builder)
+    }
+
+    pub(crate) fn add_clock(&self, speed: ClockSpeed) -> Result<ClockHandle, AudioError> {
+        self.manager.lock().add_clock(speed)
     }
 
     pub(crate) fn register_mock_listener(&self, id: BindId) {
@@ -450,6 +867,85 @@ pub(crate) struct TrackValue {
 graphix_package_core::impl_abstract_arc!(
     TrackValue,
     static TRACK_WRAPPER = "audio::Track"
+);
+
+pub(crate) struct SendInner {
+    pub(crate) id: SendTrackId,
+    pub(crate) handle: Mutex<SendTrackHandle>,
+    /// Keeps the owning engine alive for as long as this send track exists.
+    pub(crate) engine: Arc<EngineInner>,
+}
+
+impl fmt::Debug for SendInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendInner").finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SendValue {
+    pub(crate) inner: Arc<SendInner>,
+}
+
+impl SendValue {
+    pub(crate) fn id(&self) -> SendTrackId {
+        self.inner.id
+    }
+
+    pub(crate) fn same_engine(&self, engine: &Arc<EngineInner>) -> bool {
+        Arc::ptr_eq(&self.inner.engine, engine)
+    }
+}
+
+graphix_package_core::impl_abstract_arc!(
+    SendValue,
+    static SEND_WRAPPER = "audio::Send"
+);
+
+pub(crate) struct ClockInner {
+    pub(crate) id: ClockId,
+    pub(crate) handle: Mutex<ClockHandle>,
+    /// Keeps the owning engine alive for as long as this clock exists.
+    pub(crate) engine: Arc<EngineInner>,
+}
+
+impl fmt::Debug for ClockInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClockInner").finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ClockValue {
+    pub(crate) inner: Arc<ClockInner>,
+}
+
+impl ClockValue {
+    pub(crate) fn id(&self) -> ClockId {
+        self.inner.id
+    }
+
+    pub(crate) fn time(&self) -> ClockTime {
+        self.inner.handle.lock().time()
+    }
+
+    pub(crate) fn ticking(&self) -> bool {
+        self.inner.handle.lock().ticking()
+    }
+
+    pub(crate) fn same_engine(&self, engine: &Arc<EngineInner>) -> bool {
+        Arc::ptr_eq(&self.inner.engine, engine)
+    }
+
+    pub(crate) fn time_val(&self) -> ClockTimeVal {
+        let t = self.time();
+        ClockTimeVal { clock: self.clone(), fraction: t.fraction, ticks: t.ticks }
+    }
+}
+
+graphix_package_core::impl_abstract_arc!(
+    ClockValue,
+    static CLOCK_WRAPPER = "audio::Clock"
 );
 
 #[derive(Debug, Clone)]

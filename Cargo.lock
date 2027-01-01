@@ -3069,6 +3069,7 @@ dependencies = [
  "graphix-compiler",
  "graphix-derive",
  "graphix-package",
+ "graphix-package-array",
  "graphix-package-core",
  "kira",
  "log",

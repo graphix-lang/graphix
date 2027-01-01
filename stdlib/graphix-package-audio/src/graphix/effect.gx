@@ -1,0 +1,33 @@
+let filter = |#mode = &`LowPass, #cutoff = &1000.0, #resonance = &0.0, #mix = &1.0|
+    `Filter({ mode, cutoff, resonance, mix });
+
+let reverb = |#feedback = &0.9, #damping = &0.1, #stereo_width = &1.0, #mix = &0.5|
+    `Reverb({ feedback, damping, stereo_width, mix });
+
+let delay = |#time = duration:500.ms, #feedback = &-6.0, #mix = &0.5, #effects = []|
+    `Delay({ time, feedback, mix, effects });
+
+let distortion = |#kind = &`HardClip, #drive = &0.0, #mix = &1.0| `Distortion({
+    kind,
+    drive,
+    mix
+});
+
+let eq = |#kind = &`Bell, #frequency = &500.0, #gain = &0.0, #q = &1.0| `Eq({
+    kind,
+    frequency,
+    gain,
+    q
+});
+
+let compressor = |
+    #threshold = &0.0,
+    #ratio = &1.0,
+    #attack = &duration:10.ms,
+    #release = &duration:100.ms,
+    #makeup_gain = &0.0,
+    #mix = &1.0
+| `Compressor({ threshold, ratio, attack, release, makeup_gain, mix });
+
+let panning = |#pan = &0.0| `Panning({ pan });
+let volume = |#volume = &0.0| `Volume({ volume })
