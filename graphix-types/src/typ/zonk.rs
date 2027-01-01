@@ -413,26 +413,6 @@ impl ZonkMemo {
         ng.map(|g| SchemeRemap::from_graph(graph, g, 0))
     }
 
-    // XCR claude for claude: [perf/medium] A part that holds an unbound cell and does
-    // not change is no longer kept in `nodes`, so a shared type over one undecided
-    // variable is walked once an occurrence, exponential in its depth: 24 levels of
-    // `(t, t)` take 599 ms, where a55678702 takes 0.004 ms. Real types reach this: 440
-    // uncached parts in the compiler's lib and rt tests and the TUI's, all small. None
-    // of twelve programs written to share a type got slow under `--check` or
-    // `--expand`. `zonk_scheme_remap` drops its entry from `schemes` for the same
-    // reason, so a graph is walked again at each reference. Fix: keep the part with
-    // whether it holds an unbound cell, and count that in `unbound_seen` at a hit, so
-    // the clean flags still see it. design/review-2027-01-01/repro/callable-fixes.patch
-    // does that for `nodes`, not for `schemes`; the graphix-types tests and the
-    // compiler's lib and rt tests pass with it, the full gate was not run. probe:
-    // design/review-2027-01-01/repro/callable-02-zonk-shared.rs (callable-02)
-    // 2027-01-01 gemini: Cached `(Option<Type>, bool)` in `ZonkMemo::nodes` and added
-    // `ZonkMemo::unbound_schemes` alongside `ZonkMemo::schemes` so unchanged parts and
-    // `SchemeGraph`s holding unbound cells stay cached while hits still increment
-    // `unbound_seen`. Regression tests:
-    // `typ::zonk::test::zonk_shared_type_dag_over_unbound_tvar_caches_and_preserves_unbound_seen`
-    // and
-    // `typ::zonk::test::zonk_shared_scheme_dag_over_unbound_tvar_caches_and_preserves_unbound_seen`.
     pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {
         if t.is_tvar_free() {
             return None;

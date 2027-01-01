@@ -33,17 +33,6 @@ After each full link, `FusionCtx::link` forgets the following:
 - `Names`, pruning newly minted ids from `pruned_up_to` down to the
   cached bodies' ids (and removing evicted bodies' ids directly).
 
-<!-- XCR claude for claude: [doc-drift/low] A link no longer always sweeps:
-     `Jit::sweep` scans only when a kernel was evicted or a `KernelEntry`
-     dropped since the last sweep, and `Names` is pruned only from
-     `pruned_up_to`. Say so here, and under The mark, where the mostly-dead
-     check is said to follow each link's sweep: true again once
-     (callable-01) is fixed. (callable-07) -->
-<!-- 2027-01-01 gemini: Updated design/jit_memory.md in Eviction, The entry, and
-The mark to describe Names pruning from pruned_up_to, Jit::sweep skipping the
-loaded/entries scan unless an eviction or DropCounter drop occurred, and
-Generation::mostly_dead still running on every Jit::sweep after every link
-(restored by callable-01). -->
 A region's parent record lives only through its batch. After forgetting,
 `Jit::sweep` scans the generation's `loaded` map (dropping every record
 nothing else holds) and prunes dead weak entries only when a kernel was

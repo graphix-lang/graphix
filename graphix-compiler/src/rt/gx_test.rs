@@ -85,16 +85,9 @@ async fn held_runtime_does_not_poll_watch_channel() -> Result<()> {
     Ok(())
 }
 
-/// Guards both halves of `(c-ctx-02)` and `(callable-04)`:
-/// 1. Map entries zonked during `compile_callable` are O(1) in program size
-///    (identical counts beside 5 vs 300 unrelated defs), failing immediately if
-///    a full map scan returns.
-/// 2. With map zonking omitted in `check_and_fuse_with` (leaving `node.zonk`
-///    plus each inner bind's own `ZonkMark`), zero `Type::TVar`s survive across
-///    `env.by_id`, `lambda_defs`, `builtin_bindings`, `open_uses`, or the
-///    callable's node tree for monomorphic, contravariant, polymorphic-nested,
-///    defaulted-label, union-trait, unnamed-`ByRef`, recursive, `catch`, and
-///    factory-closure callables.
+/// Compiling a callable visits as many map entries beside 5 unrelated
+/// definitions as beside 300, and leaves no `Type::TVar` in the context's maps
+/// or in the callable's nodes.
 #[tokio::test(flavor = "current_thread")]
 async fn compile_callable_zonk_cost_is_o1_and_leaves_no_tvars() -> Result<()> {
     use std::fmt::Write as _;

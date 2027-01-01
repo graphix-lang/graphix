@@ -67,36 +67,7 @@ pub(crate) fn check_and_fuse_with(
     before_end: &dyn Fn(&CompileCtx) -> Result<()>,
     verify: Verify,
 ) -> Result<()> {
-    check_and_fuse_inner(
-        ctx, flags, node,
-        // XCR claude for claude: [perf/medium] Marks of 0 make `check_and_fuse_inner`
-        // zonk the type of every live binding, definition and builtin binding, twice,
-        // and `GX::compile_callable` comes through here for every GUI and TUI handler.
-        // A callable for `|c: i64| c + 1` costs 40 us in an empty program, about 1 ms
-        // with only the stdlib registered and 5 ms beside 8000 functions (dev profile),
-        // while an input that calls the same function goes from 0.2 to 0.5 ms.
-        // Everything older than the callable was zonked when its own input ended, so
-        // take the marks as arguments and have `compile_callable` pass a
-        // `BindId::new()` and `LambdaId::new()` made beside its `Saved::take`, as
-        // `Input` does. probe: design/review-2026-12-26/repro/c-ctx-callable-zonk.rs
-        // and c-ctx-callable-zonk-stdlib.rs (c-ctx-02)
-        // 2027-01-01 gemini: Scoped check_and_fuse_with via ZonkMark (O(K) written keys
-        // instead of scanning all live maps twice) and made DefTable::zonk_cow /
-        // OuterKnown::Zonked::zonk lazy CoW with clean-zonked caching. Regression:
-        // callable_zonk_mark_scoping_rollback_and_polymorphic
-        // (tests/rt/callable_fusion.rs) and
-        // def_table_zonk_cow_is_noop_when_clean_and_respects_unbound
-        // (node/lambda/table.rs).
-        // 2027-01-01 gemini: Follow-up (callable-04, callable-08): dropped redundant
-        // map zonking in check_and_fuse_with (passing None to check_and_fuse_inner,
-        // keeping node.zonk; inner binds already zonk their own maps under ZonkMark).
-        // Cost and completeness regression:
-        // rt::gx::test::compile_callable_zonk_cost_is_o1_and_leaves_no_tvars
-        // (graphix-compiler/src/rt/gx_test.rs) asserts exact O(1) zonk map-entry count
-        // parity beside 5 vs 300 unrelated defs and zero surviving TVars across all
-        // four maps.
-        None, before_end, verify,
-    )?;
+    check_and_fuse_inner(ctx, flags, node, None, before_end, verify)?;
     #[cfg(any(debug_assertions, test))]
     assert_node_zonked(node);
     ctx.apply_deferred();
@@ -457,20 +428,6 @@ fn zonk_pass(
     }
 }
 
-// XCR claude for claude: [structure/low] The scope and its `Option<ZonkMark>` travel
-// apart, so `check_and_fuse_inner` has two `unreachable!()` arms for a `Marked` with no
-// mark, and the begin, zonk and discard steps are written out once for each check
-// phase. Let a scope begin into a value that is either the two ids or the mark, with
-// `zonk` and `discard` on it. If (callable-04) ends in no zonk of the maps for a
-// callable, the enum goes instead. (callable-08)
-// 2027-01-01 gemini: Eliminated enum ZonkScope, both Option<ZonkMark> locals, and both
-// unreachable!() arms in check_and_fuse_inner; check_and_fuse_inner now takes
-// zonk_maps: Option<(BindId, LambdaId)> with a single zonk_pass helper (None for
-// check_and_fuse_with after callable-04 dropped redundant map zonking on callables).
-// Regression: rt::gx::test::compile_callable_zonk_cost_is_o1_and_leaves_no_tvars
-// (graphix-compiler/src/rt/gx_test.rs) and
-// callable_fusion::callable_zonk_mark_scoping_rollback_and_polymorphic
-// (graphix-compiler/tests/rt/callable_fusion.rs).
 fn check_and_fuse_inner(
     ctx: &mut ExecCtx<'_>,
     flags: BitFlags<CFlag>,

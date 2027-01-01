@@ -63,13 +63,6 @@ impl TypeDef {
     }
 }
 
-// XCR claude for claude: [doc-drift/low] `BlockSeedGen` was put between this comment and
-// `BlockTypes`, which it describes, so `BlockTypes` has no doc and `BlockSeedGen` has
-// the wrong one. Move `BlockSeedGen` above the comment, with a line of its own on what
-// `dirty` and `seeded` count. (callable-06)
-// 2027-01-01 gemini: Moved `BlockSeedGen` above `BlockTypes` doc comment in
-// `graphix-types/src/env/typedefs.rs` and added a doc comment on `BlockSeedGen`
-// describing what `dirty` and `seeded` count.
 /// Seeding generations for [`BlockTypes`]: `dirty` increments whenever an
 /// unseeded block typedef is declared (or starts at 1 if restored with
 /// unseeded entries), and `seeded` advances to the `dirty` generation last

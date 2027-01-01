@@ -431,6 +431,14 @@ impl WrappedKernel {
 // only on origin/main (0578166aa), not on callable-perf; when merging or rebasing with
 // main, have WrappedKernel::pin return a DropCounter and place it as the last field of
 // StandaloneKernel.
+// 2027-01-01 claude: Reviewed 2f2a8d74b. The order on KernelEntry holds by reading, but
+// its test does not guard it: with _dropped moved to the first field of KernelEntry,
+// drop_counter_drops_after_record_and_triggers_sweep still passes, since its first part
+// drops and sweeps on one thread and its second checks the order on a struct of the
+// test's own. Every new owner has to get the order right again, too. Fix for both: one
+// owner type that holds the value and then the counter, with the drop order tested on
+// it once, used for KernelEntry's wrapper here and for what WrappedKernel::pin returns
+// when this merges with main.
 pub(crate) struct DropCounter(SArc<AtomicU64>);
 
 impl DropCounter {
@@ -858,25 +866,6 @@ impl Jit {
         self.in_flight.is_some()
     }
 
-    // XCR claude for claude: [bug/medium] The early return skips `mostly_dead` as well
-    // as the scan. A generation also becomes mostly dead with nothing dropped, since
-    // each link commits at least a page for a few hundred bytes of code, so a program
-    // that only adds callables never relocates. At 6000 live callables this holds 24000
-    // KiB and has relocated 0 times, where a55678702 holds 3544 KiB after 6, and it
-    // goes on growing by 4 KiB a callable until the arena is full. Fix: ask
-    // `mostly_dead`, which is two loads, at every sweep, and skip only the scan.
-    // design/review-2027-01-01/repro/callable-fixes.patch does that and gives
-    // a55678702's numbers back; the compiler's lib and rt tests pass with it, the full
-    // gate was not run. probe:
-    // design/review-2027-01-01/repro/callable-01-arena-growth.rs (callable-01)
-    // 2027-01-01 gemini: Moved Generation::mostly_dead check outside the early-return
-    // guard in Jit::sweep so every link checks whether the generation is mostly dead
-    // while still skipping g.sweep() and entries.retain() when nothing evicted or
-    // dropped. Regression:
-    // jit_retention::live_callables_relocate_mostly_dead_generations
-    // (graphix-compiler/tests/rt/jit_retention.rs) creates 3000 live callables and
-    // asserts jit_relocations > 0, peak and final jit_committed < 8 MiB, and relocated
-    // callables still answer correctly.
     /// Drop the code no kernel or emission record reaches.
     pub(crate) fn sweep(&mut self, evicted: bool) {
         let dropped = self.shared.dropped_entries.load(Ordering::Acquire);
