@@ -333,13 +333,14 @@ pub(crate) fn analyze_bound_call(
 /// The heads of the refusals only a build makes: a definition
 /// assertion (`assertion_failure`), `#[parallel]` (`check_parallel`) or
 /// `#[native]`, which `--check` (`CFlag::CheckOnly`) leaves unverified.
-const BUILD_ONLY_REFUSALS: [&str; 6] = [
+const BUILD_ONLY_REFUSALS: [&str; 7] = [
     "#[parallel] has nothing to run in parallel",
     "#[sync]:",
     "#[async]:",
     "#[pure]:",
     "#[tail_recursive]:",
     "#[native] expression did not fully fuse",
+    "custom callback cannot ",
 ];
 
 /// Whether `msg`, a compile error's text with its context chain, holds a

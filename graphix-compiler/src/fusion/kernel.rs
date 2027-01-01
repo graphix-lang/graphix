@@ -305,20 +305,12 @@ impl FusedKernel {
             && self.resident.with_value(|v| matches!(v, Value::Null))
     }
 
-    /// The `(disc, payload)` words of one input: the Value encoding of
-    /// its production with the tag folded on, or a placeholder under
-    /// TAINT for an absent one. The words borrow the feeder's resident
-    /// (or a static): the kernel clones what it keeps on entry.
-    fn stage(p: &ParamKind, name: &str, tv: &TagValue) -> (u64, u64) {
-        let tag = tv.tag();
-        // The typechecker and the runtime disagree about this slot: a
-        // compiler bug, not a program's, and nothing downstream could be
-        // trusted past it.
-        let mismatch = |v: &Value| -> ! {
-            panic!(
-                "kernel param `{name}`: runtime {v:?} does not match the compiled {p:?} slot"
-            )
-        };
+    pub(crate) fn stage_value(
+        p: &ParamKind,
+        name: &str,
+        v: &Value,
+        tag: Tag,
+    ) -> Result<(u64, u64)> {
         let flag = (tag.bits() as u64) << 56;
         if tag.is_bottom() {
             let [disc, payload] = match p {
@@ -331,35 +323,46 @@ impl FusedKernel {
                 | ParamKind::Nullable { .. }
                 | ParamKind::Value { .. } => value_words(&Value::Null),
             };
-            return (disc | flag, payload);
+            return Ok((disc | flag, payload));
         }
+        let [disc, payload] = match (p, v) {
+            (ParamKind::Scalar(prim), v) => match pack_value_to_u64(v, *prim) {
+                Some(payload) => [prim_to_value_disc(*prim) as u64, payload],
+                None => anyhow::bail!(
+                    "kernel param `{name}`: runtime {v:?} does not match the compiled {p:?} slot"
+                ),
+            },
+            (ParamKind::Array { .. }, v) if crate::rep::array_elems(v).is_some() => {
+                value_words(v)
+            }
+            (ParamKind::Tuple { .. }, v) if crate::rep::tuple_elems(v).is_some() => {
+                value_words(v)
+            }
+            (ParamKind::Struct { .. }, v) if crate::rep::struct_fields(v).is_some() => {
+                value_words(v)
+            }
+            (ParamKind::String, Value::String(_))
+            | (
+                ParamKind::Variant { .. }
+                | ParamKind::Nullable { .. }
+                | ParamKind::Value { .. },
+                _,
+            ) => value_words(v),
+            (_, v) => anyhow::bail!(
+                "kernel param `{name}`: runtime {v:?} does not match the compiled {p:?} slot"
+            ),
+        };
+        Ok((disc | flag, payload))
+    }
+
+    /// The `(disc, payload)` words of one input: the Value encoding of
+    /// its production with the tag folded on, or a placeholder under
+    /// TAINT for an absent one. The words borrow the feeder's resident
+    /// (or a static): the kernel clones what it keeps on entry.
+    fn stage(p: &ParamKind, name: &str, tv: &TagValue) -> (u64, u64) {
+        let tag = tv.tag();
         tv.with_value(|v| {
-            let [disc, payload] = match (p, v) {
-                (ParamKind::Scalar(prim), v) => match pack_value_to_u64(v, *prim) {
-                    Some(payload) => [prim_to_value_disc(*prim) as u64, payload],
-                    None => mismatch(v),
-                },
-                (ParamKind::Array { .. }, v) if crate::rep::array_elems(v).is_some() => {
-                    value_words(v)
-                }
-                (ParamKind::Tuple { .. }, v) if crate::rep::tuple_elems(v).is_some() => {
-                    value_words(v)
-                }
-                (ParamKind::Struct { .. }, v)
-                    if crate::rep::struct_fields(v).is_some() =>
-                {
-                    value_words(v)
-                }
-                (ParamKind::String, Value::String(_))
-                | (
-                    ParamKind::Variant { .. }
-                    | ParamKind::Nullable { .. }
-                    | ParamKind::Value { .. },
-                    _,
-                ) => value_words(v),
-                (_, v) => mismatch(v),
-            };
-            (disc | flag, payload)
+            Self::stage_value(p, name, v, tag).expect("typechecker agrees with runtime")
         })
     }
 }

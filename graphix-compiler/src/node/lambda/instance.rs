@@ -1154,6 +1154,10 @@ impl Apply for BuiltInLambda {
         self.apply.fuse(ctx)
     }
 
+    fn fuse_args(&mut self, ctx: &mut CompileCtx, args: &[Option<&Node>]) -> Result<()> {
+        self.apply.fuse_args(ctx, args)
+    }
+
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.apply.update(ctx, from)
     }

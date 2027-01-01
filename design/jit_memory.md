@@ -70,9 +70,25 @@ address passes to the loop driver and a spill thunk's to
 every invocation (`FusedKernel`'s update). State buffers, site blocks
 and slot tables are data and are untouched.
 
-Invariant: no JIT code runs outside a cycle's update pass. A path that
-broke it would make relocation unsound. One such path would be a value
-hook run from outside a cycle.
+Invariant: no movable `KernelEntry` runs outside a cycle's update pass. A path
+that broke it would make relocation unsound (for example, a value hook run from
+outside a cycle).
+
+### Pinned standalone kernels
+
+A [`StandaloneKernel`](../graphix-compiler/src/fusion/standalone.rs) compiles
+a pure Graphix function for execution off the Graphix runtime thread (such as
+`audio::effect::custom` running inside Kira's real-time audio callback) without
+an `ExecCtx`. Instead of holding a movable `KernelEntry`, it pins the finalized
+`(WrapperFn, Arc<CodeOwner>, Arc<BodyRecord>)` tuple via `WrappedKernel::pin`
+and drops the entry. `Jit::relocate` never moves it, and the generation's
+`CodeOwner` (along with every constant owned by the wrapper `BodyRecord` tree)
+stays alive until the last `StandaloneKernel` using it drops. Pure-record
+validation rejects `KernelConst::IoSite`, `KernelConst::QopSite`, abstract
+value hooks (`meets_abstract`), and mutable captures before pinning.
+
+Pin: `graphix-compiler/src/fusion/standalone.rs`
+(`standalone_kernel_runs_off_thread_and_survives_relocation`).
 
 ### The entry
 
@@ -195,11 +211,15 @@ size while a fresh one cannot hold the batch; a
   committed, under a quarter live), marks a relocation: at the next
   cycle's start (`GX::do_cycle`, `FusionCtx::relocate_kernels`) every
   live kernel outside the current generation is reinstalled there from
-  its record and its entry repointed, so the old module drops. No JIT
-  code runs outside a cycle's update pass, and a kernel reads its entry
-  at each call (`design/jit_memory.md`). Pins:
+  its record and its entry repointed, so the old module drops. No movable
+  `KernelEntry` runs outside a cycle's update pass, and a `FusedKernel`
+  reads its entry at each call (`design/jit_memory.md`); off-thread
+  consumers (`fusion::standalone::StandaloneKernel`) pin `(WrapperFn,
+  Arc<CodeOwner>, Arc<BodyRecord>)` directly so relocation never unmaps
+  code still executing off-thread. Pins:
   `graphix-compiler/tests/rt/jit_retention.rs`,
-  `graphix-shell/tests/shell/jit_arena_rotation.rs`. A two-word value never
+  `graphix-shell/tests/shell/jit_arena_rotation.rs`,
+  `graphix-compiler/src/fusion/standalone.rs`. A two-word value never
   crosses the helper seam by value: a pointer in, an out-pointer back,
   through `HelperRefs::call` alone (`design/helper_abi_portability.md`),
   so fusion runs on every host Cranelift supports, Windows included.

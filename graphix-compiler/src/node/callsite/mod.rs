@@ -1006,6 +1006,23 @@ impl CallSite {
         fusion::fuse_parts(self.args.values_mut().filter_map(|a| a.node.as_mut()), ctx)?;
         if let Some(apply) = self.callee.apply_mut() {
             apply.fuse(ctx)?;
+            if matches!(apply.view(), ApplyView::BuiltIn(_)) && !self.arg_refs.is_empty()
+            {
+                let mut arg_nodes: SmallVec<[Option<&Node>; 8]> =
+                    SmallVec::with_capacity(self.arg_refs.len());
+                for r in &self.arg_refs {
+                    let node = match r.view() {
+                        NodeView::Ref(rf) => self
+                            .args
+                            .values()
+                            .find(|a| a.id == rf.id)
+                            .and_then(|a| a.node.as_ref()),
+                        _ => None,
+                    };
+                    arg_nodes.push(node);
+                }
+                apply.fuse_args(ctx, &arg_nodes)?;
+            }
         } else if self.deferred_collection(ctx).is_some() {
             share::note_skipped(ctx);
         }

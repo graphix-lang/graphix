@@ -291,6 +291,16 @@ pub trait Apply: Debug + Send + Sync + Any {
     fn fuse(&mut self, _ctx: &mut CompileCtx) -> Result<()> {
         Ok(())
     }
+
+    /// Called by [`CallSite::fuse`] for builtin callees after all argument
+    /// nodes have fused, passing each argument's fused node in parameter order.
+    fn fuse_args(
+        &mut self,
+        _ctx: &mut CompileCtx,
+        _args: &[Option<&Node>],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Typed view of an [`Apply`], symmetric to [`NodeView`]: a Graphix

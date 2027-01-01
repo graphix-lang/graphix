@@ -375,3 +375,86 @@ async fn audio_wav_load_decode_and_stream() -> Result<()> {
     assert_eq!(val, Ok(Value::Bool(true)));
     Ok(())
 }
+
+// Custom JIT-compiled DSP effect with state and live `&param` tuning.
+run!(audio_custom_effect_lowpass_and_waveshaper, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut drive = 1.0;
+    let tr = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(
+            #state: 0.0,
+            #param: &drive,
+            |prev, drv, l, r, _| {
+                let y = 0.5 * (prev + math::tanh(l * drv));
+                (y, y, math::tanh(r * drv))
+            }
+        )],
+        eng
+    )$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(2000, |_| 0.5))$;
+    let p = audio::play(tr, dc)$;
+    seq {
+        let f1 = audio::mock_render(p ~ eng, u32:256)$;
+        drive <- 4.0;
+        until live(drive) == 4.0;
+        let f2 = audio::mock_render(eng, u32:256)$;
+        let w1 = math::tanh(0.5);
+        let w2 = math::tanh(2.0);
+        math::abs((f1[200]$).0 - w1) < 0.01
+            && math::abs((f1[200]$).1 - w1) < 0.01
+            && math::abs((f2[200]$).0 - w2) < 0.01
+            && math::abs((f2[200]$).1 - w2) < 0.01
+    }
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::Jit; jit_only);
+
+// Warm program image preserves CustomEffectNode's resolved `process_type` (even for
+// a polymorphic callback) and runs identically to cold start.
+#[tokio::test]
+async fn warm_image_roundtrips_audio_custom_effect() -> Result<()> {
+    use graphix_compiler::{expr::Load, rt::RegistrationImage};
+    use graphix_package_core::testing::{TestCtx, config, next_update};
+    use tokio::sync::{mpsc, oneshot};
+
+    let program = r#"{
+        let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+        let gain = |s, g, l, r, _| (s, l * g, r * g);
+        let mut g = 0.25;
+        let tr = audio::track(
+            #fade: duration:0.s,
+            #effects: [audio::effect::custom(#state: 0.0, #param: &g, gain)],
+            eng
+        )$;
+        let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(512, |_| 0.8))$;
+        let p = audio::play(tr, dc)$;
+        let f = audio::mock_render(p ~ eng, u32:256)$;
+        math::abs((f[128]$).0 - 0.2) < 0.01
+    }"#;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let (reg_tx, _reg_rx) = oneshot::channel();
+    let (prog_tx, prog_rx) = oneshot::channel();
+    let cold_cfg = config(tx, crate::TEST_REGISTER, vec![], |_| {})?
+        .program(Load::Text(program.into()))
+        .registration(RegistrationImage::save(reg_tx))
+        .program_image(prog_tx);
+    let ctx = TestCtx::start(cold_cfg).await?;
+    let image = prog_rx.await??.image;
+    let compiled = ctx.rt.program().await?.expect("program compiled");
+    let cold = next_update(&ctx.rt, &mut rx, compiled.exprs.last().unwrap().id).await?;
+    assert_eq!(cold, Value::Bool(true));
+    ctx.shutdown().await;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let warm_cfg = config(tx, crate::TEST_REGISTER, vec![], |_| {})?
+        .registration(RegistrationImage::load(image));
+    let ctx = TestCtx::start(warm_cfg).await?;
+    assert!(ctx.rt.env_stats().await?.restored, "warm run must restore image");
+    let compiled = ctx.rt.program().await?.expect("program restored");
+    let warm = next_update(&ctx.rt, &mut rx, compiled.exprs.last().unwrap().id).await?;
+    assert_eq!(warm, Value::Bool(true));
+    ctx.shutdown().await;
+    Ok(())
+}

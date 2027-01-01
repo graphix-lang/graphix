@@ -110,11 +110,15 @@ impl Open {
             BackendSpec::Default => None,
         };
         let mut main_builder = MainTrackBuilder::new().volume(db);
-        let live_effects =
-            match self.effects.build_detached(&mut main_builder, sample_rate) {
-                Ok(live) => live,
-                Err(e) => return Some(TagValue::tagged(e.into_error(), tag)),
-            };
+        let live_effects = match self.effects.build_detached(
+            ctx,
+            self.top_id,
+            &mut main_builder,
+            sample_rate,
+        ) {
+            Ok(live) => live,
+            Err(e) => return Some(TagValue::tagged(e.into_error(), tag)),
+        };
         match backend {
             BackendSpec::Mock(sr) => {
                 match EngineInner::open_mock(sr, main_builder, paused) {
@@ -591,9 +595,12 @@ impl Apply for TrackNode {
                 Ok(b) => b,
                 Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
             };
-            if let Err(e) =
-                self.effects.build_into(&mut builder, parent.engine().sample_rate)
-            {
+            if let Err(e) = self.effects.build_into(
+                ctx,
+                self.top_id,
+                &mut builder,
+                parent.engine().sample_rate,
+            ) {
                 return self.out.set(TagValue::tagged(e.into_error(), tag));
             }
             match parent.add_sub_track(builder) {
@@ -860,7 +867,12 @@ impl Apply for SendNode {
                 Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
             };
             let mut builder = SendTrackBuilder::new().volume(db);
-            if let Err(e) = self.effects.build_into(&mut builder, eng.inner.sample_rate) {
+            if let Err(e) = self.effects.build_into(
+                ctx,
+                self.top_id,
+                &mut builder,
+                eng.inner.sample_rate,
+            ) {
                 return self.out.set(TagValue::tagged(e.into_error(), tag));
             }
             match eng.inner.add_send_track(builder) {

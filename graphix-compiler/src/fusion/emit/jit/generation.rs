@@ -51,7 +51,7 @@ use triomphe::Arc;
 /// [`Generation`] installing into it and every [`WrappedKernel`] it
 /// produced. The generation parks its module here when it drops; the
 /// last owner frees it.
-pub(super) struct CodeOwner(Mutex<Option<JITModule>>);
+pub(crate) struct CodeOwner(Mutex<Option<JITModule>>);
 
 // SAFETY: the parked module is touched only by the last owner's drop;
 // until then the `Generation` owns it, and it moves between threads as

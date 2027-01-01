@@ -208,6 +208,85 @@ impl CallSite {
         }
     }
 
+    /// Instantiate, typecheck, zonk, and elaborate `f` into `DynamicBound`
+    /// without fusing its body yet.
+    pub(crate) fn bind_unfused(
+        &mut self,
+        ctx: &mut CompileCtx,
+        fv: Value,
+        f: &LambdaDef,
+    ) -> Result<analysis::TailLoops> {
+        let _bind_span = perfdbg::span(&perfdbg::BIND_NS);
+        if perfdbg::enabled() {
+            perfdbg::BIND_CALLS.fetch_add(1, Relaxed);
+        }
+        if f.env.load.is_retired() {
+            bail!("callee belongs to a retired dynamic module load");
+        }
+        let (scope, flags) = (self.scope.clone(), self.flags);
+        crate::node::as_runtime_bind(ctx, |ctx| {
+            let (apply, params) = crate::typ::bounds::scoped(|| {
+                let zmark = crate::ZonkMark::begin(ctx);
+                let setup_span = perfdbg::span(&perfdbg::SETUP_NS);
+                let res = self
+                    .setup_dynamic_bind(ctx, &scope, flags, f)
+                    .inspect_err(crate::typ::bounds::freeze_err);
+                drop(setup_span);
+                match res {
+                    Ok((mut apply, params)) => {
+                        let mut memo = crate::typ::ZonkMemo::input_end();
+                        apply.zonk_types(&mut memo);
+                        if let Some(ft) = &mut self.ftype
+                            && let Some(z) = ft.zonk_with(&mut memo)
+                        {
+                            *ft = crate::TypArc::new(z);
+                        }
+                        for (_, a) in self.args.iter_mut() {
+                            if let Some(n) = &mut a.node {
+                                n.zonk(&mut memo);
+                            }
+                        }
+                        for r in self.arg_refs.iter_mut() {
+                            r.zonk(&mut memo);
+                        }
+                        zmark.zonk(ctx, &mut memo);
+                        Ok((apply, params))
+                    }
+                    Err(e) => {
+                        zmark.discard(ctx);
+                        Err(e)
+                    }
+                }
+            })?;
+            let res = self
+                .elaborate_bound(ctx, fv, f, apply)
+                .inspect_err(crate::typ::bounds::freeze_err);
+            Self::unregister_fn_params(ctx, params, res.is_ok());
+            res
+        })
+    }
+
+    /// Instantiate, typecheck, zonk, elaborate, and attach a static target for
+    /// `f` so fusion compiles the root call site as a direct lambda call.
+    pub(crate) fn bind_standalone(
+        &mut self,
+        ctx: &mut CompileCtx,
+        fv: Value,
+        f: &LambdaDef,
+    ) -> Result<analysis::TailLoops> {
+        let tail_loops = self.bind_unfused(ctx, fv, f)?;
+        if let Some(apply) = self.callee.apply()
+            && let ApplyView::Lambda(g) = apply.view()
+        {
+            self.static_target = Some(super::StaticCallTarget {
+                definition: f.id,
+                instance: g.instance_id(),
+                ftype: apply.typ(),
+            });
+        }
+        Ok(tail_loops)
+    }
+
     /// Build, check and analyze this site's instance of `f` (the value
     /// `fv`) as a run-time bind, a compile task of its own, leaving it
     /// `DynamicBound`.
@@ -217,55 +296,8 @@ impl CallSite {
         fv: Value,
         f: &LambdaDef,
     ) -> Result<()> {
-        let _bind_span = perfdbg::span(&perfdbg::BIND_NS);
-        if perfdbg::enabled() {
-            perfdbg::BIND_CALLS.fetch_add(1, Relaxed);
-        }
-        if f.env.load.is_retired() {
-            bail!("callee belongs to a retired dynamic module load");
-        }
         crate::with_attribute_frame(ctx, |ctx| -> Result<()> {
-            let (scope, flags) = (self.scope.clone(), self.flags);
-            let tail_loops = crate::node::as_runtime_bind(ctx, |ctx| {
-                let (apply, params) = crate::typ::bounds::scoped(|| {
-                    let zmark = crate::ZonkMark::begin(ctx);
-                    let setup_span = perfdbg::span(&perfdbg::SETUP_NS);
-                    let res = self
-                        .setup_dynamic_bind(ctx, &scope, flags, f)
-                        .inspect_err(crate::typ::bounds::freeze_err);
-                    drop(setup_span);
-                    match res {
-                        Ok((mut apply, params)) => {
-                            let mut memo = crate::typ::ZonkMemo::input_end();
-                            apply.zonk_types(&mut memo);
-                            if let Some(ft) = &mut self.ftype
-                                && let Some(z) = ft.zonk_with(&mut memo)
-                            {
-                                *ft = crate::TypArc::new(z);
-                            }
-                            for (_, a) in self.args.iter_mut() {
-                                if let Some(n) = &mut a.node {
-                                    n.zonk(&mut memo);
-                                }
-                            }
-                            for r in self.arg_refs.iter_mut() {
-                                r.zonk(&mut memo);
-                            }
-                            zmark.zonk(ctx, &mut memo);
-                            Ok((apply, params))
-                        }
-                        Err(e) => {
-                            zmark.discard(ctx);
-                            Err(e)
-                        }
-                    }
-                })?;
-                let res = self
-                    .elaborate_bound(ctx, fv, f, apply)
-                    .inspect_err(crate::typ::bounds::freeze_err);
-                Self::unregister_fn_params(ctx, params, res.is_ok());
-                res
-            })?;
+            let tail_loops = self.bind_unfused(ctx, fv, f)?;
             if !ctx.fusion.disabled() && !ctx.control.interrupted() {
                 let recorded = ctx.fusion.stats.failed.len();
                 let fused = self.fuse_bound(ctx, f, tail_loops);
@@ -439,7 +471,7 @@ impl CallSite {
             let _an_span = perfdbg::span(&perfdbg::ANALYZE_NS);
             let self_bind = match self.fnode.view() {
                 NodeView::Ref(r) => Some(r.id),
-                _ => None,
+                _ => f.bind_id(),
             };
             tail_loops = analysis::analyze_bound_call(g, self_bind, self, ctx);
         }

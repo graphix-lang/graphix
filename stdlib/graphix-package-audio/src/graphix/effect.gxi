@@ -25,9 +25,13 @@ type Compressor = {
 type Panning = { pan: &f64 };
 type Volume = { volume: &f64 };
 
+/// Custom JIT-compiled audio DSP effect built by `effect::custom`.
+type Custom;
+
 /// Audio effect applied in order on an `Engine`, `Track`, or `Send` bus.
 /// Parameters typed as `&T` tune live without rebuilding the bus; plain values
-/// (`delay.#time`, `delay.#effects`) are structural and fixed when the bus is created.
+/// (`delay.#time`, `delay.#effects`, and `custom`'s `#state`/`process`) are
+/// structural and fixed when the bus is created.
 type Effect = [
     `Filter(Filter),
     `Reverb(Reverb),
@@ -36,7 +40,8 @@ type Effect = [
     `Eq(Eq),
     `Compressor(Compressor),
     `Panning(Panning),
-    `Volume(Volume)
+    `Volume(Volume),
+    `Custom(Custom)
 ];
 
 /// State-variable filter (defaults: `` `LowPass ``, 1000 Hz, resonance 0.0, mix 1.0).
@@ -88,4 +93,25 @@ val compressor: fn(
 val panning: fn(?#pan: &f64) -> Effect;
 
 /// Gain effect in decibels (default: 0.0 dB).
-val volume: fn(?#volume: &f64) -> Effect
+val volume: fn(?#volume: &f64) -> Effect;
+
+/// Custom per-sample stereo DSP effect compiled to native code via JIT fusion.
+///
+/// `process(state, param, left, right, dt)` runs directly on the audio thread
+/// for each stereo frame and returns `(next_state, out_left, out_right)`.
+/// `#param` is a live-tunable `&'p` reference latched at the start of each
+/// audio block without rebuilding the bus. `#state` and `process` are
+/// structural and fixed when the bus is created.
+///
+/// `process` is checked at build time as if inside `#[native]`: non-fusable
+/// callbacks, dynamic callees, I/O, catch raises, and mutable captures are
+/// refused at build time (`--expand` / startup). Under `--no-fusion`, attaching
+/// the bus returns `` `AudioError ``.
+val custom: fn<
+    'p: Concrete + NoFun,
+    's: Concrete + NoFun
+>(
+    ?#state: 's = null,
+    ?#param: &'p = &null,
+    process: fn(state: 's, param: 'p, left: f64, right: f64, dt: f64) -> ('s, f64, f64)
+) -> Effect

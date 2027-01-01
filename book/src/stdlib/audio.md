@@ -31,11 +31,13 @@ gain and `audio::silence` (`-60.0`) is silence.
   delay) owned by an `Engine` that any number of tracks can route into at
   independent live-tunable dB send levels.
 - **Tunable vs structural effect parameters**: fields typed as `&T` inside
-  `audio::effect` structs (and the `&f64` level in `#sends`) are subscribed
-  directly and tune live over `#fade` with zero struct or array reallocation.
-  Plain fields (`effect::delay.#time`, `effect::delay.#effects`) and bus chains
-  (`#effects`, `#sends`) are structural; changing them structurally after bus
-  creation returns `` `AudioError `` while keeping the running bus intact.
+  `audio::effect` structs (including `effect::custom.#param`) and the `&f64`
+  level in `#sends` are subscribed directly and tune live with zero struct or
+  array reallocation. Plain fields (`effect::delay.#time`,
+  `effect::delay.#effects`, and `effect::custom`'s `#state`/`process`) and bus
+  chains (`#effects`, `#sends`) are structural; changing them structurally
+  after bus creation returns `` `AudioError `` while keeping the running bus
+  intact.
 - `audio::clock` creates a sample-accurate musical clock (`Bpm`, `Hz`, or
   `Period`) controlled by `#state` (`` `Stopped ``, `` `Running ``, `` `Paused ``).
   Pass `StartTime` values (`` `Delayed ``, `` `At ``, `` `After ``, `` `NextBeat ``)
@@ -51,6 +53,36 @@ gain and `audio::silence` (`-60.0`) is silence.
   stops). Updating `#volume`, `#rate`, `#pan`, `#paused`, or `#loop` mutates
   the live voice smoothly over `#fade` without restarting it, and `#seek` jumps
   whenever a non-null duration fires.
+
+## Custom DSP effects (`audio::effect::custom`)
+
+`audio::effect::custom` compiles a pure Graphix callback to native machine code
+via JIT fusion and runs it directly on Kira's audio thread for every stereo
+sample frame, on an `Engine`, `Track`, `Send`, or inside `effect::delay.#effects`.
+Pass per-sample DSP state through `#state` and live-tunable controls through
+`#param: &...` (latched lock-free at the start of each audio block). `process`
+is checked at build time as if inside `#[native]` — non-fusable callbacks,
+dynamic callees, I/O, catch raises, and mutable captures are refused at build
+time (`--expand` / startup), and undecided or function-typed `#state`/`#param`
+values are refused at `--check` time. Under `--no-fusion`, attaching the bus
+returns `` `AudioError ``.
+
+```graphix
+let eng = audio::open(#backend: `Mock(u32:44100), null)$;
+let mut cutoff = 800.0;
+let lowpass = audio::effect::custom(
+    #state: (0.0, 0.0),
+    #param: &cutoff,
+    |(yl, yr), fc, l, r, dt| {
+        let a = 1.0 - math::exp(-2.0 * math::pi * fc * dt);
+        let nl = yl + a * (l - yl);
+        let nr = yr + a * (r - yr);
+        ((nl, nr), nl, nr)
+    }
+);
+let bus = audio::track(#effects: [lowpass], eng)$;
+let _ = bus
+```
 
 ## Procedural PCM and offline rendering
 

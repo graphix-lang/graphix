@@ -47,7 +47,8 @@ pub use self::call::CompositeSource;
 pub(crate) use self::call::{Called, emit_builtin_call_node, emit_lambda_call_node};
 pub(crate) use self::flow::{QopSink, emit_block_node, emit_qop_node};
 pub(crate) use self::jit::{
-    Emission, Pending, Records, RegionError, compile_kernel_with_callees_direct,
+    CodeOwner, Emission, Pending, Records, RegionError, WrapperFn,
+    compile_kernel_with_callees_direct,
 };
 pub use self::jit::{
     Jit, WrappedKernel, build_fingerprint, isa_description, pack_value_to_u64,
@@ -62,5 +63,7 @@ pub(crate) use self::nodes::{
     emit_ref_node, emit_seq_new_node, emit_string_interpolate_node, emit_struct_new_node,
     emit_struct_with_node, emit_three_way_cmp_node, emit_variant_new_node,
 };
-pub(crate) use self::record::{BodyRecord, ConstructSite, KernelType, NoMatchSite};
+pub(crate) use self::record::{
+    BodyRecord, ConstructSite, KernelConst, KernelType, NoMatchSite,
+};
 pub(crate) use self::{scaffold::loop_body, select::emit_select_node};

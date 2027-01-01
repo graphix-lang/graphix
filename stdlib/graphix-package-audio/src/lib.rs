@@ -5,6 +5,7 @@
 
 mod assets;
 mod clock;
+mod custom;
 mod effects;
 mod engine;
 mod playback;
@@ -16,6 +17,7 @@ use assets::{
     audio_load, audio_sample_rate, audio_slice,
 };
 use clock::{ClockNode, ClockTicksNode, ClockTimeNode};
+use custom::CustomEffectNode;
 use engine::{MockRender, Open, SendNode, TrackNode};
 use playback::{Play, Player};
 
@@ -27,6 +29,7 @@ graphix_derive::defpackage! {
         Open,
         TrackNode,
         SendNode,
+        CustomEffectNode,
         ClockNode,
         ClockTimeNode,
         ClockTicksNode,

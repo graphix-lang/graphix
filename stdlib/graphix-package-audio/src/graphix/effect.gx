@@ -30,4 +30,33 @@ let compressor = |
 | `Compressor({ threshold, ratio, attack, release, makeup_gain, mix });
 
 let panning = |#pan = &0.0| `Panning({ pan });
-let volume = |#volume = &0.0| `Volume({ volume })
+let volume = |#volume = &0.0| `Volume({ volume });
+
+let custom_raw = |
+    probe: Any,
+    state: 's,
+    param: &'p,
+    process: fn(state: 's, param: 'p, left: f64, right: f64, dt: f64) -> ('s, f64, f64)
+| -> Effect 'audio_effect_custom;
+
+let custom = 's: Concrete + NoFun, 'p: Concrete + NoFun |
+    #state: 's = null,
+    #param: &'p = &null,
+    process: fn(state: 's, param: 'p, left: f64, right: f64, dt: f64) -> ('s, f64, f64)
+| -> Effect {
+    let ps: 's = never();
+    let pp: 'p = never();
+    let pl: f64 = never();
+    let pr: f64 = never();
+    let pdt: f64 = never();
+    custom_raw(
+        select false {
+            #[native]
+            true => process(ps, pp, pl, pr, pdt),
+            false => null
+        },
+        state,
+        param,
+        process
+    )
+}

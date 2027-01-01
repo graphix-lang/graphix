@@ -3,7 +3,10 @@ use crate::types::{
     validate_pan, validate_rate,
 };
 use anyhow::Result;
-use graphix_package_core::{run, testing::FuseExpect};
+use graphix_package_core::{
+    run,
+    testing::{FuseExpect, refused},
+};
 use kira::Decibels;
 use netidx_value::Value;
 use std::time::Duration;
@@ -713,3 +716,375 @@ run!(clock_live_speed_and_validation_errors, r#"{
 }"#, |v: Result<&Value>| {
     matches!(v, Ok(Value::Bool(true)))
 }; FuseExpect::Jit);
+
+run!(effect_custom_stateless_waveshaper, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let tr = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(|s, _, l, r, _| (s, math::tanh(l * 3.0), math::tanh(r * 3.0)))],
+        eng
+    )$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(512, |_| 0.5))$;
+    let p = audio::play(tr, dc)$;
+    let f = audio::mock_render(p ~ eng, u32:256)$;
+    let want = math::tanh(1.5);
+    math::abs((f[128]$).0 - want) < 0.002 && math::abs((f[128]$).1 - want) < 0.002
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::Jit; jit_only);
+
+run!(effect_custom_stateful_lowpass_with_live_param, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut cutoff = 30.0;
+    let tr = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(
+            #state: (0.0, 0.0),
+            #param: &cutoff,
+            |(yl, yr), fc, l, r, dt| {
+                let a = 1.0 - math::exp(-2.0 * math::pi * fc * dt);
+                let nl = yl + a * (l - yl);
+                let nr = yr + a * (r - yr);
+                ((nl, nr), nl, nr)
+            }
+        )],
+        eng
+    )$;
+    let tr_fires = count(tr);
+    let nyquist = audio::from_pcm(
+        #sample_rate: u32:1000,
+        array::init(4000, |i| select i % 2 { 0 => 0.8, _ => -0.8 })
+    )$;
+    let p = audio::play(tr, nyquist)$;
+    let peak = |frames: Array<(f64, f64)>| array::fold(
+        frames,
+        0.0,
+        |acc, fr| math::max(acc, math::abs(fr.0))
+    );
+    seq {
+        let f_low = audio::mock_render(p ~ eng, u32:256)$;
+        cutoff <- 5000.0;
+        until live(cutoff) == 5000.0;
+        let _ = audio::mock_render(eng, u32:128)$;
+        let f_high = audio::mock_render(eng, u32:256)$;
+        let tail_low = peak(f_low[128..256]$);
+        let tail_high = peak(f_high[128..256]$);
+        tail_low < 0.2 && tail_high > 0.7 && live(tr_fires) == 1
+    }
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::Jit; jit_only);
+
+run!(effect_custom_struct_state_place_ref_helper_and_generic_fn, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut cfg = { gain: 0.25, steps: 2 };
+    let bias = 0.1;
+    let rec scale_pow = |x: f64, k: f64, n: i64| -> f64
+        select n <= 0 { true => x, false => scale_pow(x * k, k, n - 1) };
+    let pass_gain = |s, p, l, r, _| (s, l * p, r * p);
+    let tr = audio::track(
+        #fade: duration:0.s,
+        #effects: [
+            audio::effect::custom(
+                #state: { last_l: 0.0, last_r: 0.0 },
+                #param: &cfg.gain,
+                |st, g, l, r, _| {
+                    let ol = scale_pow(l, g, 1) + bias + st.last_l * 0.0;
+                    let or = r * g;
+                    ({ last_l: ol, last_r: or }, ol, or)
+                }
+            ),
+            audio::effect::custom(#state: 0.0, #param: &2.0, pass_gain)
+        ],
+        eng
+    )$;
+    let tr_fires = count(tr);
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 0.8))$;
+    let p = audio::play(tr, dc)$;
+    seq {
+        let f1 = audio::mock_render(p ~ eng, u32:256)$;
+        cfg <- { cfg with gain: 0.5 };
+        until live(cfg).gain == 0.5;
+        let f2 = audio::mock_render(eng, u32:256)$;
+        // First pass: (0.8 * 0.25 + 0.1) * 2 = 0.6; right: (0.8 * 0.25) * 2 = 0.4
+        // Second pass: (0.8 * 0.5 + 0.1) * 2 = 1.0; right: (0.8 * 0.5) * 2 = 0.8
+        math::abs((f1[128]$).0 - 0.6) < 0.01
+            && math::abs((f1[128]$).1 - 0.4) < 0.01
+            && math::abs((f2[200]$).0 - 1.0) < 0.01
+            && math::abs((f2[200]$).1 - 0.8) < 0.01
+            && live(tr_fires) == 1
+    }
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::Jit; jit_only);
+
+run!(effect_custom_on_engine_send_and_inside_delay, r#"{
+    // Engine custom effect halves left and keeps right.
+    let eng = audio::open(
+        #backend: `Mock(u32:1000),
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(|s, _, l, r, _| (s, l * 0.5, r))],
+        null
+    )$;
+    // Send bus with custom inverter (`-l`, `-r`).
+    let inv_send = audio::send(
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(|s, _, l, r, _| (s, -l, -r))],
+        eng
+    )$;
+    let mut send_lvl = 0.0;
+    // Track with delay whose feedback path contains a custom 0.5x attenuator.
+    let tr_delay = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::delay(
+            #time: duration:10.ms,
+            #feedback: &0.0,
+            #mix: &1.0,
+            #effects: [audio::effect::custom(|s, _, l, r, _| (s, l * 0.5, r * 0.5))]
+        )],
+        eng
+    )$;
+    let tr_send_unity = audio::track(
+        #fade: duration:0.s,
+        #sends: [(inv_send, &send_lvl)],
+        eng
+    )$;
+    let impulse = audio::from_pcm(
+        #sample_rate: u32:1000,
+        array::init(64, |i| select i { 0 => 0.8, _ => 0.0 })
+    )$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(256, |_| 0.4))$;
+    seq {
+        // 1) Kira Delay runs feedback_effects on the delayed tap before output:
+        // impulse 0.8 at t=0 -> 1st echo at t=10 is 0.4 (engine halves left to 0.2),
+        // 2nd echo at t=20 is 0.2.
+        let _ = audio::play(tr_delay, impulse)$;
+        let fd = audio::mock_render(eng, u32:64)$;
+        let echo1_r = (fd[10]$).1;
+        let echo2_r = (fd[20]$).1;
+        let echo1_l = (fd[10]$).0;
+        // 2) Send bus custom inverter cancels dry unity track on both channels (dry + (-dry) == 0).
+        let _ = audio::play(tr_send_unity, dc)$;
+        let fs = audio::mock_render(eng, u32:128)$;
+        math::abs(echo1_r - 0.4) < 0.02
+            && math::abs(echo2_r - 0.2) < 0.02
+            && math::abs(echo1_l - 0.2) < 0.02
+            && math::abs((fs[64]$).0) < 0.01
+            && math::abs((fs[64]$).1) < 0.01
+    }
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::Jit; jit_only);
+
+run!(effect_custom_structural_refusal_and_param_rebind, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut p1 = 0.5;
+    let mut p2 = 0.25;
+    let f1 = |s: f64, g: f64, l: f64, r: f64, _: f64| -> (f64, f64, f64) (s, l * g, r * g);
+    let f2 = |s: f64, g: f64, l: f64, r: f64, _: f64| -> (f64, f64, f64) (s, l * g * 2.0, r * g * 2.0);
+    let fx1 = [audio::effect::custom(#state: 0.0, #param: &p1, f1)];
+    let fx2 = [audio::effect::custom(#state: 0.0, #param: &p2, f1)];
+    let fx_bad_proc = [audio::effect::custom(#state: 0.0, #param: &p2, f2)];
+    let fx_bad_state = [audio::effect::custom(#state: 1.0, #param: &p2, f1)];
+    let mut fx = fx1;
+    let tr_res = audio::track(#fade: duration:0.s, #effects: fx, eng);
+    let tr = tr_res$;
+    let tr_err = select tr_res {
+        error as e => select e.0 { `AudioError(m) => m },
+        _ => never()
+    };
+    let mut tr_fires = 0;
+    tr_fires <- tr ~ tr_fires + 1;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 0.8))$;
+    let p = audio::play(tr, dc)$;
+    seq {
+        let f_a = audio::mock_render(p ~ eng, u32:256)$;
+        // Same process + state, rebound to `&p2`: succeeds live!
+        fx <- fx2;
+        until live(fx) == fx2;
+        let f_b = audio::mock_render(eng, u32:256)$;
+        p2 <- 0.75;
+        until live(p2) == 0.75;
+        let f_c = audio::mock_render(eng, u32:256)$;
+        // Structural change (different process) returns AudioError and keeps running track intact.
+        fx <- fx_bad_proc;
+        let err_proc = await(tr_err);
+        // Structural change (different initial state) also returns AudioError.
+        fx <- fx_bad_state;
+        let err_state = await(tr_err);
+        let f_d = audio::mock_render(eng, u32:256)$;
+        (
+            math::abs((f_a[128]$).0 - 0.4) < 0.02
+                && math::abs((f_b[128]$).0 - 0.2) < 0.02
+                && math::abs((f_c[128]$).0 - 0.6) < 0.02
+                && math::abs((f_d[128]$).0 - 0.6) < 0.02
+                && live(tr_fires) == 1,
+            err_proc,
+            err_state
+        )
+    }
+}"#, |v: Result<&Value>| {
+    let Ok(Value::Array(arr)) = v else { return false };
+    let [Value::Bool(true), Value::String(e1), Value::String(e2)] = &**arr else {
+        return false;
+    };
+    e1.contains("structurally") && e2.contains("structurally")
+}; FuseExpect::Jit; jit_only);
+
+run!(
+    effect_custom_refuses_stateful_builtin_at_build,
+    r#"audio::effect::custom(|s, _, l, r, _| { let _ = count(l); (s, l, r) })"#,
+    refused("#[native] expression did not fully fuse to native code:");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    effect_custom_refuses_dynamic_callee_at_build,
+    r#"{
+        let f1 = |s: null, _: null, l: f64, r: f64, _: f64| (s, l, r);
+        let f2 = |s: null, _: null, l: f64, r: f64, _: f64| (s, -l, -r);
+        let mut sel = true;
+        let f = select sel { true => f1, false => f2 };
+        audio::effect::custom(f)
+    }"#,
+    refused("has no static callee");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    effect_custom_refuses_io_at_build,
+    r#"audio::effect::custom(|s, _, l, r, _| { println("no"); (s, l, r) })"#,
+    refused("custom callback cannot perform I/O");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    effect_custom_refuses_mutable_capture_at_build,
+    r#"{
+        let mut mut_gain = 0.5;
+        audio::effect::custom(|s, _, l, r, _| (s, l * mut_gain, r * mut_gain))
+    }"#,
+    refused("custom callback cannot capture mutable binding `mut_gain`");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    effect_custom_refuses_throwing_process_at_check,
+    r#"{
+        catch(e) e;
+        audio::effect::custom(|s, _, l, r, _| {
+            let x: [f64, Error<`Bad>] = l;
+            let y = x?;
+            (s, y, r)
+        })
+    }"#,
+    refused("does not contain Error");
+    FuseExpect::None
+);
+
+run!(
+    effect_custom_refuses_generic_helper_bad_callback_at_build,
+    r#"{
+        let mk = |f| audio::effect::custom(f);
+        mk(|s, _, l, r, _| { let _ = count(l); (s, l, r) })
+    }"#,
+    refused("#[native] expression did not fully fuse to native code:");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    effect_custom_refuses_fn_state_at_check,
+    r#"audio::effect::custom(#state: |x: i64| x, |s, _, l, r, _| (s, l, r))"#,
+    refused("data holds no function");
+    FuseExpect::None
+);
+
+run!(
+    effect_custom_refuses_undecided_state_at_check,
+    r#"audio::effect::custom(#state: never(), |s, _, l, r, _| (s, l, r))"#,
+    refused("must be known here");
+    FuseExpect::None
+);
+
+run!(
+    effect_custom_refuses_ref_state_at_check,
+    r#"{
+        let x = 0.0;
+        audio::effect::custom(#state: &x, |s, _, l, r, _| (s, l + *s, r))
+    }"#,
+    refused("data holds no function and no reference");
+    FuseExpect::None
+);
+
+run!(effect_custom_runtime_bottom_and_nan_sanitized, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut denom = 0;
+    let tr_bot = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(
+            #param: &denom,
+            |s, d, l, r, _| {
+                let scale = cast<f64>(10 / d)$ * 0.1;
+                (s, l * scale, r * scale)
+            }
+        )],
+        eng
+    )$;
+    let tr_nan = audio::track(
+        #fade: duration:0.s,
+        #effects: [audio::effect::custom(|s, _, l, _, _| (s, 0.0 / 0.0, 1.0 / (l - l)))],
+        eng
+    )$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 0.8))$;
+    let p_bot = audio::play(tr_bot, dc)$;
+    let p_nan = audio::play(tr_nan, dc)$;
+    seq {
+        // denom == 0 -> integer div-by-zero bottoms -> outputs 0.0; tr_nan outputs NaN/Inf -> sanitized to 0.0.
+        let f1 = audio::mock_render((p_bot, p_nan) ~ eng, u32:16)$;
+        denom <- 2;
+        until live(denom) == 2;
+        let f2 = audio::mock_render(eng, u32:256)$;
+        // denom == 2 -> 10 / 2 * 0.1 = 0.5 -> 0.8 * 0.5 = 0.4!
+        (f1[8]$).0 == 0.0
+            && (f1[8]$).1 == 0.0
+            && math::abs((f2[200]$).0 - 0.4) < 0.02
+            && math::abs((f2[200]$).1 - 0.4) < 0.02
+    }
+}"#, |v: Result<&Value>| {
+    matches!(v, Ok(Value::Bool(true)))
+}; FuseExpect::Jit; jit_only);
+
+#[test]
+fn effect_custom_returns_error_when_fusion_disabled() -> Result<()> {
+    use graphix_package_core::testing::{Mode, RunFixture, predicate, run_fixture};
+    let code = r#"let result = {
+        let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+        let r = audio::track(
+            #effects: [audio::effect::custom(|s, _, l, r, _| (s, l, r))],
+            eng
+        );
+        select r {
+            error as e => select e.0 { `AudioError(m) => m },
+            _ => "ok"
+        }
+    }"#;
+    run_fixture(
+        move || RunFixture {
+            name: "effect_custom_returns_error_when_fusion_disabled",
+            files: vec![("/test.gx", arcstr::ArcStr::from(code))],
+            pred: predicate(
+                |v| matches!(v, Ok(Value::String(s)) if s.contains("fusion is disabled")),
+            ),
+            expect: FuseExpect::None,
+            shape: None,
+            register: crate::TEST_REGISTER,
+        },
+        Mode::Interp,
+        true,
+    )
+}

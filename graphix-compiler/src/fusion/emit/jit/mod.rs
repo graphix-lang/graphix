@@ -15,6 +15,7 @@ pub(crate) use self::emission::{
     Emission, EmitShared, Pending, Records, RegionError,
     compile_kernel_with_callees_direct,
 };
+pub(crate) use self::generation::CodeOwner;
 pub(super) use self::generation::chunk_signature;
 #[cfg(test)]
 pub(super) use self::generation::host_isa;
@@ -23,7 +24,7 @@ pub use self::generation::{build_fingerprint, isa_description};
 use self::{
     emission::{PendingOf, Recorded},
     generation::{
-        ARENA_SIZE, CodeOwner, Compiled, Generation, RELOCATE_EVERY, STACK, arena_sizes,
+        ARENA_SIZE, Compiled, Generation, RELOCATE_EVERY, STACK, arena_sizes,
         backend_all, take_functions,
     },
 };
@@ -458,6 +459,20 @@ impl WrappedKernel {
     /// The wrapper's record.
     pub(crate) fn wrapper(&self) -> &Arc<BodyRecord> {
         self.entry.wrapper.get().expect("a kernel's wrapper is recorded at its link")
+    }
+
+    /// Pin this kernel's machine code and record tree so it can execute safely
+    /// off the Graphix thread even after `Jit::relocate` retires this generation.
+    pub(crate) fn pin(&self) -> (WrapperFn, Arc<CodeOwner>, Arc<BodyRecord>) {
+        let code = self
+            .entry
+            .code
+            .lock()
+            .clone()
+            .expect("a kernel pins after its fusion pass links");
+        let fn_ptr = unsafe { self.fn_ptr() };
+        let wrapper = self.wrapper().clone();
+        (fn_ptr, code, wrapper)
     }
 }
 

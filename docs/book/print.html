@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c5e99eca.js";
+            window.path_to_searchindex_js = "searchindex-6e3e816d.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-4bc638ab.js"></script>
@@ -11684,9 +11684,13 @@ type Compressor = {
 type Panning = { pan: &amp;f64 };
 type Volume = { volume: &amp;f64 };
 
+/// Custom JIT-compiled audio DSP effect built by `effect::custom`.
+type Custom;
+
 /// Audio effect applied in order on an `Engine`, `Track`, or `Send` bus.
 /// Parameters typed as `&amp;T` tune live without rebuilding the bus; plain values
-/// (`delay.#time`, `delay.#effects`) are structural and fixed when the bus is created.
+/// (`delay.#time`, `delay.#effects`, and `custom`'s `#state`/`process`) are
+/// structural and fixed when the bus is created.
 type Effect = [
     `Filter(Filter),
     `Reverb(Reverb),
@@ -11695,7 +11699,8 @@ type Effect = [
     `Eq(Eq),
     `Compressor(Compressor),
     `Panning(Panning),
-    `Volume(Volume)
+    `Volume(Volume),
+    `Custom(Custom)
 ];
 
 /// State-variable filter (defaults: `` `LowPass ``, 1000 Hz, resonance 0.0, mix 1.0).
@@ -11747,7 +11752,28 @@ val compressor: fn(
 val panning: fn(?#pan: &amp;f64) -&gt; Effect;
 
 /// Gain effect in decibels (default: 0.0 dB).
-val volume: fn(?#volume: &amp;f64) -&gt; Effect
+val volume: fn(?#volume: &amp;f64) -&gt; Effect;
+
+/// Custom per-sample stereo DSP effect compiled to native code via JIT fusion.
+///
+/// `process(state, param, left, right, dt)` runs directly on the audio thread
+/// for each stereo frame and returns `(next_state, out_left, out_right)`.
+/// `#param` is a live-tunable `&amp;'p` reference latched at the start of each
+/// audio block without rebuilding the bus. `#state` and `process` are
+/// structural and fixed when the bus is created.
+///
+/// `process` is checked at build time as if inside `#[native]`: non-fusable
+/// callbacks, dynamic callees, I/O, catch raises, and mutable captures are
+/// refused at build time (`--expand` / startup). Under `--no-fusion`, attaching
+/// the bus returns `` `AudioError ``.
+val custom: fn&lt;
+    'p: Concrete + NoFun,
+    's: Concrete + NoFun
+&gt;(
+    ?#state: 's = null,
+    ?#param: &amp;'p = &amp;null,
+    process: fn(state: 's, param: 'p, left: f64, right: f64, dt: f64) -&gt; ('s, f64, f64)
+) -&gt; Effect
 </code></pre>
 <h2 id="reactive-buses-effects-sends-and-clocks"><a class="header" href="#reactive-buses-effects-sends-and-clocks">Reactive buses, effects, sends, and clocks</a></h2>
 <ul>
@@ -11762,11 +11788,13 @@ optional <code>#effects</code> and post-fader <code>#sends</code> (<code>Array&l
 delay) owned by an <code>Engine</code> that any number of tracks can route into at
 independent live-tunable dB send levels.</li>
 <li><strong>Tunable vs structural effect parameters</strong>: fields typed as <code>&amp;T</code> inside
-<code>audio::effect</code> structs (and the <code>&amp;f64</code> level in <code>#sends</code>) are subscribed
-directly and tune live over <code>#fade</code> with zero struct or array reallocation.
-Plain fields (<code>effect::delay.#time</code>, <code>effect::delay.#effects</code>) and bus chains
-(<code>#effects</code>, <code>#sends</code>) are structural; changing them structurally after bus
-creation returns <code>`AudioError</code> while keeping the running bus intact.</li>
+<code>audio::effect</code> structs (including <code>effect::custom.#param</code>) and the <code>&amp;f64</code>
+level in <code>#sends</code> are subscribed directly and tune live with zero struct or
+array reallocation. Plain fields (<code>effect::delay.#time</code>,
+<code>effect::delay.#effects</code>, and <code>effect::custom</code>’s <code>#state</code>/<code>process</code>) and bus
+chains (<code>#effects</code>, <code>#sends</code>) are structural; changing them structurally
+after bus creation returns <code>`AudioError</code> while keeping the running bus
+intact.</li>
 <li><code>audio::clock</code> creates a sample-accurate musical clock (<code>Bpm</code>, <code>Hz</code>, or
 <code>Period</code>) controlled by <code>#state</code> (<code>`Stopped</code>, <code>`Running</code>, <code>`Paused</code>).
 Pass <code>StartTime</code> values (<code>`Delayed</code>, <code>`At</code>, <code>`After</code>, <code>`NextBeat</code>)
@@ -11783,6 +11811,32 @@ stops). Updating <code>#volume</code>, <code>#rate</code>, <code>#pan</code>, <c
 the live voice smoothly over <code>#fade</code> without restarting it, and <code>#seek</code> jumps
 whenever a non-null duration fires.</li>
 </ul>
+<h2 id="custom-dsp-effects-audioeffectcustom"><a class="header" href="#custom-dsp-effects-audioeffectcustom">Custom DSP effects (<code>audio::effect::custom</code>)</a></h2>
+<p><code>audio::effect::custom</code> compiles a pure Graphix callback to native machine code
+via JIT fusion and runs it directly on Kira’s audio thread for every stereo
+sample frame, on an <code>Engine</code>, <code>Track</code>, <code>Send</code>, or inside <code>effect::delay.#effects</code>.
+Pass per-sample DSP state through <code>#state</code> and live-tunable controls through
+<code>#param: &amp;...</code> (latched lock-free at the start of each audio block). <code>process</code>
+is checked at build time as if inside <code>#[native]</code> — non-fusable callbacks,
+dynamic callees, I/O, catch raises, and mutable captures are refused at build
+time (<code>--expand</code> / startup), and undecided or function-typed <code>#state</code>/<code>#param</code>
+values are refused at <code>--check</code> time. Under <code>--no-fusion</code>, attaching the bus
+returns <code>`AudioError</code>.</p>
+<pre><code class="language-graphix">let eng = audio::open(#backend: `Mock(u32:44100), null)$;
+let mut cutoff = 800.0;
+let lowpass = audio::effect::custom(
+    #state: (0.0, 0.0),
+    #param: &amp;cutoff,
+    |(yl, yr), fc, l, r, dt| {
+        let a = 1.0 - math::exp(-2.0 * math::pi * fc * dt);
+        let nl = yl + a * (l - yl);
+        let nr = yr + a * (r - yr);
+        ((nl, nr), nl, nr)
+    }
+);
+let bus = audio::track(#effects: [lowpass], eng)$;
+let _ = bus
+</code></pre>
 <h2 id="procedural-pcm-and-offline-rendering"><a class="header" href="#procedural-pcm-and-offline-rendering">Procedural PCM and offline rendering</a></h2>
 <pre><code class="language-graphix">let (dur, sr, peak) = seq {
     try {

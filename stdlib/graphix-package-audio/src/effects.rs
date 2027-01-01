@@ -1,4 +1,5 @@
 use crate::{
+    custom::{CustomEffectBuilder, CustomEffectHandle, CustomValue},
     ref_watch::{RefWatch, ref_cell},
     types::{
         AudioError, EngineInner, SendValue, validate_db, validate_mix, validate_pan,
@@ -188,6 +189,7 @@ pub(crate) enum EffectSpec {
     Volume {
         volume: BindId,
     },
+    Custom(CustomValue),
 }
 
 fn field_cell(fields: &[Value], name: &str) -> Result<BindId, AudioError> {
@@ -217,10 +219,20 @@ impl EffectSpec {
                 "effect nesting exceeds maximum depth"
             )));
         }
-        let Some((tag, [rec])) = rep::variant(v) else {
+        let Some((tag, [payload])) = rep::variant(v) else {
             return Err(AudioError::static_msg(literal!("invalid effect value")));
         };
-        let fields = rep::struct_fields(rec)
+        if tag.as_str() == "Custom" {
+            let Value::Abstract(a) = payload else {
+                return Err(AudioError::static_msg(literal!("invalid custom effect")));
+            };
+            let cv = a
+                .downcast_ref::<CustomValue>()
+                .ok_or_else(|| AudioError::static_msg(literal!("invalid custom effect")))?
+                .clone();
+            return Ok(Self::Custom(cv));
+        }
+        let fields = rep::struct_fields(payload)
             .ok_or_else(|| AudioError::static_msg(literal!("invalid effect record")))?;
         match tag.as_str() {
             "Filter" => Ok(Self::Filter {
@@ -334,6 +346,10 @@ enum PendingEffect {
     Volume {
         volume: RefWatch,
     },
+    Custom {
+        spec: CustomValue,
+        param: RefWatch,
+    },
 }
 
 impl PendingEffect {
@@ -386,6 +402,9 @@ impl PendingEffect {
             },
             EffectSpec::Panning { pan } => Self::Panning { pan: b(ctx, *pan) },
             EffectSpec::Volume { volume } => Self::Volume { volume: b(ctx, *volume) },
+            EffectSpec::Custom(spec) => {
+                Self::Custom { param: b(ctx, spec.inner.param_cell), spec: spec.clone() }
+            }
         }
     }
 
@@ -428,6 +447,7 @@ impl PendingEffect {
             }
             Self::Panning { pan } => p(pan),
             Self::Volume { volume } => p(volume),
+            Self::Custom { param, .. } => p(param),
         }
     }
 
@@ -474,6 +494,7 @@ impl PendingEffect {
             }
             Self::Panning { pan } => r(pan),
             Self::Volume { volume } => r(volume),
+            Self::Custom { param, .. } => r(param),
         }
     }
 
@@ -519,11 +540,14 @@ impl PendingEffect {
             }
             Self::Panning { pan } => pan.refs(refs),
             Self::Volume { volume } => volume.refs(refs),
+            Self::Custom { param, .. } => param.refs(refs),
         }
     }
 
     fn build<S: EffectSink>(
         self,
+        ctx: &mut ExecCtx<'_>,
+        top_id: ExprId,
         sink: &mut S,
         sample_rate: Option<u32>,
     ) -> Result<LiveEffect, (Self, AudioError)> {
@@ -624,7 +648,7 @@ impl PendingEffect {
                 let mut live_nested = Vec::with_capacity(effects.len());
                 let mut iter = effects.into_iter();
                 while let Some(sub) = iter.next() {
-                    match sub.build(&mut builder, sample_rate) {
+                    match sub.build(ctx, top_id, &mut builder, sample_rate) {
                         Ok(le) => live_nested.push(le),
                         Err((failed, e)) => {
                             let mut restored: Vec<PendingEffect> = live_nested
@@ -786,6 +810,18 @@ impl PendingEffect {
                     Err(e) => Err((Self::Volume { volume }, e)),
                 }
             }
+            Self::Custom { spec, param } => {
+                let Some(init_param) = param.value().cloned() else {
+                    return Err((Self::Custom { spec, param }, missing()));
+                };
+                match CustomEffectBuilder::compile(ctx, &spec, init_param, top_id) {
+                    Ok(builder) => {
+                        let handle = sink.add_effect(builder);
+                        Ok(LiveEffect::Custom { spec, handle, param })
+                    }
+                    Err(e) => Err((Self::Custom { spec, param }, e)),
+                }
+            }
         }
     }
 }
@@ -843,6 +879,11 @@ pub(crate) enum LiveEffect {
         handle: Mutex<VolumeControlHandle>,
         volume: RefWatch,
     },
+    Custom {
+        spec: CustomValue,
+        handle: CustomEffectHandle,
+        param: RefWatch,
+    },
 }
 
 impl LiveEffect {
@@ -884,6 +925,7 @@ impl LiveEffect {
             },
             Self::Panning { pan, .. } => PendingEffect::Panning { pan },
             Self::Volume { volume, .. } => PendingEffect::Volume { volume },
+            Self::Custom { spec, param, .. } => PendingEffect::Custom { spec, param },
         }
     }
 
@@ -904,6 +946,7 @@ impl LiveEffect {
                     && e1.len() == e2.len()
                     && e1.iter().zip(e2.iter()).all(|(a, b)| a.matches_structure(b))
             }
+            (Self::Custom { spec: a, .. }, EffectSpec::Custom(b)) => a.same_structure(b),
             _ => false,
         }
     }
@@ -1136,6 +1179,14 @@ impl LiveEffect {
                     handle.lock().set_volume(validate_db(val_f64(v, "volume")?)?, tween);
                 }
             }
+            (Self::Custom { spec, handle, param }, EffectSpec::Custom(next)) => {
+                *spec = next.clone();
+                if param.rebind(ctx, top_id, next.inner.param_cell)
+                    && let Some(v) = param.value()
+                {
+                    handle.set_param(v.clone());
+                }
+            }
             _ => unreachable!("rebind called after matches_structure"),
         }
         Ok(())
@@ -1338,6 +1389,13 @@ impl LiveEffect {
                     handle.lock().set_volume(validate_db(val_f64(v, "volume")?)?, tween);
                 }
             }
+            Self::Custom { handle, param, .. } => {
+                if param.poll(ctx, top_id)
+                    && let Some(v) = param.value()
+                {
+                    handle.set_param(v.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -1393,6 +1451,7 @@ impl LiveEffect {
             }
             Self::Panning { pan, .. } => r(pan),
             Self::Volume { volume, .. } => r(volume),
+            Self::Custom { param, .. } => r(param),
         }
     }
 
@@ -1446,6 +1505,7 @@ impl LiveEffect {
             }
             Self::Panning { pan, .. } => pan.refs(refs),
             Self::Volume { volume, .. } => volume.refs(refs),
+            Self::Custom { param, .. } => param.refs(refs),
         }
     }
 }
@@ -1558,6 +1618,8 @@ impl EffectChain {
     /// Build Kira effects into `sink` and transition `Pending -> Live`.
     pub(crate) fn build_into<S: EffectSink>(
         &mut self,
+        ctx: &mut ExecCtx<'_>,
+        top_id: ExprId,
         sink: &mut S,
         sample_rate: Option<u32>,
     ) -> Result<(), AudioError> {
@@ -1573,7 +1635,7 @@ impl EffectChain {
         let mut live = Vec::with_capacity(pending.len());
         let mut iter = pending.into_iter();
         while let Some(pe) = iter.next() {
-            match pe.build(sink, sample_rate) {
+            match pe.build(ctx, top_id, sink, sample_rate) {
                 Ok(le) => live.push(le),
                 Err((failed, e)) => {
                     let mut restored: Vec<PendingEffect> =
@@ -1593,6 +1655,8 @@ impl EffectChain {
     /// (for async `open` so live handles attach once the device finishes opening).
     pub(crate) fn build_detached<S: EffectSink>(
         &mut self,
+        ctx: &mut ExecCtx<'_>,
+        top_id: ExprId,
         sink: &mut S,
         sample_rate: Option<u32>,
     ) -> Result<Vec<LiveEffect>, AudioError> {
@@ -1605,7 +1669,7 @@ impl EffectChain {
         let mut live = Vec::with_capacity(pending.len());
         let mut iter = pending.into_iter();
         while let Some(pe) = iter.next() {
-            match pe.build(sink, sample_rate) {
+            match pe.build(ctx, top_id, sink, sample_rate) {
                 Ok(le) => live.push(le),
                 Err((failed, e)) => {
                     let mut restored: Vec<PendingEffect> =
