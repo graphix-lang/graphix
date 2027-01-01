@@ -125,3 +125,60 @@ async fn live_kernels_leave_dead_generations() -> Result<()> {
     assert!(peak < 8 << 20, "the arena committed {peak} bytes at its peak");
     Ok(())
 }
+
+/// Live callables that are never dropped still burn at least a page per link;
+/// `Jit::sweep` must still check `mostly_dead` so relocations reclaim dead
+/// arena pages and keep committed memory bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_callables_relocate_mostly_dead_generations() -> Result<()> {
+    let ctx = GXRt::new_state()?;
+    let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(1000);
+    let gx = GXConfig::builder(ctx, tx).build()?.start().await?;
+    let _h = gx.compile(literal!("let h = |x: i64| -> i64 x * 2 + 1")).await?;
+    let env = gx.get_env().await?;
+    let r = gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["h"])).await?;
+    let h = r.last.clone().context("h has no value")?;
+    let mut held = Vec::with_capacity(3000);
+    let mut peak = 0usize;
+    for i in 1..=3000i64 {
+        let c = gx.compile_callable(h.clone()).await?;
+        c.call(ValArray::from_iter_exact([Value::I64(i)].into_iter())).await?;
+        held.push(c);
+        if i % 250 == 0 {
+            while rx.try_recv().is_ok() {}
+            peak = peak.max(gx.fusion_stats().await?.jit_committed);
+        }
+    }
+    let stats = gx.fusion_stats().await?;
+    assert!(
+        stats.jit_relocations > 0,
+        "live callables never triggered relocation: {stats:?}"
+    );
+    // 3000 callables at 4 KiB/link would commit >= 12 MiB without relocation
+    assert!(peak < 8 << 20, "committed arena peaked at {peak} bytes: {stats:?}");
+    assert!(
+        stats.jit_committed < 8 << 20,
+        "committed arena ended at {} bytes: {stats:?}",
+        stats.jit_committed
+    );
+    // Relocated callables still produce the right answer.
+    while rx.try_recv().is_ok() {}
+    held[0].call(ValArray::from_iter_exact([Value::I64(123)].into_iter())).await?;
+    let first_id = held[0].expr;
+    let ans = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(mut batch) = rx.recv().await {
+            for e in batch.drain(..) {
+                if let GXEvent::Updated(id, v) = e
+                    && id == first_id
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    })
+    .await?
+    .context("relocated callable did not answer")?;
+    assert_eq!(ans, Value::I64(247));
+    Ok(())
+}

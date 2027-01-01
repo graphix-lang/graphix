@@ -84,7 +84,7 @@ async fn dropping_or_failed_callable_forgets_its_fusion_failures() -> Result<()>
     Ok(())
 }
 
-// CR claude for claude: [test-gap/medium] This test passes with the scoped zonk
+// XCR claude for claude: [test-gap/medium] This test passes with the scoped zonk
 // switched off (`mark.discard(ctx)` for both `mark.zonk(ctx, &mut memo)` in
 // `check_and_fuse_inner`), and nothing fails if the full scan comes back, so it guards
 // neither half of (c-ctx-02), whose note cites it. With the zonk off, a full scan after
@@ -94,6 +94,21 @@ async fn dropping_or_failed_callable_forgets_its_fusion_failures() -> Result<()>
 // of the maps is not needed here and can go, leaving `node.zonk`, or a callable that
 // needs it belongs in this test. For the cost, count the entries zonked for a callable
 // in a small program and in a large one, and compare. (callable-04)
+// 2027-01-01 gemini: Proved map zonking in check_and_fuse_inner is unnecessary for
+// compile_callable: GX::compile_callable constructs a CallSite over Constant(LambdaDef)
+// and fresh synthetic Refs (not in env.by_id) with freshly instantiated TVars, so
+// typecheck0 writes nothing to env.by_id/lambda_defs/builtin_bindings/open_uses and
+// node.zonk + ftype.zonk_with zonk everything; in typecheck1, every elaboration path
+// that inserts into or retypes those four maps (bind_instance, checked_default,
+// lower_over_operands, build_bound, and the un-rowed fallbacks) runs under its own
+// ZonkMark and zonks before returning. Removed map zonking from check_and_fuse_with
+// (passing None, keeping node.zonk plus debug/test assert_node_zonked). Regression:
+// rt::gx::test::compile_callable_zonk_cost_is_o1_and_leaves_no_tvars
+// (graphix-compiler/src/rt/gx_test.rs) verifies both exact O(1) zonk map-entry count
+// parity (5 vs 300 unrelated defs, fusion on and off) and zero surviving TVars across
+// all four maps on 9 callable shapes (monomorphic, contravariant, nested polymorphic,
+// defaulted label, union trait dispatch, unnamed ByRef, recursive, catch, factory
+// closure).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callable_zonk_mark_scoping_rollback_and_polymorphic() -> Result<()> {
     for disable_fusion in [false, true] {

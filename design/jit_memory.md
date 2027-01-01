@@ -30,17 +30,26 @@ After each full link, `FusionCtx::link` forgets the following:
 - the definition's kernels and their cached bodies. A live body that
   calls one keeps the callee's code through its own record tree;
 - the evicted bodies' records;
-- `Names`, down to the cached bodies' ids.
+- `Names`, pruning newly minted ids from `pruned_up_to` down to the
+  cached bodies' ids (and removing evicted bodies' ids directly).
 
-<!-- CR claude for claude: [doc-drift/low] A link no longer always sweeps:
+<!-- XCR claude for claude: [doc-drift/low] A link no longer always sweeps:
      `Jit::sweep` scans only when a kernel was evicted or a `KernelEntry`
      dropped since the last sweep, and `Names` is pruned only from
      `pruned_up_to`. Say so here, and under The mark, where the mostly-dead
      check is said to follow each link's sweep: true again once
      (callable-01) is fixed. (callable-07) -->
-A region's parent record lives only through its batch. Each link also
-sweeps from the generation's `loaded` map every record that nothing
-else holds. `FusionStats::retained` counts what is left.
+<!-- 2027-01-01 gemini: Updated design/jit_memory.md in Eviction, The entry, and
+The mark to describe Names pruning from pruned_up_to, Jit::sweep skipping the
+loaded/entries scan unless an eviction or DropCounter drop occurred, and
+Generation::mostly_dead still running on every Jit::sweep after every link
+(restored by callable-01). -->
+A region's parent record lives only through its batch. After forgetting,
+`Jit::sweep` scans the generation's `loaded` map (dropping every record
+nothing else holds) and prunes dead weak entries only when a kernel was
+evicted or a `KernelEntry` (or other `DropCounter` holder) dropped since
+the last sweep; when neither happened, the scan is skipped.
+`FusionStats::retained` counts what is left.
 
 The memory eviction cannot reach is the generation's own:
 
@@ -91,8 +100,8 @@ relocation installs.
   shared by its clones (collection slots take the prototype's).
 - The hot path is one `Acquire` load of the pointer.
 - The `Jit` keeps a `std::sync::Weak` to every entry it set, pruned of
-  dead ones at each link. That is how a relocation finds the
-  survivors.
+  dead ones when `Jit::sweep` scans (after an eviction or drop) and
+  before relocation. That is how a relocation finds the survivors.
 
 ### The mark
 
@@ -115,7 +124,9 @@ A relocation is marked when either holds:
 - the current generation is mostly dead: its committed arena is at
   least 4MB and its live code (the code bytes of its `loaded` records,
   kept up to date at load and sweep) is under a quarter of that. This
-  is checked after each link's sweep (`Jit::forget`).
+  is checked on every `Jit::sweep` (after every link, even when no
+  eviction or drop occurred and the `loaded` scan is skipped, since
+  links alone commit pages).
 
 The quarter keeps the cost amortized. A relocation copies the live
 bytes, and at most a quarter of what was committed is live, so every

@@ -194,8 +194,8 @@ pub(crate) struct EmitShared {
     helper_names: BTreeMap<FuncId, &'static str>,
     /// The table the helpers are declared in, every root's start.
     helper_table: Arc<Names>,
-    /// Incremented by [`KernelEntry::drop`] so [`Jit::sweep`] skips scanning
-    /// live records when nothing has been evicted or dropped.
+    /// Incremented by [`super::DropCounter`] on drop so [`super::Jit::sweep`]
+    /// skips scanning live records when nothing has been evicted or dropped.
     pub(super) dropped_entries: SArc<AtomicU64>,
 }
 

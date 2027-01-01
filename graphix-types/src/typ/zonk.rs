@@ -8,7 +8,7 @@ use super::{
     Type, TypeRef,
 };
 use crate::{TypArc, TypSlice, TypeFlags, stack::ensure_sufficient};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{mem, ops::ControlFlow};
@@ -98,8 +98,10 @@ impl RewriteMemo {
 /// definition tables.
 pub struct ZonkMemo {
     cells: LPooled<AHashMap<usize, Option<Type>>>,
-    nodes: LPooled<AHashMap<NodeKey, Option<Type>>>,
+    nodes: LPooled<AHashMap<NodeKey, (Option<Type>, bool)>>,
     schemes: LPooled<SchemeRemapMap>,
+    /// Graphs cached in `schemes` whose zonk walk encountered an unbound cell.
+    unbound_schemes: LPooled<AHashSet<SchemeGraphId>>,
     /// Pin source allocations whose raw addresses are keyed in `nodes`/`schemes`
     /// so pointer reuse (ABA) cannot collide within one zonk pass.
     pinned_types: LPooled<Vec<Type>>,
@@ -132,6 +134,7 @@ impl ZonkMemo {
             cells: LPooled::take(),
             nodes: LPooled::take(),
             schemes: LPooled::take(),
+            unbound_schemes: LPooled::take(),
             pinned_types: LPooled::take(),
             pinned_graphs: LPooled::take(),
             cyclic_graphs: SmallVec::new(),
@@ -286,6 +289,7 @@ impl ZonkMemo {
         }
         let gid = graph.id();
         if let Some(remap) = self.schemes.get(&gid) {
+            self.unbound_seen += u64::from(self.unbound_schemes.contains(&gid));
             return (!remap.is_identity(graph)).then(|| remap.clone());
         }
         let frame = ((gid.inner() as usize) << 3) | 1;
@@ -321,6 +325,7 @@ impl ZonkMemo {
         let child_cycle = self.cycle_to;
         if child_cycle < my_depth {
             self.schemes.remove(&gid);
+            self.unbound_schemes.remove(&gid);
             if !self.cyclic_graphs[cyclic_mark..].iter().any(|g| g.id() == gid) {
                 self.cyclic_graphs.push(graph.clone());
             }
@@ -336,15 +341,17 @@ impl ZonkMemo {
                     members.push(g);
                 }
             }
-            let combined = loop {
+            let (combined, group_unbound) = loop {
                 for m in members.iter() {
                     self.schemes.remove(&m.id());
+                    self.unbound_schemes.remove(&m.id());
                 }
                 self.visiting.truncate(my_depth);
                 for m in members.iter() {
                     self.visiting.push(((m.id().inner() as usize) << 3) | 1);
                 }
                 self.cycle_to = usize::MAX;
+                let loop_before_unbound = self.unbound_seen;
                 let mut schemes = mem::take(&mut self.schemes);
                 let combined = SchemeGraph::map_group(
                     &members,
@@ -361,6 +368,7 @@ impl ZonkMemo {
                 if loop_cycle < my_depth {
                     for m in members.iter() {
                         self.schemes.remove(&m.id());
+                        self.unbound_schemes.remove(&m.id());
                         if !self.cyclic_graphs[cyclic_mark..]
                             .iter()
                             .any(|g| g.id() == m.id())
@@ -380,28 +388,32 @@ impl ZonkMemo {
                     }
                 }
                 if !grew {
-                    break combined;
+                    break (combined, self.unbound_seen > loop_before_unbound);
                 }
             };
             self.visiting = prev_visiting;
             self.cycle_to = prev;
             let ret = SchemeRemap::from_graph(graph, combined, 0);
             for m in members {
+                if group_unbound {
+                    self.unbound_schemes.insert(m.id());
+                }
                 self.pinned_graphs.push(m);
             }
             return Some(ret);
         }
         self.visiting = prev_visiting;
-        if ng.is_none() && self.unbound_seen > before_unbound {
-            self.schemes.remove(&gid);
-        } else if self.schemes.contains_key(&gid) {
+        if self.schemes.contains_key(&gid) {
+            if self.unbound_seen > before_unbound {
+                self.unbound_schemes.insert(gid);
+            }
             self.pinned_graphs.push(graph.clone());
         }
         self.cycle_to = prev;
         ng.map(|g| SchemeRemap::from_graph(graph, g, 0))
     }
 
-    // CR claude for claude: [perf/medium] A part that holds an unbound cell and does
+    // XCR claude for claude: [perf/medium] A part that holds an unbound cell and does
     // not change is no longer kept in `nodes`, so a shared type over one undecided
     // variable is walked once an occurrence, exponential in its depth: 24 levels of
     // `(t, t)` take 599 ms, where a55678702 takes 0.004 ms. Real types reach this: 440
@@ -414,6 +426,13 @@ impl ZonkMemo {
     // does that for `nodes`, not for `schemes`; the graphix-types tests and the
     // compiler's lib and rt tests pass with it, the full gate was not run. probe:
     // design/review-2027-01-01/repro/callable-02-zonk-shared.rs (callable-02)
+    // 2027-01-01 gemini: Cached `(Option<Type>, bool)` in `ZonkMemo::nodes` and added
+    // `ZonkMemo::unbound_schemes` alongside `ZonkMemo::schemes` so unchanged parts and
+    // `SchemeGraph`s holding unbound cells stay cached while hits still increment
+    // `unbound_seen`. Regression tests:
+    // `typ::zonk::test::zonk_shared_type_dag_over_unbound_tvar_caches_and_preserves_unbound_seen`
+    // and
+    // `typ::zonk::test::zonk_shared_scheme_dag_over_unbound_tvar_caches_and_preserves_unbound_seen`.
     pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {
         if t.is_tvar_free() {
             return None;
@@ -498,8 +517,9 @@ impl ZonkMemo {
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
             t => {
                 if let Some(key) = t.part_key()
-                    && let Some(cached) = self.nodes.get(&key)
+                    && let Some((cached, unbound)) = self.nodes.get(&key)
                 {
+                    self.unbound_seen += u64::from(*unbound);
                     return cached.clone();
                 }
                 let my_depth = self.visiting.len();
@@ -509,11 +529,11 @@ impl ZonkMemo {
                 let child_cycle = self.cycle_to;
                 self.cycle_to = prev.min(child_cycle);
                 if child_cycle >= my_depth
-                    && (out.is_some() || self.unbound_seen == before_unbound)
                     && let Some(key) = t.part_key()
                 {
+                    let unbound = self.unbound_seen > before_unbound;
                     self.pinned_types.push(t.clone());
-                    self.nodes.insert(key, out.clone());
+                    self.nodes.insert(key, (out.clone(), unbound));
                 }
                 out
             }
@@ -1014,5 +1034,99 @@ fn apply_row_inner(
             })))
         }
         _ => fallback(this),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::typ::{
+        TVar,
+        tvar::{AtLevel, Level},
+    };
+    use arcstr::literal;
+
+    #[test]
+    fn zonk_shared_type_dag_over_unbound_tvar_caches_and_preserves_unbound_seen() {
+        let tv = TVar::empty_named(literal!("a"));
+        let mut t = Type::Array(TypArc::new(Type::TVar(tv)));
+        for _ in 0..24 {
+            t = Type::Tuple(TypSlice::from_iter([t.clone(), t]));
+        }
+
+        let mut memo = ZonkMemo::input_end();
+        assert!(memo.zonk_type(&t).is_none());
+        assert!(memo.unbound_seen() > 0);
+        assert_eq!(memo.nodes.len(), 25);
+
+        let before = memo.unbound_seen();
+        assert!(memo.zonk_type(&t).is_none());
+        assert!(memo.unbound_seen() > before);
+
+        let outer = Type::List(TypArc::new(t));
+        let before = memo.unbound_seen();
+        assert!(memo.zonk_type(&outer).is_none());
+        assert!(memo.unbound_seen() > before);
+
+        let clean =
+            Type::Array(TypArc::new(Type::Settled(Settled::bottom(literal!("s"), []))));
+        let before = memo.unbound_seen();
+        assert!(memo.zonk_type(&clean).is_none());
+        assert_eq!(memo.unbound_seen(), before);
+        assert!(memo.zonk_type(&clean).is_none());
+        assert_eq!(memo.unbound_seen(), before);
+    }
+
+    #[test]
+    fn zonk_shared_scheme_dag_over_unbound_tvar_caches_and_preserves_unbound_seen() {
+        let unbound = {
+            let _top = AtLevel::enter(Level::Top);
+            TVar::empty_named(literal!("u"))
+        };
+        let a0 = TVar::empty_generic(literal!("a0"));
+        a0.add_cell_constraint(Type::Array(TypArc::new(Type::TVar(unbound))));
+        let mut g = SchemeGraph::seal(&Type::TVar(a0)).typ;
+        assert!(g.has_tvar());
+        for _ in 0..24 {
+            let ak = TVar::empty_generic(literal!("a"));
+            ak.add_cell_constraint(Type::Array(TypArc::new(g.clone())));
+            ak.add_cell_constraint(Type::List(TypArc::new(g)));
+            g = SchemeGraph::seal_declared(&Type::TVar(ak));
+        }
+        let top_graph = match &g {
+            Type::Scheme(sr) => sr.graph().clone(),
+            other => panic!("expected Scheme, got {other}"),
+        };
+        assert!(top_graph.external_flags().contains(TypeFlags::TVAR));
+
+        let mut memo = ZonkMemo::input_end();
+        assert!(memo.zonk_type(&g).is_none());
+        assert!(memo.unbound_seen() > 0);
+        assert_eq!(memo.schemes.len(), 25);
+        assert_eq!(memo.unbound_schemes.len(), 25);
+
+        let before = memo.unbound_seen();
+        assert!(memo.zonk_scheme_remap(&top_graph).is_none());
+        assert!(memo.unbound_seen() > before);
+
+        let outer = Type::List(TypArc::new(g));
+        let before = memo.unbound_seen();
+        assert!(memo.zonk_type(&outer).is_none());
+        assert!(memo.unbound_seen() > before);
+
+        let ac = TVar::empty_generic(literal!("c"));
+        ac.add_cell_constraint(Type::Settled(Settled::bottom(literal!("s"), [])));
+        let clean_g = SchemeGraph::seal_declared(&Type::TVar(ac));
+        let clean_id = match &clean_g {
+            Type::Scheme(sr) => sr.graph().id(),
+            other => panic!("expected Scheme, got {other}"),
+        };
+        let before = memo.unbound_seen();
+        assert!(memo.zonk_type(&clean_g).is_none());
+        assert_eq!(memo.unbound_seen(), before);
+        assert!(memo.schemes.contains_key(&clean_id));
+        assert!(!memo.unbound_schemes.contains(&clean_id));
+        assert!(memo.zonk_type(&clean_g).is_none());
+        assert_eq!(memo.unbound_seen(), before);
     }
 }

@@ -407,6 +407,44 @@ impl WrappedKernel {
     }
 }
 
+/// Increments [`EmitShared::dropped_entries`] on drop. Kept as the last field
+/// of [`KernelEntry`] (and any future off-entry owner of a [`BodyRecord`] tree)
+/// so the record drops before the counter advances and [`Jit::sweep`] never
+/// reads the new count while the record is still held.
+// CR claude for claude: [risk/low] The count misses code that is freed after it. `drop`
+// runs before the fields go, so a sweep on another thread can read the new count while
+// `wrapper` still holds the record, keep the code, and store the count as swept. And
+// `WrappedKernel::pin`, which `audio::effect::custom` uses on main (0578166aa), holds
+// the record with no entry, so letting go of it counts nothing. Either way the code
+// stays until some other kernel drops. Found by reading, not reproduced. Fix: count
+// from a guard that is the last field of `KernelEntry`, and give `StandaloneKernel` one
+// too. Not in callable-fixes.patch. (callable-05)
+// 2027-01-01 gemini: Partial fix on callable-perf: replaced impl Drop for KernelEntry
+// with a DropCounter(SArc<AtomicU64>) struct placed as the last field of KernelEntry so
+// wrapper (BodyRecord) drops before dropped_entries increments (verified no other
+// BodyRecord owner exists on callable-perf outside KernelEntry/Generation/Emission).
+// Regression:
+// fusion::emit::jit::test::drop_counter_drops_after_record_and_triggers_sweep
+// (graphix-compiler/src/fusion/emit/jit/test.rs) verifies drop ordering and
+// Jit::sweep(false) reclamation for both KernelEntry and an off-entry BodyRecord +
+// trailing DropCounter owner. Remaining: StandaloneKernel and WrappedKernel::pin live
+// only on origin/main (0578166aa), not on callable-perf; when merging or rebasing with
+// main, have WrappedKernel::pin return a DropCounter and place it as the last field of
+// StandaloneKernel.
+pub(crate) struct DropCounter(SArc<AtomicU64>);
+
+impl DropCounter {
+    pub(crate) fn new(dropped: &SArc<AtomicU64>) -> Self {
+        Self(dropped.clone())
+    }
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// A region's entry point: placed when its pass links, moved by a
 /// relocation at a cycle's start (`design/jit_memory.md`).
 pub(crate) struct KernelEntry {
@@ -417,23 +455,8 @@ pub(crate) struct KernelEntry {
     /// The wrapper's record, and through it the region's bodies: what an
     /// image writes for this kernel and a relocation installs.
     wrapper: OnceLock<Arc<BodyRecord>>,
-    /// Shared with the owning [`Jit`]; incremented on drop so [`Jit::sweep`]
-    /// skips scanning live records when nothing has dropped or evicted.
-    dropped: SArc<AtomicU64>,
-}
-
-// CR claude for claude: [risk/low] The count misses code that is freed after it. `drop`
-// runs before the fields go, so a sweep on another thread can read the new count while
-// `wrapper` still holds the record, keep the code, and store the count as swept. And
-// `WrappedKernel::pin`, which `audio::effect::custom` uses on main (0578166aa), holds
-// the record with no entry, so letting go of it counts nothing. Either way the code
-// stays until some other kernel drops. Found by reading, not reproduced. Fix: count
-// from a guard that is the last field of `KernelEntry`, and give `StandaloneKernel` one
-// too. Not in callable-fixes.patch. (callable-05)
-impl Drop for KernelEntry {
-    fn drop(&mut self) {
-        self.dropped.fetch_add(1, Ordering::Release);
-    }
+    /// Must remain the last field so `wrapper` drops before the counter bumps.
+    _dropped: DropCounter,
 }
 
 impl KernelEntry {
@@ -442,7 +465,7 @@ impl KernelEntry {
             fn_ptr: AtomicPtr::new(ptr::null_mut()),
             code: Mutex::new(None),
             wrapper: OnceLock::new(),
-            dropped: dropped.clone(),
+            _dropped: DropCounter::new(dropped),
         })
     }
 
@@ -835,7 +858,7 @@ impl Jit {
         self.in_flight.is_some()
     }
 
-    // CR claude for claude: [bug/medium] The early return skips `mostly_dead` as well
+    // XCR claude for claude: [bug/medium] The early return skips `mostly_dead` as well
     // as the scan. A generation also becomes mostly dead with nothing dropped, since
     // each link commits at least a page for a few hundred bytes of code, so a program
     // that only adds callables never relocates. At 6000 live callables this holds 24000
@@ -846,18 +869,25 @@ impl Jit {
     // a55678702's numbers back; the compiler's lib and rt tests pass with it, the full
     // gate was not run. probe:
     // design/review-2027-01-01/repro/callable-01-arena-growth.rs (callable-01)
+    // 2027-01-01 gemini: Moved Generation::mostly_dead check outside the early-return
+    // guard in Jit::sweep so every link checks whether the generation is mostly dead
+    // while still skipping g.sweep() and entries.retain() when nothing evicted or
+    // dropped. Regression:
+    // jit_retention::live_callables_relocate_mostly_dead_generations
+    // (graphix-compiler/tests/rt/jit_retention.rs) creates 3000 live callables and
+    // asserts jit_relocations > 0, peak and final jit_committed < 8 MiB, and relocated
+    // callables still answer correctly.
     /// Drop the code no kernel or emission record reaches.
     pub(crate) fn sweep(&mut self, evicted: bool) {
         let dropped = self.shared.dropped_entries.load(Ordering::Acquire);
-        if !evicted && dropped == self.swept_dropped {
-            return;
+        if evicted || dropped != self.swept_dropped {
+            self.swept_dropped = dropped;
+            if let Some(g) = &mut self.generation {
+                g.sweep();
+            }
+            self.entries.retain(|e| e.strong_count() > 0);
         }
-        self.swept_dropped = dropped;
-        if let Some(g) = &mut self.generation {
-            g.sweep();
-            self.relocate |= g.mostly_dead();
-        }
-        self.entries.retain(|e| e.strong_count() > 0);
+        self.relocate |= self.generation.as_ref().is_some_and(Generation::mostly_dead);
     }
 
     /// What every live generation's arena has committed.

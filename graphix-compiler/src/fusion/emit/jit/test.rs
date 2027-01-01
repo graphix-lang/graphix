@@ -840,3 +840,67 @@ fn abstract_retire_epoch_and_emission_forget_noop_and_entry_drop_sweep() {
     jit.sweep(false);
     assert_eq!(jit.entries.len(), 0);
 }
+
+#[test]
+fn drop_counter_drops_after_record_and_triggers_sweep() {
+    struct OrderProbe {
+        rec: Arc<BodyRecord>,
+        counter: SArc<AtomicU64>,
+        before: u64,
+    }
+    impl Drop for OrderProbe {
+        fn drop(&mut self) {
+            assert_eq!(
+                self.counter.load(Ordering::Acquire),
+                self.before,
+                "DropCounter must not bump before preceding record fields drop"
+            );
+            assert_eq!(Arc::count(&self.rec), 2);
+        }
+    }
+    struct PinnedOwner {
+        _probe: OrderProbe,
+        _dropped: DropCounter,
+    }
+
+    let mut jit = Jit::new().unwrap();
+
+    // 1. KernelEntry drops its wrapper BodyRecord before DropCounter bumps dropped_entries,
+    //    allowing Jit::sweep(false) to reclaim the record from Generation::loaded.
+    let w1 = record(RecordKind::Wrapper, None, vec![]);
+    let (ptrs, code) = jit.install(std::slice::from_ref(&w1)).unwrap();
+    let entry = KernelEntry::new(&jit.shared.dropped_entries);
+    assert!(entry.wrapper.set(w1).is_ok());
+    entry.place(ptrs[0], code);
+    jit.entries.push(SArc::downgrade(&entry));
+    assert_eq!(jit.retained(), 1);
+    jit.sweep(false);
+    assert_eq!(jit.retained(), 1);
+    let before = jit.shared.dropped_entries.load(Ordering::Acquire);
+    drop(entry);
+    assert_eq!(jit.shared.dropped_entries.load(Ordering::Acquire), before + 1);
+    jit.sweep(false);
+    assert_eq!(jit.retained(), 0);
+    assert_eq!(jit.entries.len(), 0);
+
+    // 2. An off-entry owner holding a BodyRecord + trailing DropCounter drops the record
+    //    before incrementing dropped_entries, and Jit::sweep(false) reclaims it.
+    let w2 = record(RecordKind::Wrapper, None, vec![]);
+    let _ = jit.install(std::slice::from_ref(&w2)).unwrap();
+    let before = jit.shared.dropped_entries.load(Ordering::Acquire);
+    let pinned = PinnedOwner {
+        _probe: OrderProbe {
+            rec: w2,
+            counter: jit.shared.dropped_entries.clone(),
+            before,
+        },
+        _dropped: DropCounter::new(&jit.shared.dropped_entries),
+    };
+    assert_eq!(jit.retained(), 1);
+    jit.sweep(false);
+    assert_eq!(jit.retained(), 1);
+    drop(pinned);
+    assert_eq!(jit.shared.dropped_entries.load(Ordering::Acquire), before + 1);
+    jit.sweep(false);
+    assert_eq!(jit.retained(), 0);
+}

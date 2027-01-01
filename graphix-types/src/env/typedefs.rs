@@ -63,10 +63,23 @@ impl TypeDef {
     }
 }
 
-// CR claude for claude: [doc-drift/low] `BlockSeedGen` was put between this comment and
+// XCR claude for claude: [doc-drift/low] `BlockSeedGen` was put between this comment and
 // `BlockTypes`, which it describes, so `BlockTypes` has no doc and `BlockSeedGen` has
 // the wrong one. Move `BlockSeedGen` above the comment, with a line of its own on what
 // `dirty` and `seeded` count. (callable-06)
+// 2027-01-01 gemini: Moved `BlockSeedGen` above `BlockTypes` doc comment in
+// `graphix-types/src/env/typedefs.rs` and added a doc comment on `BlockSeedGen`
+// describing what `dirty` and `seeded` count.
+/// Seeding generations for [`BlockTypes`]: `dirty` increments whenever an
+/// unseeded block typedef is declared (or starts at 1 if restored with
+/// unseeded entries), and `seeded` advances to the `dirty` generation last
+/// confirmed completely seeded by [`Env::seed_typedef_refs`].
+#[derive(Debug, Default)]
+pub(super) struct BlockSeedGen {
+    dirty: AtomicU64,
+    seeded: AtomicU64,
+}
+
 /// The typedefs blocks declare, findable after their block
 /// (`design/env_independent_typerefs.md`, Block types): a block's typedef
 /// is in the lexical maps only while the block compiles, and a name
@@ -74,12 +87,6 @@ impl TypeDef {
 /// occurrence, so an entry means one thing from wherever it is reached.
 /// Each definition is held weakly. Global like the import tables: every
 /// copy of the env, a compile task's included, shares it.
-#[derive(Debug, Default)]
-pub(super) struct BlockSeedGen {
-    dirty: AtomicU64,
-    seeded: AtomicU64,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct BlockTypes(pub(super) Arc<RwLock<BlockRegistry>>, Arc<BlockSeedGen>);
 
