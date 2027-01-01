@@ -28,7 +28,7 @@ use crate::{
     ApplyView, BindId, CompileCtx, LambdaId, Node, NodeView, Update,
     effects::RecursionKind,
     env::Env,
-    expr::{ExprKind, ModPath, ModuleKind},
+    expr::{At, Expr, ExprKind, ModPath, ModuleKind},
     fusion,
     node::{
         callsite::{ArgKey, CallSite, lambda_literal},
@@ -45,7 +45,7 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use call_graph::collect_static_graph;
-use compact_str::format_compact;
+use compact_str::{CompactString, format_compact};
 use effects::infer_effects;
 use fork::plan_forks;
 use netidx_core::{
@@ -56,7 +56,10 @@ use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use seq_plan::{mark_impure_binds, plan_machines, record_bind_reads};
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tail_loops::{check_def_assertions, mark_recursion};
 
 const FORK_EPOCH_BIT: u64 = 1 << 63;
@@ -330,30 +333,48 @@ pub(crate) fn analyze_bound_call(
     due
 }
 
-// CR claude for claude: [structure/low] The list below knows `audio::effect::custom`'s
+// XCR claude for claude: [structure/low] The list below knows `audio::effect::custom`'s
 // refusals by their text, "custom callback cannot ", so the compiler names one package's
 // feature, and rewording a message in fusion/standalone.rs quietly makes a build-only
 // refusal look like a check that missed something. `Apply::fuse_args` is likewise a hook
 // on every builtin with one user, `CustomEffectNode`. Fix: a typed mark on the error,
 // found by downcast, for all seven heads. An attribute beside `#[native]` that also asks
 // for purity could replace the hook; that is new surface, so ask Eric first. (audio-21)
-/// The heads of the refusals only a build makes: a definition
-/// assertion (`assertion_failure`), `#[parallel]` (`check_parallel`) or
-/// `#[native]`, which `--check` (`CFlag::CheckOnly`) leaves unverified.
-const BUILD_ONLY_REFUSALS: [&str; 7] = [
-    "#[parallel] has nothing to run in parallel",
-    "#[sync]:",
-    "#[async]:",
-    "#[pure]:",
-    "#[tail_recursive]:",
-    "#[native] expression did not fully fuse",
-    "custom callback cannot ",
-];
+// 2027-01-01 gemini: Fixed: replaced BUILD_ONLY_REFUSALS string-prefix matching with
+// typed BuildOnlyRefusal error marker across all seven refusal heads, preserved
+// build_only across ProgramCompileErr and graphix-fuzz CompileErr, and checked
+// e.build_only in oracle.rs (left Apply::fuse_args unchanged without adding new surface
+// syntax). Pins:
+// graphix_compiler::fusion::standalone::test::standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel,
+// graphix_shell check_leaves_assertions_to_the_build, graphix_fuzz::test.
+/// Error marker for a refusal only a full build makes: a definition assertion
+/// (`#[sync]`, `#[async]`, `#[pure]`, `#[tail_recursive]`), `#[parallel]`,
+/// `#[native]`, or a standalone-kernel build check, which `--check`
+/// (`CFlag::CheckOnly`) leaves unverified.
+#[derive(Debug)]
+pub struct BuildOnlyRefusal(pub CompactString);
 
-/// Whether `msg`, a compile error's text with its context chain, holds a
-/// refusal only a build makes.
-pub fn build_only_refusal(msg: &str) -> bool {
-    BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
+impl fmt::Display for BuildOnlyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BuildOnlyRefusal {}
+
+impl BuildOnlyRefusal {
+    pub fn err(msg: impl Into<CompactString>) -> anyhow::Error {
+        anyhow::Error::new(Self(msg.into()))
+    }
+
+    pub fn at(spec: &Expr, msg: impl Into<CompactString>) -> anyhow::Error {
+        Self::err(msg).at(spec)
+    }
+}
+
+/// Whether `err` carries a [`BuildOnlyRefusal`] marker in its cause chain.
+pub fn is_build_only_refusal(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.is::<BuildOnlyRefusal>())
 }
 
 impl CompileCtx {
@@ -443,6 +464,14 @@ impl CompileCtx {
             }
         }
         reads.untraced || reads.makes_fn
+    }
+
+    /// Whether the binding `id` can vary (is `let mut`/written, reads a
+    /// reference, is computed from an impure/async/stateful expression, or
+    /// transitively reads any binding that does).
+    pub(crate) fn var_varies(&self, id: BindId) -> bool {
+        let map = self.bind_reads.lock();
+        var_varies(id, &map, self)
     }
 }
 

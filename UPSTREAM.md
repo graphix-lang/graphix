@@ -524,3 +524,27 @@ the state of a fix, and Graphix's side.
   a later statement of this block declares", and a `let`'s typedef
   annotation kept its written form there where every other module expands
   it): `node::later_typedef` walks the path with `.rev()`. Not reported.
+
+## kira 0.12.6: `resume` followed by `pause` within one audio block leaves playback running
+
+- **Bug.** Static sounds, streaming sounds, and tracks each keep separate
+  command slots for `pause` and `resume` (`CommandWriter`/`CommandReader`),
+  and `read_commands` reads the `pause` slot before the `resume` slot. When
+  a handle receives `resume` (or `resume_at`) and then `pause` before the
+  audio thread runs the next `on_start_processing`, both commands are
+  consumed in one block and `resume` always runs last, leaving the sound or
+  track playing indefinitely while the caller believes it is paused.
+- **Repro.** `design/review-2027-01-01/repro/audio-02-player.gx` and
+  `audio-02-track.gx`: start paused, send `paused <- false; paused <- true;`
+  before rendering, then render: the sound/track plays forever.
+- **Upstream fix.** Merge `pause` and `resume` into one playback-state
+  command slot so the latest command sent before `read_commands` wins.
+- **Graphix's side.** Worked around (`audio::player`, `audio::track`, and
+  `audio::open` would leave paused voices/tracks playing, including a
+  sleeping `player` arm woken and slept within one block): `EngineInner`
+  tracks pending pause watches (`stdlib/graphix-package-audio/src/types.rs`,
+  `engine.rs`, `playback.rs`) and re-sends `pause(tween)` whenever Kira's
+  `state()` reports `Playing`, `Resuming`, or `WaitingToResume` while a
+  pause is desired (reconciled after each 128-frame chunk inside offline
+  `mock_render`, via `poll_var` on real devices, and via a short cancellable
+  reconcile task on real devices). Not reported.

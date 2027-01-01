@@ -1,4 +1,4 @@
-use crate::types::{AudioError, SoundValue};
+use crate::types::{AudioError, SoundValue, duration_to_frame};
 use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use graphix_compiler::rep;
@@ -70,12 +70,13 @@ pub(crate) fn audio_from_pcm(
                         "mono pcm samples must be f64"
                     )));
                 };
-                if !s.is_finite() {
+                let f = *s as f32;
+                if !f.is_finite() {
                     return Err(AudioError::static_msg(literal!(
                         "pcm sample must be finite"
                     )));
                 }
-                frames.push(Frame::from_mono(*s as f32));
+                frames.push(Frame::from_mono(f));
             }
         }
         _ => {
@@ -85,12 +86,13 @@ pub(crate) fn audio_from_pcm(
                         "stereo pcm samples must be (f64, f64) tuples"
                     )));
                 };
-                if !l.is_finite() || !r.is_finite() {
+                let (lf, rf) = (*l as f32, *r as f32);
+                if !lf.is_finite() || !rf.is_finite() {
                     return Err(AudioError::static_msg(literal!(
                         "pcm sample must be finite"
                     )));
                 }
-                frames.push(Frame::new(*l as f32, *r as f32));
+                frames.push(Frame::new(lf, rf));
             }
         }
     }
@@ -114,13 +116,7 @@ pub(crate) fn audio_slice(
     let sr = inner.sample_rate;
     let (base_start, base_end) = inner.slice.unwrap_or((0, inner.frames.len()));
     let base_len = base_end - base_start;
-    let start_f = start.as_secs_f64() * sr as f64;
-    if !start_f.is_finite() || start_f < 0.0 || start_f > base_len as f64 {
-        return Err(AudioError::static_msg(literal!(
-            "slice start exceeds sound duration"
-        )));
-    }
-    // CR claude for claude: [bug/medium] Times become frames by truncation, so a sound's
+    // XCR claude for claude: [bug/medium] Times become frames by truncation, so a sound's
     // own duration is often no valid end. `audio::slice(#end: audio::duration(s), s)` is
     // refused for 101 of the 200 lengths from 1000 to 1199 frames at 44.1 kHz: the
     // duration is a whole number of nanoseconds, so `end_f` lands just above or just
@@ -131,18 +127,15 @@ pub(crate) fn audio_slice(
     // where the product is exact. Fix: one function from a time to a frame that rounds to
     // the nearest, used by all three. probe:
     // design/review-2027-01-01/repro/audio-06-slice.gx, audio-06-loop.gx (audio-06)
-    let rel_start = start_f as usize;
+    // 2027-01-01 gemini: Fixed: added types::duration_to_frame using .round() and
+    // switched LoopSpec::resolve, audio_slice, and Play to frame-rounded
+    // PlaybackPosition::Samples. Pins:
+    // graphix_package_audio::test::loop_spec_resolution_and_fractional_frame_rounding,
+    // lib_tests::audio::audio_slice_and_loop_round_fractional_frames_at_44100.
+    let rel_start = duration_to_frame(start, sr, base_len, "slice start")?;
     let rel_end = match end {
         None => base_len,
-        Some(d) => {
-            let end_f = d.as_secs_f64() * sr as f64;
-            if !end_f.is_finite() || end_f < 0.0 || end_f > base_len as f64 {
-                return Err(AudioError::static_msg(literal!(
-                    "slice end exceeds sound duration"
-                )));
-            }
-            end_f as usize
-        }
+        Some(d) => duration_to_frame(d, sr, base_len, "slice end")?,
     };
     if rel_start >= rel_end {
         return Err(AudioError::static_msg(literal!("slice must have start < end")));

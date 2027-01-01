@@ -104,9 +104,11 @@ val volume: fn(?#volume: &f64) -> Effect;
 /// structural and fixed when the bus is created.
 ///
 /// `process` is checked at build time as if inside `#[native]`: non-fusable
-/// callbacks, dynamic callees, I/O, catch raises, and mutable captures are
-/// refused at build time (`--expand` / startup). Under `--no-fusion`, attaching
-/// the bus returns `` `AudioError ``.
+/// callbacks, dynamic callees, I/O, catch raises, and varying captures are
+/// refused at build time (`--expand` / startup) — only constants, functions,
+/// and bindings computed only from those may be captured; pass varying or
+/// tunable values through `#param`. Under `--no-fusion`, attaching the bus
+/// returns `` `AudioError ``.
 val custom: fn<
     'p: Concrete + NoFun,
     's: Concrete + NoFun

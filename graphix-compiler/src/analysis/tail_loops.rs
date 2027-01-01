@@ -1,4 +1,5 @@
 use super::{
+    BuildOnlyRefusal,
     call_graph::{StaticCallGraph, StaticEdge, strongly_connected},
     effects::{InstanceFacts, def_facts, def_known_facts, settled_facts},
     lambda_def, var_varies,
@@ -139,7 +140,7 @@ impl NoLoopAt {
 pub fn check_tail_loops(due: TailLoops, root: &Node) -> Result<()> {
     match due.unbuilt(root) {
         None => Ok(()),
-        Some((a, call, why)) => Err(anyhow!("{}", why.message(call)).at(&a.spec)),
+        Some((a, call, why)) => Err(BuildOnlyRefusal::at(&a.spec, why.message(call))),
     }
 }
 
@@ -287,12 +288,12 @@ pub(super) fn check_def_assertions(
                 }
             }
             let err = match d.trait_method.get() {
-                Some(tm) if tm.matches(kind) => anyhow!(
+                Some(tm) if tm.matches(kind) => BuildOnlyRefusal::err(format_compact!(
                     "method {} of trait {} requires {msg}",
                     tm.method_name,
                     tm.trait_name
-                ),
-                _ => anyhow!("{msg}"),
+                )),
+                _ => BuildOnlyRefusal::err(msg),
             };
             return Err(err.at(&spec));
         }

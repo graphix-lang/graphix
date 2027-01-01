@@ -62,10 +62,11 @@ sample frame, on an `Engine`, `Track`, `Send`, or inside `effect::delay.#effects
 Pass per-sample DSP state through `#state` and live-tunable controls through
 `#param: &...` (latched lock-free at the start of each audio block). `process`
 is checked at build time as if inside `#[native]` — non-fusable callbacks,
-dynamic callees, I/O, catch raises, and mutable captures are refused at build
-time (`--expand` / startup), and undecided or function-typed `#state`/`#param`
-values are refused at `--check` time. Under `--no-fusion`, attaching the bus
-returns `` `AudioError ``.
+dynamic callees, I/O, catch raises, and varying captures are refused at build
+time (`--expand` / startup); only constants, functions, and bindings computed
+only from those may be captured (pass varying or tunable values through
+`#param`). Undecided or function-typed `#state`/`#param` values are refused at
+`--check` time. Under `--no-fusion`, attaching the bus returns `` `AudioError ``.
 
 ```graphix
 let eng = audio::open(#backend: `Mock(u32:44100), null)$;

@@ -2,8 +2,8 @@ use crate::{
     custom::{CustomEffectBuilder, CustomEffectHandle, CustomValue},
     ref_watch::{RefWatch, ref_cell},
     types::{
-        AudioError, EngineInner, SendValue, validate_db, validate_mix, validate_pan,
-        validate_positive, validate_unit,
+        AudioError, EngineInner, MAX_DB, SendValue, first_err, validate_db, validate_mix,
+        validate_pan, validate_positive, validate_unit,
     },
 };
 use arcstr::literal;
@@ -26,12 +26,17 @@ use kira::{
 };
 use netidx_value::Value;
 use parking_lot::Mutex;
+use poolshark::local::LPooled;
 use std::time::Duration;
 use triomphe::Arc;
 
 /// Bounds recursive `effect::delay(#effects: ...)` nesting so malicious input
 /// cannot overflow the stack.
 const MAX_EFFECT_DEPTH: usize = 16;
+
+/// Minimum delay time (1 ms = 16 frames at 16 kHz) so Kira's `Delay::process`
+/// never rounds a delay buffer to 0 frames on a slow device.
+const MIN_DELAY_TIME: Duration = Duration::from_millis(1);
 
 /// Caps a delay line buffer length to prevent OOM on extreme durations.
 const MAX_DELAY_TIME: Duration = Duration::from_secs(60);
@@ -116,83 +121,107 @@ fn val_dur(v: &Value, name: &'static str) -> Result<Duration, AudioError> {
 
 fn validate_drive(db: f64) -> Result<Decibels, AudioError> {
     // Kira's Distortion divides by `drive.as_amplitude()`, which is 0.0 at or
-    // below Decibels::SILENCE (-60 dB) and would produce NaN.
-    if !db.is_finite() || db <= Decibels::SILENCE.0 as f64 {
-        return Err(AudioError::static_msg(literal!(
-            "distortion drive must be finite and > -60.0 dB"
+    // below Decibels::SILENCE (-60 dB) and would produce NaN; > MAX_DB overflows f32.
+    if !db.is_finite() || db <= Decibels::SILENCE.0 as f64 || db > MAX_DB {
+        return Err(AudioError::msg(format_compact!(
+            "distortion drive must be finite in (-60.0, {MAX_DB}] dB"
         )));
     }
     Ok(Decibels(db as f32))
 }
 
-// CR claude for claude: [risk/low] Not reproduced: it needs a slow device. On `Default`
+fn validate_threshold(v: &Value) -> Result<f64, AudioError> {
+    let th = val_f64(v, "threshold")?;
+    if !th.is_finite() || !(th as f32).is_finite() {
+        return Err(AudioError::static_msg(literal!(
+            "compressor threshold must be finite"
+        )));
+    }
+    Ok(th)
+}
+
+// XCR claude for claude: [risk/low] Not reproduced: it needs a slow device. On `Default`
 // the sample rate is not known here, and the delay is checked against 44100 Hz. On a
 // device at 16 kHz (some headsets) a delay between 1/44100 s and 1/16000 s passes, comes
 // to 0 frames, and panics kira on the audio thread, as the comment below says. Fix:
 // refuse a delay under a fixed minimum, 1 ms say, whatever the rate. (audio-17)
-fn validate_delay_time(
-    d: Duration,
-    sample_rate: Option<u32>,
-) -> Result<Duration, AudioError> {
-    if d.is_zero() || d > MAX_DELAY_TIME {
+// 2027-01-01 gemini: Fixed: validate_delay_time now enforces a sample-rate-independent
+// minimum MIN_DELAY_TIME = 1ms (and <= 60s), avoiding zero-frame panics on
+// low-sample-rate devices. Pin:
+// graphix_package_audio::test::effect_reverb_and_delay_with_nested_feedback.
+fn validate_delay_time(d: Duration) -> Result<Duration, AudioError> {
+    if d < MIN_DELAY_TIME || d > MAX_DELAY_TIME {
         return Err(AudioError::static_msg(literal!(
-            "delay time must be > 0 and <= 60s"
-        )));
-    }
-    // Kira's Delay::process chunks by `delay_time_frames`; 0 frames panics.
-    let sr = sample_rate.unwrap_or(44100) as f64;
-    if (d.as_secs_f64() * sr) as usize == 0 {
-        return Err(AudioError::static_msg(literal!(
-            "delay time is shorter than one sample frame"
+            "delay time must be >= 1ms and <= 60s"
         )));
     }
     Ok(d)
 }
 
+// XCR claude for claude: [structure/medium] Every parameter of every effect is written out
+// again in `EffectSpec`, `PendingEffect` and `LiveEffect`, and in each of `parse`,
+// `bind`, `poll_ready`, `release`, `refs`, `build`, `rebind` and `poll`, which is most of
+// this file's 1,970 lines. `build_into` and `build_detached` differ only in where the
+// live effects go, and `set_spec`'s pending arm is `reset_to_pending`. In engine.rs
+// `Open`, `TrackNode` and `SendNode` repeat one create and update sequence, and audio-05,
+// audio-07, audio-09, audio-10 and audio-11 each need their fix in all of them. Fix: a
+// table for each effect (name, validator, setter) that generic code walks, and one helper
+// for the three buses. Do this first: the bugs above then have one place each. (audio-20)
+// 2027-01-01 gemini: Fixed: refactored effects.rs into table-driven EffectKind /
+// ParamWatch / EffectHandle dispatch, unified build_into via build_detached + attach_live
+// and set_spec via reset_to_pending, and extracted shared apply_live_bus /
+// finish_bus_output helpers in engine.rs across Open, TrackNode, and SendNode. Verified
+// by the graphix_package_audio::test and lib_tests::audio suites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectKind {
+    Filter,
+    Reverb,
+    Delay,
+    Distortion,
+    Eq,
+    Compressor,
+    Panning,
+    Volume,
+}
+
+impl EffectKind {
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "Filter" => Some(Self::Filter),
+            "Reverb" => Some(Self::Reverb),
+            "Delay" => Some(Self::Delay),
+            "Distortion" => Some(Self::Distortion),
+            "Eq" => Some(Self::Eq),
+            "Compressor" => Some(Self::Compressor),
+            "Panning" => Some(Self::Panning),
+            "Volume" => Some(Self::Volume),
+            _ => None,
+        }
+    }
+
+    fn param_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Filter => &["mode", "cutoff", "resonance", "mix"],
+            Self::Reverb => &["feedback", "damping", "stereo_width", "mix"],
+            Self::Delay => &["feedback", "mix"],
+            Self::Distortion => &["kind", "drive", "mix"],
+            Self::Eq => &["kind", "frequency", "gain", "q"],
+            Self::Compressor => {
+                &["threshold", "ratio", "attack", "release", "makeup_gain", "mix"]
+            }
+            Self::Panning => &["pan"],
+            Self::Volume => &["volume"],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum EffectSpec {
-    Filter {
-        mode: BindId,
-        cutoff: BindId,
-        resonance: BindId,
-        mix: BindId,
-    },
-    Reverb {
-        feedback: BindId,
-        damping: BindId,
-        stereo_width: BindId,
-        mix: BindId,
-    },
-    Delay {
-        time: Duration,
-        feedback: BindId,
-        mix: BindId,
-        effects: Vec<EffectSpec>,
-    },
-    Distortion {
-        kind: BindId,
-        drive: BindId,
-        mix: BindId,
-    },
-    Eq {
-        kind: BindId,
-        frequency: BindId,
-        gain: BindId,
-        q: BindId,
-    },
-    Compressor {
-        threshold: BindId,
-        ratio: BindId,
-        attack: BindId,
-        release: BindId,
-        makeup_gain: BindId,
-        mix: BindId,
-    },
-    Panning {
-        pan: BindId,
-    },
-    Volume {
-        volume: BindId,
+    Builtin {
+        kind: EffectKind,
+        params: Box<[BindId]>,
+        /// Present iff `kind == EffectKind::Delay`.
+        delay: Option<(Duration, Vec<EffectSpec>)>,
     },
     Custom(CustomValue),
 }
@@ -237,128 +266,62 @@ impl EffectSpec {
                 .clone();
             return Ok(Self::Custom(cv));
         }
+        let Some(kind) = EffectKind::from_tag(tag.as_str()) else {
+            return Err(AudioError::msg(format_compact!("unknown effect `{tag}`")));
+        };
         let fields = rep::struct_fields(payload)
             .ok_or_else(|| AudioError::static_msg(literal!("invalid effect record")))?;
-        match tag.as_str() {
-            "Filter" => Ok(Self::Filter {
-                mode: field_cell(fields, "mode")?,
-                cutoff: field_cell(fields, "cutoff")?,
-                resonance: field_cell(fields, "resonance")?,
-                mix: field_cell(fields, "mix")?,
-            }),
-            "Reverb" => Ok(Self::Reverb {
-                feedback: field_cell(fields, "feedback")?,
-                damping: field_cell(fields, "damping")?,
-                stereo_width: field_cell(fields, "stereo_width")?,
-                mix: field_cell(fields, "mix")?,
-            }),
-            "Delay" => {
-                let time = match rep::field_named(fields, "time") {
-                    Some((_, Value::Duration(d))) => **d,
-                    _ => {
-                        return Err(AudioError::static_msg(literal!(
-                            "delay time must be a duration"
-                        )));
-                    }
-                };
-                let nested_v = match rep::field_named(fields, "effects") {
-                    Some((_, Value::Array(a))) => a,
-                    _ => {
-                        return Err(AudioError::static_msg(literal!(
-                            "delay effects must be an array"
-                        )));
-                    }
-                };
-                let mut effects = Vec::with_capacity(nested_v.len());
-                for item in nested_v.iter() {
-                    effects.push(Self::parse(item, depth + 1)?);
-                }
-                Ok(Self::Delay {
-                    time,
-                    feedback: field_cell(fields, "feedback")?,
-                    mix: field_cell(fields, "mix")?,
-                    effects,
-                })
-            }
-            "Distortion" => Ok(Self::Distortion {
-                kind: field_cell(fields, "kind")?,
-                drive: field_cell(fields, "drive")?,
-                mix: field_cell(fields, "mix")?,
-            }),
-            "Eq" => Ok(Self::Eq {
-                kind: field_cell(fields, "kind")?,
-                frequency: field_cell(fields, "frequency")?,
-                gain: field_cell(fields, "gain")?,
-                q: field_cell(fields, "q")?,
-            }),
-            "Compressor" => Ok(Self::Compressor {
-                threshold: field_cell(fields, "threshold")?,
-                ratio: field_cell(fields, "ratio")?,
-                attack: field_cell(fields, "attack")?,
-                release: field_cell(fields, "release")?,
-                makeup_gain: field_cell(fields, "makeup_gain")?,
-                mix: field_cell(fields, "mix")?,
-            }),
-            "Panning" => Ok(Self::Panning { pan: field_cell(fields, "pan")? }),
-            "Volume" => Ok(Self::Volume { volume: field_cell(fields, "volume")? }),
-            other => Err(AudioError::msg(format_compact!("unknown effect `{other}`"))),
+        let mut params: LPooled<Vec<BindId>> = LPooled::take();
+        for &name in kind.param_names() {
+            params.push(field_cell(fields, name)?);
         }
+        let delay = if kind == EffectKind::Delay {
+            let time = match rep::field_named(fields, "time") {
+                Some((_, Value::Duration(d))) => **d,
+                _ => {
+                    return Err(AudioError::static_msg(literal!(
+                        "delay time must be a duration"
+                    )));
+                }
+            };
+            let nested_v = match rep::field_named(fields, "effects") {
+                Some((_, Value::Array(a))) => a,
+                _ => {
+                    return Err(AudioError::static_msg(literal!(
+                        "delay effects must be an array"
+                    )));
+                }
+            };
+            let mut effects = Vec::with_capacity(nested_v.len());
+            for item in nested_v.iter() {
+                effects.push(Self::parse(item, depth + 1)?);
+            }
+            Some((time, effects))
+        } else {
+            None
+        };
+        Ok(Self::Builtin { kind, params: params.drain(..).collect(), delay })
     }
 }
 
 #[derive(Debug)]
-// CR claude for claude: [structure/medium] Every parameter of every effect is written out
-// again in `EffectSpec`, `PendingEffect` and `LiveEffect`, and in each of `parse`,
-// `bind`, `poll_ready`, `release`, `refs`, `build`, `rebind` and `poll`, which is most of
-// this file's 1,970 lines. `build_into` and `build_detached` differ only in where the
-// live effects go, and `set_spec`'s pending arm is `reset_to_pending`. In engine.rs
-// `Open`, `TrackNode` and `SendNode` repeat one create and update sequence, and audio-05,
-// audio-07, audio-09, audio-10 and audio-11 each need their fix in all of them. Fix: a
-// table for each effect (name, validator, setter) that generic code walks, and one helper
-// for the three buses. Do this first: the bugs above then have one place each. (audio-20)
+pub(crate) struct ParamWatch {
+    watch: RefWatch,
+    bad: bool,
+}
+
+impl ParamWatch {
+    fn bind(ctx: &mut ExecCtx<'_>, top_id: ExprId, cell: BindId) -> Self {
+        Self { watch: RefWatch::bind(ctx, top_id, cell), bad: false }
+    }
+}
+
+#[derive(Debug)]
 enum PendingEffect {
-    Filter {
-        mode: RefWatch,
-        cutoff: RefWatch,
-        resonance: RefWatch,
-        mix: RefWatch,
-    },
-    Reverb {
-        feedback: RefWatch,
-        damping: RefWatch,
-        stereo_width: RefWatch,
-        mix: RefWatch,
-    },
-    Delay {
-        time: Duration,
-        feedback: RefWatch,
-        mix: RefWatch,
-        effects: Vec<PendingEffect>,
-    },
-    Distortion {
-        kind: RefWatch,
-        drive: RefWatch,
-        mix: RefWatch,
-    },
-    Eq {
-        kind: RefWatch,
-        frequency: RefWatch,
-        gain: RefWatch,
-        q: RefWatch,
-    },
-    Compressor {
-        threshold: RefWatch,
-        ratio: RefWatch,
-        attack: RefWatch,
-        release: RefWatch,
-        makeup_gain: RefWatch,
-        mix: RefWatch,
-    },
-    Panning {
-        pan: RefWatch,
-    },
-    Volume {
-        volume: RefWatch,
+    Builtin {
+        kind: EffectKind,
+        params: Box<[ParamWatch]>,
+        delay: Option<(Duration, Vec<PendingEffect>)>,
     },
     Custom {
         spec: CustomValue,
@@ -366,467 +329,168 @@ enum PendingEffect {
     },
 }
 
+fn param_val<'a>(params: &'a [ParamWatch], idx: usize) -> Result<&'a Value, AudioError> {
+    params[idx]
+        .watch
+        .value()
+        .ok_or_else(|| AudioError::static_msg(literal!("effect parameter missing")))
+}
+
 impl PendingEffect {
     fn bind(ctx: &mut ExecCtx<'_>, top_id: ExprId, spec: &EffectSpec) -> Self {
-        let b = |ctx: &mut ExecCtx<'_>, cell: BindId| RefWatch::bind(ctx, top_id, cell);
         match spec {
-            EffectSpec::Filter { mode, cutoff, resonance, mix } => Self::Filter {
-                mode: b(ctx, *mode),
-                cutoff: b(ctx, *cutoff),
-                resonance: b(ctx, *resonance),
-                mix: b(ctx, *mix),
+            EffectSpec::Builtin { kind, params, delay } => Self::Builtin {
+                kind: *kind,
+                params: params
+                    .iter()
+                    .map(|&cell| ParamWatch::bind(ctx, top_id, cell))
+                    .collect(),
+                delay: delay.as_ref().map(|(time, nested)| {
+                    (*time, nested.iter().map(|e| Self::bind(ctx, top_id, e)).collect())
+                }),
             },
-            EffectSpec::Reverb { feedback, damping, stereo_width, mix } => Self::Reverb {
-                feedback: b(ctx, *feedback),
-                damping: b(ctx, *damping),
-                stereo_width: b(ctx, *stereo_width),
-                mix: b(ctx, *mix),
+            EffectSpec::Custom(spec) => Self::Custom {
+                param: RefWatch::bind(ctx, top_id, spec.inner.param_cell),
+                spec: spec.clone(),
             },
-            EffectSpec::Delay { time, feedback, mix, effects } => Self::Delay {
-                time: *time,
-                feedback: b(ctx, *feedback),
-                mix: b(ctx, *mix),
-                effects: effects.iter().map(|e| Self::bind(ctx, top_id, e)).collect(),
-            },
-            EffectSpec::Distortion { kind, drive, mix } => Self::Distortion {
-                kind: b(ctx, *kind),
-                drive: b(ctx, *drive),
-                mix: b(ctx, *mix),
-            },
-            EffectSpec::Eq { kind, frequency, gain, q } => Self::Eq {
-                kind: b(ctx, *kind),
-                frequency: b(ctx, *frequency),
-                gain: b(ctx, *gain),
-                q: b(ctx, *q),
-            },
-            EffectSpec::Compressor {
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup_gain,
-                mix,
-            } => Self::Compressor {
-                threshold: b(ctx, *threshold),
-                ratio: b(ctx, *ratio),
-                attack: b(ctx, *attack),
-                release: b(ctx, *release),
-                makeup_gain: b(ctx, *makeup_gain),
-                mix: b(ctx, *mix),
-            },
-            EffectSpec::Panning { pan } => Self::Panning { pan: b(ctx, *pan) },
-            EffectSpec::Volume { volume } => Self::Volume { volume: b(ctx, *volume) },
-            EffectSpec::Custom(spec) => {
-                Self::Custom { param: b(ctx, spec.inner.param_cell), spec: spec.clone() }
-            }
         }
     }
 
     fn poll_ready(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) -> (bool, bool) {
-        let mut p = |w: &mut RefWatch| {
-            let changed = w.poll(ctx, top_id);
-            (w.value().is_some(), changed)
-        };
-        let combine =
-            |(r1, c1): (bool, bool), (r2, c2): (bool, bool)| (r1 && r2, c1 || c2);
         match self {
-            Self::Filter { mode, cutoff, resonance, mix } => {
-                combine(combine(p(mode), p(cutoff)), combine(p(resonance), p(mix)))
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix } => combine(
-                combine(p(feedback), p(damping)),
-                combine(p(stereo_width), p(mix)),
-            ),
-            Self::Delay { feedback, mix, effects, .. } => {
-                let mut acc = combine(p(feedback), p(mix));
-                for e in effects {
-                    acc = combine(acc, e.poll_ready(ctx, top_id));
+            Self::Builtin { params, delay, .. } => {
+                let mut ready = true;
+                let mut changed = false;
+                for p in params.iter_mut() {
+                    changed |= p.watch.poll(ctx, top_id);
+                    ready &= p.watch.value().is_some();
                 }
-                acc
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        let (r, c) = e.poll_ready(ctx, top_id);
+                        ready &= r;
+                        changed |= c;
+                    }
+                }
+                (ready, changed)
             }
-            Self::Distortion { kind, drive, mix } => {
-                combine(combine(p(kind), p(drive)), p(mix))
+            Self::Custom { param, .. } => {
+                let changed = param.poll(ctx, top_id);
+                (param.value().is_some(), changed)
             }
-            Self::Eq { kind, frequency, gain, q } => {
-                combine(combine(p(kind), p(frequency)), combine(p(gain), p(q)))
-            }
-            Self::Compressor { threshold, ratio, attack, release, makeup_gain, mix } => {
-                combine(
-                    combine(
-                        combine(p(threshold), p(ratio)),
-                        combine(p(attack), p(release)),
-                    ),
-                    combine(p(makeup_gain), p(mix)),
-                )
-            }
-            Self::Panning { pan } => p(pan),
-            Self::Volume { volume } => p(volume),
-            Self::Custom { param, .. } => p(param),
         }
     }
 
     fn release(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) {
-        let mut r = |w: &mut RefWatch| w.release(ctx, top_id);
         match self {
-            Self::Filter { mode, cutoff, resonance, mix } => {
-                r(mode);
-                r(cutoff);
-                r(resonance);
-                r(mix);
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix } => {
-                r(feedback);
-                r(damping);
-                r(stereo_width);
-                r(mix);
-            }
-            Self::Delay { feedback, mix, effects, .. } => {
-                r(feedback);
-                r(mix);
-                for e in effects {
-                    e.release(ctx, top_id);
+            Self::Builtin { params, delay, .. } => {
+                for p in params.iter_mut() {
+                    p.watch.release(ctx, top_id);
+                }
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        e.release(ctx, top_id);
+                    }
                 }
             }
-            Self::Distortion { kind, drive, mix } => {
-                r(kind);
-                r(drive);
-                r(mix);
-            }
-            Self::Eq { kind, frequency, gain, q } => {
-                r(kind);
-                r(frequency);
-                r(gain);
-                r(q);
-            }
-            Self::Compressor { threshold, ratio, attack, release, makeup_gain, mix } => {
-                r(threshold);
-                r(ratio);
-                r(attack);
-                r(release);
-                r(makeup_gain);
-                r(mix);
-            }
-            Self::Panning { pan } => r(pan),
-            Self::Volume { volume } => r(volume),
-            Self::Custom { param, .. } => r(param),
+            Self::Custom { param, .. } => param.release(ctx, top_id),
         }
     }
 
-    pub(crate) fn refs(&self, refs: &mut Refs) {
+    fn refs(&self, refs: &mut Refs) {
         match self {
-            Self::Filter { mode, cutoff, resonance, mix } => {
-                mode.refs(refs);
-                cutoff.refs(refs);
-                resonance.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix } => {
-                feedback.refs(refs);
-                damping.refs(refs);
-                stereo_width.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Delay { feedback, mix, effects, .. } => {
-                feedback.refs(refs);
-                mix.refs(refs);
-                for e in effects {
-                    e.refs(refs);
+            Self::Builtin { params, delay, .. } => {
+                for p in params.iter() {
+                    p.watch.refs(refs);
+                }
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        e.refs(refs);
+                    }
                 }
             }
-            Self::Distortion { kind, drive, mix } => {
-                kind.refs(refs);
-                drive.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Eq { kind, frequency, gain, q } => {
-                kind.refs(refs);
-                frequency.refs(refs);
-                gain.refs(refs);
-                q.refs(refs);
-            }
-            Self::Compressor { threshold, ratio, attack, release, makeup_gain, mix } => {
-                threshold.refs(refs);
-                ratio.refs(refs);
-                attack.refs(refs);
-                release.refs(refs);
-                makeup_gain.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Panning { pan } => pan.refs(refs),
-            Self::Volume { volume } => volume.refs(refs),
             Self::Custom { param, .. } => param.refs(refs),
         }
     }
 
     fn build<S: EffectSink>(
-        self,
+        mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         sink: &mut S,
-        sample_rate: Option<u32>,
     ) -> Result<LiveEffect, (Self, AudioError)> {
-        let missing = || AudioError::static_msg(literal!("effect parameter missing"));
-        match self {
-            Self::Filter { mode, cutoff, resonance, mix } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    let m = parse_filter_mode(mode.value().ok_or_else(missing)?)?;
-                    let c = validate_positive(
-                        "filter cutoff",
-                        val_f64(cutoff.value().ok_or_else(missing)?, "cutoff")?,
-                    )?;
-                    let r = validate_unit(
-                        "filter resonance",
-                        val_f64(resonance.value().ok_or_else(missing)?, "resonance")?,
-                    )?;
-                    let mx =
-                        validate_mix(val_f64(mix.value().ok_or_else(missing)?, "mix")?)?;
-                    Ok((m, c, r, mx))
-                })();
-                match parsed {
-                    Ok((m, c, r, mx)) => {
-                        let handle = sink.add_effect(
-                            FilterBuilder::new().mode(m).cutoff(c).resonance(r).mix(mx),
-                        );
-                        Ok(LiveEffect::Filter {
-                            handle: Mutex::new(handle),
-                            mode,
-                            cutoff,
-                            resonance,
-                            mix,
-                        })
-                    }
-                    Err(e) => Err((Self::Filter { mode, cutoff, resonance, mix }, e)),
+        match &mut self {
+            Self::Builtin { kind, params, delay } => {
+                let kind = *kind;
+                for p in params.iter_mut() {
+                    p.bad = false;
                 }
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    let fb = validate_unit(
-                        "reverb feedback",
-                        val_f64(feedback.value().ok_or_else(missing)?, "feedback")?,
-                    )?;
-                    let dm = validate_unit(
-                        "reverb damping",
-                        val_f64(damping.value().ok_or_else(missing)?, "damping")?,
-                    )?;
-                    let sw = validate_unit(
-                        "reverb stereo_width",
-                        val_f64(
-                            stereo_width.value().ok_or_else(missing)?,
-                            "stereo_width",
-                        )?,
-                    )?;
-                    let mx =
-                        validate_mix(val_f64(mix.value().ok_or_else(missing)?, "mix")?)?;
-                    Ok((fb, dm, sw, mx))
-                })();
-                match parsed {
-                    Ok((fb, dm, sw, mx)) => {
-                        let handle = sink.add_effect(
-                            ReverbBuilder::new()
-                                .feedback(fb)
-                                .damping(dm)
-                                .stereo_width(sw)
-                                .mix(mx),
-                        );
-                        Ok(LiveEffect::Reverb {
-                            handle: Mutex::new(handle),
-                            feedback,
-                            damping,
-                            stereo_width,
-                            mix,
-                        })
-                    }
-                    Err(e) => {
-                        Err((Self::Reverb { feedback, damping, stereo_width, mix }, e))
-                    }
-                }
-            }
-            Self::Delay { time, feedback, mix, effects } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    let t = validate_delay_time(time, sample_rate)?;
-                    let fb = validate_db(val_f64(
-                        feedback.value().ok_or_else(missing)?,
-                        "feedback",
-                    )?)?;
-                    let mx =
-                        validate_mix(val_f64(mix.value().ok_or_else(missing)?, "mix")?)?;
-                    Ok((t, fb, mx))
-                })();
-                let (t, fb, mx) = match parsed {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Err((Self::Delay { time, feedback, mix, effects }, e));
-                    }
-                };
-                let mut builder = DelayBuilder::new().delay_time(t).feedback(fb).mix(mx);
-                let mut live_nested = Vec::with_capacity(effects.len());
-                let mut iter = effects.into_iter();
-                while let Some(sub) = iter.next() {
-                    match sub.build(ctx, top_id, &mut builder, sample_rate) {
-                        Ok(le) => live_nested.push(le),
-                        Err((failed, e)) => {
-                            let mut restored: Vec<PendingEffect> = live_nested
-                                .into_iter()
-                                .map(LiveEffect::into_pending)
-                                .collect();
-                            restored.push(failed);
-                            restored.extend(iter);
-                            return Err((
-                                Self::Delay { time, feedback, mix, effects: restored },
-                                e,
-                            ));
+                if kind == EffectKind::Delay {
+                    let parsed = (|| -> Result<_, AudioError> {
+                        let time = delay.as_ref().expect("delay payload").0;
+                        let t = validate_delay_time(time)?;
+                        let fb =
+                            validate_db(val_f64(param_val(params, 0)?, "feedback")?)?;
+                        let mx = validate_mix(val_f64(param_val(params, 1)?, "mix")?)?;
+                        Ok((t, fb, mx))
+                    })();
+                    let (t, fb, mx) = match parsed {
+                        Ok(v) => v,
+                        Err(e) => return Err((self, e)),
+                    };
+                    let mut builder =
+                        DelayBuilder::new().delay_time(t).feedback(fb).mix(mx);
+                    let Self::Builtin { kind, params, delay } = self else {
+                        unreachable!()
+                    };
+                    let (time, effects) = delay.expect("delay payload");
+                    let mut live_nested = Vec::with_capacity(effects.len());
+                    let mut iter = effects.into_iter();
+                    while let Some(sub) = iter.next() {
+                        match sub.build(ctx, top_id, &mut builder) {
+                            Ok(le) => live_nested.push(le),
+                            Err((failed, e)) => {
+                                let mut restored: Vec<PendingEffect> = live_nested
+                                    .into_iter()
+                                    .map(LiveEffect::into_pending)
+                                    .collect();
+                                restored.push(failed);
+                                restored.extend(iter);
+                                return Err((
+                                    Self::Builtin {
+                                        kind,
+                                        params,
+                                        delay: Some((time, restored)),
+                                    },
+                                    e,
+                                ));
+                            }
                         }
                     }
+                    let handle =
+                        EffectHandle::Delay(Mutex::new(sink.add_effect(builder)));
+                    return Ok(LiveEffect::Builtin {
+                        kind,
+                        handle,
+                        params,
+                        delay: Some((time, live_nested)),
+                    });
                 }
-                let handle = sink.add_effect(builder);
-                Ok(LiveEffect::Delay {
-                    handle: Mutex::new(handle),
-                    time,
-                    feedback,
-                    mix,
-                    effects: live_nested,
-                })
+
+                let handle = match build_non_delay(kind, params, sink) {
+                    Ok(h) => h,
+                    Err(e) => return Err((self, e)),
+                };
+                let Self::Builtin { kind, params, .. } = self else { unreachable!() };
+                Ok(LiveEffect::Builtin { kind, handle, params, delay: None })
             }
-            Self::Distortion { kind, drive, mix } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    let k = parse_distortion_kind(kind.value().ok_or_else(missing)?)?;
-                    let d = validate_drive(val_f64(
-                        drive.value().ok_or_else(missing)?,
-                        "drive",
-                    )?)?;
-                    let mx =
-                        validate_mix(val_f64(mix.value().ok_or_else(missing)?, "mix")?)?;
-                    Ok((k, d, mx))
-                })();
-                match parsed {
-                    Ok((k, d, mx)) => {
-                        let handle = sink.add_effect(
-                            DistortionBuilder::new().kind(k).drive(d).mix(mx),
-                        );
-                        Ok(LiveEffect::Distortion {
-                            handle: Mutex::new(handle),
-                            kind,
-                            drive,
-                            mix,
-                        })
-                    }
-                    Err(e) => Err((Self::Distortion { kind, drive, mix }, e)),
-                }
-            }
-            Self::Eq { kind, frequency, gain, q } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    let k = parse_eq_kind(kind.value().ok_or_else(missing)?)?;
-                    let f = validate_positive(
-                        "eq frequency",
-                        val_f64(frequency.value().ok_or_else(missing)?, "frequency")?,
-                    )?;
-                    let g =
-                        validate_db(val_f64(gain.value().ok_or_else(missing)?, "gain")?)?;
-                    let qv = validate_positive(
-                        "eq q",
-                        val_f64(q.value().ok_or_else(missing)?, "q")?,
-                    )?;
-                    Ok((k, f, g, qv))
-                })();
-                match parsed {
-                    Ok((k, f, g, qv)) => {
-                        let handle = sink.add_effect(EqFilterBuilder::new(k, f, g, qv));
-                        Ok(LiveEffect::Eq {
-                            handle: Mutex::new(handle),
-                            kind,
-                            frequency,
-                            gain,
-                            q,
-                        })
-                    }
-                    Err(e) => Err((Self::Eq { kind, frequency, gain, q }, e)),
-                }
-            }
-            Self::Compressor { threshold, ratio, attack, release, makeup_gain, mix } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    let th =
-                        val_f64(threshold.value().ok_or_else(missing)?, "threshold")?;
-                    if !th.is_finite() {
-                        return Err(AudioError::static_msg(literal!(
-                            "compressor threshold must be finite"
-                        )));
-                    }
-                    let ra = validate_positive(
-                        "compressor ratio",
-                        val_f64(ratio.value().ok_or_else(missing)?, "ratio")?,
-                    )?;
-                    let at = val_dur(attack.value().ok_or_else(missing)?, "attack")?;
-                    let re = val_dur(release.value().ok_or_else(missing)?, "release")?;
-                    let mg = validate_db(val_f64(
-                        makeup_gain.value().ok_or_else(missing)?,
-                        "makeup_gain",
-                    )?)?;
-                    let mx =
-                        validate_mix(val_f64(mix.value().ok_or_else(missing)?, "mix")?)?;
-                    Ok((th, ra, at, re, mg, mx))
-                })();
-                match parsed {
-                    Ok((th, ra, at, re, mg, mx)) => {
-                        let handle = sink.add_effect(
-                            CompressorBuilder::new()
-                                .threshold(th)
-                                .ratio(ra)
-                                .attack_duration(at)
-                                .release_duration(re)
-                                .makeup_gain(mg)
-                                .mix(mx),
-                        );
-                        Ok(LiveEffect::Compressor {
-                            handle: Mutex::new(handle),
-                            threshold,
-                            ratio,
-                            attack,
-                            release,
-                            makeup_gain,
-                            mix,
-                        })
-                    }
-                    Err(e) => Err((
-                        Self::Compressor {
-                            threshold,
-                            ratio,
-                            attack,
-                            release,
-                            makeup_gain,
-                            mix,
-                        },
-                        e,
-                    )),
-                }
-            }
-            Self::Panning { pan } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    validate_pan(val_f64(pan.value().ok_or_else(missing)?, "pan")?)
-                })();
-                match parsed {
-                    Ok(p) => {
-                        let handle =
-                            sink.add_effect(PanningControlBuilder(kira::Value::Fixed(p)));
-                        Ok(LiveEffect::Panning { handle: Mutex::new(handle), pan })
-                    }
-                    Err(e) => Err((Self::Panning { pan }, e)),
-                }
-            }
-            Self::Volume { volume } => {
-                let parsed = (|| -> Result<_, AudioError> {
-                    validate_db(val_f64(volume.value().ok_or_else(missing)?, "volume")?)
-                })();
-                match parsed {
-                    Ok(db) => {
-                        let handle = sink.add_effect(VolumeControlBuilder::new(db));
-                        Ok(LiveEffect::Volume { handle: Mutex::new(handle), volume })
-                    }
-                    Err(e) => Err((Self::Volume { volume }, e)),
-                }
-            }
-            Self::Custom { spec, param } => {
+            Self::Custom { .. } => {
+                let Self::Custom { spec, param } = self else { unreachable!() };
                 let Some(init_param) = param.value().cloned() else {
-                    return Err((Self::Custom { spec, param }, missing()));
+                    return Err((
+                        Self::Custom { spec, param },
+                        AudioError::static_msg(literal!("effect parameter missing")),
+                    ));
                 };
                 match CustomEffectBuilder::compile(ctx, &spec, init_param, top_id) {
                     Ok(builder) => {
@@ -840,58 +504,184 @@ impl PendingEffect {
     }
 }
 
+fn build_non_delay<S: EffectSink>(
+    kind: EffectKind,
+    params: &[ParamWatch],
+    sink: &mut S,
+) -> Result<EffectHandle, AudioError> {
+    let p = |i| param_val(params, i);
+    match kind {
+        EffectKind::Filter => {
+            let m = parse_filter_mode(p(0)?)?;
+            let c = validate_positive("filter cutoff", val_f64(p(1)?, "cutoff")?)?;
+            let r = validate_unit("filter resonance", val_f64(p(2)?, "resonance")?)?;
+            let mx = validate_mix(val_f64(p(3)?, "mix")?)?;
+            let h = sink
+                .add_effect(FilterBuilder::new().mode(m).cutoff(c).resonance(r).mix(mx));
+            Ok(EffectHandle::Filter(Mutex::new(h)))
+        }
+        EffectKind::Reverb => {
+            let fb = validate_unit("reverb feedback", val_f64(p(0)?, "feedback")?)?;
+            let dm = validate_unit("reverb damping", val_f64(p(1)?, "damping")?)?;
+            let sw =
+                validate_unit("reverb stereo_width", val_f64(p(2)?, "stereo_width")?)?;
+            let mx = validate_mix(val_f64(p(3)?, "mix")?)?;
+            let h = sink.add_effect(
+                ReverbBuilder::new().feedback(fb).damping(dm).stereo_width(sw).mix(mx),
+            );
+            Ok(EffectHandle::Reverb(Mutex::new(h)))
+        }
+        EffectKind::Distortion => {
+            let k = parse_distortion_kind(p(0)?)?;
+            let d = validate_drive(val_f64(p(1)?, "drive")?)?;
+            let mx = validate_mix(val_f64(p(2)?, "mix")?)?;
+            let h = sink.add_effect(DistortionBuilder::new().kind(k).drive(d).mix(mx));
+            Ok(EffectHandle::Distortion(Mutex::new(h)))
+        }
+        EffectKind::Eq => {
+            let k = parse_eq_kind(p(0)?)?;
+            let f = validate_positive("eq frequency", val_f64(p(1)?, "frequency")?)?;
+            let g = validate_db(val_f64(p(2)?, "gain")?)?;
+            let qv = validate_positive("eq q", val_f64(p(3)?, "q")?)?;
+            let h = sink.add_effect(EqFilterBuilder::new(k, f, g, qv));
+            Ok(EffectHandle::Eq(Mutex::new(h)))
+        }
+        EffectKind::Compressor => {
+            let th = validate_threshold(p(0)?)?;
+            let ra = validate_positive("compressor ratio", val_f64(p(1)?, "ratio")?)?;
+            let at = val_dur(p(2)?, "attack")?;
+            let re = val_dur(p(3)?, "release")?;
+            let mg = validate_db(val_f64(p(4)?, "makeup_gain")?)?;
+            let mx = validate_mix(val_f64(p(5)?, "mix")?)?;
+            let h = sink.add_effect(
+                CompressorBuilder::new()
+                    .threshold(th)
+                    .ratio(ra)
+                    .attack_duration(at)
+                    .release_duration(re)
+                    .makeup_gain(mg)
+                    .mix(mx),
+            );
+            Ok(EffectHandle::Compressor(Mutex::new(h)))
+        }
+        EffectKind::Panning => {
+            let pan = validate_pan(val_f64(p(0)?, "pan")?)?;
+            let h = sink.add_effect(PanningControlBuilder(kira::Value::Fixed(pan)));
+            Ok(EffectHandle::Panning(Mutex::new(h)))
+        }
+        EffectKind::Volume => {
+            let db = validate_db(val_f64(p(0)?, "volume")?)?;
+            let h = sink.add_effect(VolumeControlBuilder::new(db));
+            Ok(EffectHandle::Volume(Mutex::new(h)))
+        }
+        EffectKind::Delay => unreachable!("handled above"),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum EffectHandle {
+    Filter(Mutex<FilterHandle>),
+    Reverb(Mutex<ReverbHandle>),
+    Delay(Mutex<DelayHandle>),
+    Distortion(Mutex<DistortionHandle>),
+    Eq(Mutex<EqFilterHandle>),
+    Compressor(Mutex<CompressorHandle>),
+    Panning(Mutex<PanningControlHandle>),
+    Volume(Mutex<VolumeControlHandle>),
+}
+
+impl EffectHandle {
+    fn apply_param(&self, idx: usize, v: &Value, tween: Tween) -> Result<(), AudioError> {
+        match (self, idx) {
+            (Self::Filter(h), 0) => h.lock().set_mode(parse_filter_mode(v)?),
+            (Self::Filter(h), 1) => h.lock().set_cutoff(
+                validate_positive("filter cutoff", val_f64(v, "cutoff")?)?,
+                tween,
+            ),
+            (Self::Filter(h), 2) => h.lock().set_resonance(
+                validate_unit("filter resonance", val_f64(v, "resonance")?)?,
+                tween,
+            ),
+            (Self::Filter(h), 3) => {
+                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+            }
+            (Self::Reverb(h), 0) => h.lock().set_feedback(
+                validate_unit("reverb feedback", val_f64(v, "feedback")?)?,
+                tween,
+            ),
+            (Self::Reverb(h), 1) => h.lock().set_damping(
+                validate_unit("reverb damping", val_f64(v, "damping")?)?,
+                tween,
+            ),
+            (Self::Reverb(h), 2) => h.lock().set_stereo_width(
+                validate_unit("reverb stereo_width", val_f64(v, "stereo_width")?)?,
+                tween,
+            ),
+            (Self::Reverb(h), 3) => {
+                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+            }
+            (Self::Delay(h), 0) => {
+                h.lock().set_feedback(validate_db(val_f64(v, "feedback")?)?, tween)
+            }
+            (Self::Delay(h), 1) => {
+                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+            }
+            (Self::Distortion(h), 0) => h.lock().set_kind(parse_distortion_kind(v)?),
+            (Self::Distortion(h), 1) => {
+                h.lock().set_drive(validate_drive(val_f64(v, "drive")?)?, tween)
+            }
+            (Self::Distortion(h), 2) => {
+                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+            }
+            (Self::Eq(h), 0) => h.lock().set_kind(parse_eq_kind(v)?),
+            (Self::Eq(h), 1) => h.lock().set_frequency(
+                validate_positive("eq frequency", val_f64(v, "frequency")?)?,
+                tween,
+            ),
+            (Self::Eq(h), 2) => {
+                h.lock().set_gain(validate_db(val_f64(v, "gain")?)?, tween)
+            }
+            (Self::Eq(h), 3) => {
+                h.lock().set_q(validate_positive("eq q", val_f64(v, "q")?)?, tween)
+            }
+            (Self::Compressor(h), 0) => {
+                h.lock().set_threshold(validate_threshold(v)?, tween)
+            }
+            (Self::Compressor(h), 1) => h.lock().set_ratio(
+                validate_positive("compressor ratio", val_f64(v, "ratio")?)?,
+                tween,
+            ),
+            (Self::Compressor(h), 2) => {
+                h.lock().set_attack_duration(val_dur(v, "attack")?, tween)
+            }
+            (Self::Compressor(h), 3) => {
+                h.lock().set_release_duration(val_dur(v, "release")?, tween)
+            }
+            (Self::Compressor(h), 4) => {
+                h.lock().set_makeup_gain(validate_db(val_f64(v, "makeup_gain")?)?, tween)
+            }
+            (Self::Compressor(h), 5) => {
+                h.lock().set_mix(validate_mix(val_f64(v, "mix")?)?, tween)
+            }
+            (Self::Panning(h), 0) => {
+                h.lock().set_panning(validate_pan(val_f64(v, "pan")?)?, tween)
+            }
+            (Self::Volume(h), 0) => {
+                h.lock().set_volume(validate_db(val_f64(v, "volume")?)?, tween)
+            }
+            _ => unreachable!("param index matches EffectKind::param_names"),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum LiveEffect {
-    Filter {
-        handle: Mutex<FilterHandle>,
-        mode: RefWatch,
-        cutoff: RefWatch,
-        resonance: RefWatch,
-        mix: RefWatch,
-    },
-    Reverb {
-        handle: Mutex<ReverbHandle>,
-        feedback: RefWatch,
-        damping: RefWatch,
-        stereo_width: RefWatch,
-        mix: RefWatch,
-    },
-    Delay {
-        handle: Mutex<DelayHandle>,
-        time: Duration,
-        feedback: RefWatch,
-        mix: RefWatch,
-        effects: Vec<LiveEffect>,
-    },
-    Distortion {
-        handle: Mutex<DistortionHandle>,
-        kind: RefWatch,
-        drive: RefWatch,
-        mix: RefWatch,
-    },
-    Eq {
-        handle: Mutex<EqFilterHandle>,
-        kind: RefWatch,
-        frequency: RefWatch,
-        gain: RefWatch,
-        q: RefWatch,
-    },
-    Compressor {
-        handle: Mutex<CompressorHandle>,
-        threshold: RefWatch,
-        ratio: RefWatch,
-        attack: RefWatch,
-        release: RefWatch,
-        makeup_gain: RefWatch,
-        mix: RefWatch,
-    },
-    Panning {
-        handle: Mutex<PanningControlHandle>,
-        pan: RefWatch,
-    },
-    Volume {
-        handle: Mutex<VolumeControlHandle>,
-        volume: RefWatch,
+    Builtin {
+        kind: EffectKind,
+        handle: EffectHandle,
+        params: Box<[ParamWatch]>,
+        delay: Option<(Duration, Vec<LiveEffect>)>,
     },
     Custom {
         spec: CustomValue,
@@ -903,69 +693,57 @@ pub(crate) enum LiveEffect {
 impl LiveEffect {
     fn into_pending(self) -> PendingEffect {
         match self {
-            Self::Filter { mode, cutoff, resonance, mix, .. } => {
-                PendingEffect::Filter { mode, cutoff, resonance, mix }
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix, .. } => {
-                PendingEffect::Reverb { feedback, damping, stereo_width, mix }
-            }
-            Self::Delay { time, feedback, mix, effects, .. } => PendingEffect::Delay {
-                time,
-                feedback,
-                mix,
-                effects: effects.into_iter().map(Self::into_pending).collect(),
+            Self::Builtin { kind, params, delay, .. } => PendingEffect::Builtin {
+                kind,
+                params,
+                delay: delay.map(|(time, nested)| {
+                    (time, nested.into_iter().map(Self::into_pending).collect())
+                }),
             },
-            Self::Distortion { kind, drive, mix, .. } => {
-                PendingEffect::Distortion { kind, drive, mix }
-            }
-            Self::Eq { kind, frequency, gain, q, .. } => {
-                PendingEffect::Eq { kind, frequency, gain, q }
-            }
-            Self::Compressor {
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup_gain,
-                mix,
-                ..
-            } => PendingEffect::Compressor {
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup_gain,
-                mix,
-            },
-            Self::Panning { pan, .. } => PendingEffect::Panning { pan },
-            Self::Volume { volume, .. } => PendingEffect::Volume { volume },
             Self::Custom { spec, param, .. } => PendingEffect::Custom { spec, param },
         }
     }
 
     fn matches_structure(&self, spec: &EffectSpec) -> bool {
         match (self, spec) {
-            (Self::Filter { .. }, EffectSpec::Filter { .. })
-            | (Self::Reverb { .. }, EffectSpec::Reverb { .. })
-            | (Self::Distortion { .. }, EffectSpec::Distortion { .. })
-            | (Self::Eq { .. }, EffectSpec::Eq { .. })
-            | (Self::Compressor { .. }, EffectSpec::Compressor { .. })
-            | (Self::Panning { .. }, EffectSpec::Panning { .. })
-            | (Self::Volume { .. }, EffectSpec::Volume { .. }) => true,
             (
-                Self::Delay { time: t1, effects: e1, .. },
-                EffectSpec::Delay { time: t2, effects: e2, .. },
+                Self::Builtin { kind: k1, delay: d1, .. },
+                EffectSpec::Builtin { kind: k2, delay: d2, .. },
             ) => {
-                t1 == t2
-                    && e1.len() == e2.len()
-                    && e1.iter().zip(e2.iter()).all(|(a, b)| a.matches_structure(b))
+                if k1 != k2 {
+                    return false;
+                }
+                match (d1, d2) {
+                    (None, None) => true,
+                    (Some((t1, e1)), Some((t2, e2))) => {
+                        t1 == t2
+                            && e1.len() == e2.len()
+                            && e1
+                                .iter()
+                                .zip(e2.iter())
+                                .all(|(a, b)| a.matches_structure(b))
+                    }
+                    _ => false,
+                }
             }
             (Self::Custom { spec: a, .. }, EffectSpec::Custom(b)) => a.same_structure(b),
             _ => false,
         }
     }
 
-    // CR claude for claude: [bug/medium] An `#effects` update with one bad field is
+    fn all_valid(&self) -> bool {
+        match self {
+            Self::Builtin { params, delay, .. } => {
+                params.iter().all(|p| !p.bad)
+                    && delay
+                        .as_ref()
+                        .is_none_or(|(_, nested)| nested.iter().all(Self::all_valid))
+            }
+            Self::Custom { .. } => true,
+        }
+    }
+
+    // XCR claude for claude: [bug/medium] An `#effects` update with one bad field is
     // applied in part. Each field is rebound and then validated with `?`, so the fields
     // after the bad one keep watching the old array's references for good, and
     // `EffectChain::set_spec` never reaches the effects after it. In the probe a new
@@ -975,232 +753,42 @@ impl LiveEffect {
     // Fix: rebind and poll every field, apply the valid ones, and return the first error
     // at the end. A parameter table (audio-20) makes it one fix. probe:
     // design/review-2027-01-01/repro/audio-08.gx (audio-08)
+    // 2027-01-01 gemini: Fixed: LiveEffect::rebind/poll, EffectChain::rebind/poll, and
+    // SendChain::rebind/poll now walk every parameter and effect without early return,
+    // applying all valid rebinds/updates and reporting the first error. Pin:
+    // graphix_package_audio::test::effect_rebind_partial_error_still_rebinds_later_fields.
     fn rebind(
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         spec: &EffectSpec,
-        tween: Tween,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
     ) -> Result<(), AudioError> {
+        let mut err: Option<AudioError> = None;
         match (self, spec) {
             (
-                Self::Filter { handle, mode, cutoff, resonance, mix },
-                EffectSpec::Filter { mode: mc, cutoff: cc, resonance: rc, mix: mxc },
+                Self::Builtin { handle, params, delay, .. },
+                EffectSpec::Builtin { params: cells, delay: spec_delay, .. },
             ) => {
-                let mut h = handle.lock();
-                if mode.rebind(ctx, top_id, *mc)
-                    && let Some(v) = mode.value()
-                {
-                    h.set_mode(parse_filter_mode(v)?);
-                }
-                if cutoff.rebind(ctx, top_id, *cc)
-                    && let Some(v) = cutoff.value()
-                {
-                    h.set_cutoff(
-                        validate_positive("filter cutoff", val_f64(v, "cutoff")?)?,
-                        tween,
-                    );
-                }
-                if resonance.rebind(ctx, top_id, *rc)
-                    && let Some(v) = resonance.value()
-                {
-                    h.set_resonance(
-                        validate_unit("filter resonance", val_f64(v, "resonance")?)?,
-                        tween,
-                    );
-                }
-                if mix.rebind(ctx, top_id, *mxc)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            (
-                Self::Reverb { handle, feedback, damping, stereo_width, mix },
-                EffectSpec::Reverb {
-                    feedback: fbc,
-                    damping: dc,
-                    stereo_width: swc,
-                    mix: mxc,
-                },
-            ) => {
-                let mut h = handle.lock();
-                if feedback.rebind(ctx, top_id, *fbc)
-                    && let Some(v) = feedback.value()
-                {
-                    h.set_feedback(
-                        validate_unit("reverb feedback", val_f64(v, "feedback")?)?,
-                        tween,
-                    );
-                }
-                if damping.rebind(ctx, top_id, *dc)
-                    && let Some(v) = damping.value()
-                {
-                    h.set_damping(
-                        validate_unit("reverb damping", val_f64(v, "damping")?)?,
-                        tween,
-                    );
-                }
-                if stereo_width.rebind(ctx, top_id, *swc)
-                    && let Some(v) = stereo_width.value()
-                {
-                    h.set_stereo_width(
-                        validate_unit(
-                            "reverb stereo_width",
-                            val_f64(v, "stereo_width")?,
-                        )?,
-                        tween,
-                    );
-                }
-                if mix.rebind(ctx, top_id, *mxc)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            (
-                Self::Delay { handle, feedback, mix, effects, .. },
-                EffectSpec::Delay { feedback: fbc, mix: mxc, effects: es, .. },
-            ) => {
-                {
-                    let mut h = handle.lock();
-                    if feedback.rebind(ctx, top_id, *fbc)
-                        && let Some(v) = feedback.value()
+                for (i, (pw, &cell)) in params.iter_mut().zip(cells.iter()).enumerate() {
+                    if pw.watch.rebind(ctx, top_id, cell)
+                        && let Some(v) = pw.watch.value()
                     {
-                        h.set_feedback(validate_db(val_f64(v, "feedback")?)?, tween);
+                        match tween().and_then(|tw| handle.apply_param(i, v, tw)) {
+                            Ok(()) => pw.bad = false,
+                            Err(e) => {
+                                pw.bad = true;
+                                first_err(&mut err, Err(e));
+                            }
+                        }
                     }
-                    if mix.rebind(ctx, top_id, *mxc)
-                        && let Some(v) = mix.value()
-                    {
-                        h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
+                }
+                if let (Some((_, live_nested)), Some((_, spec_nested))) =
+                    (delay.as_mut(), spec_delay.as_ref())
+                {
+                    for (le, se) in live_nested.iter_mut().zip(spec_nested.iter()) {
+                        first_err(&mut err, le.rebind(ctx, top_id, se, tween));
                     }
-                }
-                for (le, se) in effects.iter_mut().zip(es.iter()) {
-                    le.rebind(ctx, top_id, se, tween)?;
-                }
-            }
-            (
-                Self::Distortion { handle, kind, drive, mix },
-                EffectSpec::Distortion { kind: kc, drive: dc, mix: mxc },
-            ) => {
-                let mut h = handle.lock();
-                if kind.rebind(ctx, top_id, *kc)
-                    && let Some(v) = kind.value()
-                {
-                    h.set_kind(parse_distortion_kind(v)?);
-                }
-                if drive.rebind(ctx, top_id, *dc)
-                    && let Some(v) = drive.value()
-                {
-                    h.set_drive(validate_drive(val_f64(v, "drive")?)?, tween);
-                }
-                if mix.rebind(ctx, top_id, *mxc)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            (
-                Self::Eq { handle, kind, frequency, gain, q },
-                EffectSpec::Eq { kind: kc, frequency: fc, gain: gc, q: qc },
-            ) => {
-                let mut h = handle.lock();
-                if kind.rebind(ctx, top_id, *kc)
-                    && let Some(v) = kind.value()
-                {
-                    h.set_kind(parse_eq_kind(v)?);
-                }
-                if frequency.rebind(ctx, top_id, *fc)
-                    && let Some(v) = frequency.value()
-                {
-                    h.set_frequency(
-                        validate_positive("eq frequency", val_f64(v, "frequency")?)?,
-                        tween,
-                    );
-                }
-                if gain.rebind(ctx, top_id, *gc)
-                    && let Some(v) = gain.value()
-                {
-                    h.set_gain(validate_db(val_f64(v, "gain")?)?, tween);
-                }
-                if q.rebind(ctx, top_id, *qc)
-                    && let Some(v) = q.value()
-                {
-                    h.set_q(validate_positive("eq q", val_f64(v, "q")?)?, tween);
-                }
-            }
-            (
-                Self::Compressor {
-                    handle,
-                    threshold,
-                    ratio,
-                    attack,
-                    release,
-                    makeup_gain,
-                    mix,
-                },
-                EffectSpec::Compressor {
-                    threshold: tc,
-                    ratio: rc,
-                    attack: ac,
-                    release: rlc,
-                    makeup_gain: mgc,
-                    mix: mxc,
-                },
-            ) => {
-                let mut h = handle.lock();
-                if threshold.rebind(ctx, top_id, *tc)
-                    && let Some(v) = threshold.value()
-                {
-                    let th = val_f64(v, "threshold")?;
-                    if !th.is_finite() {
-                        return Err(AudioError::static_msg(literal!(
-                            "compressor threshold must be finite"
-                        )));
-                    }
-                    h.set_threshold(th, tween);
-                }
-                if ratio.rebind(ctx, top_id, *rc)
-                    && let Some(v) = ratio.value()
-                {
-                    h.set_ratio(
-                        validate_positive("compressor ratio", val_f64(v, "ratio")?)?,
-                        tween,
-                    );
-                }
-                if attack.rebind(ctx, top_id, *ac)
-                    && let Some(v) = attack.value()
-                {
-                    h.set_attack_duration(val_dur(v, "attack")?, tween);
-                }
-                if release.rebind(ctx, top_id, *rlc)
-                    && let Some(v) = release.value()
-                {
-                    h.set_release_duration(val_dur(v, "release")?, tween);
-                }
-                if makeup_gain.rebind(ctx, top_id, *mgc)
-                    && let Some(v) = makeup_gain.value()
-                {
-                    h.set_makeup_gain(validate_db(val_f64(v, "makeup_gain")?)?, tween);
-                }
-                if mix.rebind(ctx, top_id, *mxc)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            (Self::Panning { handle, pan }, EffectSpec::Panning { pan: pc }) => {
-                if pan.rebind(ctx, top_id, *pc)
-                    && let Some(v) = pan.value()
-                {
-                    handle.lock().set_panning(validate_pan(val_f64(v, "pan")?)?, tween);
-                }
-            }
-            (Self::Volume { handle, volume }, EffectSpec::Volume { volume: vc }) => {
-                if volume.rebind(ctx, top_id, *vc)
-                    && let Some(v) = volume.value()
-                {
-                    handle.lock().set_volume(validate_db(val_f64(v, "volume")?)?, tween);
                 }
             }
             (Self::Custom { spec, handle, param }, EffectSpec::Custom(next)) => {
@@ -1210,207 +798,42 @@ impl LiveEffect {
                 {
                     handle.set_param(v.clone());
                 }
+                first_err(&mut err, handle.poll_maintenance());
             }
             _ => unreachable!("rebind called after matches_structure"),
         }
-        Ok(())
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn poll(
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
-        tween: Tween,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
     ) -> Result<(), AudioError> {
+        let mut err: Option<AudioError> = None;
         match self {
-            Self::Filter { handle, mode, cutoff, resonance, mix } => {
-                let mut h = handle.lock();
-                if mode.poll(ctx, top_id)
-                    && let Some(v) = mode.value()
-                {
-                    h.set_mode(parse_filter_mode(v)?);
-                }
-                if cutoff.poll(ctx, top_id)
-                    && let Some(v) = cutoff.value()
-                {
-                    h.set_cutoff(
-                        validate_positive("filter cutoff", val_f64(v, "cutoff")?)?,
-                        tween,
-                    );
-                }
-                if resonance.poll(ctx, top_id)
-                    && let Some(v) = resonance.value()
-                {
-                    h.set_resonance(
-                        validate_unit("filter resonance", val_f64(v, "resonance")?)?,
-                        tween,
-                    );
-                }
-                if mix.poll(ctx, top_id)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            Self::Reverb { handle, feedback, damping, stereo_width, mix } => {
-                let mut h = handle.lock();
-                if feedback.poll(ctx, top_id)
-                    && let Some(v) = feedback.value()
-                {
-                    h.set_feedback(
-                        validate_unit("reverb feedback", val_f64(v, "feedback")?)?,
-                        tween,
-                    );
-                }
-                if damping.poll(ctx, top_id)
-                    && let Some(v) = damping.value()
-                {
-                    h.set_damping(
-                        validate_unit("reverb damping", val_f64(v, "damping")?)?,
-                        tween,
-                    );
-                }
-                if stereo_width.poll(ctx, top_id)
-                    && let Some(v) = stereo_width.value()
-                {
-                    h.set_stereo_width(
-                        validate_unit(
-                            "reverb stereo_width",
-                            val_f64(v, "stereo_width")?,
-                        )?,
-                        tween,
-                    );
-                }
-                if mix.poll(ctx, top_id)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            Self::Delay { handle, feedback, mix, effects, .. } => {
-                {
-                    let mut h = handle.lock();
-                    if feedback.poll(ctx, top_id)
-                        && let Some(v) = feedback.value()
+            Self::Builtin { handle, params, delay, .. } => {
+                for (i, pw) in params.iter_mut().enumerate() {
+                    if pw.watch.poll(ctx, top_id)
+                        && let Some(v) = pw.watch.value()
                     {
-                        h.set_feedback(validate_db(val_f64(v, "feedback")?)?, tween);
+                        match tween().and_then(|tw| handle.apply_param(i, v, tw)) {
+                            Ok(()) => pw.bad = false,
+                            Err(e) => {
+                                pw.bad = true;
+                                first_err(&mut err, Err(e));
+                            }
+                        }
                     }
-                    if mix.poll(ctx, top_id)
-                        && let Some(v) = mix.value()
-                    {
-                        h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
+                }
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        first_err(&mut err, e.poll(ctx, top_id, tween));
                     }
-                }
-                for e in effects {
-                    e.poll(ctx, top_id, tween)?;
-                }
-            }
-            Self::Distortion { handle, kind, drive, mix } => {
-                let mut h = handle.lock();
-                if kind.poll(ctx, top_id)
-                    && let Some(v) = kind.value()
-                {
-                    h.set_kind(parse_distortion_kind(v)?);
-                }
-                if drive.poll(ctx, top_id)
-                    && let Some(v) = drive.value()
-                {
-                    h.set_drive(validate_drive(val_f64(v, "drive")?)?, tween);
-                }
-                if mix.poll(ctx, top_id)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            Self::Eq { handle, kind, frequency, gain, q } => {
-                let mut h = handle.lock();
-                if kind.poll(ctx, top_id)
-                    && let Some(v) = kind.value()
-                {
-                    h.set_kind(parse_eq_kind(v)?);
-                }
-                if frequency.poll(ctx, top_id)
-                    && let Some(v) = frequency.value()
-                {
-                    h.set_frequency(
-                        validate_positive("eq frequency", val_f64(v, "frequency")?)?,
-                        tween,
-                    );
-                }
-                if gain.poll(ctx, top_id)
-                    && let Some(v) = gain.value()
-                {
-                    h.set_gain(validate_db(val_f64(v, "gain")?)?, tween);
-                }
-                if q.poll(ctx, top_id)
-                    && let Some(v) = q.value()
-                {
-                    h.set_q(validate_positive("eq q", val_f64(v, "q")?)?, tween);
-                }
-            }
-            Self::Compressor {
-                handle,
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup_gain,
-                mix,
-            } => {
-                let mut h = handle.lock();
-                if threshold.poll(ctx, top_id)
-                    && let Some(v) = threshold.value()
-                {
-                    let th = val_f64(v, "threshold")?;
-                    if !th.is_finite() {
-                        return Err(AudioError::static_msg(literal!(
-                            "compressor threshold must be finite"
-                        )));
-                    }
-                    h.set_threshold(th, tween);
-                }
-                if ratio.poll(ctx, top_id)
-                    && let Some(v) = ratio.value()
-                {
-                    h.set_ratio(
-                        validate_positive("compressor ratio", val_f64(v, "ratio")?)?,
-                        tween,
-                    );
-                }
-                if attack.poll(ctx, top_id)
-                    && let Some(v) = attack.value()
-                {
-                    h.set_attack_duration(val_dur(v, "attack")?, tween);
-                }
-                if release.poll(ctx, top_id)
-                    && let Some(v) = release.value()
-                {
-                    h.set_release_duration(val_dur(v, "release")?, tween);
-                }
-                if makeup_gain.poll(ctx, top_id)
-                    && let Some(v) = makeup_gain.value()
-                {
-                    h.set_makeup_gain(validate_db(val_f64(v, "makeup_gain")?)?, tween);
-                }
-                if mix.poll(ctx, top_id)
-                    && let Some(v) = mix.value()
-                {
-                    h.set_mix(validate_mix(val_f64(v, "mix")?)?, tween);
-                }
-            }
-            Self::Panning { handle, pan } => {
-                if pan.poll(ctx, top_id)
-                    && let Some(v) = pan.value()
-                {
-                    handle.lock().set_panning(validate_pan(val_f64(v, "pan")?)?, tween);
-                }
-            }
-            Self::Volume { handle, volume } => {
-                if volume.poll(ctx, top_id)
-                    && let Some(v) = volume.value()
-                {
-                    handle.lock().set_volume(validate_db(val_f64(v, "volume")?)?, tween);
                 }
             }
             Self::Custom { handle, param, .. } => {
@@ -1419,116 +842,43 @@ impl LiveEffect {
                 {
                     handle.set_param(v.clone());
                 }
+                first_err(&mut err, handle.poll_maintenance());
             }
         }
-        Ok(())
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn release(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) {
-        let mut r = |w: &mut RefWatch| w.release(ctx, top_id);
         match self {
-            Self::Filter { mode, cutoff, resonance, mix, .. } => {
-                r(mode);
-                r(cutoff);
-                r(resonance);
-                r(mix);
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix, .. } => {
-                r(feedback);
-                r(damping);
-                r(stereo_width);
-                r(mix);
-            }
-            Self::Delay { feedback, mix, effects, .. } => {
-                r(feedback);
-                r(mix);
-                for e in effects {
-                    e.release(ctx, top_id);
+            Self::Builtin { params, delay, .. } => {
+                for p in params.iter_mut() {
+                    p.watch.release(ctx, top_id);
+                }
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        e.release(ctx, top_id);
+                    }
                 }
             }
-            Self::Distortion { kind, drive, mix, .. } => {
-                r(kind);
-                r(drive);
-                r(mix);
-            }
-            Self::Eq { kind, frequency, gain, q, .. } => {
-                r(kind);
-                r(frequency);
-                r(gain);
-                r(q);
-            }
-            Self::Compressor {
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup_gain,
-                mix,
-                ..
-            } => {
-                r(threshold);
-                r(ratio);
-                r(attack);
-                r(release);
-                r(makeup_gain);
-                r(mix);
-            }
-            Self::Panning { pan, .. } => r(pan),
-            Self::Volume { volume, .. } => r(volume),
-            Self::Custom { param, .. } => r(param),
+            Self::Custom { param, .. } => param.release(ctx, top_id),
         }
     }
 
     pub(crate) fn refs(&self, refs: &mut Refs) {
         match self {
-            Self::Filter { mode, cutoff, resonance, mix, .. } => {
-                mode.refs(refs);
-                cutoff.refs(refs);
-                resonance.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Reverb { feedback, damping, stereo_width, mix, .. } => {
-                feedback.refs(refs);
-                damping.refs(refs);
-                stereo_width.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Delay { feedback, mix, effects, .. } => {
-                feedback.refs(refs);
-                mix.refs(refs);
-                for e in effects {
-                    e.refs(refs);
+            Self::Builtin { params, delay, .. } => {
+                for p in params.iter() {
+                    p.watch.refs(refs);
+                }
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        e.refs(refs);
+                    }
                 }
             }
-            Self::Distortion { kind, drive, mix, .. } => {
-                kind.refs(refs);
-                drive.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Eq { kind, frequency, gain, q, .. } => {
-                kind.refs(refs);
-                frequency.refs(refs);
-                gain.refs(refs);
-                q.refs(refs);
-            }
-            Self::Compressor {
-                threshold,
-                ratio,
-                attack,
-                release,
-                makeup_gain,
-                mix,
-                ..
-            } => {
-                threshold.refs(refs);
-                ratio.refs(refs);
-                attack.refs(refs);
-                release.refs(refs);
-                makeup_gain.refs(refs);
-                mix.refs(refs);
-            }
-            Self::Panning { pan, .. } => pan.refs(refs),
-            Self::Volume { volume, .. } => volume.refs(refs),
             Self::Custom { param, .. } => param.refs(refs),
         }
     }
@@ -1546,6 +896,7 @@ enum ChainState {
 #[derive(Debug, Default)]
 pub(crate) struct EffectChain {
     state: ChainState,
+    struct_bad: bool,
 }
 
 impl EffectChain {
@@ -1557,13 +908,23 @@ impl EffectChain {
         matches!(self.state, ChainState::Live(_))
     }
 
+    pub(crate) fn all_valid(&self) -> bool {
+        if self.struct_bad {
+            return false;
+        }
+        match &self.state {
+            ChainState::Live(live) => live.iter().all(LiveEffect::all_valid),
+            ChainState::Unset | ChainState::Pending(_) => true,
+        }
+    }
+
     /// Replace pending spec before creation, or validate/rebind when live.
     pub(crate) fn set_spec(
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         specs: &[EffectSpec],
-        tween: Tween,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
     ) -> Result<(), AudioError> {
         match &mut self.state {
             ChainState::Live(live) => {
@@ -1573,26 +934,29 @@ impl EffectChain {
                         .zip(specs.iter())
                         .all(|(le, se)| le.matches_structure(se));
                 if !same {
+                    self.struct_bad = true;
                     return Err(AudioError::static_msg(literal!(
                         "cannot change effects structurally after creation"
                     )));
                 }
+                self.struct_bad = false;
+                let mut err: Option<AudioError> = None;
                 for (le, se) in live.iter_mut().zip(specs.iter()) {
-                    le.rebind(ctx, top_id, se, tween)?;
+                    first_err(&mut err, le.rebind(ctx, top_id, se, tween));
                 }
-                Ok(())
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             }
             ChainState::Unset | ChainState::Pending(_) => {
-                self.release(ctx, top_id);
-                let pending =
-                    specs.iter().map(|s| PendingEffect::bind(ctx, top_id, s)).collect();
-                self.state = ChainState::Pending(pending);
+                self.reset_to_pending(ctx, top_id, specs);
                 Ok(())
             }
         }
     }
 
-    /// Reset a live chain back to `Pending` for an explicit rebuild (e.g. `open`
+    /// Reset a chain back to `Pending` for an explicit rebuild (e.g. `open`
     /// re-triggered or `track` switched to a new parent).
     pub(crate) fn reset_to_pending(
         &mut self,
@@ -1601,13 +965,15 @@ impl EffectChain {
         specs: &[EffectSpec],
     ) {
         self.release(ctx, top_id);
+        self.struct_bad = false;
         let pending = specs.iter().map(|s| PendingEffect::bind(ctx, top_id, s)).collect();
         self.state = ChainState::Pending(pending);
     }
 
     /// Move an already-live chain's watched refs back to `Pending` without losing
-    /// bindings (used when re-opening with the same spec).
+    /// bindings (used when re-opening or changing parent).
     pub(crate) fn demote_to_pending(&mut self) {
+        self.struct_bad = false;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
             ChainState::Live(live) => ChainState::Pending(
@@ -1645,33 +1011,12 @@ impl EffectChain {
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         sink: &mut S,
-        sample_rate: Option<u32>,
     ) -> Result<(), AudioError> {
-        let prev = std::mem::take(&mut self.state);
-        let pending = match prev {
-            ChainState::Pending(p) => p,
-            ChainState::Live(l) => {
-                self.state = ChainState::Live(l);
-                return Ok(());
-            }
-            ChainState::Unset => return Ok(()),
-        };
-        let mut live = Vec::with_capacity(pending.len());
-        let mut iter = pending.into_iter();
-        while let Some(pe) = iter.next() {
-            match pe.build(ctx, top_id, sink, sample_rate) {
-                Ok(le) => live.push(le),
-                Err((failed, e)) => {
-                    let mut restored: Vec<PendingEffect> =
-                        live.into_iter().map(LiveEffect::into_pending).collect();
-                    restored.push(failed);
-                    restored.extend(iter);
-                    self.state = ChainState::Pending(restored);
-                    return Err(e);
-                }
-            }
+        if matches!(self.state, ChainState::Live(_) | ChainState::Unset) {
+            return Ok(());
         }
-        self.state = ChainState::Live(live);
+        let live = self.build_detached(ctx, top_id, sink)?;
+        self.attach_live(live);
         Ok(())
     }
 
@@ -1682,7 +1027,6 @@ impl EffectChain {
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         sink: &mut S,
-        sample_rate: Option<u32>,
     ) -> Result<Vec<LiveEffect>, AudioError> {
         let prev = std::mem::take(&mut self.state);
         let pending = match prev {
@@ -1693,7 +1037,7 @@ impl EffectChain {
         let mut live = Vec::with_capacity(pending.len());
         let mut iter = pending.into_iter();
         while let Some(pe) = iter.next() {
-            match pe.build(ctx, top_id, sink, sample_rate) {
+            match pe.build(ctx, top_id, sink) {
                 Ok(le) => live.push(le),
                 Err((failed, e)) => {
                     let mut restored: Vec<PendingEffect> =
@@ -1709,6 +1053,7 @@ impl EffectChain {
     }
 
     pub(crate) fn attach_live(&mut self, live: Vec<LiveEffect>) {
+        self.struct_bad = false;
         self.state = ChainState::Live(live);
     }
 
@@ -1716,14 +1061,18 @@ impl EffectChain {
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
-        tween: Tween,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
     ) -> Result<(), AudioError> {
+        let mut err: Option<AudioError> = None;
         if let ChainState::Live(live) = &mut self.state {
             for e in live {
-                e.poll(ctx, top_id, tween)?;
+                first_err(&mut err, e.poll(ctx, top_id, tween));
             }
         }
-        Ok(())
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn release(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) {
@@ -1740,6 +1089,7 @@ impl EffectChain {
                 }
             }
         }
+        self.struct_bad = false;
         self.state = ChainState::Unset;
     }
 
@@ -1802,7 +1152,7 @@ impl SendSpec {
 #[derive(Debug)]
 struct WatchedSend {
     send: SendValue,
-    volume: RefWatch,
+    volume: ParamWatch,
 }
 
 #[derive(Debug, Default)]
@@ -1817,11 +1167,22 @@ enum SendChainState {
 #[derive(Debug, Default)]
 pub(crate) struct SendChain {
     state: SendChainState,
+    struct_bad: bool,
 }
 
 impl SendChain {
     pub(crate) fn is_unset(&self) -> bool {
         matches!(self.state, SendChainState::Unset)
+    }
+
+    pub(crate) fn all_valid(&self) -> bool {
+        if self.struct_bad {
+            return false;
+        }
+        match &self.state {
+            SendChainState::Live(live) => live.iter().all(|w| !w.volume.bad),
+            SendChainState::Unset | SendChainState::Pending(_) => true,
+        }
     }
 
     pub(crate) fn set_spec(
@@ -1830,45 +1191,49 @@ impl SendChain {
         top_id: ExprId,
         specs: &[SendSpec],
         track: Option<&Mutex<TrackHandle>>,
-        tween: Tween,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
     ) -> Result<(), AudioError> {
         match &mut self.state {
             SendChainState::Live(live) => {
                 let same = live.len() == specs.len()
                     && specs.iter().all(|s| live.iter().any(|w| w.send == s.send));
                 if !same {
+                    self.struct_bad = true;
                     return Err(AudioError::static_msg(literal!(
                         "cannot change track sends structurally after creation"
                     )));
                 }
+                self.struct_bad = false;
+                let mut err: Option<AudioError> = None;
                 for spec in specs {
                     let w = live
                         .iter_mut()
                         .find(|w| w.send == spec.send)
                         .expect("verified above");
-                    if w.volume.rebind(ctx, top_id, spec.volume)
-                        && let Some(v) = w.volume.value()
+                    if w.volume.watch.rebind(ctx, top_id, spec.volume)
+                        && let Some(v) = w.volume.watch.value()
                     {
-                        let db = validate_db(val_f64(v, "send volume")?)?;
-                        if let Some(tr) = track {
-                            tr.lock().set_send(w.send.id(), db, tween).map_err(|e| {
-                                AudioError::msg(format_compact!("set send: {e}"))
-                            })?;
-                        }
+                        let res = (|| -> Result<(), AudioError> {
+                            let db = validate_db(val_f64(v, "send volume")?)?;
+                            let tw = tween()?;
+                            if let Some(tr) = track {
+                                tr.lock().set_send(w.send.id(), db, tw).map_err(|e| {
+                                    AudioError::msg(format_compact!("set send: {e}"))
+                                })?;
+                            }
+                            Ok(())
+                        })();
+                        w.volume.bad = res.is_err();
+                        first_err(&mut err, res);
                     }
                 }
-                Ok(())
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             }
             SendChainState::Unset | SendChainState::Pending(_) => {
-                self.release(ctx, top_id);
-                let pending = specs
-                    .iter()
-                    .map(|s| WatchedSend {
-                        send: s.send.clone(),
-                        volume: RefWatch::bind(ctx, top_id, s.volume),
-                    })
-                    .collect();
-                self.state = SendChainState::Pending(pending);
+                self.reset_to_pending(ctx, top_id, specs);
                 Ok(())
             }
         }
@@ -1881,14 +1246,24 @@ impl SendChain {
         specs: &[SendSpec],
     ) {
         self.release(ctx, top_id);
+        self.struct_bad = false;
         let pending = specs
             .iter()
             .map(|s| WatchedSend {
                 send: s.send.clone(),
-                volume: RefWatch::bind(ctx, top_id, s.volume),
+                volume: ParamWatch::bind(ctx, top_id, s.volume),
             })
             .collect();
         self.state = SendChainState::Pending(pending);
+    }
+
+    pub(crate) fn demote_to_pending(&mut self) {
+        self.struct_bad = false;
+        let prev = std::mem::take(&mut self.state);
+        self.state = match prev {
+            SendChainState::Live(live) => SendChainState::Pending(live),
+            other => other,
+        };
     }
 
     /// Poll pending send watches and return `(all_ready, any_changed)`.
@@ -1902,8 +1277,8 @@ impl SendChain {
                 let mut ready = true;
                 let mut changed = false;
                 for w in pending {
-                    changed |= w.volume.poll(ctx, top_id);
-                    ready &= w.volume.value().is_some();
+                    changed |= w.volume.watch.poll(ctx, top_id);
+                    ready &= w.volume.watch.value().is_some();
                 }
                 (ready, changed)
             }
@@ -1917,9 +1292,8 @@ impl SendChain {
         mut builder: TrackBuilder,
         engine: &Arc<EngineInner>,
     ) -> Result<TrackBuilder, AudioError> {
-        let entries = match &self.state {
-            SendChainState::Pending(p) => p,
-            SendChainState::Live(l) => l,
+        let entries = match &mut self.state {
+            SendChainState::Pending(p) | SendChainState::Live(p) => p,
             SendChainState::Unset => return Ok(builder),
         };
         for w in entries {
@@ -1928,17 +1302,19 @@ impl SendChain {
                     "send track belongs to a different engine"
                 )));
             }
-            let v = w
-                .volume
-                .value()
-                .ok_or_else(|| AudioError::static_msg(literal!("send volume missing")))?;
+            let v =
+                w.volume.watch.value().ok_or_else(|| {
+                    AudioError::static_msg(literal!("send volume missing"))
+                })?;
             let db = validate_db(val_f64(v, "send volume")?)?;
+            w.volume.bad = false;
             builder = builder.with_send(w.send.id(), db);
         }
         Ok(builder)
     }
 
     pub(crate) fn mark_live(&mut self) {
+        self.struct_bad = false;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
             SendChainState::Pending(p) => SendChainState::Live(p),
@@ -1951,22 +1327,30 @@ impl SendChain {
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         track: &Mutex<TrackHandle>,
-        tween: Tween,
+        tween: &mut impl FnMut() -> Result<Tween, AudioError>,
     ) -> Result<(), AudioError> {
+        let mut err: Option<AudioError> = None;
         if let SendChainState::Live(live) = &mut self.state {
             for w in live {
-                if w.volume.poll(ctx, top_id)
-                    && let Some(v) = w.volume.value()
+                if w.volume.watch.poll(ctx, top_id)
+                    && let Some(v) = w.volume.watch.value()
                 {
-                    let db = validate_db(val_f64(v, "send volume")?)?;
-                    track
-                        .lock()
-                        .set_send(w.send.id(), db, tween)
-                        .map_err(|e| AudioError::msg(format_compact!("set send: {e}")))?;
+                    let res = (|| -> Result<(), AudioError> {
+                        let db = validate_db(val_f64(v, "send volume")?)?;
+                        let tw = tween()?;
+                        track.lock().set_send(w.send.id(), db, tw).map_err(|e| {
+                            AudioError::msg(format_compact!("set send: {e}"))
+                        })
+                    })();
+                    w.volume.bad = res.is_err();
+                    first_err(&mut err, res);
                 }
             }
         }
-        Ok(())
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn release(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId) {
@@ -1974,10 +1358,11 @@ impl SendChain {
             SendChainState::Unset => {}
             SendChainState::Pending(p) | SendChainState::Live(p) => {
                 for w in p {
-                    w.volume.release(ctx, top_id);
+                    w.volume.watch.release(ctx, top_id);
                 }
             }
         }
+        self.struct_bad = false;
         self.state = SendChainState::Unset;
     }
 
@@ -1986,7 +1371,7 @@ impl SendChain {
             SendChainState::Unset => {}
             SendChainState::Pending(p) | SendChainState::Live(p) => {
                 for w in p {
-                    w.volume.refs(refs);
+                    w.volume.watch.refs(refs);
                 }
             }
         }

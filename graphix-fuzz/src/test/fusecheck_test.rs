@@ -199,8 +199,8 @@ async fn strength_kind_drops_runtime_disagreements_and_keeps_compile_verdicts() 
 
     // Compile verdicts and construction timeouts are NOT dropped at
     // Strength::Kind; only runtime outcomes drop beside each other.
-    let ce_a = Outcome::CompileErr("a".to_string());
-    let ce_b = Outcome::CompileErr("b".to_string());
+    let ce_a = Outcome::CompileErr("a".into());
+    let ce_b = Outcome::CompileErr("b".into());
     let tc = Outcome::Timeout(Containment::Compile);
     assert!(!oracle.runtime_contained(Pair::Engine, &ce_a, &tr));
     assert!(!oracle.runtime_contained(Pair::Engine, &tr, &ce_a));

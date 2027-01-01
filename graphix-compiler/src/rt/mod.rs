@@ -398,6 +398,29 @@ enum Settle {
     Sources,
 }
 
+#[derive(Clone, Debug)]
+struct ProgramCompileErr {
+    debug: String,
+    build_only: bool,
+}
+
+impl ProgramCompileErr {
+    fn from_error(err: &anyhow::Error) -> Self {
+        Self {
+            debug: format!("{err:?}"),
+            build_only: crate::analysis::is_build_only_refusal(err),
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        if self.build_only {
+            crate::analysis::BuildOnlyRefusal::err(self.debug)
+        } else {
+            anyhow!("{}", self.debug)
+        }
+    }
+}
+
 enum ToGX {
     GetEnv {
         res: oneshot::Sender<Env>,
@@ -483,7 +506,8 @@ enum ToGX {
     /// Hand out the program compiled at construction, once. See
     /// [`GXHandle::program`].
     Program {
-        res: oneshot::Sender<(Option<Result<ProgramRoot, String>>, Env, usize)>,
+        res:
+            oneshot::Sender<(Option<Result<ProgramRoot, ProgramCompileErr>>, Env, usize)>,
     },
     /// Snapshot the compiler-env and runtime-ref registry sizes.
     EnvStats {
@@ -993,7 +1017,7 @@ impl GXHandle {
         let (root, env, fused) = self.exec(|res| ToGX::Program { res }).await?;
         match root {
             None => Ok(None),
-            Some(Err(e)) => Err(anyhow!("{e}")),
+            Some(Err(e)) => Err(e.into_anyhow()),
             Some(Ok(r)) => Ok(Some(CompRes {
                 exprs: smallvec![CompExp {
                     id: r.id,

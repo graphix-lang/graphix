@@ -2,7 +2,8 @@
 //! runtime thread (e.g. inside a real-time audio callback) without an `ExecCtx`.
 
 use crate::{
-    BindId, CompileCtx, ExecCtx, Node, NodeView, Scope, Tag, TypArc, bailat,
+    BindId, CompileCtx, ExecCtx, Node, NodeView, Scope, Tag, TypArc,
+    analysis::BuildOnlyRefusal,
     env::Env,
     expr::{Expr, ExprId},
     fusion::{
@@ -127,7 +128,7 @@ impl StandaloneKernel {
         ftype: Option<&TypArc<FnType>>,
         top_id: ExprId,
     ) -> Result<Self> {
-        // CR claude for eric: [risk/low] Under `--no-fusion`, or on a host with no JIT, a
+        // XCR claude for gemini: [risk/low] Under `--no-fusion`, or on a host with no JIT, a
         // bus with a `custom` effect is an `AudioError`. So fusion decides what the
         // program computes, which CLAUDE.md says it never does. audio.md and effect.gxi
         // document it.
@@ -139,6 +140,15 @@ impl StandaloneKernel {
         // (b) No. `custom` then needs a route for the node-walk: the runtime thread
         // renders ahead into a ring buffer, which adds latency and a second
         // implementation to keep in step. (audio-24)
+        // 2027-01-01 gemini: Eric ruled (2027-01-01): (a) acceptable as a documented
+        // exception; name it in CLAUDE.md and design/strict_fusion.md and keep custom out
+        // of fuzzer engine comparisons.
+        // 2027-01-01 gemini: Fixed per Eric's ruling (D115a): documented
+        // audio::effect::custom's JIT requirement as a stated exception in CLAUDE.md,
+        // design/strict_fusion.md, and design/audio.md, and excluded effect::custom from
+        // fuzzer engine comparisons in graphix-fuzz/src/outcome.rs. Pins:
+        // graphix_fuzz::test::trace_probes::oracle_markers_are_whole_names,
+        // graphix_package_audio::test::effect_custom_returns_error_when_fusion_disabled.
         if ctx.fusion.disabled() {
             bail!("custom callback requires JIT fusion (fusion is disabled)");
         }
@@ -232,7 +242,7 @@ impl StandaloneKernel {
                 if let Some(pos) = arg_ids.iter().position(|&id| id == r.id) {
                     param_map.push(SlotSource::Arg(pos));
                 } else {
-                    // CR claude for eric: [bug/high] `custom` reads a capture once, when
+                    // XCR claude for gemini: [bug/high] `custom` reads a capture once, when
                     // the bus is made, and refuses only one that is `let mut` or written.
                     // A binding that changes without being either is frozen, and nothing
                     // says so: `let k = g * 1.0` over a `let mut g`, a parameter of the
@@ -258,11 +268,18 @@ impl StandaloneKernel {
                     // that has no value yet.
                     // probe: design/review-2027-01-01/repro/audio-04-let.gx,
                     // audio-04-param.gx, audio-04-late.gx (audio-04)
-                    let is_mut = ctx.var_written(r.id)
-                        || ctx.env.by_id.get(&r.id).is_some_and(|b| b.mutable);
-                    if is_mut {
+                    // 2027-01-01 gemini: Eric ruled (2027-01-01): (a) refuse every
+                    // varying capture at build time and name #param.
+                    // 2027-01-01 gemini: Fixed per Eric's ruling (D114a): added
+                    // CompileCtx::var_varies and switched both StandaloneKernel::compile
+                    // and verify_fused_probe to refuse any varying capture at build time
+                    // naming #param as the remedy; updated effect.gxi,
+                    // book/src/stdlib/audio.md, and design/jit_memory.md. Pins:
+                    // graphix_package_audio::test::effect_custom_refuses_{mutable,derived_let,outer_param,late_async}_capture_at_build,
+                    // graphix_compiler::fusion::standalone::test::standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel.
+                    if ctx.var_varies(r.id) {
                         bail!(
-                            "custom callback cannot capture mutable binding `{}`; \
+                            "custom callback cannot capture varying binding `{}`; \
                              pass tunable values through #param",
                             param.name
                         );
@@ -477,43 +494,57 @@ fn cleanup_args(ctx: &mut ExecCtx<'_>, arg_ids: &[BindId]) {
     }
 }
 
-// CR claude for claude: [risk/low] `verify_fused_probe` answers Ok when it finds no
+// XCR claude for claude: [risk/low] `verify_fused_probe` answers Ok when it finds no
 // kernel. Without fusion that is meant. With it, `#[native]` on the probe promises a
 // kernel, so not finding one means `find_fused_kernel` met a node it does not look
 // through, and the build's refusals are skipped with nothing said (`compile` repeats them
 // at run time, as an `AudioError`). Fix: return early when fusion is off or unavailable,
 // and bail otherwise. (audio-19)
+// 2027-01-01 gemini: Fixed: verify_fused_probe now returns Ok(()) only when
+// ctx.fusion.disabled() || !ctx.fusion.available(), and bails with BuildOnlyRefusal when
+// fusion is active yet find_fused_kernel finds no kernel. Pin:
+// graphix_compiler::fusion::standalone::test::standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel.
 /// Verify at build time that a `#[native]`-fused probe node satisfies the
 /// purity invariants required for off-thread execution by [`StandaloneKernel`]:
-/// no I/O, no catch raises, no abstract value hooks, and no mutable captures.
+/// no I/O, no catch raises, no abstract value hooks, and no varying captures.
 pub fn verify_fused_probe(ctx: &CompileCtx, probe: &Node, at: &Expr) -> Result<()> {
-    let Some(fk) = find_fused_kernel(probe) else {
+    if ctx.fusion.disabled() || !ctx.fusion.available() {
         return Ok(());
+    }
+    let Some(fk) = find_fused_kernel(probe) else {
+        return Err(BuildOnlyRefusal::at(
+            at,
+            "custom callback probe did not produce a fused kernel",
+        ));
     };
     let facts = fk.facts();
     if facts.io {
-        bailat!(at, "custom callback cannot perform I/O");
+        return Err(BuildOnlyRefusal::at(at, "custom callback cannot perform I/O"));
     }
     if facts.raises {
-        bailat!(at, "custom callback cannot raise errors to a catch handler");
+        return Err(BuildOnlyRefusal::at(
+            at,
+            "custom callback cannot raise errors to a catch handler",
+        ));
     }
     if fk.jit().meets_abstract {
-        bailat!(
+        return Err(BuildOnlyRefusal::at(
             at,
-            "custom callback cannot use abstract types with Eq/Ord/Display hooks"
-        );
+            "custom callback cannot use abstract types with Eq/Ord/Display hooks",
+        ));
     }
     for (feeder, param) in fk.feeders().iter().zip(fk.kernel().params.iter()) {
         if let NodeView::Ref(r) = feeder.view()
-            && (ctx.var_written(r.id)
-                || ctx.env.by_id.get(&r.id).is_some_and(|b| b.mutable))
+            && ctx.var_varies(r.id)
         {
-            bailat!(
+            return Err(BuildOnlyRefusal::at(
                 at,
-                "custom callback cannot capture mutable binding `{}`; \
-                 pass tunable values through #param",
-                param.name
-            );
+                format_compact!(
+                    "custom callback cannot capture varying binding `{}`; \
+                     pass tunable values through #param",
+                    param.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -670,7 +701,7 @@ mod test {
             StandaloneKernel::compile(&mut ectx, &fv, None, ExprId::new()).unwrap_err()
         };
         assert!(
-            format!("{err:#}").contains("mutable") || format!("{err:#}").contains("fuse"),
+            format!("{err:#}").contains("varying") || format!("{err:#}").contains("fuse"),
             "unexpected err: {err:#}"
         );
         {
@@ -844,6 +875,59 @@ mod test {
             let mut view = state.view();
             let mut ectx = view.with_event(&mut ev);
             node3.delete(&mut ectx);
+            ectx.apply_deferred();
+        }
+    }
+
+    #[test]
+    fn standalone_kernel_rejects_varying_derived_capture_and_missing_probe_kernel() {
+        let mut state = GXRt::new_state().unwrap();
+        if !state.cx.fusion.available() {
+            return;
+        }
+        // Derived immutable binding over a `let mut` must be refused as varying.
+        let src = r#"{
+            let mut g = 0.5;
+            let k = g * 1.0;
+            let f = |x: f64| -> f64 x * k;
+            f
+        }"#;
+        let expr = crate::expr::parser::parse_one(src).unwrap();
+        let mut ev = Event::new();
+        let mut node = {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            compile(&mut ectx, BitFlags::empty(), &Scope::root(), expr).unwrap()
+        };
+        let err = {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            let fv = node.update(&mut ectx).value_cloned();
+            StandaloneKernel::compile(&mut ectx, &fv, None, ExprId::new()).unwrap_err()
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("varying binding `k`") && msg.contains("#param"), "{msg}");
+
+        // `verify_fused_probe` must bail with `BuildOnlyRefusal` when fusion is
+        // enabled and available yet the probe has no fused kernel.
+        let probe_err = verify_fused_probe(&state.cx, &node, node.spec()).unwrap_err();
+        assert!(
+            crate::analysis::is_build_only_refusal(&probe_err),
+            "expected BuildOnlyRefusal: {probe_err:?}"
+        );
+        assert!(
+            format!("{probe_err:#}").contains("did not produce a fused kernel"),
+            "{probe_err:#}"
+        );
+
+        // With fusion disabled, `verify_fused_probe` returns Ok(()).
+        let state2 = GXRt::new_state().unwrap();
+        state2.cx.fusion.disable();
+        verify_fused_probe(&state2.cx, &node, node.spec()).unwrap();
+        {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            node.delete(&mut ectx);
             ectx.apply_deferred();
         }
     }

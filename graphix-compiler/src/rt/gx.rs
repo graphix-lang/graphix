@@ -537,7 +537,7 @@ pub(super) struct GX {
     settle_waiters: Vec<(Settle, oneshot::Sender<()>)>,
     /// The program compiled or restored at construction; a compile
     /// failure is kept for the embedder to report, the runtime starts.
-    program: Option<Result<ProgramRoot, String>>,
+    program: Option<Result<ProgramRoot, super::ProgramCompileErr>>,
     /// The regions fused when the program's compile or restore ended.
     program_fused: usize,
     /// The registration was restored from an image, not compiled.
@@ -556,7 +556,7 @@ impl GX {
     /// The construction-time program's compile error, if it had one.
     pub(super) fn program_compiled(&self) -> Result<()> {
         match &self.program {
-            Some(Err(e)) => Err(anyhow!("{e}")),
+            Some(Err(e)) => Err(e.clone().into_anyhow()),
             Some(Ok(_)) | None => Ok(()),
         }
     }
@@ -686,7 +686,7 @@ impl GX {
                             tx.send(image.map(|image| ProgramImage { image, sources }));
                     }
                 }
-                Err(e) => t.program = Some(Err(format!("{e:?}"))),
+                Err(e) => t.program = Some(Err(super::ProgramCompileErr::from_error(&e))),
             }
         }
         t.program_fused = t.ctx.fusion.fused();
@@ -1434,8 +1434,10 @@ impl GX {
                 ToGX::Program { res } => {
                     let root = match self.program.take() {
                         Some(Ok(root)) => {
-                            self.program =
-                                Some(Err("the program was handed out already".into()));
+                            self.program = Some(Err(super::ProgramCompileErr {
+                                debug: "the program was handed out already".into(),
+                                build_only: false,
+                            }));
                             Some(Ok(root))
                         }
                         other => {

@@ -238,6 +238,12 @@ engine-independent.
   stays, narrowed to the regime where its rent is paid. The shell fuses
   every program, UIs included, unless `--no-fusion` is given
   (`CFlag::FusionDisabled`).
+- **Stated exception (`audio::effect::custom`)**: `StandaloneKernel`
+  (`fusion/standalone.rs`) compiles a pure callback to native code so it can
+  run directly on Kira's audio thread without an `ExecCtx` or the runtime
+  thread. Under `--no-fusion` or on a host without a JIT, attaching a bus with
+  a `custom` effect returns `` `AudioError `` instead of node-walking; the
+  differential fuzzer excludes `effect::custom` from engine comparisons.
 - **Admitting stateful builtins as fast fns with per-site memory:** a
   fast fn that remembers is a DynCall slot by another name — the same
   multiplicity questions return.

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-6e3e816d.js";
+            window.path_to_searchindex_js = "../searchindex-769b7af1.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-4bc638ab.js"></script>
@@ -520,9 +520,11 @@ val volume: fn(?#volume: &amp;f64) -&gt; Effect;
 /// structural and fixed when the bus is created.
 ///
 /// `process` is checked at build time as if inside `#[native]`: non-fusable
-/// callbacks, dynamic callees, I/O, catch raises, and mutable captures are
-/// refused at build time (`--expand` / startup). Under `--no-fusion`, attaching
-/// the bus returns `` `AudioError ``.
+/// callbacks, dynamic callees, I/O, catch raises, and varying captures are
+/// refused at build time (`--expand` / startup) — only constants, functions,
+/// and bindings computed only from those may be captured; pass varying or
+/// tunable values through `#param`. Under `--no-fusion`, attaching the bus
+/// returns `` `AudioError ``.
 val custom: fn&lt;
     'p: Concrete + NoFun,
     's: Concrete + NoFun
@@ -575,10 +577,11 @@ sample frame, on an <code>Engine</code>, <code>Track</code>, <code>Send</code>, 
 Pass per-sample DSP state through <code>#state</code> and live-tunable controls through
 <code>#param: &amp;...</code> (latched lock-free at the start of each audio block). <code>process</code>
 is checked at build time as if inside <code>#[native]</code> — non-fusable callbacks,
-dynamic callees, I/O, catch raises, and mutable captures are refused at build
-time (<code>--expand</code> / startup), and undecided or function-typed <code>#state</code>/<code>#param</code>
-values are refused at <code>--check</code> time. Under <code>--no-fusion</code>, attaching the bus
-returns <code>`AudioError</code>.</p>
+dynamic callees, I/O, catch raises, and varying captures are refused at build
+time (<code>--expand</code> / startup); only constants, functions, and bindings computed
+only from those may be captured (pass varying or tunable values through
+<code>#param</code>). Undecided or function-typed <code>#state</code>/<code>#param</code> values are refused at
+<code>--check</code> time. Under <code>--no-fusion</code>, attaching the bus returns <code>`AudioError</code>.</p>
 <pre><code class="language-graphix">let eng = audio::open(#backend: `Mock(u32:44100), null)$;
 let mut cutoff = 800.0;
 let lowpass = audio::effect::custom(

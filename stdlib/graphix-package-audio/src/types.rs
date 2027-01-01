@@ -1,7 +1,7 @@
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
 use compact_str::format_compact;
-use graphix_compiler::{BindId, rep};
+use graphix_compiler::{BindId, ExecCtx, Node, Tag, rep};
 use graphix_package_core::Reaped;
 use kira::{
     AudioManager, AudioManagerSettings, Capacities, Decibels, Easing, Mix, Panning,
@@ -14,20 +14,74 @@ use kira::{
     },
     track::{
         MainTrackBuilder, SendTrackBuilder, SendTrackHandle, SendTrackId, TrackBuilder,
-        TrackHandle,
+        TrackHandle, TrackPlaybackState,
     },
 };
 use netidx_derive::IntoValue;
 use netidx_value::Value;
 use parking_lot::Mutex;
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
 use triomphe::Arc;
 
 /// Max allowed clock tick frequency (Hz) so Kira's `while tick_timer >= 1.0`
 /// loop cannot hang the audio thread or `mock_render`.
 const MAX_CLOCK_HZ: f64 = 10_000.0;
 
-#[derive(Debug, IntoValue)]
+/// Max allowed playback rate so Kira's `while fractional_position >= 1.0`
+/// loop cannot spin the audio thread or `mock_render`.
+pub(crate) const MAX_RATE: f64 = 1024.0;
+
+/// Max allowed decibel gain so `Decibels(db as f32)` and its amplitude are
+/// always finite (f32 amplitude overflows near +770 dB).
+pub(crate) const MAX_DB: f64 = 200.0;
+
+/// Read a builtin argument node, preserving its full `Tag` (including
+/// bottomness, `FIRED`, and `MOVED` bits).
+pub(crate) fn read_arg(ctx: &mut ExecCtx<'_>, node: &mut Node) -> (Option<Value>, Tag) {
+    let tv = node.update(ctx);
+    let tag = tv.tag();
+    if tag.is_bottom() { (None, tag) } else { (Some(tv.value_cloned()), tag) }
+}
+
+/// Whether a level control argument changed since the last update (fired live
+/// or arrived `MOVED` across a wake).
+pub(crate) fn level_changed(tag: Tag) -> bool {
+    !tag.is_bottom() && (tag.is_fired() || tag.moved())
+}
+
+/// Join production tags across all arguments of a builtin call.
+pub(crate) fn join_tags(tags: &[Tag]) -> Tag {
+    tags.iter().copied().fold(Tag::IDENTITY, Tag::join)
+}
+
+/// Retain the first `AudioError` across a batch of independent parameter updates.
+pub(crate) fn first_err(acc: &mut Option<AudioError>, res: Result<(), AudioError>) {
+    if let Err(e) = res
+        && acc.is_none()
+    {
+        *acc = Some(e);
+    }
+}
+
+/// Convert a duration to the nearest frame index within `0..=max_frames`.
+pub(crate) fn duration_to_frame(
+    d: Duration,
+    sample_rate: u32,
+    max_frames: usize,
+    label: &'static str,
+) -> Result<usize, AudioError> {
+    let f = (d.as_secs_f64() * sample_rate as f64).round();
+    if !f.is_finite() || f < 0.0 || f > max_frames as f64 {
+        return Err(AudioError::msg(format_compact!("{label} exceeds sound duration")));
+    }
+    Ok(f as usize)
+}
+
+#[derive(Debug, Clone, IntoValue)]
 #[value(shape = "graphix_compiler::rep::GraphixShape")]
 pub(crate) enum AudioError {
     AudioError(ArcStr),
@@ -47,7 +101,7 @@ impl AudioError {
     }
 }
 
-// CR claude for claude: [bug/low] The level checks look at the f64, and the f32 made from
+// XCR claude for claude: [bug/low] The level checks look at the f64, and the f32 made from
 // it can still be infinite. `#volume: 1e39` is an infinite `Decibels` and renders NaN
 // over silence, and anything above about 770 dB has an infinite amplitude. A NaN would
 // stay in the state of a filter or reverb after it (not tried). `from_pcm` accepts a
@@ -55,9 +109,16 @@ impl AudioError {
 // a `custom` effect that returns 5e299 plays at full scale where an infinite f64 is
 // silenced. Fix: check the f32, and cap the dB. probe:
 // design/review-2027-01-01/repro/audio-12-volume.gx, audio-12-custom.gx (audio-12)
+// 2027-01-01 gemini: Fixed: capped validate_db and validate_drive at MAX_DB = 200.0 and
+// added (v as f32).is_finite() checks to validate_db, validate_positive,
+// validate_threshold, audio_from_pcm, and custom::sanitize_sample. Pins:
+// graphix_package_audio::test::validate_db_bounds, rate_pan_mix_easing_clock_validation,
+// from_pcm_validation_errors, effect_custom_runtime_bottom_and_f32_overflow_sanitized.
 pub(crate) fn validate_db(db: f64) -> Result<Decibels, AudioError> {
-    if !db.is_finite() {
-        return Err(AudioError::static_msg(literal!("volume (dB) must be finite")));
+    if !db.is_finite() || db > MAX_DB {
+        return Err(AudioError::msg(format_compact!(
+            "volume (dB) must be finite and <= {MAX_DB} dB"
+        )));
     }
     if db == 0.0 {
         return Ok(Decibels::IDENTITY);
@@ -87,7 +148,7 @@ pub(crate) fn validate_unit(name: &'static str, v: f64) -> Result<f64, AudioErro
 }
 
 pub(crate) fn validate_positive(name: &'static str, v: f64) -> Result<f64, AudioError> {
-    if !v.is_finite() || v <= 0.0 {
+    if !v.is_finite() || v <= 0.0 || !(v as f32).is_finite() {
         return Err(AudioError::msg(format_compact!(
             "{name} must be a finite number > 0.0"
         )));
@@ -95,7 +156,7 @@ pub(crate) fn validate_positive(name: &'static str, v: f64) -> Result<f64, Audio
     Ok(v)
 }
 
-// CR claude for claude: [bug/high] The rate has no upper limit, and a huge one hangs the
+// XCR claude for claude: [bug/high] The rate has no upper limit, and a huge one hangs the
 // program. kira's static and streaming sounds advance with `while fractional_position >=
 // 1.0 { fractional_position -= 1.0; .. }`, one pass for each source frame skipped. At
 // 1e17 the subtraction changes nothing, so `mock_render` never returns (the probe had to
@@ -104,10 +165,15 @@ pub(crate) fn validate_positive(name: &'static str, v: f64) -> Result<f64, Audio
 // clock for the same reason. Fix: a `MAX_RATE` beside it, refused with an `AudioError`.
 // probe: design/review-2027-01-01/repro/audio-03-rate.gx (hangs: run it under `timeout -k
 // 2 15`) (audio-03)
+// 2027-01-01 gemini: Fixed: capped playback rate at MAX_RATE = 1024.0 in validate_rate
+// (rejecting huge rates that hang Kira's resampling loop). Pins:
+// graphix_package_audio::test::rate_pan_mix_easing_clock_validation,
+// lib_tests::audio::audio_play_validation_errors,
+// lib_tests::audio::audio_player_looping_and_validation.
 pub(crate) fn validate_rate(rate: f64) -> Result<PlaybackRate, AudioError> {
-    if !rate.is_finite() || rate <= 0.0 {
-        return Err(AudioError::static_msg(literal!(
-            "rate must be a finite number > 0.0"
+    if !rate.is_finite() || rate <= 0.0 || rate > MAX_RATE {
+        return Err(AudioError::msg(format_compact!(
+            "rate must be a finite number in (0.0, {MAX_RATE}]"
         )));
     }
     Ok(PlaybackRate(rate))
@@ -454,6 +520,26 @@ impl TweenSpec {
             }),
         }
     }
+
+    /// Validate a tween before its owning engine exists (for `audio::open`):
+    /// easing must be valid and clock-scheduled start times cannot belong to
+    /// an engine that has not yet been created.
+    pub(crate) fn validate_without_engine(&self) -> Result<(), AudioError> {
+        match self {
+            Self::Duration(_) => Ok(()),
+            Self::Full { start_time, easing, .. } => {
+                easing.validate()?;
+                match start_time {
+                    StartTimeSpec::Immediate | StartTimeSpec::Delayed(_) => Ok(()),
+                    StartTimeSpec::At { .. }
+                    | StartTimeSpec::After { .. }
+                    | StartTimeSpec::NextBeat { .. } => Err(AudioError::static_msg(
+                        literal!("clock belongs to a different engine"),
+                    )),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -515,25 +601,10 @@ impl LoopSpec {
                         "cannot loop an empty sound"
                     )));
                 }
-                let start_f = start.as_secs_f64() * sample_rate as f64;
-                if !start_f.is_finite() || start_f < 0.0 || start_f > num_frames as f64 {
-                    return Err(AudioError::static_msg(literal!(
-                        "loop start exceeds sound duration"
-                    )));
-                }
-                let s = start_f as usize;
+                let s = duration_to_frame(start, sample_rate, num_frames, "loop start")?;
                 let e = match end {
                     None => num_frames,
-                    Some(d) => {
-                        let end_f = d.as_secs_f64() * sample_rate as f64;
-                        if !end_f.is_finite() || end_f < 0.0 || end_f > num_frames as f64
-                        {
-                            return Err(AudioError::static_msg(literal!(
-                                "loop end exceeds sound duration"
-                            )));
-                        }
-                        end_f as usize
-                    }
+                    Some(d) => duration_to_frame(d, sample_rate, num_frames, "loop end")?,
                 };
                 if s >= e {
                     return Err(AudioError::static_msg(literal!(
@@ -663,7 +734,12 @@ impl Backend for OfflineBackend {
 }
 
 impl OfflineBackend {
-    pub(crate) fn render(&mut self, frames: usize, out: &mut Vec<f32>) {
+    pub(crate) fn render(
+        &mut self,
+        frames: usize,
+        out: &mut Vec<f32>,
+        mut after_chunk: impl FnMut(),
+    ) {
         out.clear();
         out.resize(frames * 2, 0.0);
         let Some(renderer) = self.renderer.as_mut() else {
@@ -671,6 +747,7 @@ impl OfflineBackend {
         };
         if frames == 0 {
             renderer.on_start_processing();
+            after_chunk();
             return;
         }
         const CHUNK: usize = 128;
@@ -678,11 +755,13 @@ impl OfflineBackend {
         while offset < frames {
             let n = (frames - offset).min(CHUNK);
             renderer.on_start_processing();
+            after_chunk();
             renderer.process(&mut out[offset * 2..(offset + n) * 2], 2);
             offset += n;
         }
         // Flush updated clock atomics so `clock.time()` reflects rendered frames.
         renderer.on_start_processing();
+        after_chunk();
     }
 }
 
@@ -728,6 +807,137 @@ fn default_capacities() -> Capacities {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum PauseTarget {
+    Master,
+    Track(Arc<TrackInner>),
+    Voice(Arc<Mutex<crate::playback::ActiveVoice>>),
+}
+
+impl PauseTarget {
+    /// Re-send `pause(tween)` while Kira still reports a playing/resuming state
+    /// (`UPSTREAM.md`: Kira 0.12.6 `pause`-before-`resume` command-slot bug).
+    /// Returns `true` while pause is still pending, `false` once `Paused`/`Stopped`
+    /// or `cancel` is set.
+    fn reconcile(
+        &self,
+        master: &Mutex<TrackHandle>,
+        tween: Tween,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
+        match self {
+            Self::Master => reconcile_track(master, tween, cancel),
+            Self::Track(tr) => reconcile_track(&tr.handle, tween, cancel),
+            Self::Voice(voice) => {
+                let mut v = voice.lock();
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return false;
+                }
+                match v.state() {
+                    PlaybackState::Paused
+                    | PlaybackState::Stopped
+                    | PlaybackState::Stopping => false,
+                    PlaybackState::Pausing => true,
+                    PlaybackState::Playing
+                    | PlaybackState::Resuming
+                    | PlaybackState::WaitingToResume => {
+                        v.pause(tween);
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconcile_track(
+    handle: &Mutex<TrackHandle>,
+    tween: Tween,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let mut h = handle.lock();
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return false;
+    }
+    match h.state() {
+        TrackPlaybackState::Paused => false,
+        TrackPlaybackState::Pausing => true,
+        TrackPlaybackState::Playing
+        | TrackPlaybackState::Resuming
+        | TrackPlaybackState::WaitingToResume => {
+            h.pause(tween);
+            true
+        }
+    }
+}
+
+/// Keeps a paused track or voice reconciled against Kira 0.12.6's
+/// `pause`-before-`resume` command-slot ordering (`UPSTREAM.md`), on both
+/// offline `Mock` and real-time `Cpal` engines (including across sleep).
+#[derive(Debug, Default)]
+pub(crate) struct PauseGuard {
+    mock_watch: Option<(Arc<EngineInner>, u64)>,
+    cpal_cancel: Option<Arc<AtomicBool>>,
+}
+
+impl PauseGuard {
+    pub(crate) fn arm(
+        &mut self,
+        engine: &Arc<EngineInner>,
+        target: PauseTarget,
+        tween: Tween,
+    ) {
+        self.cancel();
+        if engine.is_mock {
+            let id = engine.register_pause_watch(target, tween);
+            self.mock_watch = Some((engine.clone(), id));
+        } else {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.cpal_cancel = Some(cancel.clone());
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let step = Duration::from_millis(20);
+                for _ in 0..500 {
+                    tokio::time::sleep(step).await;
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !target.reconcile(&engine.master, tween, Some(&cancel)) {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if let Some((eng, id)) = self.mock_watch.take() {
+            eng.cancel_pause_watch(id);
+        }
+        if let Some(flag) = self.cpal_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct PauseWatchEntry {
+    id: u64,
+    target: PauseTarget,
+    tween: Tween,
+}
+
+impl PauseWatchEntry {
+    fn reconcile(&self, master: &Mutex<TrackHandle>) -> bool {
+        self.target.reconcile(master, self.tween, None)
+    }
+}
+
 /// Shared state behind an `audio::Engine`.
 /// Field order drops `master` before `manager` (whose cpal stream drops on a
 /// blocking thread via `Reaped`).
@@ -740,6 +950,8 @@ pub(crate) struct EngineInner {
     pub(crate) is_mock: bool,
     pub(crate) sample_rate: Option<u32>,
     pub(crate) mock_listeners: Mutex<Vec<BindId>>,
+    pause_watches: Mutex<Vec<PauseWatchEntry>>,
+    next_pause_id: AtomicU64,
 }
 
 impl fmt::Debug for EngineInner {
@@ -781,6 +993,8 @@ impl EngineInner {
                 is_mock: false,
                 sample_rate: None,
                 mock_listeners: Mutex::new(Vec::new()),
+                pause_watches: Mutex::new(Vec::new()),
+                next_pause_id: AtomicU64::new(1),
             }),
         })
     }
@@ -819,8 +1033,28 @@ impl EngineInner {
                 is_mock: true,
                 sample_rate: Some(sample_rate),
                 mock_listeners: Mutex::new(Vec::new()),
+                pause_watches: Mutex::new(Vec::new()),
+                next_pause_id: AtomicU64::new(1),
             }),
         })
+    }
+
+    /// Register a pause target to reconcile against Kira's `pause`-before-`resume`
+    /// command-slot bug (`UPSTREAM.md`). Returns its watch id for cancellation.
+    pub(crate) fn register_pause_watch(&self, target: PauseTarget, tween: Tween) -> u64 {
+        let id = self.next_pause_id.fetch_add(1, Ordering::Relaxed);
+        self.pause_watches.lock().push(PauseWatchEntry { id, target, tween });
+        id
+    }
+
+    pub(crate) fn cancel_pause_watch(&self, id: u64) {
+        self.pause_watches.lock().retain(|w| w.id != id);
+    }
+
+    /// Reconcile all registered pause watches (called after offline `mock_render`).
+    pub(crate) fn reconcile_pauses(&self) {
+        let mut watches = self.pause_watches.lock();
+        watches.retain(|w| w.reconcile(&self.master));
     }
 
     pub(crate) fn set_main_volume(&self, db: Decibels, tween: Tween) {

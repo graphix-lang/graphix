@@ -1,4 +1,5 @@
 use super::{
+    BuildOnlyRefusal,
     call_graph::{StaticCallGraph, collect_static_graph_of},
     is_dynamic_module,
     region::{
@@ -868,10 +869,10 @@ pub(crate) fn check_parallel(spec: &Expr, node: &Node, ctx: &CompileCtx) -> Resu
             return Ok(());
         }
         let Some((i, why)) = first else {
-            crate::bailat!(
+            return Err(BuildOnlyRefusal::at(
                 spec,
-                "#[parallel] has nothing to run in parallel: one statement"
-            )
+                "#[parallel] has nothing to run in parallel: one statement",
+            ));
         };
         let reason: CompactString = match why {
             RunBreak::Reads(Some(id)) => {
@@ -894,11 +895,13 @@ pub(crate) fn check_parallel(spec: &Expr, node: &Node, ctx: &CompileCtx) -> Resu
             RunBreak::Module => "is, or follows, a module, trait or impl".into(),
             RunBreak::Catch => "is a catch, which runs after what it covers".into(),
         };
-        crate::bailat!(
+        return Err(BuildOnlyRefusal::at(
             spec,
-            "#[parallel] has nothing to run in parallel: statement {} {reason}",
-            i + 1
-        )
+            format_compact!(
+                "#[parallel] has nothing to run in parallel: statement {} {reason}",
+                i + 1
+            ),
+        ));
     }
     let mut forks = false;
     fusion::for_each_node(target, &mut |n| {
@@ -917,7 +920,10 @@ pub(crate) fn check_parallel(spec: &Expr, node: &Node, ctx: &CompileCtx) -> Resu
             }
     });
     if !forks {
-        crate::bailat!(spec, "#[parallel] has nothing to run in parallel")
+        return Err(BuildOnlyRefusal::at(
+            spec,
+            "#[parallel] has nothing to run in parallel",
+        ));
     }
     Ok(())
 }

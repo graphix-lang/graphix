@@ -1,5 +1,7 @@
 use crate::{
-    CompileCtx, Effect, ExecCtx, Refs, Scope, TagValue, TypArc, TypSlice, arg, env,
+    CompileCtx, Effect, ExecCtx, Refs, Scope, TagValue, TypArc, TypSlice,
+    analysis::BuildOnlyRefusal,
+    arg, env,
     env::KeptView,
     expr::{Attr, Expr, ExprId},
     fusion::{
@@ -756,10 +758,12 @@ impl Attribute for Native {
                 let _ = write!(reasons, "\n  - the node-walk computes `{spec}`");
             }
         }
-        crate::bailat!(
+        Err(BuildOnlyRefusal::at(
             node.spec(),
-            "#[native] expression did not fully fuse to native code:{reasons}"
-        );
+            format_compact!(
+                "#[native] expression did not fully fuse to native code:{reasons}"
+            ),
+        ))
     }
 }
 

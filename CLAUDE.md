@@ -86,7 +86,11 @@ cargo run --bin graphix -- --expand file.gx # build too: #[native] and other bui
 - **The node-walk (`node/*.rs`) is the canonical evaluator**; fusion compiles
   pure sync subtrees to native code. A fusion bug may lose fusion, never give
   a wrong answer. When the two disagree, judge both against the intended
-  semantics (`strict_fusion.md`, `distributed_jit.md`).
+  semantics (`strict_fusion.md`, `distributed_jit.md`). The one stated
+  exception is `audio::effect::custom`, whose callback runs directly on the
+  real-time audio thread (where the node-walk cannot run) and therefore
+  requires the JIT, returning `` `AudioError `` under `--no-fusion` or when no
+  JIT is available.
 - Forked evaluation, walk pruning, a warm image start and an attached
   debugger never change what a program computes (`parallel_eval.md`,
   `walk_pruning.md`, `program_image.md`, `debugger.md`).

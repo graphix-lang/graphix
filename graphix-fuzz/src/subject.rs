@@ -647,7 +647,7 @@ async fn drive_inner(
         None => step_or_timeout!(
             program_result(ctx),
             Ok(c) => c,
-            Err(e) => return (Outcome::CompileErr(format!("{e:?}")), None)
+            Err(e) => return (Outcome::CompileErr(crate::outcome::CompileErr::from_error(&e)), None)
         ),
     };
     // dropping it deletes the program's node
@@ -950,7 +950,7 @@ pub(crate) async fn run_subject(
     let RunOpts { stats, activations, watch_progress, watched } = opts;
     let subj = match Subject::parse(code, "test") {
         Ok(s) => s,
-        Err(e) => return SubjectRun::failed(Outcome::CompileErr(e)),
+        Err(e) => return SubjectRun::failed(Outcome::CompileErr(e.into())),
     };
     let program = Some(subj.program());
     let (registration, program, program_image, image_rx) = match image {

@@ -289,7 +289,7 @@ impl PersistentRt {
                 let _ = self.ctx.rt.trace_stop();
                 let (after, settled) = self.settle_after_delete(false).await;
                 return (
-                    Outcome::CompileErr(format!("{e:?}")),
+                    Outcome::CompileErr(crate::outcome::CompileErr::from_error(&e)),
                     after,
                     resumed && settled,
                 );

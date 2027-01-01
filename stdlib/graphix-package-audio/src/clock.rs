@@ -1,17 +1,17 @@
 use crate::types::{
-    ClockInner, ClockSpeedSpec, ClockStateSpec, ClockTimeVal, ClockValue, EngineValue,
-    TweenSpec,
+    AudioError, ClockInner, ClockSpeedSpec, ClockStateSpec, ClockTimeVal, ClockValue,
+    EngineValue, TweenSpec, join_tags, level_changed, read_arg,
 };
 use anyhow::Result;
 use graphix_compiler::{
-    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue,
+    Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, Tag, TagValue,
     effects::Effect,
     expr::ExprId,
     image::{self, ImageBuf},
     node::WakeBit,
     typ::FnType,
 };
-use graphix_package_core::{RtVar, seam_arg};
+use graphix_package_core::RtVar;
 use netidx_core::pack::PackError;
 use netidx_value::Value;
 use parking_lot::Mutex;
@@ -23,6 +23,7 @@ pub(crate) struct ClockNode {
     engine: Option<EngineValue>,
     clock: Option<ClockValue>,
     pending_create: bool,
+    out_is_err: bool,
     speed: Option<ClockSpeedSpec>,
     state: Option<ClockStateSpec>,
     fade: Option<TweenSpec>,
@@ -35,6 +36,7 @@ impl ClockNode {
             engine: None,
             clock: None,
             pending_create: false,
+            out_is_err: false,
             speed: None,
             state: None,
             fade: None,
@@ -89,10 +91,10 @@ impl Apply for ClockNode {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_clock::index as a;
-        let (speed_v, speed_tag) = seam_arg(ctx, &mut from[a::speed]);
-        let (state_v, state_tag) = seam_arg(ctx, &mut from[a::state]);
-        let (fade_v, fade_tag) = seam_arg(ctx, &mut from[a::fade]);
-        let (eng_v, eng_tag) = seam_arg(ctx, &mut from[a::engine]);
+        let (speed_v, speed_tag) = read_arg(ctx, &mut from[a::speed]);
+        let (state_v, state_tag) = read_arg(ctx, &mut from[a::state]);
+        let (fade_v, fade_tag) = read_arg(ctx, &mut from[a::fade]);
+        let (eng_v, eng_tag) = read_arg(ctx, &mut from[a::engine]);
 
         if let Some(v) = &speed_v {
             self.speed = ClockSpeedSpec::from_value(v);
@@ -104,15 +106,26 @@ impl Apply for ClockNode {
             self.fade = TweenSpec::from_value(v);
         }
 
-        let Some(eng) = eng_v.as_ref().and_then(|v| match v {
+        let eng = eng_v.as_ref().and_then(|v| match v {
             Value::Abstract(a) => a.downcast_ref::<EngineValue>().cloned(),
             _ => None,
-        }) else {
-            return if eng_tag.is_bottom() {
-                self.out.set_bottom_as(eng_tag)
-            } else {
-                self.out.ride()
-            };
+        });
+        if let Some(e) = &eng
+            && self.engine.as_ref().is_some_and(|prev| prev != e)
+        {
+            self.clock = None;
+            self.out_is_err = false;
+            self.pending_create = true;
+            self.engine = Some(e.clone());
+        }
+
+        let all_tag = join_tags(&[speed_tag, state_tag, fade_tag, eng_tag]);
+        if all_tag.is_bottom() {
+            return self.out.set_bottom_as(all_tag);
+        }
+
+        let Some(eng) = eng else {
+            return self.out.ride();
         };
 
         let same_engine = self.engine.as_ref().is_some_and(|e| e == &eng);
@@ -121,30 +134,38 @@ impl Apply for ClockNode {
         if need_create {
             if !same_engine {
                 self.clock = None;
+                self.out_is_err = false;
                 self.pending_create = true;
             }
-            if eng_tag.is_fired()
-                || speed_tag.is_fired()
-                || state_tag.is_fired()
-                || fade_tag.is_fired()
+            if level_changed(eng_tag)
+                || level_changed(speed_tag)
+                || level_changed(state_tag)
+                || level_changed(fade_tag)
             {
                 self.pending_create = true;
             }
             if !self.pending_create {
                 return self.out.ride();
             }
-            let (Some(speed_spec), Some(state_spec), Some(_fade)) =
+            let (Some(speed_spec), Some(state_spec), Some(fade_spec)) =
                 (self.speed, self.state, self.fade.as_ref())
             else {
                 return self.out.ride();
             };
             self.pending_create = false;
             self.engine = Some(eng.clone());
-            let tag = eng_tag.join(speed_tag).join(state_tag).join(fade_tag).or_fired();
+            let tag = all_tag.or_fired();
             let speed = match speed_spec.validate() {
                 Ok(s) => s,
-                Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
+                Err(e) => {
+                    self.out_is_err = true;
+                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                }
             };
+            if let Err(e) = fade_spec.resolve(&eng.inner) {
+                self.out_is_err = true;
+                return self.out.set(TagValue::tagged(e.into_error(), tag));
+            }
             match eng.inner.add_clock(speed) {
                 Ok(handle) => {
                     let id = handle.id();
@@ -159,39 +180,66 @@ impl Apply for ClockNode {
                         Self::apply_state(&cv, state_spec);
                     }
                     self.clock = Some(cv.clone());
+                    self.out_is_err = false;
                     return self.out.set(TagValue::tagged(Value::from(cv), tag));
                 }
-                Err(e) => return self.out.set(TagValue::tagged(e.into_error(), tag)),
+                Err(e) => {
+                    self.out_is_err = true;
+                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                }
             }
         }
 
         if let Some(cv) = &self.clock {
-            if speed_tag.is_fired()
+            let mut err: Option<(AudioError, Tag)> = None;
+            let mut record = |e: AudioError, t: Tag| {
+                if err.is_none() {
+                    err = Some((e, t));
+                }
+            };
+            let fade_spec =
+                self.fade.as_ref().unwrap_or(&TweenSpec::Duration(Duration::ZERO));
+            if level_changed(fade_tag)
+                && let Err(e) = fade_spec.resolve(&eng.inner)
+            {
+                record(e, fade_tag);
+            }
+            if level_changed(speed_tag)
                 && let Some(speed_spec) = self.speed
             {
-                let speed = match speed_spec.validate() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return self.out.set(TagValue::tagged(e.into_error(), speed_tag));
-                    }
-                };
-                let tween = match self
-                    .fade
-                    .as_ref()
-                    .unwrap_or(&TweenSpec::Duration(Duration::ZERO))
-                    .resolve(&eng.inner)
+                match speed_spec
+                    .validate()
+                    .and_then(|s| Ok((s, fade_spec.resolve(&eng.inner)?)))
                 {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return self.out.set(TagValue::tagged(e.into_error(), speed_tag));
-                    }
-                };
-                cv.inner.handle.lock().set_speed(speed, tween);
+                    Ok((speed, tween)) => cv.inner.handle.lock().set_speed(speed, tween),
+                    Err(e) => record(e, speed_tag),
+                }
             }
-            if state_tag.is_fired()
+            if level_changed(state_tag)
                 && let Some(state_spec) = self.state
             {
                 Self::apply_state(cv, state_spec);
+            }
+            if let Some((e, t)) = err {
+                self.out_is_err = true;
+                return self.out.set(TagValue::tagged(e.into_error(), t.or_fired()));
+            }
+            let all_valid = self.speed.is_some_and(|s| s.validate().is_ok())
+                && fade_spec.resolve(&eng.inner).is_ok();
+            if self.out_is_err {
+                if all_valid {
+                    self.out_is_err = false;
+                    return self.out.set(TagValue::tagged(
+                        Value::from(cv.clone()),
+                        all_tag.or_fired(),
+                    ));
+                }
+                return self.out.ride();
+            }
+            if self.out.tag().is_bottom() {
+                return self
+                    .out
+                    .set(TagValue::tagged(Value::from(cv.clone()), all_tag.firing()));
             }
             if eng_tag.is_fired() {
                 return self.out.set(TagValue::tagged(Value::from(cv.clone()), eng_tag));
@@ -203,6 +251,7 @@ impl Apply for ClockNode {
 
     fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.pending_create = false;
+        self.out_is_err = false;
         self.clock = None;
         self.engine = None;
     }
@@ -211,6 +260,7 @@ impl Apply for ClockNode {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.pending_create = false;
+        self.out_is_err = false;
         self.clock = None;
         self.engine = None;
         self.out = TagValue::phantom();
@@ -266,12 +316,12 @@ impl Apply for ClockTimeNode {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_clock_time::index as a;
-        let (clk_v, clk_tag) = seam_arg(ctx, &mut from[a::clock]);
-        let (_trig_v, trig_tag) = seam_arg(ctx, &mut from[a::trigger]);
-
-        if trig_tag.is_bottom() {
+        let (clk_v, clk_tag) = read_arg(ctx, &mut from[a::clock]);
+        let (_trig_v, trig_tag) = read_arg(ctx, &mut from[a::trigger]);
+        let all_tag = clk_tag.join(trig_tag);
+        if all_tag.is_bottom() {
             self.pending = false;
-            return self.out.set_bottom_as(trig_tag);
+            return self.out.set_bottom_as(all_tag);
         }
         if trig_tag.is_fired() {
             self.pending = true;
@@ -283,15 +333,10 @@ impl Apply for ClockTimeNode {
             Value::Abstract(a) => a.downcast_ref::<ClockValue>(),
             _ => None,
         }) else {
-            return if clk_tag.is_bottom() {
-                self.out.set_bottom_as(clk_tag)
-            } else {
-                self.out.ride()
-            };
+            return self.out.ride();
         };
         self.pending = false;
-        let tag = trig_tag.join(clk_tag).or_fired();
-        self.out.set(TagValue::tagged(Value::from(clock.time_val()), tag))
+        self.out.set(TagValue::tagged(Value::from(clock.time_val()), all_tag.or_fired()))
     }
 
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {
@@ -410,11 +455,19 @@ impl Apply for ClockTicksNode {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_clock_ticks::index as a;
         let woke = self.slept.take();
-        let (poll_v, poll_tag) = seam_arg(ctx, &mut from[a::poll]);
-        let (clk_v, clk_tag) = seam_arg(ctx, &mut from[a::clock]);
+        let (poll_v, poll_tag) = read_arg(ctx, &mut from[a::poll]);
+        let (clk_v, clk_tag) = read_arg(ctx, &mut from[a::clock]);
 
         if let Some(Value::Duration(d)) = poll_v {
             self.poll = (*d).max(MIN_POLL_INTERVAL);
+        }
+
+        let all_tag = poll_tag.join(clk_tag);
+        if all_tag.is_bottom() {
+            if clk_tag.is_bottom() {
+                self.detach(ctx);
+            }
+            return self.out.set_bottom_as(all_tag);
         }
 
         let next_clock = clk_v.as_ref().and_then(|v| match v {
@@ -424,11 +477,7 @@ impl Apply for ClockTicksNode {
 
         let Some(next_clock) = next_clock else {
             self.detach(ctx);
-            return if clk_tag.is_bottom() {
-                self.out.set_bottom_as(clk_tag)
-            } else {
-                self.out.ride()
-            };
+            return self.out.ride();
         };
 
         let same_clock = self.clock.as_ref().is_some_and(|c| c == &next_clock);
@@ -450,7 +499,7 @@ impl Apply for ClockTicksNode {
                 c.inner.engine.register_mock_listener(self.poll_var.id);
             }
             self.arm(ctx);
-        } else if poll_tag.is_fired() {
+        } else if level_changed(poll_tag) {
             self.arm(ctx);
         }
 

@@ -85,7 +85,7 @@ and drops the entry. `Jit::relocate` never moves it, and the generation's
 `CodeOwner` (along with every constant owned by the wrapper `BodyRecord` tree)
 stays alive until the last `StandaloneKernel` using it drops. Pure-record
 validation rejects `KernelConst::IoSite`, `KernelConst::QopSite`, abstract
-value hooks (`meets_abstract`), and mutable captures before pinning.
+value hooks (`meets_abstract`), and varying captures before pinning.
 
 Pin: `graphix-compiler/src/fusion/standalone.rs`
 (`standalone_kernel_runs_off_thread_and_survives_relocation`).

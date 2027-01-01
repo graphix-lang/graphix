@@ -60,7 +60,7 @@ pub(crate) async fn check_pin(prog: &str, timeout: Duration) -> CheckOutcome {
         let sess = match repl_fuzz::ReplSession::parse(prog) {
             Ok(s) => s,
             Err(e) => {
-                let o = Outcome::CompileErr(e);
+                let o = Outcome::CompileErr(e.into());
                 return CheckOutcome::Diverge(Divergence {
                     code: prog.to_string(),
                     reference: o.clone(),
@@ -76,8 +76,10 @@ pub(crate) async fn check_pin(prog: &str, timeout: Duration) -> CheckOutcome {
             }
             Ok(Some(f)) => CheckOutcome::Diverge(Divergence {
                 code: prog.to_string(),
-                reference: Outcome::CompileErr(format!("repl step {} agreed", f.step)),
-                tested: Outcome::CompileErr(f.render()),
+                reference: Outcome::CompileErr(
+                    format!("repl step {} agreed", f.step).into(),
+                ),
+                tested: Outcome::CompileErr(f.render().into()),
                 tier: OracleTier::Exact,
                 pair: Pair::Repl,
             }),
@@ -187,7 +189,7 @@ async fn unparsed(prog: &str, rec: &Recorded, timeout: Duration) -> Option<Diver
     let Recorded { verdict: Verdict::Rejected, .. } = rec else { return None };
     let e =
         check_only(prog, timeout).await.err().filter(|e| e.contains("Parse error"))?;
-    let o = Outcome::CompileErr(e);
+    let o = Outcome::CompileErr(e.into());
     Some(Divergence {
         code: prog.to_string(),
         reference: o.clone(),

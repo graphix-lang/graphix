@@ -201,15 +201,20 @@ fn crash_claims_tell_causes_apart() {
 /// in another program, is one.
 #[test]
 fn check_findings_key_on_what_the_build_refused() {
-    let refused = |code: &str, cause: &str| Divergence {
+    let refused = |code: &str, cause: &str| {
+        Divergence {
         code: code.to_string(),
         reference: Outcome::Checked,
-        tested: Outcome::CompileErr(format!(
-            "in program\n\nCaused by:\n    0: at: line: 1, column: 3, in: {code}\n    \
+        tested: Outcome::CompileErr(
+            format!(
+                "in program\n\nCaused by:\n    0: at: line: 1, column: 3, in: {code}\n    \
                  1: {cause}"
-        )),
+            )
+            .into(),
+        ),
         tier: OracleTier::Exact,
         pair: Pair::Check,
+    }
     };
     let instance = "an instance at fn(a: '_8360: unbound) -> _ of a definition typed X";
     let a = finding_key(&refused("f(1)", instance));
@@ -256,6 +261,10 @@ fn oracle_markers_are_whole_names() {
         "let a = 1; // a \"quote\nrand::rand(#start: 0, #end: 10, #clock: a)";
     assert_eq!(oracle_tier(comment_quote), OracleTier::Excluded);
     assert_eq!(oracle_tier("let a = 1; // rand::rand()\na"), OracleTier::Exact);
+    assert_eq!(
+        oracle_tier("audio::effect::custom(|s, _, l, r, _| (s, l, r))"),
+        OracleTier::Excluded
+    );
 }
 
 /// A session pair's labels name its mode, route and session, the

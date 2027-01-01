@@ -1,4 +1,7 @@
-use crate::{ref_watch::ref_cell, types::AudioError};
+use crate::{
+    ref_watch::ref_cell,
+    types::{AudioError, read_arg},
+};
 use anyhow::{Result, bail};
 use arcstr::literal;
 use compact_str::format_compact;
@@ -12,11 +15,11 @@ use graphix_compiler::{
     rep,
     typ::{FnType, Type, ZonkMemo},
 };
-use graphix_package_core::seam_arg;
 use kira::{Frame, effect::EffectBuilder, info::Info};
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use triomphe::Arc;
 
 #[derive(Debug)]
@@ -168,11 +171,11 @@ impl Apply for CustomEffectNode {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_effect_custom::index as a;
         let _ = from[a::probe].update(ctx);
-        let (state_v, state_tag) = seam_arg(ctx, &mut from[a::state]);
-        let (param_v, param_tag) = seam_arg(ctx, &mut from[a::param]);
-        let (proc_v, proc_tag) = seam_arg(ctx, &mut from[a::process]);
+        let (state_v, state_tag) = read_arg(ctx, &mut from[a::state]);
+        let (param_v, param_tag) = read_arg(ctx, &mut from[a::param]);
+        let (proc_v, proc_tag) = read_arg(ctx, &mut from[a::process]);
 
-        let any_bottom = state_v.is_none() || param_v.is_none() || proc_v.is_none();
+        let tag = state_tag.join(param_tag).join(proc_tag);
         if let Some(v) = state_v {
             self.state = Some(v);
         }
@@ -182,11 +185,10 @@ impl Apply for CustomEffectNode {
         if let Some(v) = proc_v {
             self.process = Some(v);
         }
-        let tag = state_tag.join(param_tag).join(proc_tag);
-        if any_bottom {
+        if tag.is_bottom() {
             return self.out.set_bottom_as(tag);
         }
-        if !tag.is_fired() {
+        if !tag.is_fired() && !tag.moved() && !self.out.tag().is_bottom() {
             return self.out.ride();
         }
         let (Some(init_state), Some(param_v), Some(process)) =
@@ -230,14 +232,96 @@ fn extract_fn_arg_type(env: &Env, ft: &FnType, idx: usize) -> Option<TypArc<FnTy
     }
 }
 
+const FAULT_NONE: u8 = 0;
+const FAULT_BAD_SHAPE: u8 = 1;
+const FAULT_ABORTED: u8 = 2;
+const FAULT_PANICKED: u8 = 3;
+const FAULT_ABI_MISMATCH: u8 = 4;
+
+#[derive(Debug, Default)]
+struct ParamSlots {
+    pending: Option<Value>,
+    retired: Option<Value>,
+}
+
+#[derive(Debug, Default)]
+struct CustomShared {
+    inbox: Mutex<ParamSlots>,
+    saw_bottom: AtomicBool,
+    logged_bottom: AtomicBool,
+    fault: AtomicU8,
+    logged_fault: AtomicBool,
+}
+
+impl CustomShared {
+    fn fault_message(code: u8) -> Option<arcstr::ArcStr> {
+        match code {
+            FAULT_BAD_SHAPE => Some(literal!(
+                "audio::effect::custom: callback returned unexpected shape; silencing effect"
+            )),
+            FAULT_ABORTED => Some(literal!(
+                "audio::effect::custom: kernel execution aborted; silencing effect"
+            )),
+            FAULT_PANICKED => {
+                Some(literal!("audio::effect::custom: kernel panicked; silencing effect"))
+            }
+            FAULT_ABI_MISMATCH => Some(literal!(
+                "audio::effect::custom: kernel ABI mismatch; silencing effect"
+            )),
+            _ => None,
+        }
+    }
+
+    fn drain_retired(&self) {
+        let retired = self.inbox.lock().retired.take();
+        drop(retired);
+    }
+
+    fn poll_maintenance(&self) -> Result<(), AudioError> {
+        self.drain_retired();
+        if self.saw_bottom.swap(false, Ordering::AcqRel)
+            && !self.logged_bottom.swap(true, Ordering::AcqRel)
+        {
+            log::error!(
+                target: graphix_compiler::FAILURE_TARGET,
+                "audio::effect::custom: callback produced bottom; outputting silence"
+            );
+        }
+        let code = self.fault.load(Ordering::Acquire);
+        if code != FAULT_NONE
+            && !self.logged_fault.swap(true, Ordering::AcqRel)
+            && let Some(msg) = Self::fault_message(code)
+        {
+            log::error!(target: graphix_compiler::FAILURE_TARGET, "{msg}");
+            return Err(AudioError::static_msg(msg));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CustomEffectHandle {
-    inbox: Arc<Mutex<Option<Value>>>,
+    shared: Arc<CustomShared>,
 }
 
 impl CustomEffectHandle {
     pub(crate) fn set_param(&self, value: Value) {
-        *self.inbox.lock() = Some(value);
+        let (old_pending, old_retired) = {
+            let mut slots = self.shared.inbox.lock();
+            (slots.pending.replace(value), slots.retired.take())
+        };
+        drop(old_pending);
+        drop(old_retired);
+    }
+
+    pub(crate) fn poll_maintenance(&self) -> Result<(), AudioError> {
+        self.shared.poll_maintenance()
+    }
+}
+
+impl Drop for CustomEffectHandle {
+    fn drop(&mut self) {
+        let _ = self.shared.poll_maintenance();
     }
 }
 
@@ -265,20 +349,26 @@ impl CustomEffectBuilder {
     }
 }
 
-impl EffectBuilder for CustomEffectBuilder {
-    type Handle = CustomEffectHandle;
-
-    fn build(self) -> (Box<dyn kira::effect::Effect>, Self::Handle) {
-        let inbox = Arc::new(Mutex::new(None));
-        let handle = CustomEffectHandle { inbox: inbox.clone() };
+impl CustomEffectBuilder {
+    fn build_parts(self) -> (KiraCustomEffect, CustomEffectHandle) {
+        let shared = Arc::new(CustomShared::default());
+        let handle = CustomEffectHandle { shared: shared.clone() };
         let effect = KiraCustomEffect {
             kernel: self.kernel,
             state: self.init_state,
             param: self.init_param,
-            inbox,
+            shared,
             disabled: false,
-            logged_bottom: false,
         };
+        (effect, handle)
+    }
+}
+
+impl EffectBuilder for CustomEffectBuilder {
+    type Handle = CustomEffectHandle;
+
+    fn build(self) -> (Box<dyn kira::effect::Effect>, Self::Handle) {
+        let (effect, handle) = self.build_parts();
         (Box::new(effect), handle)
     }
 }
@@ -287,33 +377,17 @@ struct KiraCustomEffect {
     kernel: StandaloneKernel,
     state: Value,
     param: Value,
-    inbox: Arc<Mutex<Option<Value>>>,
+    shared: Arc<CustomShared>,
     disabled: bool,
-    logged_bottom: bool,
 }
 
 fn sanitize_sample(x: f64) -> f32 {
-    if x.is_finite() { x as f32 } else { 0.0 }
+    let f = x as f32;
+    if f.is_finite() { f } else { 0.0 }
 }
 
-// CR claude for claude: [risk/low] Three things here can stall the audio thread.
-// `on_start_processing` drops the old param, whose free may be large; each frame's result
-// is a tuple `Value`, built and dropped; and `log::error!` runs here, whose sink may lock
-// or write. Throughput is fine: a one-pole filter costs about 13 ms for each second of 48
-// kHz audio (quick profile). Fix: hand the old param back through the inbox for the
-// runtime to drop, and report a failure through a flag the node polls, which would also
-// let the program see it as an `AudioError`. (audio-18)
-impl kira::effect::Effect for KiraCustomEffect {
-    fn on_start_processing(&mut self) {
-        // Never block the real-time audio thread; pick up contested writes on the next block.
-        if let Some(mut guard) = self.inbox.try_lock()
-            && let Some(next) = guard.take()
-        {
-            self.param = next;
-        }
-    }
-
-    fn process(&mut self, input: &mut [Frame], dt: f64, _info: &Info) {
+impl KiraCustomEffect {
+    fn process_frames(&mut self, input: &mut [Frame], dt: f64) {
         if self.disabled {
             input.fill(Frame::ZERO);
             return;
@@ -322,7 +396,7 @@ impl kira::effect::Effect for KiraCustomEffect {
         let state = &mut self.state;
         let param = &self.param;
         let disabled = &mut self.disabled;
-        let logged_bottom = &mut self.logged_bottom;
+        let shared = &self.shared;
         self.kernel.with_batch(|runner| {
             for i in 0..input.len() {
                 let l_val = Value::F64(input[i].left as f64);
@@ -337,35 +411,131 @@ impl kira::effect::Effect for KiraCustomEffect {
                                 Frame::new(sanitize_sample(*ol), sanitize_sample(*or));
                         } else {
                             *disabled = true;
-                            log::error!(
-                                target: graphix_compiler::FAILURE_TARGET,
-                                "audio::effect::custom: callback returned unexpected shape; silencing effect"
-                            );
+                            shared.fault.store(FAULT_BAD_SHAPE, Ordering::Release);
                             input[i..].fill(Frame::ZERO);
                             break;
                         }
                     }
                     Err(StandaloneError::Bottom) => {
-                        if !*logged_bottom {
-                            *logged_bottom = true;
-                            log::error!(
-                                target: graphix_compiler::FAILURE_TARGET,
-                                "audio::effect::custom: callback produced bottom; outputting silence"
-                            );
-                        }
+                        shared.saw_bottom.store(true, Ordering::Release);
                         input[i] = Frame::ZERO;
                     }
                     Err(e) => {
                         *disabled = true;
-                        log::error!(
-                            target: graphix_compiler::FAILURE_TARGET,
-                            "audio::effect::custom: {e}; silencing effect"
-                        );
+                        let code = match e {
+                            StandaloneError::Aborted => FAULT_ABORTED,
+                            StandaloneError::Panicked => FAULT_PANICKED,
+                            StandaloneError::AbiMismatch(_) => FAULT_ABI_MISMATCH,
+                            StandaloneError::Bottom => unreachable!(),
+                        };
+                        shared.fault.store(code, Ordering::Release);
                         input[i..].fill(Frame::ZERO);
                         break;
                     }
                 }
             }
         });
+    }
+}
+
+// XCR claude for claude: [risk/low] Three things here can stall the audio thread.
+// `on_start_processing` drops the old param, whose free may be large; each frame's result
+// is a tuple `Value`, built and dropped; and `log::error!` runs here, whose sink may lock
+// or write. Throughput is fine: a one-pole filter costs about 13 ms for each second of 48
+// kHz audio (quick profile). Fix: hand the old param back through the inbox for the
+// runtime to drop, and report a failure through a flag the node polls, which would also
+// let the program see it as an `AudioError`. (audio-18)
+// 2027-01-01 gemini: Fixed: CustomShared now swaps the old #param into a retired slot
+// drained on the Graphix runtime thread (never dropping Value on the audio thread) and
+// reports bottoms and fatal faults via atomic flags polled by
+// CustomEffectHandle::poll_maintenance (never calling log::error! on the audio thread,
+// surfacing fatal faults as AudioError). Pin:
+// graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults.
+impl kira::effect::Effect for KiraCustomEffect {
+    fn on_start_processing(&mut self) {
+        // Never block or drop a param on the real-time audio thread: wait until
+        // the runtime thread has drained `retired` before swapping in `pending`.
+        if let Some(mut guard) = self.shared.inbox.try_lock()
+            && guard.retired.is_none()
+            && let Some(next) = guard.pending.take()
+        {
+            let old = std::mem::replace(&mut self.param, next);
+            guard.retired = Some(old);
+        }
+    }
+
+    fn process(&mut self, input: &mut [Frame], dt: f64, _info: &Info) {
+        self.process_frames(input, dt);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use graphix_compiler::{Event, Scope, compile, expr::ExprId, rt::GXRt};
+    use kira::effect::Effect as KiraEffect;
+
+    #[test]
+    fn custom_effect_retires_old_param_off_audio_thread_and_polls_faults() {
+        let mut state = GXRt::new_state().unwrap();
+        if !state.cx.fusion.available() {
+            return;
+        }
+        let expr = graphix_compiler::expr::parser::parse_one(
+            "|s: f64, p: i64, l: f64, r: f64, _: f64| -> (f64, f64, f64) {
+                let k = cast<f64>(10 / p)$ * 0.1;
+                (s, l * k, r * k)
+            }",
+        )
+        .unwrap();
+        let mut ev = Event::new();
+        let mut node = {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            compile(&mut ectx, Default::default(), &Scope::root(), expr).unwrap()
+        };
+        let kernel = {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            let fv = node.update(&mut ectx).value_cloned();
+            StandaloneKernel::compile(&mut ectx, &fv, None, ExprId::new()).unwrap()
+        };
+        let builder = CustomEffectBuilder {
+            kernel,
+            init_state: Value::F64(0.0),
+            init_param: Value::I64(2),
+        };
+        let (mut effect, handle) = builder.build_parts();
+
+        // Update param: audio thread swaps old param into `retired` without dropping it.
+        handle.set_param(Value::I64(0));
+        effect.on_start_processing();
+        assert_eq!(handle.shared.inbox.lock().retired, Some(Value::I64(2)));
+        // Runtime maintenance drains and drops the retired param.
+        handle.poll_maintenance().unwrap();
+        assert_eq!(handle.shared.inbox.lock().retired, None);
+
+        // With p=0, callback bottoms -> audio thread sets saw_bottom and outputs silence.
+        let mut buf = [Frame::new(0.8, -0.4); 4];
+        effect.process_frames(&mut buf, 0.001);
+        assert_eq!(buf, [Frame::ZERO; 4]);
+        assert!(handle.shared.saw_bottom.load(Ordering::Acquire));
+        handle.poll_maintenance().unwrap();
+        assert!(!handle.shared.saw_bottom.load(Ordering::Acquire));
+        assert!(handle.shared.logged_bottom.load(Ordering::Acquire));
+
+        // Simulate a fatal fault: reported once as AudioError on poll_maintenance.
+        handle.shared.fault.store(FAULT_BAD_SHAPE, Ordering::Release);
+        assert!(handle.poll_maintenance().is_err());
+        assert!(handle.poll_maintenance().is_ok());
+
+        drop(effect);
+        drop(handle);
+        {
+            let mut view = state.view();
+            let mut ectx = view.with_event(&mut ev);
+            node.delete(&mut ectx);
+            ectx.apply_deferred();
+        }
     }
 }

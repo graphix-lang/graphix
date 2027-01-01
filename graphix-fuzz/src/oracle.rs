@@ -1132,7 +1132,7 @@ impl<'a> Oracle<'a> {
         else {
             return None;
         };
-        if graphix_compiler::analysis::build_only_refusal(e) {
+        if e.build_only {
             return None;
         }
         if run_log() {
@@ -1511,9 +1511,12 @@ impl<'a> Oracle<'a> {
         let verdict = self.verdict();
         let (a, b) = Pair::Engine.runs().expect("a comparison");
         let why = match (verdict, self.get(a), self.get(b)) {
-            (Verdict::Rejected, Outcome::CompileErr(e) | Outcome::RuntimeErr(e), _) => {
-                Some(tm_error_head(e).replace('\t', " "))
-            }
+            (
+                Verdict::Rejected,
+                Outcome::CompileErr(crate::outcome::CompileErr { msg: e, .. })
+                | Outcome::RuntimeErr(e),
+                _,
+            ) => Some(tm_error_head(e).replace('\t', " ")),
             (Verdict::Contained, Outcome::Timeout(ca), Outcome::Timeout(cb)) => {
                 Some(format!("{ca:?}/{cb:?}"))
             }

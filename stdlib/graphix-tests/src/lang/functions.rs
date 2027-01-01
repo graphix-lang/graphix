@@ -9108,3 +9108,24 @@ run!(
     prints("[i64:1, i64:2, i64:-1, i64:-1, i64:3, i64:4, i64:5, i64:6]");
     FuseExpect::Jit
 );
+
+run!(
+    recursive_functions_called_through_data_match_across_engines,
+    r#"{
+        #[tail_recursive]
+        let rec sum = |n: i64, acc: i64| -> i64
+            select n { 0 => acc, n => sum(n - 1, acc + n) };
+        let rec fib = |n: i64| -> i64
+            select n { 0 => 0, 1 => 1, n => fib(n - 1) + fib(n - 2) };
+        let rec ticks = |n: i64| -> i64
+            select n { 0 => count(n), n => ticks(n - 1) + count(n) };
+        let fs = [sum, |n: i64, acc: i64| -> i64 acc - n];
+        let gs = [fib, ticks];
+        let step = array::iter([(0, 6), (0, 7), (1, 7), (1, 3), (0, 5)]);
+        let (which, x) = step;
+        let out = (fs[which]$(x, 0), gs[which]$(x), gs[1]$(x));
+        array::group(out, |n, _| n == 5)
+    }"#,
+    prints("[[i64:21, i64:8, i64:7], [i64:28, i64:13, i64:14], [i64:-7, i64:8, i64:22], [i64:-3, i64:7, i64:13], [i64:15, i64:5, i64:21]]");
+    FuseExpect::None
+);

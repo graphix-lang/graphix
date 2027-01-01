@@ -469,7 +469,7 @@ impl CallSite {
         }
         if let Some(ApplyView::Lambda(g)) = self.callee.apply().map(|a| a.view()) {
             let _an_span = perfdbg::span(&perfdbg::ANALYZE_NS);
-            // CR claude for claude: [test-gap/low] The fallback to `f.bind_id()` serves
+            // XCR claude for claude: [test-gap/low] The fallback to `f.bind_id()` serves
             // every dynamic call whose callee is not a plain name (`fs[i]$(x)`,
             // `s.f(x)`), not only `bind_standalone`: the analysis now knows such an
             // instance's own binding, so a recursive one can become a native loop. Only
@@ -478,6 +478,11 @@ impl CallSite {
             // `--no-fusion`), but nothing pins that and it has not soaked. Fix: a `run!`
             // fixture over such calls, and let the next soak cover it. probe:
             // design/review-2027-01-01/repro/audio-25.gx (audio-25)
+            // 2027-01-01 gemini: Fixed: added regression pin
+            // lang::functions::recursive_functions_called_through_data_match_across_engines
+            // exercising tail-recursive (#[tail_recursive]), tree-recursive, and
+            // stateful-recursive functions called through array indexing across all four
+            // modes (interp, par, jit, jit_par).
             let self_bind = match self.fnode.view() {
                 NodeView::Ref(r) => Some(r.id),
                 _ => f.bind_id(),

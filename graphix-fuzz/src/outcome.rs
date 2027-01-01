@@ -2,7 +2,50 @@ use crate::{callable, oracle::Pair, trace};
 use graphix_compiler::typ::Naked;
 use netidx_value::Value;
 use poolshark::local::LPooled;
-use std::fmt;
+use std::{fmt, ops::Deref};
+
+/// A compile failure captured for oracle comparison, preserving whether the
+/// compiler marked it as a build-only refusal (`BuildOnlyRefusal`).
+#[derive(Debug, Clone)]
+pub struct CompileErr {
+    pub msg: String,
+    pub build_only: bool,
+}
+
+impl CompileErr {
+    pub fn from_error(err: &anyhow::Error) -> Self {
+        Self {
+            msg: format!("{err:?}"),
+            build_only: graphix_compiler::analysis::is_build_only_refusal(err),
+        }
+    }
+}
+
+impl From<String> for CompileErr {
+    fn from(msg: String) -> Self {
+        Self { msg, build_only: false }
+    }
+}
+
+impl From<&str> for CompileErr {
+    fn from(msg: &str) -> Self {
+        Self { msg: msg.to_string(), build_only: false }
+    }
+}
+
+impl Deref for CompileErr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.msg
+    }
+}
+
+impl fmt::Display for CompileErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
 
 /// How a `callable-v1` program's dispatch epochs are delivered (see
 /// [`callable::CallSpec`]). Programs with no callable header behave
@@ -25,7 +68,7 @@ pub enum Outcome {
     /// trace — agreement, resolved instantly at quiescence.
     Trace(trace::Trace),
     /// Did not compile (parse / typecheck error).
-    CompileErr(String),
+    CompileErr(CompileErr),
     /// Runtime error / the runtime died before producing a result.
     RuntimeErr(String),
     /// The runtime could not start because the OS refused a thread or memory:
@@ -396,6 +439,7 @@ pub fn oracle_tier(code: &str) -> OracleTier {
         "::server_addr",
         "::local_addr",
         "::peer_addr",
+        "effect::custom",
     ];
     if excluded.iter().any(|m| mentions(code, m)) {
         return OracleTier::Excluded;
