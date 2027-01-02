@@ -27,7 +27,7 @@ use graphix_compiler::{
     expr::{ExprId, ModPath},
     image::{self, ImageBuf},
     rep,
-    rt::{CompExp, GXBatch, GXHandle, Ref, TRef, keep_equal},
+    rt::{CompExp, GXBatch, GXHandle, ReconcilePlan, Ref, TRef},
     typ::FnType,
 };
 use graphix_package::{CustomDisplay, Ended, Stop};
@@ -45,10 +45,7 @@ use netidx_core::pack::{Pack, PackError};
 use netidx_derive::{FromValue, IntoValue};
 use paragraph::ParagraphW;
 use parking_lot::Mutex;
-use poolshark::{
-    global::{GPooled, Pool},
-    local::LPooled,
-};
+use poolshark::{global::GPooled, local::LPooled};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Alignment, Direction, Flex, Rect},
@@ -68,7 +65,6 @@ use std::{
     ops::ControlFlow,
     pin::{Pin, pin},
     sync::{
-        LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -512,8 +508,6 @@ impl TuiW {
     }
 }
 
-static BATCH_VALUES: LazyLock<Pool<Vec<Value>>> = LazyLock::new(|| Pool::new(32, 4096));
-
 fn compile_list_in<T>(
     b: &mut GXBatch<'_>,
     v: Value,
@@ -532,26 +526,17 @@ fn compile_list_in<T>(
 async fn reconcile_batch<T, F>(
     gx: &GXHandle,
     old: &mut Vec<(Value, T)>,
-    mut items: LPooled<Vec<Value>>,
+    items: LPooled<Vec<Value>>,
     mut compile: F,
 ) -> Result<()>
 where
     T: Send + 'static,
     F: FnMut(&mut GXBatch<'_>, Value) -> Result<T> + Send + 'static,
 {
-    let mut kept =
-        keep_equal(old.iter().enumerate().map(|(i, (v, _))| (v.clone(), i)), &items);
-    let mut to_compile = BATCH_VALUES.take();
-    for (v, k) in items.iter().zip(kept.iter()) {
-        if k.is_none() {
-            to_compile.push(v.clone());
-        }
-    }
-    let mut fresh: Option<GPooled<Vec<T>>> = if to_compile.is_empty() {
-        None
-    } else {
-        Some(
-            gx.with_batch(move |b| {
+    let plan = ReconcilePlan::new(old, items);
+    if let Some(mut to_compile) = plan.fresh_pooled() {
+        let mut fresh = gx
+            .with_batch(move |b| {
                 let mut out: GPooled<Vec<T>> = GPooled::take();
                 out.reserve(to_compile.len());
                 for v in to_compile.drain(..) {
@@ -559,19 +544,11 @@ where
                 }
                 Ok::<_, anyhow::Error>(out)
             })
-            .await??,
-        )
-    };
-    let mut fresh = fresh.iter_mut().flat_map(|v| v.drain(..));
-    let mut slots: LPooled<Vec<Option<T>>> =
-        old.drain(..).map(|(_, t)| Some(t)).collect();
-    old.extend(items.drain(..).zip(kept.drain(..)).map(|(v, at)| {
-        let t = match at {
-            Some(i) => slots[i].take().expect("each kept item is used once"),
-            None => fresh.next().expect("each fresh item has a result"),
-        };
-        (v, t)
-    }));
+            .await??;
+        plan.apply(old, fresh.drain(..));
+    } else {
+        plan.apply(old, []);
+    }
     Ok(())
 }
 

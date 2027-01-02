@@ -1,6 +1,5 @@
 use super::{
-    BATCH_VALUES, DirectionV, FlexV, SizeReport, TuiW, TuiWidget, compile_in,
-    update_children,
+    DirectionV, FlexV, SizeReport, TuiW, TuiWidget, compile_in, update_children,
     validate::{Dim, Index, Offset, Percent},
 };
 use anyhow::{Context, Result};
@@ -8,7 +7,7 @@ use async_trait::async_trait;
 use graphix_compiler::{
     BindId,
     expr::ExprId,
-    rt::{GXBatch, GXHandle, Ref, keep_equal},
+    rt::{GXBatch, GXHandle, ReconcilePlan, Ref},
 };
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
@@ -20,8 +19,10 @@ use ratatui::{
 use std::sync::LazyLock;
 
 static FRESH_CHILDREN: LazyLock<Pool<Vec<TuiW>>> = LazyLock::new(|| Pool::new(32, 4096));
-static SIZE_IDS: LazyLock<Pool<Vec<BindId>>> = LazyLock::new(|| Pool::new(32, 4096));
-static SIZE_REFS: LazyLock<Pool<Vec<Ref>>> = LazyLock::new(|| Pool::new(32, 4096));
+static SIZE_IDS: LazyLock<Pool<Vec<(usize, BindId)>>> =
+    LazyLock::new(|| Pool::new(32, 4096));
+static SIZE_REFS: LazyLock<Pool<Vec<(usize, Ref)>>> =
+    LazyLock::new(|| Pool::new(32, 4096));
 
 #[derive(Clone, Copy)]
 pub(super) struct ConstraintV(pub Constraint);
@@ -129,73 +130,71 @@ impl LayoutW {
     async fn set_children(&mut self, v: Value) -> Result<()> {
         self.children_ref.last = None;
         let children: LPooled<Vec<ChildV>> = v.clone().cast_to()?;
-        let mut tuis: LPooled<Vec<Value>> =
+        let tuis: LPooled<Vec<Value>> =
             children.iter().map(|c| c.child.clone()).collect();
-        let mut kept = keep_equal(
-            self.children.iter().enumerate().map(|(i, (v, _))| (v.clone(), i)),
-            &tuis,
-        );
-        let mut to_compile = BATCH_VALUES.take();
+        let plan = ReconcilePlan::new(&self.children, tuis);
+        let mut to_compile = plan.fresh_pooled();
         let mut size_ids = SIZE_IDS.take();
-        for (c, k) in children.iter().zip(kept.iter()) {
+        for (idx, (c, k)) in children.iter().zip(plan.kept()).enumerate() {
             let cur_bid = k.and_then(|i| self.children[i].1.size.bid());
-            if k.is_none() {
-                to_compile.push(c.child.clone());
-            }
             if cur_bid != c.size
                 && let Some(id) = c.size
             {
-                size_ids.push(id);
+                size_ids.push((idx, id));
             }
         }
-        let (mut fresh, mut size_refs) = if to_compile.is_empty() && size_ids.is_empty() {
+        let (fresh, mut size_refs) = if to_compile.is_none() && size_ids.is_empty() {
             (None, None)
         } else {
-            let (fresh, size_refs) = self
-                .gx
+            self.gx
                 .with_batch(move |b| {
-                    let mut fresh = FRESH_CHILDREN.take();
-                    fresh.reserve(to_compile.len());
-                    for v in to_compile.drain(..) {
-                        fresh.push(compile_in(b, v).context("compiling child")?);
-                    }
-                    let mut size_refs = SIZE_REFS.take();
-                    size_refs.reserve(size_ids.len());
-                    for id in size_ids.drain(..) {
-                        size_refs.push(b.compile_ref(id)?);
-                    }
+                    let fresh = match to_compile.as_mut() {
+                        None => None,
+                        Some(vals) => {
+                            let mut out = FRESH_CHILDREN.take();
+                            out.reserve(vals.len());
+                            for v in vals.drain(..) {
+                                out.push(compile_in(b, v).context("compiling child")?);
+                            }
+                            Some(out)
+                        }
+                    };
+                    let size_refs = if size_ids.is_empty() {
+                        None
+                    } else {
+                        let mut out = SIZE_REFS.take();
+                        out.reserve(size_ids.len());
+                        for (idx, id) in size_ids.drain(..) {
+                            out.push((idx, b.compile_ref(id)?));
+                        }
+                        Some(out)
+                    };
                     Ok::<_, anyhow::Error>((fresh, size_refs))
                 })
-                .await??;
-            (Some(fresh), Some(size_refs))
+                .await??
         };
-        let mut fresh = fresh.iter_mut().flat_map(|v| v.drain(..));
-        let mut size_refs = size_refs.iter_mut().flat_map(|v| v.drain(..));
-        let mut slots: LPooled<Vec<Option<Slot>>> =
-            self.children.drain(..).map(|(_, s)| Some(s)).collect();
-        self.children.extend(
-            tuis.drain(..).zip(kept.drain(..)).zip(children.iter()).map(
-                |((v, at), c)| {
-                    let mut slot = match at {
-                        Some(i) => slots[i].take().expect("each kept item is used once"),
-                        None => Slot {
-                            size: SizeReport::none(),
-                            constraint: Constraint::Min(0),
-                            child: fresh.next().expect("each fresh item has a result"),
-                        },
-                    };
-                    slot.constraint = c.constraint.0;
-                    if slot.size.bid() != c.size {
-                        slot.size.set_ref(
-                            c.size.map(|_| {
-                                size_refs.next().expect("each new size has a ref")
-                            }),
-                        );
-                    }
-                    (v, slot)
-                },
+        match fresh {
+            Some(mut fresh) => plan.apply(
+                &mut self.children,
+                fresh.drain(..).map(|child| Slot {
+                    size: SizeReport::none(),
+                    constraint: Constraint::Min(0),
+                    child,
+                }),
             ),
-        );
+            None => plan.apply(&mut self.children, []),
+        }
+        for ((_, slot), c) in self.children.iter_mut().zip(children.iter()) {
+            slot.constraint = c.constraint.0;
+            if c.size.is_none() && slot.size.bid().is_some() {
+                slot.size.set_ref(None);
+            }
+        }
+        if let Some(size_refs) = size_refs.as_mut() {
+            for (idx, r) in size_refs.drain(..) {
+                self.children[idx].1.size.set_ref(Some(r));
+            }
+        }
         self.children_ref.last = Some(v);
         Ok(())
     }

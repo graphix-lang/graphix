@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
-    BindId, CFlag, Scope,
+    BindId, CFlag, CustomBuiltinType, Scope,
     expr::ModPath,
     node::genn,
-    prune::Reader,
+    prune::{BoundaryRef, Reader},
     rt::{GXConfig, GXEvent, GXHandle, GXRt},
     typ::Type,
 };
@@ -297,6 +297,86 @@ async fn wake_readers_and_notify_skip_parked_roots() -> Result<()> {
         .await?;
     assert!(!parked_only_live, "parked-only reader must not count as live");
     assert!(!scheduled_after_notify, "notify_set must skip parked roots");
+
+    // Exercise `GX::wake_readers` via `GX::deliver_custom`: a synthetic custom
+    // variable watched by both a live root and the parked root must mark the
+    // live boundary and skip the parked boundary.
+    let live_boundary = BoundaryRef::new(None);
+    let parked_boundary = BoundaryRef::new(None);
+    let live_root = _m.exprs.last().context("no module expr")?.id;
+    let synthetic_custom = BindId::new();
+    let (cycle_before, parked_root) = gx
+        .with_ctx({
+            let live_b = live_boundary.clone();
+            let parked_b = parked_boundary.clone();
+            move |ctx| {
+                let parked_root =
+                    *ctx.rt.parked_roots.iter().next().expect("one parked root");
+                let before = ctx.rt.cycle();
+                ctx.rt.ref_var(
+                    synthetic_custom,
+                    Reader {
+                        root: live_root,
+                        boundary: Some(live_b),
+                        late: true,
+                        read: None,
+                    },
+                );
+                ctx.rt.ref_var(
+                    synthetic_custom,
+                    Reader {
+                        root: parked_root,
+                        boundary: Some(parked_b),
+                        late: true,
+                        read: None,
+                    },
+                );
+                ctx.rt.spawn(async move {
+                    (
+                        synthetic_custom,
+                        Box::new(Value::Null) as Box<dyn CustomBuiltinType>,
+                    )
+                });
+                (before, parked_root)
+            }
+        })
+        .await?;
+    gx.wait_idle().await?;
+    let cycle_after = gx
+        .with_ctx({
+            let live_b = live_boundary.clone();
+            let parked_b = parked_boundary.clone();
+            move |ctx| {
+                ctx.rt.unref_var(
+                    synthetic_custom,
+                    Reader {
+                        root: live_root,
+                        boundary: Some(live_b),
+                        late: true,
+                        read: None,
+                    },
+                );
+                ctx.rt.unref_var(
+                    synthetic_custom,
+                    Reader {
+                        root: parked_root,
+                        boundary: Some(parked_b),
+                        late: true,
+                        read: None,
+                    },
+                );
+                ctx.rt.cycle()
+            }
+        })
+        .await?;
+    assert!(
+        (cycle_before..=cycle_after).any(|c| live_boundary.marked(c)),
+        "GX::wake_readers must mark live readers on custom delivery"
+    );
+    assert!(
+        !(cycle_before..=cycle_after).any(|c| parked_boundary.marked(c)),
+        "GX::wake_readers must skip parked roots on custom delivery"
+    );
 
     // Reviving picks up the latest capture value (3) without re-firing mount 0's arg (5).
     let c2 = gx.compile_callable(fv).await?;

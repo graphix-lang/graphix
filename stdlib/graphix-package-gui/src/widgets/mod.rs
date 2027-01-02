@@ -4,21 +4,17 @@ use compact_str::CompactString;
 use graphix_compiler::{
     expr::ExprId,
     rep,
-    rt::{Callable, CallableId, GXBatch, GXHandle, Ref, keep_equal, reconcile_sync},
+    rt::{Callable, CallableId, GXBatch, GXHandle, ReconcilePlan, Ref, reconcile_sync},
 };
 use graphix_types::stack::ensure_sufficient;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
-use poolshark::{
-    global::{GPooled, Pool},
-    local::LPooled,
-};
+use poolshark::{global::GPooled, local::LPooled};
 use serde_derive::{Deserialize, Serialize};
 use std::{
     future::Future,
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     pin::Pin,
-    sync::LazyLock,
 };
 
 use crate::types::{HAlignV, LengthV, PaddingV, VAlignV};
@@ -380,9 +376,6 @@ impl Shape for Flat {
     }
 }
 
-/// Pooled fresh child values passed to `with_batch` on `Children::update`.
-static FRESH_VALS: LazyLock<Pool<Vec<Value>>> = LazyLock::new(|| Pool::new(64, 4096));
-
 /// A list property: its ref, and each item beside the value it compiled
 /// from, so a new list keeps the items it still holds.
 pub(crate) struct Children<T = GuiW, S = Flat> {
@@ -426,42 +419,21 @@ impl<T: Item, S: Shape> Children<T, S> {
     ) -> Result<bool> {
         let mut changed = false;
         if id == self.r.id && self.r.last.as_ref() != Some(v) {
-            let (mut vals, shape) = S::items(v.clone())?;
-            let mut kept = keep_equal(
-                self.ws.iter().enumerate().map(|(i, (v, _))| (v.clone(), i)),
-                &vals,
-            );
-            let mut fresh_vals = FRESH_VALS.take();
-            for (val, at) in vals.iter().zip(kept.iter()) {
-                if at.is_none() {
-                    fresh_vals.push(val.clone());
-                }
-            }
-            let mut fresh: Option<GPooled<Vec<T>>> = if fresh_vals.is_empty() {
-                None
-            } else {
-                Some(rt.block_on(gx.with_batch(move |b| {
+            let (vals, shape) = S::items(v.clone())?;
+            let plan = ReconcilePlan::new(&self.ws, vals);
+            if let Some(mut fresh_vals) = plan.fresh_pooled() {
+                let mut fresh = rt.block_on(gx.with_batch(move |b| {
                     let mut out: GPooled<Vec<T>> = GPooled::take();
                     out.reserve(fresh_vals.len());
                     for val in fresh_vals.drain(..) {
                         out.push(T::compile_in(b, val)?);
                     }
                     Ok::<_, anyhow::Error>(out)
-                }))??)
-            };
-            let mut fresh = fresh.as_mut().map(|v| v.drain(..));
-            let mut slots: LPooled<Vec<Option<T>>> =
-                self.ws.drain(..).map(|(_, t)| Some(t)).collect();
-            self.ws.extend(vals.drain(..).zip(kept.drain(..)).map(|(val, at)| {
-                let t = match at {
-                    Some(i) => slots[i].take().expect("each kept item is used once"),
-                    None => fresh
-                        .as_mut()
-                        .and_then(|it| it.next())
-                        .expect("each fresh item has a result"),
-                };
-                (val, t)
-            }));
+                }))??;
+                plan.apply(&mut self.ws, fresh.drain(..));
+            } else {
+                plan.apply(&mut self.ws, []);
+            }
             self.shape = shape;
             self.r.last = Some(v.clone());
             changed = true;

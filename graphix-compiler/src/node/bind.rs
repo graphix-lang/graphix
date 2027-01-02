@@ -1951,11 +1951,7 @@ impl Update for Ref {
                         self.resident.tag()
                     );
                 }
-                if ctx.event.reborn() {
-                    self.resident.set(TagValue::phantom())
-                } else {
-                    self.resident.ride()
-                }
+                self.resident.ride()
             }
         };
         r

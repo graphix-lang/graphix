@@ -17,9 +17,14 @@ Pins:
   `with_batch_partial_failure_keeps_earlier_refs_and_cleans_up`,
   `batch_delete_coalesces_env_events`
 - `graphix-compiler/src/rt/reconcile_test.rs`:
-  `reconcile_sync_preserves_old_entries_until_success`
+  `reconcile_sync_preserves_old_entries_until_success`,
+  `reconcile_plan_apply_reorders_duplicates_and_shrinks`,
+  `reconcile_empty_fresh_fast_path_skips_compile`,
+  `reconcile_plan_preserves_old_on_drop_and_mismatch`
 - `stdlib/graphix-package-core/src/test.rs`:
-  `core_builtins_opt_in_and_rebirth_match_fresh`
+  `core_builtins_opt_in_and_rebirth_match_fresh`,
+  `cached_args_reborn_clears_cached_heap_values`,
+  `cached_args_reborn_clears_last_result_for_sync_builtin`
 - `stdlib/graphix-tests/tests/shared/embedding.rs`:
   `a_dropped_callable_frees_its_arguments`
 - `stdlib/graphix-tests/tests/shared/callable_reuse.rs`:
@@ -28,7 +33,13 @@ Pins:
   `dynamic_module_reload_evicts_parked_callables`,
   `same_batch_drop_and_recompile_with_pending_answered_call`,
   `standing_capture_updates_while_parked`,
-  `press_cb_dynamic_unbound_parks_until_clicked_and_matches_fresh`
+  `press_cb_dynamic_unbound_parks_until_clicked_and_matches_fresh`,
+  `a_dropped_mounts_write_stays_out_of_the_next`,
+  `timer_body_refuses_parking_without_ticking`,
+  `mapq_and_foldq_drop_slots_on_callable_birth`,
+  `any_reborn_in_select_arm_clears_resident`,
+  `queued_second_call_arg_write_stays_out_of_next_mount`,
+  `fused_loop_birth_fires_standing_capture_on_revival`
 - `graphix-fuzz`:
   `Route::DispatchRecycle`, `Pair::CallableReuse(Mode)` (`Mode::Interp` and
   `Mode::Jit`), `generate::reactive::gen_callable_handler`,
@@ -69,11 +80,15 @@ take their initializers, builtins start afresh (`Apply::reborn`).
 
 ## The design
 
-1. **Park.** `GX::delete_callable` scrubs pending calls/writes/late queues for
-   the dropped mount. When reuse is enabled (`Control::callable_reuse()`,
-   default `true`, env override `GRAPHIX_CALLABLE_REUSE=0|off|false`), the
-   defining lambda is still live and unretired, and `can_park_callable`
-   accepts the root, it sleeps the node, stands every argument at
+1. **Park.** `GX::delete_callable` scrubs pending calls, queued writes to
+   `c.args`, and `late_pollers`/`parked_boundaries`/`updated` for the dropped
+   mount. When reuse is enabled (`Control::callable_reuse()`, default `true`,
+   env override `GRAPHIX_CALLABLE_REUSE=0|off|false`), the defining lambda is
+   still live and unretired, and `can_park_callable` accepts the root, it
+   collects pooled `n.refs(&mut refs)` before `n.sleep` and calls
+   `forget_writes` on every `BindId` in `refs.bound` (so queued writes to local
+   or statically-called nested-helper `let mut` bindings cannot leak into the
+   next mount), sleeps the node, stands every argument at
    `(TagValue::phantom(), Stamp::NEVER)`, records `c.root` in
    `GXRt::parked_roots`, forgets fusion failure stats for `c.root`, and pushes
    the entry into `ParkedCallables` under its `LambdaId`. One lambda may have
@@ -132,18 +147,13 @@ Under `View::Birth`:
   batch `CompileCallable` + `Call` delivers `FIRED(arg)` alongside
   `View::Birth` identically to a fresh compile.
 - **Rebirth hygiene for allowed nodes:**
-  - `GXLambda::reborn` clears `resident` to `TagValue::phantom()`, resets
-    `first_dispatch = true`, and stands `on_call` at
-    `(TagValue::phantom(), Stamp::NEVER)`.
-  - `Ref::update` resets `resident` to `TagValue::phantom()` on a store miss
-    when `ctx.event.reborn()`.
-  - `CachedArgs::reborn` calls `CachedVals::reset` and clears `last_result` to
-    `TagValue::phantom()`.
+  - `CachedArgs::reborn` clears `self.cached` (`self.cached.clear()`) and
+    resets `last_result` to `TagValue::phantom()`.
   - `MapQ` and `FoldQ` gate `slots.delete(ctx)` on `ctx.event.view != View::Step`
     (rather than `!ctx.event.born()`) so collection slots reset under
     `View::Birth`.
-  - `FusedKernel::update` clears `resident` on rebirth and sets
-    `wake = ctx.event.wake() || (woke && !ctx.event.born())`.
+  - `Any::update` clears its resident on rebirth (pre-existing `seq` rebirth
+    machinery also needed for revived callables).
   - `CallSite::update_call` releases stored argument values, resets `resident`
     to `TagValue::phantom()`, and keeps `QuietAtRoot::Skip` on rebirth of a
     `Callee::DynamicUnbound` site; freshly bound bodies and compiled defaults
@@ -151,6 +161,13 @@ Under `View::Birth`:
     `View::Wake` while preserving `View::Birth`/`View::Step`), and `force_fresh`
     suppresses bottom promotion only under `ctx.event.born()` so a genuine
     event under `View::Reborn` matches `View::Wake`.
+  - `GXLambda`, `Ref`, and `FusedKernel` need no extra rebirth reset beyond
+    normal `View::Birth` / `woke` evaluation (`GXLambda::update` immediately
+    publishes every formal under `QuietAtRoot::Stand` before `self.body.update`;
+    `delete_callable` stands `c.args` at `(TagValue::phantom(), Stamp::NEVER)`
+    so live `Ref`s do not miss; `FusedKernel::update` resets `ran = false` and
+    loop state under `View::Birth` where all non-bottom feeders/pre-loop locals
+    fire).
 - **`Catch` stays excluded from parking.** Clearing `self.bind_id` is not
   enough: `Catch` has no `WakeBit`, `Catch::sleep` omits `forget_writes`, and
   `own_handler` holds `polled`/`late_pollers`. Excluding `Catch` in the
@@ -226,9 +243,10 @@ notification and delivery boundary (fast-pathed when empty):
   `RtView::store_fire` skip readers whose `r.root` is in `parked_roots`.
 - `GX::deliver` and `GX::deliver_custom` check `GXRt::has_live_reader(&id)`,
   ignoring variables read only by parked roots.
-- `GX::delete_callable` scrubs `c.root` from `rt.late`, `rt.late_pollers`,
-  `rt.parked_boundaries`, and `rt.updated`; `GX::deliver_late` additionally
-  guards against absent roots with `self.nodes.seq(&root).is_some()`.
+- `GX::delete_callable` scrubs `c.root` from `rt.late_pollers`,
+  `rt.parked_boundaries`, and `rt.updated`; `GX::deliver_late` skips absent
+  roots via `self.nodes.seq(&root).is_some()` (and parked roots have `seq`
+  greater than static producers while `MapQ`/`FoldQ` slots drop on birth).
 
 ## Eviction & bounded LRU caps
 
@@ -270,27 +288,50 @@ single message:
   using pooled `REF_IDS` / `REFS` buffers (`poolshark`).
 - `props!` keeps `compile(gx, v)` async (auto-batched via `compile_fields`)
   and adds synchronous `compile_in(b: &mut GXBatch<'_>, v)`.
-- `reconcile_sync` provides synchronous child reconciliation inside a batch;
+- `ReconcilePlan` (`new` / `kept` / `fresh` / `fresh_pooled` / `apply`) factors
+  child list reconciliation once for `reconcile`, `reconcile_sync`, GUI
+  `Children::update`, TUI `reconcile_batch`, and TUI `LayoutW::set_children`;
   `ToGX::Delete` batches coalesce multiple root deletions into a single
   `GXEvent::Env` broadcast.
 - `graphix-package-gui` and `graphix-package-tui` port internal widget trees
   to `compile_in(&mut GXBatch<'_>, ...)` while preserving their async public
   APIs.
 
-<!-- CR claude for claude: [doc-drift/low] The script and the logs these tables come from
+<!-- XCR claude for claude: [doc-drift/low] The script and the logs these tables come from
 (`/tmp/sirius-prof/bench.sh`, `verify_before.txt`, `verify_after_solo.txt`) are only on one
 box's /tmp, which a reboot clears: put the script in the tree, or say how to take the
 numbers. And `GRAPHIX_CALLABLE_REUSE` is missing from `debugging.md`, which lists every such
 variable. (reuse-05) -->
+<!-- 2027-01-01 gemini: Replaced the dangling /tmp/sirius-prof/bench.sh, verify_before.txt,
+and verify_after_solo.txt references in design/callable_reuse.md with concise reproduction
+steps (~/proj/sirius under GRAPHIX_CALLABLE_REUSE=0 vs 1, fused and --no-fusion, with
+RUST_LOG=info or GRAPHIX_PROFILE=1), and documented GRAPHIX_CALLABLE_REUSE=0 in
+design/debugging.md's env-var table alongside GRAPHIX_PRUNE. Verified by grep for
+/tmp/sirius-prof and verify_{before,after} outside CR blocks and presence of
+GRAPHIX_CALLABLE_REUSE in design/debugging.md. -->
 
 ## Measured (end-to-end live GUI on Master of Sirius)
 
 End-to-end click-to-settled-frame latency in `~/proj/sirius` (`1280x800`,
-Wayland/wgpu via `/tmp/sirius-prof/bench.sh`), comparing:
+Wayland/wgpu). To reproduce these numbers:
 
-- **Pre-`callable-perf`**: before scoped zonk and lazy sweep (`verify_before.txt`).
+1. Build a release `graphix` binary and launch `~/proj/sirius/main.gx` with
+   `-n -i --no-cache` (default fused, and again with `--no-fusion`), running
+   solo (one benchmark process at a time) under `GRAPHIX_CALLABLE_REUSE=0` vs
+   default `GRAPHIX_CALLABLE_REUSE=1`.
+2. Drive the GUI (or headless GUI harness) through each top-level screen once
+   to warm its `select` arms, then switch between screens and system/fleet
+   views while timing click-to-settled-frame latency.
+3. Pass `RUST_LOG=info` to collect per-transition callable compile counts,
+   typecheck/fusion times, and JIT compile counts (`typecheck time`,
+   `fusion time`, `defining function`), or `GRAPHIX_PROFILE=1` for nested
+   compiler phase accounting (`design/debugging.md`).
+
+Columns compared:
+
+- **Pre-`callable-perf`**: baseline commit before scoped zonk and lazy sweep.
 - **`55f4b153b`**: after scoped zonk + lazy sweep, before `GXBatch` and callable
-  reuse (`verify_after_solo.txt`).
+  reuse.
 - **`GXBatch` only**: final release binary with `GRAPHIX_CALLABLE_REUSE=0`
   (2 solo runs: run1 / run2).
 - **`GXBatch` + Reuse**: final release binary with default

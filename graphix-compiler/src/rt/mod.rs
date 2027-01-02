@@ -51,7 +51,7 @@ mod park;
 mod reconcile;
 use gx::GX;
 pub use gxrt::GXRt;
-pub use reconcile::{keep_equal, reconcile, reconcile_sync};
+pub use reconcile::{ReconcilePlan, keep_equal, reconcile, reconcile_sync};
 
 /// Why a program image was not written: fusion is on and the JIT cannot
 /// be built, so the program has no kernels to image. The program runs

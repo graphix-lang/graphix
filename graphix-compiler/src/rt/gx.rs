@@ -2284,7 +2284,6 @@ impl GX {
             for a in c.args.iter() {
                 self.ctx.rt.forget_writes(*a);
             }
-            self.ctx.rt.late.retain(|(_, _, r)| r.root != c.root);
             self.ctx.rt.late_pollers.retain(|(root, _)| *root != c.root);
             self.ctx.rt.parked_boundaries.retain(|(root, _)| *root != c.root);
             self.ctx.rt.updated.remove(&c.root);
@@ -2306,7 +2305,7 @@ impl GX {
                     .and_then(|v| v.downcast_ref::<LambdaDef>())
                     .is_some_and(|lb| !lb.env.load.is_retired())
                 && park::can_park_callable(&n, &self.ctx.cx, &self.ctx.rt);
-            // CR claude for claude: [bug/medium] A write the callable queued to a `let mut`
+            // XCR claude for claude: [bug/medium] A write the callable queued to a `let mut`
             // of its own outlives the drop, and the next mount gets it. Only the arguments'
             // writes are forgotten above; `Node::delete` forgets the body's
             // (`RtView::store_release`), `Node::sleep` does not. A variable takes one write
@@ -2322,7 +2321,23 @@ impl GX {
             // so that no cycle runs between the call, the drop and the compile: let it step
             // one there. repro: design/review-2027-01-01/repro/reuse-01-queued-write.rs
             // (reuse-01)
+            // 2027-01-01 gemini: In GX::delete_callable, collect n.refs(&mut refs) (pooled
+            // Refs::default()) before n.sleep and call self.ctx.rt.forget_writes(*b) for
+            // every b in refs.bound (covering both direct and statically-called nested
+            // helper let mut bindings). Added
+            // callable_reuse::a_dropped_mounts_write_stays_out_of_the_next (direct_let_mut
+            // and nested_helper_let_mut, fused and unfused; fails with [0, 3, 4] without the
+            // fix, passes [0] with it). Updated graphix-fuzz Route::DispatchRecycle (Mount 4
+            // via PausedWatcher::step_one) and gen_callable_handler (multi-write let mut
+            // shape) so fuzzing steps 1 cycle between call and drop+recompile; verified
+            // callable_handler_generator_covers_shapes_and_agrees catches the leaked write
+            // if the fix is undone.
             if can_park {
+                let mut refs = crate::Refs::default();
+                n.refs(&mut refs);
+                for b in refs.bound.iter() {
+                    self.ctx.rt.forget_writes(*b);
+                }
                 n.sleep(&mut self.ctx.view());
                 for a in c.args.iter() {
                     let var = self.ctx.rt.var_of(*a);

@@ -191,10 +191,18 @@ pub fn gen_callable_handler(rng: &mut Rng) -> String {
                _ => { *out_ref <- c - g; i64:30 } \
              } }",
         ),
-        // `let mut` local counter
-        3 => String::from(
-            "{ let mut n = i64:0; on c { n <- n + i64:1 }; out <- c ~ (n + g); n }",
-        ),
+        // `let mut` local counter (or multi-write queue)
+        3 => {
+            if chance(rng, 0.5) {
+                String::from(
+                    "{ let mut n = i64:0; on c { n <- n + i64:1 }; out <- c ~ (n + g); n }",
+                )
+            } else {
+                String::from(
+                    "{ let mut n = i64:0; n <- c; n <- c + i64:1; n <- c + i64:2; n }",
+                )
+            }
+        }
         // `let mut` initialized to `never()`
         4 => String::from("{ let mut m: i64 = never(); m <- c; out <- c ~ (m + g); m }"),
         // `let mut` initialized from standing capture `g`

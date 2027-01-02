@@ -47,6 +47,13 @@ impl PausedWatcher {
         install_watches(served, client).await
     }
 
+    /// Advance the paused runtime by one cycle and wait for it to pause again.
+    pub(crate) async fn step_one(&mut self) -> Result<()> {
+        self.client.request(Command::Step { cycles: None }).await?;
+        self.client.request(Command::Wait).await?;
+        Ok(())
+    }
+
     /// Resume the runtime without watching (when a load failed) and detach.
     pub(crate) async fn resume(self) -> bool {
         let (served, mut client) = self.into_parts();

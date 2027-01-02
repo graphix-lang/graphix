@@ -341,12 +341,6 @@ impl CachedVals {
         self.evaluated = Evaluated(false);
     }
 
-    pub fn reset(&mut self) {
-        self.values.fill(Value::Null);
-        self.tags.fill((Tag::STALE_BOTTOM, false));
-        self.evaluated = Evaluated(false);
-    }
-
     /// True if any arg slot is bottom — tainted or never delivered. The
     /// wrapper bottoms the invocation on this instead of calling `eval`,
     /// so builtin authors never see a bottomed or missing arg.
@@ -722,8 +716,7 @@ impl<T: EvalCached> Apply for CachedArgs<T> {
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
-        self.woke_pending = false;
-        self.cached.reset();
+        self.cached.clear();
         self.last_result = TagValue::phantom();
     }
 

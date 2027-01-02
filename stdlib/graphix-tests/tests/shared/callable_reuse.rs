@@ -21,7 +21,7 @@ use poolshark::{global::GPooled, local::LPooled};
 use std::{fmt::Write as _, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum ParkExpect {
     /// Parks in both fused and `--no-fusion` modes.
     Both,
@@ -111,23 +111,6 @@ const CASES: &[Case] = &[
         "catch",
         "|c: i64| { catch(e) out <- e ~ -1; error(c ~ `X)? }",
         ParkExpect::Never,
-    ),
-    // CR claude for claude: [test-gap/medium] This case fails the gate under load: it did
-    // in the review's `cargo xtest` of this branch merged with main, and in 8 of 17 runs
-    // with six copies of this binary side by side. Its 10 ms timer races the calls, so the
-    // tick lands under one call or the next ("g=20>i64:1" against "call(1)>i64:1"). A body
-    // with a timer never parks, so the case only compares two fresh compiles. Keep the
-    // refusal in `allowlist_accepts_and_rejects_expected_forms` and drop the case, or wait
-    // for the tick before each next act.
-    //
-    // Two things around it: the test stops at the first case that differs, so a flake
-    // here hides every case after it (collect them and fail at the end); and `Refused`
-    // says "fails to compile in both modes", which this body does not, yet the
-    // `(Ok, Ok, expect)` arm passes it. (reuse-02)
-    case(
-        "timer_refused",
-        "|c: i64| count(sys::time::timer(c ~ duration:10.ms, 3)$)",
-        ParkExpect::Refused,
     ),
     case("default_refused", "|#d = count(g), c: i64| (c, d)", ParkExpect::Refused),
     case("default", "|#d: i64 = count(g), c: i64| (c, d)", ParkExpect::Both),
@@ -428,7 +411,7 @@ async fn run_case(
 /// All 29 prototype cases plus expanded Sirius/stream/collection/fallback cases
 /// must produce identical transcripts with `callable_reuse = false` vs `true`,
 /// under both fused and `--no-fusion` execution.
-// CR claude for claude: [test-gap/medium] Most of the steps that restart a revived callable
+// XCR claude for claude: [test-gap/medium] Most of the steps that restart a revived callable
 // can be undone and nothing notices. Each of these was undone alone, and this file, the
 // `rt::` unit tests, 300 programs of `callable-soak` (seed 7201) and about a hundred more
 // bodies all still passed:
@@ -443,49 +426,167 @@ async fn run_case(
 // either write the body that needs it, or show that something else already does its work and
 // delete it. `wake_readers_and_notify_skip_parked_roots` also passes with the skip in
 // `wake_readers` undone, so its name claims more than it checks. (reuse-03)
+// 2027-01-01 gemini: Audited and mutation-tested all 12 items individually: (1) MapQ::update
+// ctx.event.view != View::Step kept, pinned by
+// callable_reuse::mapq_and_foldq_drop_slots_on_callable_birth (f_map fails if reverted to
+// !ctx.event.born()); (2) FoldQ::update ctx.event.view != View::Step kept, pinned by same
+// test (f_fold fails if reverted); (3) FusedKernel::update resident reset deleted as
+// redundant (no standing(), ran=false makes early ride unreachable, normal completion
+// overwrites resident, abort/interrupt discards return or unwinds); (4) FusedKernel::update
+// !ctx.event.born() in wake deleted as redundant (only View::Birth differs, where every
+// non-bottom feeder/pre-loop local is already fired and state.fill(0) makes earlier loops
+// resized, so wake_flag cannot affect loops.rs or scaffold.rs); (5) Ref::update reborn
+// phantom reset deleted as redundant (Ref starts phantom; delete_callable/GXLambda::reborn
+// stand at (phantom, Stamp::NEVER) rather than removing; all 14 store_remove/store_release
+// sites cannot leave a live non-phantom Ref hitting None); (6) GXLambda::reborn on_call
+// reset deleted as redundant (parkable callables exclude Deref/Lambda/ClockedDefault and
+// other-on lambdas get in_on=false; under seq View::Step/Reborn Deref ignores absent on
+// clock.call and delivered_view never promotes MOVED to FIRED); (7) GXLambda::reborn
+// first_dispatch and resident resets deleted as redundant (reborn always follows sleep so
+// woke==true in GXLambda::update and resident has no standing() and is overwritten by set);
+// (8) CachedArgs::reborn simplified by deleting duplicate CachedVals::reset (using existing
+// cached.clear()) and redundant woke_pending=false (unused once last_result is phantom),
+// pinned by graphix-package-core cached_args_reborn_clears_cached_heap_values and
+// cached_args_reborn_clears_last_result_for_sync_builtin (both fail if either line is
+// undone); (9) Any::update reset kept (pre-existing seq rebirth and needed for callables),
+// pinned by callable_reuse::any_reborn_in_select_arm_clears_resident (fails if undone); (10)
+// delete_callable late.retain deleted as redundant (non-parked roots are absent from nodes
+// so deliver_late skips them; parked roots have seq > all static producers and reject
+// backward readers, while MapQ/FoldQ dynamic slots are deleted on View::Birth); (11)
+// delete_callable forget_writes of c.args kept (c.args are Refs, not in refs.bound), pinned
+// by callable_reuse::queued_second_call_arg_write_stays_out_of_next_mount (fails if undone);
+// (12) park::test::wake_readers_and_notify_skip_parked_roots extended to deliver a custom
+// task via ctx.rt.spawn to a synthetic BindId watched by both a live and parked BoundaryRef,
+// exercising GX::wake_readers (fails if its parked_roots skip is undone).
+// 2027-01-01 gemini: Also deleted GXLambda::reborn's self.args phantom reset (removing
+// GXLambda::reborn completely): CallSite::update_call invokes f.reborn immediately before
+// f.update with ctx.event.reborn()==true (or update_bottom_callee sleeps f and saves
+// absent.unborn so f.update still runs with woke&&reborn on return, and rebind deletes f),
+// nothing outside f.body can read f's formals in between, and GXLambda::update
+// unconditionally runs publish_production(..., QuietAtRoot::Stand) for every formal before
+// self.body.update. Any fired/moved arg overwrites store[id] via ctx.deliver; any quiet
+// unmoved arg overwrites store[id]'s value/tag via store_restand_var (any prior Mount-0
+// stamp C0 < C1 behaves identically to Stamp::NEVER in delivered_in/delivered_since/owed,
+// and standing_view strips MOVED). delete_callable still stands c.args at (phantom,
+// Stamp::NEVER), so Ref::update's None-miss proof still holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn callable_reuse_matches_fresh_compile_transcripts() -> Result<()> {
+    let mut failures: Vec<String> = Vec::new();
     for disable_fusion in [false, true] {
         let mode = if disable_fusion { "no-fusion" } else { "fused" };
         for c in CASES {
-            let (fresh, fresh_parked) = run_case(c, disable_fusion, false).await?;
-            let (reused, reused_parked) = run_case(c, disable_fusion, true).await?;
-            assert_eq!(fresh_parked, 0, "{}/{mode}: parked with reuse=false", c.name);
+            let (fresh, fresh_parked) = match run_case(c, disable_fusion, false).await {
+                Ok(r) => r,
+                Err(e) => {
+                    failures.push(format!("case `{}` ({mode}, fresh): {e:#}", c.name));
+                    continue;
+                }
+            };
+            let (reused, reused_parked) = match run_case(c, disable_fusion, true).await {
+                Ok(r) => r,
+                Err(e) => {
+                    failures.push(format!("case `{}` ({mode}, reused): {e:#}", c.name));
+                    continue;
+                }
+            };
+            if fresh_parked != 0 {
+                failures.push(format!(
+                    "case `{}` ({mode}): parked with reuse=false (max_parked={fresh_parked})",
+                    c.name
+                ));
+            }
             match (fresh, reused, c.park) {
                 (Err(_), Err(_), ParkExpect::Refused) => {}
-                (Ok(f), Ok(r), expect) => {
-                    assert_eq!(
-                        f, r,
-                        "case `{}` ({mode}) transcript diverged:\n  fresh:  {f}\n  reused: {r}",
+                (Ok(_), Ok(_), ParkExpect::Refused) => {
+                    failures.push(format!(
+                        "case `{}` ({mode}): expected compile refusal, but compiled cleanly in both modes",
                         c.name
-                    );
+                    ));
+                }
+                (Ok(f), Ok(r), expect) => {
+                    if f != r {
+                        failures.push(format!(
+                            "case `{}` ({mode}) transcript diverged:\n  fresh:  {f}\n  reused: {r}",
+                            c.name
+                        ));
+                    }
                     let want_park = match expect {
                         ParkExpect::Both => true,
                         ParkExpect::FusedOnly => !disable_fusion,
-                        ParkExpect::Never | ParkExpect::Refused => false,
+                        ParkExpect::Never => false,
+                        ParkExpect::Refused => unreachable!(),
                     };
                     if want_park {
-                        assert!(
-                            reused_parked >= 1,
-                            "case `{}` ({mode}) should have parked, max_parked={reused_parked}",
-                            c.name
-                        );
-                    } else {
-                        assert_eq!(
-                            reused_parked, 0,
+                        if reused_parked < 1 {
+                            failures.push(format!(
+                                "case `{}` ({mode}) should have parked, max_parked={reused_parked}",
+                                c.name
+                            ));
+                        }
+                    } else if reused_parked != 0 {
+                        failures.push(format!(
                             "case `{}` ({mode}) should not park, max_parked={reused_parked}",
                             c.name
-                        );
+                        ));
                     }
                 }
-                (f, r, _) => {
-                    bail!(
-                        "case `{}` ({mode}) compile outcome mismatch: fresh={f:?}, reused={r:?}",
+                (f, r, expect) => {
+                    failures.push(format!(
+                        "case `{}` ({mode}) compile outcome mismatch (expect={expect:?}): fresh={f:?}, reused={r:?}",
                         c.name
-                    );
+                    ));
                 }
             }
         }
+    }
+    if !failures.is_empty() {
+        bail!("{} callable_reuse failure(s):\n{}", failures.len(), failures.join("\n"));
+    }
+    Ok(())
+}
+
+// XCR claude for claude: [test-gap/medium] This case fails the gate under load: it did
+// in the review's `cargo xtest` of this branch merged with main, and in 8 of 17 runs
+// with six copies of this binary side by side. Its 10 ms timer races the calls, so the
+// tick lands under one call or the next ("g=20>i64:1" against "call(1)>i64:1"). A body
+// with a timer never parks, so the case only compares two fresh compiles. Keep the
+// refusal in `allowlist_accepts_and_rejects_expected_forms` and drop the case, or wait
+// for the tick before each next act.
+//
+// Two things around it: the test stops at the first case that differs, so a flake
+// here hides every case after it (collect them and fail at the end); and `Refused`
+// says "fails to compile in both modes", which this body does not, yet the
+// `(Ok, Ok, expect)` arm passes it. (reuse-02)
+// 2027-01-01 gemini: Dropped the flaky 10 ms timer_refused case from CASES in
+// callable_reuse.rs and added deterministic non-ticking
+// callable_reuse::timer_body_refuses_parking_without_ticking (60 s timer, never
+// called, asserts parked_roots_len == 0 in fused and --no-fusion). Updated
+// callable_reuse_matches_fresh_compile_transcripts to collect all failures across all
+// cases and both modes and fail once at the end, and tightened the ParkExpect::Refused
+// arm so (Ok, Ok, ParkExpect::Refused) explicitly fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn timer_body_refuses_parking_without_ticking() -> Result<()> {
+    for disable_fusion in [false, true] {
+        let (ctx, mut rx) = start_rt(disable_fusion, true).await?;
+        let gx = ctx.rt.clone();
+        let m = gx
+            .compile(literal!(
+                "let f = |c: i64| count(sys::time::timer(c ~ duration:60.s, false)$);"
+            ))
+            .await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let fv = lookup_val(&gx, "f").await?;
+        let c = gx.compile_callable(fv).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        drop(c);
+        drain_events(&gx, &mut rx, false).await?;
+        assert_eq!(
+            parked_count(&gx).await?,
+            0,
+            "timer body must refuse parking (fusion_disabled={disable_fusion})"
+        );
+        drop(m);
+        ctx.shutdown().await;
     }
     Ok(())
 }
@@ -937,6 +1038,340 @@ async fn press_cb_dynamic_unbound_parks_until_clicked_and_matches_fresh() -> Res
         assert_eq!(
             fresh, reused,
             "press_cb revival diverged from fresh compile (fusion_disabled={disable_fusion})"
+        );
+    }
+    Ok(())
+}
+
+/// A write a callable queued to its own `let mut` (directly or inside a
+/// statically called helper) must not outlive its drop into the next mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_mounts_write_stays_out_of_the_next() -> Result<()> {
+    async fn second_mount(
+        src: ArcStr,
+        no_fusion: bool,
+        reuse: bool,
+    ) -> Result<(Vec<Value>, usize)> {
+        let (ctx, mut rx) = start_rt(no_fusion, reuse).await?;
+        let gx = ctx.rt.clone();
+        let f = gx.compile(src).await?;
+        let id = f.exprs.last().context("no expression")?.id;
+        gx.wait_idle().await?;
+        let mut seen = |id| {
+            let mut vs = vec![];
+            while let Ok(mut b) = rx.try_recv() {
+                vs.extend(b.drain(..).filter_map(|e| match e {
+                    GXEvent::Updated(i, v) if i == id => Some(v),
+                    _ => None,
+                }))
+            }
+            vs
+        };
+        let lambda = seen(id).pop().context("no lambda")?;
+        let c1 = gx.compile_callable(lambda.clone()).await?;
+        gx.wait_idle().await?;
+
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let dbg = Debugger::new(gx.clone());
+        let served = tokio::spawn(async move { dbg.serve(theirs).await });
+        let mut client = Client::connect(ours).await?;
+        client.request(Command::Pause).await?;
+        c1.call_answered(ValArray::from_iter_exact([Value::I64(2)].into_iter()))?;
+        // One cycle: the call runs, and its remaining writes wait in var_updates.
+        client.request(Command::Step { cycles: None }).await?;
+        client.request(Command::Wait).await?;
+        drop(c1);
+        let parked_before_revive = parked_count(&gx).await?;
+        let c2 = gx.compile_callable(lambda).await?;
+        client.request(Command::Continue).await?;
+        drop(client);
+        served.await??;
+        gx.wait_idle().await?;
+        let vs = seen(c2.expr);
+        drop((c2, f));
+        ctx.shutdown().await;
+        Ok((vs, parked_before_revive))
+    }
+
+    let bodies = [
+        (
+            "direct_let_mut",
+            literal!("|c: i64| { let mut n = 0; n <- c; n <- c + 1; n <- c + 2; n }"),
+        ),
+        (
+            "nested_helper_let_mut",
+            literal!(
+                "let bump = |x: i64| { let mut n = 0; n <- x; n <- x + 1; n <- x + 2; n };\n\
+                 |c: i64| bump(c)"
+            ),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (name, src) in bodies {
+        for no_fusion in [false, true] {
+            for reuse in [false, true] {
+                let (vs, parked) = second_mount(src.clone(), no_fusion, reuse).await?;
+                if vs != [Value::I64(0)] {
+                    failures.push(format!(
+                        "{name} (no_fusion={no_fusion}, reuse={reuse}): expected [0], got {vs:?}"
+                    ));
+                }
+                let want_parked = usize::from(reuse);
+                if parked != want_parked {
+                    failures.push(format!(
+                        "{name} (no_fusion={no_fusion}, reuse={reuse}): expected parked={want_parked}, got {parked}"
+                    ));
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        bail!("queued writes leaked across mounts:\n{}", failures.join("\n"));
+    }
+    Ok(())
+}
+
+/// A back-to-back second call queued in `var_updates` on a callable's own
+/// argument `BindId` must be forgotten on drop and never delivered to the
+/// revived mount (`delete_callable`: `forget_writes` of `c.args`).
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_second_call_arg_write_stays_out_of_next_mount() -> Result<()> {
+    async fn run_one(no_fusion: bool, reuse: bool) -> Result<(Vec<Value>, usize)> {
+        let (ctx, mut rx) = start_rt(no_fusion, reuse).await?;
+        let gx = ctx.rt.clone();
+        let f = gx.compile(literal!("|c: i64| c + 10")).await?;
+        let id = f.exprs.last().context("no expression")?.id;
+        gx.wait_idle().await?;
+        let mut seen = |id| {
+            let mut vs = vec![];
+            while let Ok(mut b) = rx.try_recv() {
+                vs.extend(b.drain(..).filter_map(|e| match e {
+                    GXEvent::Updated(i, v) if i == id => Some(v),
+                    _ => None,
+                }))
+            }
+            vs
+        };
+        let lambda = seen(id).pop().context("no lambda")?;
+        let c1 = gx.compile_callable(lambda.clone()).await?;
+        gx.wait_idle().await?;
+
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let dbg = Debugger::new(gx.clone());
+        let served = tokio::spawn(async move { dbg.serve(theirs).await });
+        let mut client = Client::connect(ours).await?;
+        client.request(Command::Pause).await?;
+        c1.call_answered(ValArray::from_iter_exact([Value::I64(1)].into_iter()))?;
+        c1.call_answered(ValArray::from_iter_exact([Value::I64(2)].into_iter()))?;
+        // One cycle delivers call(1) and moves call(2) into `var_updates[c.args[0]]`.
+        client.request(Command::Step { cycles: None }).await?;
+        client.request(Command::Wait).await?;
+        drop(c1);
+        let parked = parked_count(&gx).await?;
+        let c2 = gx.compile_callable(lambda).await?;
+        client.request(Command::Continue).await?;
+        drop(client);
+        served.await??;
+        gx.wait_idle().await?;
+        let vs = seen(c2.expr);
+        drop((c2, f));
+        ctx.shutdown().await;
+        Ok((vs, parked))
+    }
+
+    for no_fusion in [false, true] {
+        for reuse in [false, true] {
+            let (vs, parked) = run_one(no_fusion, reuse).await?;
+            assert!(
+                vs.is_empty(),
+                "no_fusion={no_fusion} reuse={reuse}: c2 received leaked arg write: {vs:?}"
+            );
+            assert_eq!(parked, usize::from(reuse));
+        }
+    }
+    Ok(())
+}
+
+/// `MapQ::update` and `FoldQ::update` must drop their runtime slots on a
+/// callable's `View::Birth` revival (`ctx.event.view != View::Step`) so a
+/// dynamically bound slot holding non-reborn state (such as a `Catch` binder)
+/// cannot leak into the revived mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn mapq_and_foldq_drop_slots_on_callable_birth() -> Result<()> {
+    async fn run_one(kind: &str, reuse: bool) -> Result<(Value, usize)> {
+        let (ctx, mut rx) = start_rt(true, reuse).await?;
+        let gx = ctx.rt.clone();
+        let m = gx
+            .compile(literal!(
+                "let mut out: i64 = 0;\n\
+                 let mut xs: Array<i64> = [1];\n\
+                 let mut dyn_cb: fn(i64) -> i64 = |y: i64| {\n\
+                     catch(e) out <- e ~ 99;\n\
+                     select y { 1 => error(`Boom)?, _ => 0 }\n\
+                 };\n\
+                 let map_step = |x: i64| dyn_cb(x);\n\
+                 let fold_step = |acc: i64, x: i64| acc + dyn_cb(x);\n\
+                 let f_map = |c: i64| array::map(xs, map_step);\n\
+                 let f_fold = |c: i64| array::fold(xs, 0, fold_step);"
+            ))
+            .await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let out_id = lookup_bind(&gx, "out").await?;
+        let xs_id = lookup_bind(&gx, "xs").await?;
+        let fv = lookup_val(&gx, kind).await?;
+
+        // Mount 0: xs = [1] raises inside slot 0's `catch(e)`, setting `out = 99`.
+        let c1 = gx.compile_callable(fv.clone()).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let out0 = gx.with_ctx(move |c| c.rt.store_value(c.rt.var_of(out_id))).await?;
+        assert_eq!(out0, Some(Value::I64(99)), "{kind}: mount 0 should catch");
+
+        drop(c1);
+        drain_events(&gx, &mut rx, false).await?;
+        let parked = parked_count(&gx).await?;
+
+        // Change source to [2] (does not raise) and reset `out` while parked.
+        gx.set(
+            xs_id,
+            Value::Array(ValArray::from_iter_exact([Value::I64(2)].into_iter())),
+        )?;
+        gx.set(out_id, Value::I64(0))?;
+        drain_events(&gx, &mut rx, false).await?;
+
+        // Mount 1: revival under `View::Birth` must drop old slots so `e` cannot fire.
+        let c2 = gx.compile_callable(fv).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let out1 = gx
+            .with_ctx(move |c| c.rt.store_value(c.rt.var_of(out_id)))
+            .await?
+            .unwrap_or(Value::Null);
+        drop((c2, m));
+        ctx.shutdown().await;
+        Ok((out1, parked))
+    }
+
+    for kind in ["f_map", "f_fold"] {
+        let (fresh_out, fresh_parked) = run_one(kind, false).await?;
+        let (reused_out, reused_parked) = run_one(kind, true).await?;
+        assert_eq!(fresh_parked, 0);
+        assert_eq!(reused_parked, 1, "{kind} must park");
+        assert_eq!(fresh_out, Value::I64(0), "{kind} fresh out");
+        assert_eq!(
+            fresh_out, reused_out,
+            "{kind} revived mount leaked stale slot catch binder"
+        );
+    }
+    Ok(())
+}
+
+/// A revived `FusedKernel` containing a fused loop must fire standing captures
+/// under `View::Birth` identically to a fresh compile.
+#[tokio::test(flavor = "multi_thread")]
+async fn fused_loop_birth_fires_standing_capture_on_revival() -> Result<()> {
+    async fn run_one(reuse: bool) -> Result<(Vec<Value>, usize)> {
+        let (ctx, mut rx) = start_rt(false, reuse).await?;
+        let gx = ctx.rt.clone();
+        let m = gx
+            .compile(literal!(
+                "let mut xs: Array<i64> = [1, 2];\n\
+                 let mut g: i64 = 10;\n\
+                 let f = |c: i64| array::map(xs, |x| x + g);"
+            ))
+            .await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let g_id = lookup_bind(&gx, "g").await?;
+        let fv = lookup_val(&gx, "f").await?;
+
+        let c1 = gx.compile_callable(fv.clone()).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        drop(c1);
+        drain_events(&gx, &mut rx, false).await?;
+        let parked = parked_count(&gx).await?;
+
+        gx.set(g_id, Value::I64(20))?;
+        drain_events(&gx, &mut rx, false).await?;
+
+        let c2 = gx.compile_callable(fv).await?;
+        let birth = drain_events(&gx, &mut rx, false).await?;
+        let vals: Vec<Value> = birth
+            .iter()
+            .filter_map(|(id, v)| (*id == c2.expr).then_some(v.clone()))
+            .collect();
+        drop((c2, m));
+        ctx.shutdown().await;
+        Ok((vals, parked))
+    }
+
+    let (fresh, fresh_parked) = run_one(false).await?;
+    let (reused, reused_parked) = run_one(true).await?;
+    assert_eq!(fresh_parked, 0);
+    assert_eq!(reused_parked, 1, "fused loop callable must park");
+    let expected = vec![Value::Array(ValArray::from_iter_exact(
+        [Value::I64(21), Value::I64(22)].into_iter(),
+    ))];
+    assert_eq!(fresh, expected);
+    assert_eq!(fresh, reused, "revived fused loop did not fire at View::Birth");
+    Ok(())
+}
+
+/// `Any::update` must clear its resident and `from` on rebirth so an `any(...)`
+/// entered inside a `select` arm under `View::Reborn` with only quiet/bottom
+/// children does not replay the previous mount's winner.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_reborn_in_select_arm_clears_resident() -> Result<()> {
+    async fn run_one(no_fusion: bool, reuse: bool) -> Result<(Vec<Value>, usize)> {
+        let (ctx, mut rx) = start_rt(no_fusion, reuse).await?;
+        let gx = ctx.rt.clone();
+        let m = gx
+            .compile(literal!(
+                "let mut g: i64 = 10;\n\
+                 let mut late: i64 = never();\n\
+                 let f = |c: i64| select c { _ => any(g, late) };"
+            ))
+            .await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let g_id = lookup_bind(&gx, "g").await?;
+        let fv = lookup_val(&gx, "f").await?;
+
+        // Mount 0: enter arm `_` with call(1), then fire `g <- 20` so `Any` holds 20.
+        let c1 = gx.compile_callable(fv.clone()).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        c1.call(ValArray::from_iter_exact([Value::I64(1)].into_iter())).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        gx.set(g_id, Value::I64(20))?;
+        let m0 = drain_events(&gx, &mut rx, false).await?;
+        assert!(
+            m0.iter().any(|(id, v)| *id == c1.expr && *v == Value::I64(20)),
+            "mount 0 must populate Any::resident with 20"
+        );
+        drop(c1);
+        drain_events(&gx, &mut rx, false).await?;
+        let parked = parked_count(&gx).await?;
+
+        // Mount 1: call(1) enters arm `_` under View::Reborn with quiet g=20, bottom late.
+        let c2 = gx.compile_callable(fv).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        c2.call(ValArray::from_iter_exact([Value::I64(1)].into_iter())).await?;
+        let m1 = drain_events(&gx, &mut rx, false).await?;
+        let vals: Vec<Value> = m1
+            .iter()
+            .filter_map(|(id, v)| (*id == c2.expr).then_some(v.clone()))
+            .collect();
+        drop((c2, m));
+        ctx.shutdown().await;
+        Ok((vals, parked))
+    }
+
+    for no_fusion in [false, true] {
+        let (fresh, fresh_parked) = run_one(no_fusion, false).await?;
+        let (reused, reused_parked) = run_one(no_fusion, true).await?;
+        assert_eq!(fresh_parked, 0);
+        assert_eq!(reused_parked, 1);
+        assert!(fresh.is_empty(), "no_fusion={no_fusion}: fresh emitted {fresh:?}");
+        assert_eq!(
+            fresh, reused,
+            "no_fusion={no_fusion}: revived Any replayed stale resident"
         );
     }
     Ok(())

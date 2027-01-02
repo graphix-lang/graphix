@@ -216,6 +216,177 @@ mod order_check_test {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn cached_args_reborn_clears_cached_heap_values() -> Result<()> {
+        use crate::CachedArgs;
+        use graphix_compiler::{
+            BuiltIn, Scope, View, effects::Effect, expr::ExprId, node::genn,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct Counter(Arc<AtomicUsize>);
+        impl Drop for Counter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[derive(Debug, Clone)]
+        struct Probe {
+            inner: Arc<Counter>,
+        }
+        crate::impl_abstract_arc!(Probe, static REBORN_PROBE = "test::RebornProbe");
+
+        #[derive(Debug, Default)]
+        struct IdEv;
+        crate::unit_image_state!(IdEv);
+        impl EvalCached for IdEv {
+            const EFFECT: Effect = Effect::Stateless(None);
+            const NAME: &str = "test_reborn_id";
+            const CAN_PARK: bool = true;
+
+            fn eval(
+                &mut self,
+                _ctx: &mut graphix_compiler::ExecCtx<'_>,
+                from: &CachedVals,
+            ) -> Option<Value> {
+                from.value(0).cloned()
+            }
+        }
+
+        let mut state = GXRt::new_state()?;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let val = REBORN_PROBE.wrap(Probe { inner: Arc::new(Counter(drops.clone())) });
+        let arg_id = BindId::new();
+        let top = ExprId::new();
+        let mut from = vec![genn::reference(&mut state.cx, arg_id, Type::Any, top)];
+        let typ = parse_fn_type("fn(x: Any) -> Any")?;
+        let mut app = CachedArgs::<IdEv>::init(
+            &mut state.cx,
+            &typ,
+            None,
+            &Scope::root(),
+            &from,
+            top,
+        )?;
+        state.event.view = View::Birth;
+        state.rt.store_insert(
+            state.rt.var_of(arg_id),
+            graphix_compiler::TagValue::fired(val),
+        );
+        {
+            let mut view = state.view();
+            let tv = app.update(&mut view, &mut from);
+            assert!(!tv.tag().is_bottom());
+        }
+        // Release the store's reference so only CachedArgs holds the Probe.
+        state.rt.store_remove(state.rt.var_of(arg_id));
+        from.clear();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        {
+            let mut view = state.view();
+            app.sleep(&mut view);
+            app.reborn(&mut view);
+        }
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "CachedArgs::reborn must drop cached heap values"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_args_reborn_clears_last_result_for_sync_builtin() -> Result<()> {
+        use crate::CachedArgs;
+        use graphix_compiler::{
+            BuiltIn, Scope, View, effects::Effect, expr::ExprId, node::genn,
+        };
+
+        #[derive(Debug, Default)]
+        struct SyncCounterEv(i64);
+        impl crate::ImageState for SyncCounterEv {
+            fn image_encode(
+                &self,
+                _buf: &mut graphix_compiler::image::ImageBuf,
+            ) -> std::result::Result<(), netidx_core::pack::PackError> {
+                Ok(())
+            }
+
+            fn image_decode(
+                _ctx: &mut graphix_compiler::ExecCtx<'_>,
+                _buf: &mut &[u8],
+            ) -> std::result::Result<Self, netidx_core::pack::PackError> {
+                Ok(Self::default())
+            }
+        }
+        impl EvalCached for SyncCounterEv {
+            const EFFECT: Effect = Effect::Sync;
+            const NAME: &str = "test_reborn_sync_counter";
+
+            fn eval(
+                &mut self,
+                _ctx: &mut graphix_compiler::ExecCtx<'_>,
+                from: &CachedVals,
+            ) -> Option<Value> {
+                let _ = from.value(0)?;
+                self.0 += 1;
+                Some(Value::I64(self.0))
+            }
+        }
+
+        let mut state = GXRt::new_state()?;
+        let arg_id = BindId::new();
+        let top = ExprId::new();
+        let mut from = vec![genn::reference(&mut state.cx, arg_id, Type::Any, top)];
+        let typ = parse_fn_type("fn(x: Any) -> i64")?;
+        let mut app = CachedArgs::<SyncCounterEv>::init(
+            &mut state.cx,
+            &typ,
+            None,
+            &Scope::root(),
+            &from,
+            top,
+        )?;
+        state.rt.store_insert(
+            state.rt.var_of(arg_id),
+            graphix_compiler::TagValue::fired(Value::I64(10)),
+        );
+        state.event.view = View::Birth;
+        {
+            let mut view = state.view();
+            let tv = app.update(&mut view, &mut from);
+            assert_eq!(tv.value_cloned(), Value::I64(1));
+        }
+        // Stand arg_id with Stamp::NEVER so it reads quiet standing under View::Reborn.
+        state.rt.store_put(
+            state.rt.var_of(arg_id),
+            Some((
+                graphix_compiler::TagValue::tagged(
+                    Value::I64(10),
+                    graphix_compiler::Tag::STALE,
+                ),
+                graphix_compiler::branch::Stamp::NEVER,
+            )),
+        );
+        state.event.view = View::Reborn;
+        {
+            let mut view = state.view();
+            app.sleep(&mut view);
+            app.reborn(&mut view);
+            let tv = app.update(&mut view, &mut from);
+            assert_eq!(
+                tv.value_cloned(),
+                Value::I64(2),
+                "CachedArgs::reborn must clear last_result so Effect::Sync re-evaluates quietly on rebirth"
+            );
+        }
+        Ok(())
+    }
+
     crate::run!(
         all_abstract_ref_in_lambda_agrees_across_modes,
         r#"{

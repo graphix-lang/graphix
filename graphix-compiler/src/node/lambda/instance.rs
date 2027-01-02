@@ -693,25 +693,6 @@ impl Apply for GXLambda {
         // calls it made
         crate::node::deselecting_arm(false, || self.body.sleep(ctx));
     }
-
-    fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.resident = TagValue::phantom();
-        self.first_dispatch = true;
-        for pat in &self.args {
-            pat.ids(&mut |id| {
-                ctx.rt.store_put(
-                    id,
-                    Some((TagValue::phantom(), crate::branch::Stamp::NEVER)),
-                );
-            });
-        }
-        if let Some(clock_id) = self.on_call {
-            ctx.rt.store_put(
-                clock_id,
-                Some((TagValue::phantom(), crate::branch::Stamp::NEVER)),
-            );
-        }
-    }
 }
 
 impl GXLambda {

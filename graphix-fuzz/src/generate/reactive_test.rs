@@ -208,6 +208,7 @@ async fn callable_handler_generator_covers_shapes_and_agrees() {
         "on c {",
         "select c",
         "let mut ",
+        "n <- c + i64:2",
         "any(c, g)",
         "count(",
         "uniq(",

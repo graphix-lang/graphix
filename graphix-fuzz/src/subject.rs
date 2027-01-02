@@ -543,7 +543,7 @@ async fn drive_inner(
         + spec.map_or(0, |c| c.epochs.len())
         + match (spec.is_some(), route) {
             (true, Route::Dispatch) => 1,
-            (true, Route::DispatchRecycle) => 10,
+            (true, Route::DispatchRecycle) => 12,
             _ => 0,
         };
     let mut epochs_left = total_epochs;
@@ -1022,9 +1022,95 @@ async fn drive_inner(
                 return (Outcome::RuntimeErr("recycle resume failed".into()), None);
             }
             stopped = push_settled!();
-            drop(c3);
+            // Mount 4: step 1 cycle between call and drop+recompile so queued
+            // writes to callable-local `let mut` bindings (and back-to-back
+            // calls) are still sitting in `var_updates` at park/revive time.
             if !stopped {
+                let (c3_expr, c3_ans) = (c3.expr, c3.answer);
+                let mut paused = step_or_timeout!(
+                    watched::PausedWatcher::connect(&ctx.rt),
+                    Ok(p) => p,
+                    Err(e) => {
+                        drop(c3);
+                        return (
+                            Outcome::RuntimeErr(format!("recycle step pause: {e:#}")),
+                            None,
+                        );
+                    }
+                );
+                if let Err(e) = c3.call_answered(ep_args(&c.epochs[0])) {
+                    drop(c3);
+                    let _ = paused.resume().await;
+                    return (
+                        Outcome::RuntimeErr(format!("step call_answered 1: {e}")),
+                        None,
+                    );
+                }
+                if let Some(ep1) = c.epochs.get(1)
+                    && let Err(e) = c3.call_answered(ep_args(ep1))
+                {
+                    drop(c3);
+                    let _ = paused.resume().await;
+                    return (
+                        Outcome::RuntimeErr(format!("step call_answered 2: {e}")),
+                        None,
+                    );
+                }
+                let stepped = step_or_timeout!(
+                    paused.step_one(),
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(e)
+                );
+                if let Err(e) = stepped {
+                    drop(c3);
+                    let _ = paused.resume().await;
+                    return (
+                        Outcome::RuntimeErr(format!("recycle step_one: {e:#}")),
+                        None,
+                    );
+                }
+                drop(c3);
+                let c4 = step_or_timeout!(
+                    ctx.rt.compile_callable(lambda.clone()),
+                    Ok(cb) => cb,
+                    Err(e) => {
+                        let _ = paused.resume().await;
+                        return (
+                            Outcome::RuntimeErr(format!("post-step compile: {e}")),
+                            None,
+                        );
+                    }
+                );
+                if c4.expr == c3_expr || c4.answer == c3_ans {
+                    let _ = paused.resume().await;
+                    return (
+                        Outcome::RuntimeErr(
+                            "revived callable reused stepped mount ExprId or answer id"
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                }
+                cb_exprs.push(c4.expr);
+                tracked_answers.push(c4.answer);
+                let resumed = step_or_timeout!(
+                    async { Ok::<bool, ()>(paused.resume().await) },
+                    Ok(ok) => ok,
+                    Err(_) => false
+                );
+                if !resumed {
+                    return (
+                        Outcome::RuntimeErr("recycle step resume failed".into()),
+                        None,
+                    );
+                }
                 stopped = push_settled!();
+                drop(c4);
+                if !stopped {
+                    stopped = push_settled!();
+                }
+            } else {
+                drop(c3);
             }
         }
         // Drain any remaining schedule epochs while parked.
