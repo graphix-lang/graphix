@@ -1,0 +1,56 @@
+// an open engine is triggered again with effects whose level has no value yet, so the
+// second open waits; the arm sleeps, which drops the request; then the level is back
+let mut on_ = true;
+
+let mut trig = 1;
+let mut other = false;
+let mut vol = 0.0;
+let mut x = 0.0;
+let y: f64 = never();
+
+let fx = select other {
+    false => [audio::effect::volume(#volume: &x)],
+    true => [audio::effect::volume(#volume: &y)]
+};
+
+let eng = select on_ {
+    true => audio::open(
+        #backend: `Mock(u32:1000),
+        #volume: vol,
+        #fade: duration:0.s,
+        #effects: fx,
+        trig
+    ),
+    false => never()
+};
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+let first = once(eng$);
+let p = audio::play(first, first ~ dc)$;
+
+seq {
+    let a = audio::mock_render(p ~ first, u32:256)$;
+    println("open: [show(live(eng))], sample [a[200]$.0]");
+    { other <- true; trig <- 2 };
+    sys::time::timer(duration:40.ms, false);
+    vol <- -20.0;
+    sys::time::timer(duration:40.ms, false);
+    let b = audio::mock_render(live(eng)$, u32:256)$;
+    println(
+        "the second open waits, #volume at -20 dB: [show(live(eng))], sample [b[200]$.0] (want 0.1)"
+    );
+    on_ <- false;
+    sys::time::timer(duration:40.ms, false);
+    { on_ <- true; vol <- 0.0 };
+    sys::time::timer(duration:40.ms, false);
+    other <- false;
+    sys::time::timer(duration:40.ms, false);
+    x <- -20.0;
+    sys::time::timer(duration:40.ms, false);
+    let c = audio::mock_render(live(eng)$, u32:256)$;
+    println(
+        "awake, the first effects back at -20 dB: [show(live(eng))], sample [c[200]$.0] (want 0.1, or a new engine's 0)"
+    );
+    sys::exit(0)
+}

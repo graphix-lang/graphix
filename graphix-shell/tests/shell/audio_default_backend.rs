@@ -162,7 +162,11 @@ seq {{
 mod linux_default_backend {
     use super::{common, fs};
     use common::graphix;
-    use std::path::{Path, PathBuf};
+    use std::{
+        ffi::CString,
+        os::unix::ffi::OsStrExt,
+        path::{Path, PathBuf},
+    };
 
     const NULL_ALSA_CONF: &str = "pcm.!default { type null }\nctl.!default { type null }\npcm.null { type null }\n";
 
@@ -770,6 +774,16 @@ seq {
     trig <- 3;
     until show(live(eng)) == "ok";
     asked <- "reopened";
+    until live(asked) == "reopened";
+    vol <- math::nan;
+    until show(live(eng)) == "err";
+    { vol <- -60.0; trig <- 4 };
+    until live(trig) == 4;
+    on_ <- false;
+    sys::time::timer(duration:200.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:200.ms, false);
+    asked <- "awake, its error gone too";
     sys::time::timer(duration:50.ms, false);
     sys::exit(0)
 }
@@ -794,14 +808,17 @@ seq {
         );
     }
 
-    /// Switching a playing player to a streaming source and sleeping while the
-    /// stream decode is in flight cancels the open and clears the output to
-    /// bottom on wake instead of leaving the stopped sound's status behind.
+    /// Switching a playing player to a stream and sleeping while the stream is
+    /// opening cancels the open and clears the output to bottom on wake, an
+    /// error standing on it included. The stream is a pipe nobody writes, so
+    /// its open never finishes.
     #[test]
     fn player_sleep_cancelling_stream_switch_clears_stale_status() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wav = dir.path().join("tone.wav");
-        fs::write(&wav, make_truncated_wav(8000, 8000, 32000)).expect("write wav");
+        let pipe = dir.path().join("stream.wav");
+        let c_pipe = CString::new(pipe.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `c_pipe` is a valid C string for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0, "mkfifo");
         let prog = format!(
             r#"
 let eng = audio::open(#backend: `Mock(u32:8000), #fade: duration:0.s, null)$;
@@ -814,6 +831,7 @@ let st = select on_ {{
     false => never()
 }};
 let show = |r| select r {{ error as _ => "err", s => "[s.state]" }};
+let streaming = |s: [audio::Source, null]| select s {{ `File(_) => true, _ => false }};
 let mut asked: string = never();
 println("[asked]:[show(asked ~! st)]");
 seq {{
@@ -821,28 +839,39 @@ seq {{
     until show(live(st)) == "`Playing";
     asked <- "playing";
     until live(asked) == "playing";
-    src <- `File("{}");
+    src <- `File("{pipe}");
+    until streaming(live(src));
     on_ <- false;
-    sys::time::timer(duration:150.ms, false);
+    until live(on_) == false;
     on_ <- true;
-    sys::time::timer(duration:50.ms, false);
+    until live(on_) == true;
     asked <- "awake";
-    sys::time::timer(duration:50.ms, false);
+    until live(asked) == "awake";
     vol <- math::nan;
     sys::time::timer(duration:50.ms, false);
     asked <- "nan";
-    sys::time::timer(duration:50.ms, false);
+    until live(asked) == "nan";
     vol <- 0.0;
     until live(vol) == 0.0;
     src <- dc;
     let _ = audio::mock_render(eng, u32:256)$;
     until show(live(st)) == "`Playing";
     asked <- "restarted";
+    until live(asked) == "restarted";
+    vol <- math::nan;
+    until show(live(st)) == "err";
+    {{ vol <- 0.0; src <- `File("{pipe}") }};
+    until streaming(live(src));
+    on_ <- false;
+    until live(on_) == false;
+    on_ <- true;
+    until live(on_) == true;
+    asked <- "awake, its error gone too";
     sys::time::timer(duration:50.ms, false);
     sys::exit(0)
 }}
 "#,
-            escape(&wav)
+            pipe = escape(&pipe)
         );
         let ran = graphix(dir.path(), &prog, &["--no-cache"], &[]);
         assert!(
@@ -851,17 +880,10 @@ seq {{
             ran.stdout,
             ran.stderr
         );
-        let lines: Vec<&str> = ran.stdout.lines().collect();
-        assert!(
-            lines == vec!["playing:`Playing", "restarted:`Playing"]
-                || lines
-                    == vec![
-                        "playing:`Playing",
-                        "awake:`Playing",
-                        "nan:err",
-                        "restarted:`Playing"
-                    ],
-            "unexpected lines={lines:?}\nstderr={}",
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["playing:`Playing", "restarted:`Playing"],
+            "stderr={}",
             ran.stderr
         );
     }

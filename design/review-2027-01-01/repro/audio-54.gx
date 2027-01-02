@@ -1,0 +1,45 @@
+// run from the repository root
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+// real device: re-trigger, and trigger again with an effect whose level has no value yet, so that open waits; then the arm sleeps
+let mut on_ = true;
+
+let mut trig = 1;
+let mut vol = -60.0;
+let mut other = false;
+let x = 0.0;
+let y: f64 = never();
+
+let fx = select other {
+    false => [audio::effect::panning(#pan: &x)],
+    true => [audio::effect::panning(#pan: &y)]
+};
+
+let eng = select on_ {
+    true => audio::open(#backend: `Default, #volume: vol, #effects: fx, trig),
+    false => never()
+};
+
+let show2 = |r| select r { error as e => "[e]", _ => "an engine" };
+let mut asked: string = never();
+println("[asked]: [show2(asked ~! eng)]");
+
+seq {
+    until show2(live(eng)) == "an engine";
+    asked <- "open";
+    until live(asked) == "open";
+    trig <- 2;
+    until live(trig) == 2;
+    { other <- true; trig <- 3 };
+    until live(trig) == 3;
+    on_ <- false;
+    sys::time::timer(duration:300.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:300.ms, false);
+    asked <- "awake";
+    sys::time::timer(duration:40.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:40.ms, false);
+    asked <- "volume nan (want its error, or no line)";
+    sys::time::timer(duration:40.ms, false);
+    sys::exit(0)
+}

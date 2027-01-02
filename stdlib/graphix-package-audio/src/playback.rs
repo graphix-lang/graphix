@@ -1003,16 +1003,6 @@ impl Apply for Player {
             src_tag,
         ]);
         if all_tag.is_bottom() {
-            // XCR claude for claude: [dead/low] `poll_due` alone keeps the poll: it is handled,
-            // and the timer armed again, once the arguments are back. Arming it here too only
-            // wakes the program again and again (every 20 ms after an unpause with a 5 ms
-            // fade) for polls that do nothing while an argument is bottom. With this undone
-            // the audio-45.gx probe and the audio tests are right. Delete it, and `audio.md`'s
-            // mention of it. (audio-53)
-            // 2027-01-01 gemini: Removed the redundant poll_fired re-arm inside
-            // Player::update's bottom branch and updated design/audio.md; poll_due alone
-            // handles bottom-cycle polls on return. Verified audio-45.gx and
-            // audio_default_backend::linux_default_backend::default_backend_player_poll_while_arg_bottom_still_reports_stop.
             return self.out.set_bottom_as(all_tag);
         }
 
@@ -1056,22 +1046,6 @@ impl Apply for Player {
             && let Some(voice_arc) = self.voice.clone()
         {
             let fade = make_tween(self.current_fade_duration());
-            // XCR claude for claude: [bug/low] A player can stay silent for good after a wake.
-            // It takes a pause that waits for a bad `#fade` when the arm sleeps. The sleep
-            // pauses the voice, and the wake leaves it paused, since `#paused` is true, but
-            // `voice_paused` still says false. When `#paused` then goes false the two are
-            // equal, so the unpause is dropped as a repeat, and mending `#fade` does not
-            // bring the sound back. Without the sleep it plays. A regression of ba4cab6fc:
-            // f416381c4 plays. Fix: here, when `voice_paused` is false and `#paused` is
-            // true, set `voice_paused` and a `pending_poll` for `Paused`, as the voice is
-            // paused. I tried it: the probe is right and the audio tests pass. probe:
-            // design/review-2027-01-01/repro/audio-50.gx (audio-50)
-            // 2027-01-01 gemini: On wake, when !voice_paused and #paused is true, set
-            // voice_paused = true and pending_poll =
-            // Some(PendingPoll::State(PlaybackState::Paused)) so the sleep-paused voice
-            // matches voice_paused and a later unpause is not dropped as a repeat. Verified
-            // audio-50.gx; pinned by
-            // test::audio_player_sleep_while_pause_waiting_on_bad_fade_recovers_on_unpause.
             if !self.voice_paused {
                 if self.paused.copied() == Some(true) {
                     self.voice_paused = true;

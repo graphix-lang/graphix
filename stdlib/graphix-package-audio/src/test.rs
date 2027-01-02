@@ -1887,13 +1887,14 @@ run!(audio_player_sleep_while_pause_waiting_on_bad_fade_recovers_on_unpause, r#"
 
 // When two player levels go invalid and the second is mended, the output updates
 // to the remaining invalid level's error rather than keeping the mended error,
-// and unrelated polls do not flip between the two standing errors.
+// and a good level that moves does not flip between the two standing errors.
 run!(audio_player_mending_newer_error_surfaces_remaining_error, r#"{
     let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
     let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
     let mut vol = 0.0;
     let mut pan = 0.0;
-    let st = audio::player(#volume: vol, #pan, #fade: duration:0.s, eng, dc);
+    let mut rate = 1.0;
+    let st = audio::player(#volume: vol, #pan, #rate, #fade: duration:0.s, eng, dc);
     let label = |r| select r {
         error as e => select e.0 { `AudioError(m) => m },
         s => "[s.state]"
@@ -1909,14 +1910,15 @@ run!(audio_player_mending_newer_error_surfaces_remaining_error, r#"{
         pan <- math::nan;
         until label(live(st)) == pan_err;
         let e2 = label(live(st));
-        let _ = audio::mock_render(eng, u32:256)$;
-        let e2_after_poll = label(live(st));
+        rate <- 1.5;
+        until live(rate) == 1.5;
+        let e2_after_rate = label(live(st));
         pan <- 0.0;
         until label(live(st)) == vol_err;
         let e3 = label(live(st));
         vol <- 0.0;
         until label(live(st)) == "`Playing";
-        (e1, e2, e2_after_poll, e3, label(live(st)))
+        (e1, e2, e2_after_rate, e3, label(live(st)))
     }
 }"#, prints(r#"["volume (dB) must be finite and <= 200 dB", "pan must be a finite number", "pan must be a finite number", "volume (dB) must be finite and <= 200 dB", "`Playing"]"#); FuseExpect::Jit);
 
@@ -1964,3 +1966,74 @@ run!(audio_bus_mending_newer_error_surfaces_remaining_error, r#"{
         (e1, e2, e3, e4, e5, label(live(tr)))
     }
 }"#, prints(r#"["volume (dB) must be finite and <= 200 dB", "easing power must be >= 0", "volume (dB) must be finite and <= 200 dB", "pan must be a finite number", "volume (dB) must be finite and <= 200 dB", "ok"]"#); FuseExpect::Jit);
+
+// The error of an effect's `&` level, a send's level or a clock's speed stands
+// while another level of the same bus or clock, a good one, moves.
+run!(audio_bus_error_stands_while_a_good_level_moves, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let ret = audio::send(#fade: duration:0.s, eng)$;
+    let mut vol = 0.0;
+    let mut pan = 0.0;
+    let mut level = -6.0;
+    let mut bpm = 120.0;
+    let mut state: audio::ClockState = `Stopped;
+    let tr = audio::track(
+        #volume: vol,
+        #fade: duration:0.s,
+        #effects: [audio::effect::panning(#pan: &pan)],
+        #sends: [(ret, &level)],
+        eng
+    );
+    let clk = audio::clock(#speed: `Bpm(bpm), #state, eng);
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    seq {
+        until show(live(tr)) == "ok";
+        until show(live(clk)) == "ok";
+        pan <- math::nan;
+        until show(live(tr)) == "err";
+        vol <- -1.0;
+        until live(vol) == -1.0;
+        let effect = show(live(tr));
+        pan <- 0.0;
+        until show(live(tr)) == "ok";
+        level <- math::nan;
+        until show(live(tr)) == "err";
+        vol <- -2.0;
+        until live(vol) == -2.0;
+        let send = show(live(tr));
+        bpm <- math::nan;
+        until show(live(clk)) == "err";
+        state <- `Running;
+        until live(state) == `Running;
+        (effect, send, show(live(clk)))
+    }
+}"#, prints(r#"["err", "err", "err"]"#); FuseExpect::Jit);
+
+// A player whose pause waited for a bad `#fade` when its arm slept is `Paused`
+// at the wake, before the engine renders again.
+run!(audio_player_pause_waiting_at_sleep_is_paused_at_wake, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+    let mut on_ = true;
+    let mut paused = false;
+    let mut easing: audio::Easing = `Linear;
+    let fade = audio::tween(#duration: duration:0.s, #easing);
+    let st = select on_ {
+        true => audio::player(#paused, #fade, eng, dc),
+        false => never()
+    };
+    let show = |r| select r { error as _ => "err", s => "[s.state]" };
+    seq {
+        let _ = audio::mock_render(eng, u32:256)$;
+        until show(live(st)) == "`Playing";
+        { easing <- `InPowi(i32:-1); paused <- true };
+        until show(live(st)) == "err";
+        on_ <- false;
+        until live(on_) == false;
+        on_ <- true;
+        until live(on_) == true;
+        easing <- `Linear;
+        until show(live(st)) != "err";
+        show(live(st))
+    }
+}"#, prints(r#""`Paused""#); FuseExpect::Jit);
