@@ -1412,20 +1412,9 @@ impl Apply for Player {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
-        // CR claude for claude: [bug/low] A player whose sound has ended loses its `Stopped`
-        // status. A source that fires while another argument is bottom waits in `create`; if
-        // the arm sleeps then, the `create` clause here counts it as a cancelled open and
-        // clears `has_emitted`, so after the wake the status is bottom until another source
-        // fires. Nothing was launched, so `Stopped` is still true, and it came back before
-        // f7a7b316d added the clause. `create` is pending at a sleep only when an argument is
-        // bottom, so `out` is bottom already and clearing the status is all the clause does.
-        // Fix: drop it, and the `pending_stream.is_pending()` test below, which is never true
-        // there. With the clause off the repro is right and the audio tests pass. No test
-        // covers it or the `pending_stream` clause.
-        // probe: design/review-2027-01-01/repro/audio-57.gx (audio-57)
         let canceled_open = self.in_flight
-            || (self.pending_stream.is_pending() && !self.pending_stream.is_failed())
-            || (self.create.is_pending() && !self.create.is_failed());
+            || (self.pending_stream.is_pending() && !self.pending_stream.is_failed());
+        let dropped_source = self.create.is_pending() && !self.create.is_failed();
         self.create.on_sleep();
         self.pending_stream.on_sleep();
         self.pending_seek = None;
@@ -1434,11 +1423,16 @@ impl Apply for Player {
             self.open_var.remint(ctx);
             self.in_flight = false;
         }
-        if canceled_open && self.voice.is_none() {
-            self.out = TagValue::phantom();
-            if !self.create.is_pending() && !self.pending_stream.is_pending() {
+        if self.voice.is_none() {
+            if canceled_open {
+                self.out = TagValue::phantom();
+                if !self.create.is_pending() {
+                    self.last_err = None;
+                    self.has_emitted = false;
+                }
+            } else if dropped_source {
+                // the error was of an earlier source
                 self.last_err = None;
-                self.has_emitted = false;
             }
         }
         ctx.rt.cancel_timer(self.poll_var.id);

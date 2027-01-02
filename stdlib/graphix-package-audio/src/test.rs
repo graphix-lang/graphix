@@ -2162,3 +2162,175 @@ run!(audio_effect_rebind_from_bad_level_to_bottom_ref_clears_error, r#"{
         live(log)
     }
 }"#, prints(r#"["ok", "err", "ok", "err", "ok"]"#); FuseExpect::Jit);
+
+// A track and a send that move to another engine with an effect whose `&` level
+// has never had a value are bottom until it has one: nothing controls the old bus.
+run!(audio_bus_moved_and_waiting_on_effect_ref_is_bottom, r#"{
+    let e1 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let e2 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut moved = false;
+    let x = 0.0;
+    let mut y: f64 = never();
+    let fx = select moved {
+        false => [audio::effect::volume(#volume: &x)],
+        true => [audio::effect::volume(#volume: &y)]
+    };
+    let to = select moved { false => e1, true => e2 };
+    let tr = audio::track(#fade: duration:0.s, #effects: fx, to);
+    let sd = audio::send(#fade: duration:0.s, #effects: fx, to);
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    let mut asked: string = never();
+    let mut tracks = [];
+    let t = "[asked]:[show(asked ~! tr)]";
+    tracks <- t ~ array::push(tracks, t);
+    let mut sends = [];
+    let s = "[asked]:[show(asked ~! sd)]";
+    sends <- s ~ array::push(sends, s);
+    seq {
+        until show(live(tr)) == "ok" && show(live(sd)) == "ok";
+        asked <- "before";
+        until live(asked) == "before";
+        moved <- true;
+        until live(moved) == true;
+        asked <- "waiting";
+        until live(asked) == "waiting";
+        y <- 0.0;
+        until live(y) == 0.0;
+        asked <- "after";
+        until array::len(live(tracks)) >= 2 && array::len(live(sends)) >= 2;
+        (live(tracks), live(sends))
+    }
+}"#, prints(r#"[["before:ok", "after:ok"], ["before:ok", "after:ok"]]"#); FuseExpect::Jit);
+
+// A request dropped by a sleep before it was tried takes the error of the
+// request it replaced with it: the level that was bad has been mended.
+run!(audio_open_dropped_request_forgets_old_error, r#"{
+    let mut on_ = true;
+    let mut trig = 1;
+    let mut vol = math::nan;
+    let mut nopause = false;
+    let none: bool = never();
+    let paused = select nopause { false => false, true => none };
+    let eng = select on_ {
+        true => audio::open(#backend: `Mock(u32:1000), #volume: vol, #paused, trig),
+        false => never()
+    };
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    let mut log = [];
+    let note = show(eng);
+    log <- note ~ array::push(log, note);
+    seq {
+        until live(note) == "err";
+        { vol <- 0.0; nopause <- true; trig <- 2 };
+        until live(trig) == 2;
+        on_ <- false;
+        until live(on_) == false;
+        { on_ <- true; nopause <- false };
+        until live(on_) == true;
+        trig <- 3;
+        until live(note) == "ok";
+        until array::len(live(log)) >= 2;
+        live(log)
+    }
+}"#, prints(r#"["err", "ok"]"#); FuseExpect::Jit);
+
+// The error of a request that failed is not shown again while the one that
+// replaced it waits for an effect level.
+run!(audio_open_waiting_request_forgets_old_error, r#"{
+    let mut trig = 1;
+    let mut vol = math::nan;
+    let mut other = false;
+    let x = 0.0;
+    let mut y: f64 = never();
+    let fx = select other {
+        false => [audio::effect::panning(#pan: &x)],
+        true => [audio::effect::panning(#pan: &y)]
+    };
+    let eng = audio::open(#backend: `Mock(u32:1000), #volume: vol, #effects: fx, trig);
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    let mut log = [];
+    let note = show(eng);
+    log <- note ~ array::push(log, note);
+    seq {
+        until live(note) == "err";
+        { vol <- 0.0; other <- true; trig <- 2 };
+        until live(trig) == 2;
+        vol <- -1.0;
+        until live(vol) == -1.0;
+        y <- 0.0;
+        until live(note) == "ok";
+        until array::len(live(log)) >= 2;
+        live(log)
+    }
+}"#, prints(r#"["err", "ok"]"#); FuseExpect::Jit);
+
+// A source that waits on a bottom argument when the arm sleeps is dropped, and
+// the player is as it was: its sound has ended.
+run!(audio_player_dropped_source_keeps_stopped_status, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let s1 = audio::from_pcm(#sample_rate: u32:1000, array::init(300, |_| 1.0))$;
+    let s2 = audio::from_pcm(#sample_rate: u32:1000, array::init(900, |_| 1.0))$;
+    let mut on_ = true;
+    let mut src = s1;
+    let mut nopan = false;
+    let none: f64 = never();
+    let pan = select nopan { false => 0.0, true => none };
+    let st = select on_ {
+        true => audio::player(#fade: duration:0.s, #pan, eng, src),
+        false => never()
+    };
+    let show = |r| select r { error as _ => "err", s => "[s.state]" };
+    let mut log = [];
+    let note = show(st);
+    log <- note ~ array::push(log, note);
+    seq {
+        until live(note) == "`Playing";
+        let _ = audio::mock_render(eng, u32:1024)$;
+        until live(note) == "`Stopped";
+        { nopan <- true; src <- s2 };
+        until live(nopan) == true;
+        on_ <- false;
+        until live(on_) == false;
+        { on_ <- true; nopan <- false };
+        until live(on_) == true;
+        src <- s1;
+        until live(note) == "`Playing";
+        until array::len(live(log)) >= 4;
+        live(log)
+    }
+}"#, prints(r#"["`Playing", "`Stopped", "`Stopped", "`Playing"]"#); FuseExpect::Jit);
+
+// The same with an error standing, of the source before: its level is mended, so
+// the wake shows no error.
+run!(audio_player_dropped_source_forgets_old_error, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let s1 = audio::from_pcm(#sample_rate: u32:1000, array::init(300, |_| 1.0))$;
+    let s2 = audio::from_pcm(#sample_rate: u32:1000, array::init(900, |_| 1.0))$;
+    let mut on_ = true;
+    let mut src = s1;
+    let mut rate = math::nan;
+    let mut nopan = false;
+    let none: f64 = never();
+    let pan = select nopan { false => 0.0, true => none };
+    let st = select on_ {
+        true => audio::player(#fade: duration:0.s, #rate, #pan, eng, src),
+        false => never()
+    };
+    let show = |r| select r { error as _ => "err", s => "[s.state]" };
+    let mut log = [];
+    let note = show(st);
+    log <- note ~ array::push(log, note);
+    seq {
+        until live(note) == "err";
+        { rate <- 1.0; nopan <- true; src <- s2 };
+        until live(nopan) == true;
+        on_ <- false;
+        until live(on_) == false;
+        { on_ <- true; nopan <- false };
+        until live(on_) == true;
+        src <- s1;
+        until live(note) == "`Playing";
+        until array::len(live(log)) >= 2;
+        live(log)
+    }
+}"#, prints(r#"["err", "`Playing"]"#); FuseExpect::Jit);

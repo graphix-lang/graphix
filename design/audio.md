@@ -79,10 +79,16 @@ Three threads participate in a running audio graph:
     unattempted `Pending` requests while keeping `Failed` requests and
     returning an interrupted `Retrying` async recovery back to `Failed` so
     wake recovers instead of stranding the old error. Triggering a live `Open`
-    binds the new request's effects in a chain of their own (`pending_effects`),
-    so the running engine keeps its `Live` chain and follows its levels until
-    `launch_open` swaps the new one in. A sleep that drops the request drops
-    that chain alone.
+    binds the new request's effects in a chain of their own
+    (`pending_effects`), so the running engine keeps its `Live` chain and
+    follows its levels until `launch_open` swaps the new one in. A sleep that
+    drops the request drops that chain alone. While a request waits for an
+    effect or send level and nothing is live (a first creation, a bus that
+    changed parent, an open cancelled by another trigger), the output is
+    bottom (`CreateGate::waiting`), since nothing controls the handle it last
+    held; a failed request keeps its error. A `Player` whose untried source is
+    dropped by a sleep keeps its status and forgets the error of the source
+    before.
   - Standing errors are stored in `last_err: Option<Value>` on each bus,
     clock, and player node, so if another argument goes bottom and returns
     while the error still stands, the error is restored with

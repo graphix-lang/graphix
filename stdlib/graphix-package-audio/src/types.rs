@@ -1,7 +1,7 @@
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
 use compact_str::format_compact;
-use graphix_compiler::{BindId, ExecCtx, Node, Tag, rep};
+use graphix_compiler::{BindId, ExecCtx, Node, Tag, TagValue, rep};
 use graphix_package_core::Reaped;
 use kira::{
     AudioManager, AudioManagerSettings, Capacities, Decibels, Easing, Mix, Panning,
@@ -248,6 +248,17 @@ impl<T> CreateGate<T> {
             GateState::Pending(item) | GateState::Failed(item) => Some(item),
             GateState::Idle | GateState::Retrying(_) => None,
         }
+    }
+
+    /// What a bus gives while its request waits for an effect or send level: a
+    /// failed request's error stands; else bottom, since nothing controls
+    /// whatever `out` last held.
+    pub(crate) fn waiting<'a>(
+        &self,
+        out: &'a mut TagValue,
+        all_tag: Tag,
+    ) -> &'a TagValue {
+        if self.is_failed() { out.ride() } else { out.set_bottom_as(all_tag) }
     }
 
     pub(crate) fn should_try(&self, out_is_bottom: bool, input_changed: bool) -> bool {

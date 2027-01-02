@@ -692,27 +692,16 @@ impl Apply for Open {
                     }
                 }
             }
-            // CR claude for claude: [bug/low] The engine that was let go stays the output while
-            // its successor waits for an effect level that has never had a value: a re-trigger
-            // launches an open, and one more cancels it and waits. Nothing controls the old
-            // engine, so `#volume: math::nan` gives no error, for as long as the wait lasts.
-            // (audio-54) fixed this only for an arm that sleeps. `TrackNode::update` and
-            // `SendNode::update` do the same when they move to another engine with such an
-            // effect: the sound plays on at the old level. Older than f7a7b316d. Fix: in the
-            // three, give bottom (`set_bottom_as(all_tag)`) where nothing is live, the effects
-            // or sends are not ready and the request has not failed. I tried it: the repros
-            // are right and the audio tests pass.
-            // probes: design/review-2027-01-01/repro/audio-58.gx (a track), audio-58-engine.gx
-            // (audio-58)
             if self.create.is_failed() || self.engine.is_none() {
-                if self.out.tag().is_bottom()
+                if self.create.is_failed()
+                    && self.out.tag().is_bottom()
                     && let Some(err_v) = &self.last_err
                 {
                     return self
                         .out
                         .set(TagValue::tagged(err_v.clone(), all_tag.firing()));
                 }
-                return self.out.ride();
+                return self.create.waiting(&mut self.out, all_tag);
             }
         }
 
@@ -1083,7 +1072,7 @@ impl Apply for TrackNode {
                 return self.out.ride();
             };
             if !fx_ready || !sends_ready {
-                return self.out.ride();
+                return self.create.waiting(&mut self.out, all_tag);
             }
             self.clear_dirty();
             self.parent = Some(parent.clone());
@@ -1414,7 +1403,7 @@ impl Apply for SendNode {
                 return self.out.ride();
             };
             if !fx_ready {
-                return self.out.ride();
+                return self.create.waiting(&mut self.out, all_tag);
             }
             self.clear_dirty();
             self.engine = Some(eng.clone());
