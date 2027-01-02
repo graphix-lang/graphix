@@ -1,8 +1,8 @@
 use crate::types::{
-    AudioError, Level, LoopSpec, OutputTarget, PauseGuard, PauseTarget, SoundValue,
-    SourceSpec, StartTimeSpec, StatusVal, TweenSpec, ZERO_TWEEN, duration_to_frame,
-    join_tags, level_changed, make_tween, read_arg, validate_db, validate_pan,
-    validate_rate,
+    AudioError, CreateGate, Level, LoopSpec, OutputTarget, PauseGuard, PauseTarget,
+    SoundValue, SourceSpec, StartTimeSpec, StatusVal, TweenSpec, ZERO_TWEEN,
+    duration_to_frame, join_tags, level_changed, make_tween, read_arg, validate_db,
+    validate_pan, validate_rate,
 };
 use anyhow::Result;
 use arcstr::literal;
@@ -367,8 +367,9 @@ pub(crate) struct Player {
     open_var: RtVar,
     poll_var: RtVar,
     in_flight: bool,
-    pending_source: Option<Option<SourceSpec>>,
-    pending_stream: Option<Result<Mutex<DecodedStream>, AudioError>>,
+    create: CreateGate<Option<SourceSpec>>,
+    pending_stream: CreateGate<Result<Mutex<DecodedStream>, AudioError>>,
+    pending_seek: Option<Duration>,
     active_output: Option<OutputTarget>,
     /// Currently playing voice, if any.
     voice: Option<Arc<Mutex<ActiveVoice>>>,
@@ -395,8 +396,9 @@ impl Player {
             open_var,
             poll_var,
             in_flight: false,
-            pending_source: None,
-            pending_stream: None,
+            create: CreateGate::default(),
+            pending_stream: CreateGate::default(),
+            pending_seek: None,
             active_output: None,
             voice: None,
             last_state: None,
@@ -468,17 +470,26 @@ impl Player {
         }
     }
 
-    // CR claude for claude: [bug/low] The status can say `Playing` for a voice that
+    // XCR claude for claude: [bug/low] The status can say `Playing` for a voice that
     // waits. When `#paused` goes false while another argument is bottom and `#when` lies
     // ahead, the status given on the return is the state asked for, not the one kira will
     // be in; the next poll says `WaitingToResume`. Fix: give `WaitingToResume` when the
     // start time is not immediate. probe: design/review-2027-01-01/repro/audio-42.gx
     // (audio-42)
+    // 2027-01-01 gemini: Fixed: Player::update now sets
+    // PendingPoll::State(WaitingToResume) when unpausing with a non-immediate #when
+    // (clearing on WaitingToResume, Playing, or Stopped), and effective_status reports
+    // WaitingToResume before Kira processes the command. Verified against audio-42.gx.
+    // Pin:
+    // graphix_package_audio::test::audio_player_unpause_with_delayed_when_reports_waiting_to_resume.
     fn effective_status(&self, v: &ActiveVoice) -> StatusVal {
         let mut status = v.status();
+        let st = v.state();
         if let Some(PendingPoll::State(target)) = self.pending_poll
-            && self.current_fade_duration().is_zero()
-            && v.state() != PlaybackState::Stopped
+            && st != PlaybackState::Stopped
+            && ((target == PlaybackState::WaitingToResume
+                && st != PlaybackState::Playing)
+                || self.current_fade_duration().is_zero())
         {
             status.state = target.into();
         }
@@ -514,10 +525,11 @@ impl Player {
         }
         self.last_state = None;
         self.pending_poll = None;
+        self.pending_seek = None;
     }
 
     fn cancel_open(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.pending_stream = None;
+        self.pending_stream.clear();
         if self.in_flight {
             self.open_var.remint(ctx);
             self.in_flight = false;
@@ -848,8 +860,9 @@ impl Apply for Player {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.voice.is_some()
             || self.in_flight
-            || self.pending_source.is_some()
-            || self.pending_stream.is_some()
+            || self.create.is_pending()
+            || self.pending_stream.is_pending()
+            || self.pending_seek.is_some()
         {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
@@ -912,27 +925,39 @@ impl Apply for Player {
         );
 
         // A newly fired (or bottomed) source supersedes any stream whose
-        // background decode happened to land in the same cycle.
+        // background decode happened to land in the same cycle, and drops any
+        // pending seek for the previous sound.
         let src_fired = src_tag.is_fired();
-        let mut just_landed_stream = false;
         if src_fired {
             let _ = ctx.event.take_custom(&self.open_var.id);
             self.cancel_open(ctx);
+            self.pending_seek = None;
             if let Some(src) = src_v.as_ref().and_then(SourceSpec::from_value) {
-                self.pending_source = Some(src);
+                self.create.request(src);
             }
         } else if src_tag.is_bottom() {
             let _ = ctx.event.take_custom(&self.open_var.id);
             self.cancel_open(ctx);
-            self.pending_source = None;
+            self.create.clear();
+            self.pending_seek = None;
         } else if let Some(raw) = ctx.event.take_custom(&self.open_var.id)
             && let Ok(outcome) =
                 (raw as Box<dyn std::any::Any>).downcast::<StreamOpenOutcome>()
             && let Some(res) = outcome.0.lock().take()
         {
             self.in_flight = false;
-            self.pending_stream = Some(res.map(Mutex::new));
-            just_landed_stream = true;
+            self.pending_stream.request(res.map(Mutex::new));
+        }
+
+        if self.voice.is_some() && !src_fired && !src_tag.is_bottom() {
+            if seek_tag.is_bottom() {
+                self.pending_seek = None;
+            } else if seek_tag.is_fired() {
+                self.pending_seek = match seek_v {
+                    Some(Value::Duration(pos)) => Some(*pos),
+                    _ => None,
+                };
+            }
         }
 
         let all_tag = join_tags(&[
@@ -954,12 +979,8 @@ impl Apply for Player {
 
         let any_dirty = self.any_level_dirty();
 
-        if self.pending_stream.is_some() {
-            let should_try = just_landed_stream
-                || !self.out_is_err
-                || self.out.tag().is_bottom()
-                || any_dirty;
-            if !should_try {
+        if self.pending_stream.is_pending() {
+            if !self.pending_stream.should_try(self.out.tag().is_bottom(), any_dirty) {
                 return self.out.ride();
             }
             let res = self.pending_stream.take().unwrap();
@@ -973,7 +994,7 @@ impl Apply for Player {
                         }
                         Err((retry, e)) => {
                             if let Some(d) = retry {
-                                self.pending_stream = Some(Ok(Mutex::new(d)));
+                                self.pending_stream.fail_with(Ok(Mutex::new(d)));
                             }
                             self.out_is_err = true;
                             self.out.set(TagValue::fired(e.into_error()))
@@ -989,7 +1010,7 @@ impl Apply for Player {
 
         let woke = self.slept.take();
         if woke
-            && self.pending_source.is_none()
+            && !self.create.is_pending()
             && let Some(voice_arc) = self.voice.clone()
         {
             let fade = make_tween(self.current_fade_duration());
@@ -1004,7 +1025,7 @@ impl Apply for Player {
             self.arm_poll(ctx);
         }
 
-        if let Some(source) = self.pending_source.clone()
+        if let Some(source) = self.create.pending().cloned()
             && let Some(output) = out_v.as_ref().and_then(OutputTarget::from_value)
             && self.volume.is_some()
             && self.rate.is_some()
@@ -1015,25 +1036,30 @@ impl Apply for Player {
             && self.when.is_some()
             && self.progress.is_some()
         {
-            let should_try = !self.out_is_err
-                || self.out.tag().is_bottom()
-                || src_fired
-                || level_changed(out_tag)
-                || any_dirty;
-            if !should_try {
+            let was_failed = self.create.is_failed();
+            let input_changed = src_fired || level_changed(out_tag) || any_dirty;
+            if !self.create.should_try(self.out.tag().is_bottom(), input_changed) {
                 return self.out.ride();
             }
             self.clear_level_dirty();
-            match self.start_source(ctx, output, source, all_tag.or_fired()) {
+            let tag = if all_tag.is_fired() || !was_failed {
+                all_tag.or_fired()
+            } else {
+                all_tag
+            };
+            match self.start_source(ctx, output, source, tag) {
                 Ok(Some(tv)) => {
-                    self.pending_source = None;
+                    self.create.clear();
                     return self.out.set(tv);
                 }
                 Ok(None) => {
-                    self.pending_source = None;
+                    self.create.clear();
                     return self.out.ride();
                 }
-                Err(err_tv) => return self.out.set(err_tv),
+                Err(err_tv) => {
+                    self.create.mark_failed();
+                    return self.out.set(err_tv);
+                }
             }
         }
 
@@ -1095,7 +1121,11 @@ impl Apply for Player {
                             voice_arc.lock().set_volume(db, tw);
                             self.volume.clear_dirty();
                         }
-                        Err(e) => record_err(e, self.volume.tag()),
+                        Err(e) => {
+                            if self.volume.mark_waiting() {
+                                record_err(e, self.volume.tag());
+                            }
+                        }
                     },
                 }
             }
@@ -1113,7 +1143,11 @@ impl Apply for Player {
                             self.rate.clear_dirty();
                             need_rearm = true;
                         }
-                        Err(e) => record_err(e, self.rate.tag()),
+                        Err(e) => {
+                            if self.rate.mark_waiting() {
+                                record_err(e, self.rate.tag());
+                            }
+                        }
                     },
                 }
             }
@@ -1130,7 +1164,11 @@ impl Apply for Player {
                             voice_arc.lock().set_panning(p, tw);
                             self.pan.clear_dirty();
                         }
-                        Err(e) => record_err(e, self.pan.tag()),
+                        Err(e) => {
+                            if self.pan.mark_waiting() {
+                                record_err(e, self.pan.tag());
+                            }
+                        }
                     },
                 }
             }
@@ -1164,33 +1202,48 @@ impl Apply for Player {
                             self.paused.clear_dirty();
                             need_rearm = true;
                         }
-                        Err(e) => record_err(e, self.paused.tag()),
+                        Err(e) => {
+                            if self.paused.mark_waiting() {
+                                record_err(e, self.paused.tag());
+                            }
+                        }
                     }
                 } else {
                     match resolve_when().and_then(|st| Ok((st, get_tween()?))) {
                         Ok((start_time, tw)) => {
                             self.pause_guard.cancel();
                             voice_arc.lock().resume_at(start_time, tw);
-                            self.pending_poll =
-                                Some(PendingPoll::State(PlaybackState::Playing));
+                            let target = if start_time == StartTime::Immediate {
+                                PlaybackState::Playing
+                            } else {
+                                PlaybackState::WaitingToResume
+                            };
+                            self.pending_poll = Some(PendingPoll::State(target));
                             self.paused.clear_dirty();
                             need_rearm = true;
                         }
-                        Err(e) => record_err(e, self.paused.tag()),
+                        Err(e) => {
+                            if self.paused.mark_waiting() {
+                                record_err(e, self.paused.tag());
+                            }
+                        }
                     }
                 }
             }
-            // CR claude for claude: [bug/low] A `#seek` that fires while another argument
+            // XCR claude for claude: [bug/low] A `#seek` that fires while another argument
             // is bottom is lost: the bottom return comes first, and nothing keeps the
             // seek. audio.md's rule for levels does not cover it, since it is an event,
             // as a sound given to `play` is. In 0578166aa it was made at once, by
             // reading. Fix: keep the position until it can be made, as `Play` keeps its
             // sound, and drop it when a new source starts. probe:
             // design/review-2027-01-01/repro/audio-40.gx (audio-40)
-            if seek_tag.is_fired()
-                && let Some(Value::Duration(pos)) = seek_v
-            {
-                voice_arc.lock().seek_to(*pos);
+            // 2027-01-01 gemini: Fixed: Player now banks live #seek events in
+            // pending_seek before the bottom-argument check (applying on return and
+            // clearing on new source, source/seek bottom, stop, sleep, delete, or
+            // rebirth). Verified against audio-40.gx. Pin:
+            // graphix_package_audio::test::audio_player_seek_while_arg_bottom_applies_on_return.
+            if let Some(pos) = self.pending_seek.take() {
+                voice_arc.lock().seek_to(pos);
                 if self.pending_poll.is_none() {
                     self.pending_poll = Some(PendingPoll::Seek);
                 }
@@ -1242,7 +1295,10 @@ impl Apply for Player {
             }
             match was_pending {
                 Some(PendingPoll::State(target))
-                    if st == target || st == PlaybackState::Stopped =>
+                    if st == target
+                        || st == PlaybackState::Stopped
+                        || (target == PlaybackState::WaitingToResume
+                            && st == PlaybackState::Playing) =>
                 {
                     self.pending_poll = None;
                 }
@@ -1253,13 +1309,14 @@ impl Apply for Player {
             }
             if st == PlaybackState::Stopped {
                 self.stop_voice(ctx, ZERO_TWEEN);
+                self.clear_level_dirty();
+                self.out_is_err = false;
+                return self.out.set(TagValue::fired(Value::from(status)));
+            }
+            self.arm_poll(ctx);
+            if state_changed || was_pending.is_some() || want_progress {
+                self.last_state = Some(st);
                 polled_status = Some(status);
-            } else {
-                self.arm_poll(ctx);
-                if state_changed || was_pending.is_some() || want_progress {
-                    self.last_state = Some(st);
-                    polled_status = Some(status);
-                }
             }
         }
 
@@ -1311,13 +1368,13 @@ impl Apply for Player {
         self.stop_voice(ctx, ZERO_TWEEN);
         self.open_var.release(ctx);
         self.poll_var.release(ctx);
-        self.pending_source = None;
+        self.create.clear();
         self.out_is_err = false;
         self.has_emitted = false;
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        // CR claude for claude: [bug/low] A player that was refused for a bad level
+        // XCR claude for claude: [bug/low] A player that was refused for a bad level
         // forgets what it was to play when its arm sleeps. After the wake, fixing the
         // level does nothing and the error stands until `source` fires again.
         // `Open::sleep` does the same to `pending_open`. A track keeps `pending_create`
@@ -1325,9 +1382,20 @@ impl Apply for Player {
         // pause, so it should not decide this. Fix: cancel the open that is in flight,
         // and keep the request that failed. probe:
         // design/review-2027-01-01/repro/audio-41-player.gx, audio-41-open.gx (audio-41)
+        // 2027-01-01 gemini: Fixed: Open::sleep and Player::sleep now call
+        // CreateGate::cancel_pending(), which aborts unattempted/in-flight requests
+        // while keeping a failed creation request across sleep/wake so fixing the bad
+        // level after wake recovers. Verified against audio-41-open.gx and
+        // audio-41-player.gx. Pin:
+        // graphix_package_audio::test::audio_failed_open_and_player_recover_after_sleep_and_wake.
         self.slept.set();
-        self.pending_source = None;
-        self.cancel_open(ctx);
+        self.create.cancel_pending();
+        self.pending_stream.cancel_pending();
+        self.pending_seek = None;
+        if self.in_flight {
+            self.open_var.remint(ctx);
+            self.in_flight = false;
+        }
         ctx.rt.cancel_timer(self.poll_var.id);
         let fade = make_tween(self.current_fade_duration());
         if let (Some(voice_arc), Some(out)) = (&self.voice, &self.active_output) {
@@ -1344,7 +1412,7 @@ impl Apply for Player {
         self.cancel_open(ctx);
         self.stop_voice(ctx, ZERO_TWEEN);
         self.slept = WakeBit::default();
-        self.pending_source = None;
+        self.create.clear();
         self.out_is_err = false;
         self.has_emitted = false;
         self.reset_levels();

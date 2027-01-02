@@ -2,8 +2,8 @@ use crate::{
     custom::{CustomEffectBuilder, CustomEffectHandle, CustomValue},
     ref_watch::{RefWatch, ref_cell},
     types::{
-        AudioError, EngineInner, MAX_DB, SendValue, first_err, validate_db, validate_mix,
-        validate_pan, validate_positive, validate_unit,
+        AudioError, DirtyState, EngineInner, MAX_DB, SendValue, first_err, validate_db,
+        validate_mix, validate_pan, validate_positive, validate_unit,
     },
 };
 use arcstr::literal;
@@ -296,12 +296,16 @@ impl EffectSpec {
 pub(crate) struct ParamWatch {
     watch: RefWatch,
     bad: bool,
-    dirty: bool,
+    dirty: DirtyState,
 }
 
 impl ParamWatch {
     fn bind(ctx: &mut ExecCtx<'_>, top_id: ExprId, cell: BindId) -> Self {
-        Self { watch: RefWatch::bind(ctx, top_id, cell), bad: false, dirty: false }
+        Self {
+            watch: RefWatch::bind(ctx, top_id, cell),
+            bad: false,
+            dirty: DirtyState::Clean,
+        }
     }
 }
 
@@ -414,7 +418,7 @@ impl PendingEffect {
                 let kind = *kind;
                 for p in params.iter_mut() {
                     p.bad = false;
-                    p.dirty = false;
+                    p.dirty = DirtyState::Clean;
                 }
                 if kind == EffectKind::Delay {
                     let parsed = (|| -> Result<_, AudioError> {
@@ -790,7 +794,7 @@ impl LiveEffect {
     fn all_valid(&self) -> bool {
         match self {
             Self::Builtin { params, delay, .. } => {
-                params.iter().all(|p| !p.bad && !p.dirty)
+                params.iter().all(|p| !p.bad && !p.dirty.is_dirty())
                     && delay
                         .as_ref()
                         .is_none_or(|(_, nested)| nested.iter().all(Self::all_valid))
@@ -828,22 +832,24 @@ impl LiveEffect {
         tween: &mut impl FnMut() -> Result<Tween, AudioError>,
         err: &mut Option<AudioError>,
     ) {
-        if pw.dirty
+        if pw.dirty.is_dirty()
             && let Some(v) = pw.watch.value()
         {
             match handle.apply_param(idx, v, tween) {
                 ApplyParamOutcome::Applied => {
                     pw.bad = false;
-                    pw.dirty = false;
+                    pw.dirty = DirtyState::Clean;
                 }
                 ApplyParamOutcome::BadParam(e) => {
                     pw.bad = true;
-                    pw.dirty = false;
+                    pw.dirty = DirtyState::Clean;
                     first_err(err, Err(e));
                 }
                 ApplyParamOutcome::BadTween(e) => {
                     pw.bad = false;
-                    first_err(err, Err(e));
+                    if pw.dirty.wait() {
+                        first_err(err, Err(e));
+                    }
                 }
             }
         }
@@ -864,7 +870,7 @@ impl LiveEffect {
             ) => {
                 for (i, (pw, &cell)) in params.iter_mut().zip(cells.iter()).enumerate() {
                     if pw.watch.rebind(ctx, top_id, cell) {
-                        pw.dirty = true;
+                        pw.dirty = DirtyState::Fresh;
                     }
                     Self::apply_watched_param(handle, i, pw, tween, &mut err);
                 }
@@ -904,7 +910,7 @@ impl LiveEffect {
             Self::Builtin { handle, params, delay, .. } => {
                 for (i, pw) in params.iter_mut().enumerate() {
                     if pw.watch.poll(ctx, top_id) {
-                        pw.dirty = true;
+                        pw.dirty = DirtyState::Fresh;
                     }
                     Self::apply_watched_param(handle, i, pw, tween, &mut err);
                 }
@@ -967,6 +973,9 @@ enum ChainState {
     #[default]
     Unset,
     Pending(Vec<PendingEffect>),
+    /// Effects built into a builder handed to an async `open_cpal` task (or
+    /// waiting in `pending_outcome` for a bottom argument to return).
+    InFlight(Vec<LiveEffect>),
     Live(Vec<LiveEffect>),
 }
 
@@ -992,14 +1001,14 @@ impl EffectChain {
         }
         match &self.state {
             ChainState::Live(live) => live.iter().all(LiveEffect::all_valid),
-            ChainState::Unset | ChainState::Pending(_) => true,
+            ChainState::Unset | ChainState::Pending(_) | ChainState::InFlight(_) => true,
         }
     }
 
     pub(crate) fn has_unfaulted_custom(&self) -> bool {
         match &self.state {
             ChainState::Live(live) => live.iter().any(LiveEffect::has_unfaulted_custom),
-            ChainState::Unset | ChainState::Pending(_) => false,
+            ChainState::Unset | ChainState::Pending(_) | ChainState::InFlight(_) => false,
         }
     }
 
@@ -1060,7 +1069,7 @@ impl EffectChain {
                     None => Ok(()),
                 }
             }
-            ChainState::Unset | ChainState::Pending(_) => {
+            ChainState::Unset | ChainState::Pending(_) | ChainState::InFlight(_) => {
                 self.reset_to_pending(ctx, top_id, specs);
                 Ok(())
             }
@@ -1081,13 +1090,14 @@ impl EffectChain {
         self.state = ChainState::Pending(pending);
     }
 
-    /// Move an already-live chain's watched refs back to `Pending` without losing
-    /// bindings (used when re-opening or changing parent).
+    /// Move a live or in-flight chain's watched refs back to `Pending` without
+    /// losing bindings (used when re-opening, cancelling an in-flight open, or
+    /// changing parent).
     pub(crate) fn demote_to_pending(&mut self) {
         self.struct_bad = false;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
-            ChainState::Live(live) => ChainState::Pending(
+            ChainState::Live(live) | ChainState::InFlight(live) => ChainState::Pending(
                 live.into_iter().map(LiveEffect::into_pending).collect(),
             ),
             other => other,
@@ -1111,7 +1121,7 @@ impl EffectChain {
                 }
                 (ready, changed)
             }
-            ChainState::Live(_) => (true, false),
+            ChainState::Live(_) | ChainState::InFlight(_) => (true, false),
             ChainState::Unset => (false, false),
         }
     }
@@ -1127,24 +1137,27 @@ impl EffectChain {
         if matches!(self.state, ChainState::Live(_) | ChainState::Unset) {
             return Ok(());
         }
-        let live = self.build_detached(ctx, top_id, sample_rate, sink)?;
-        self.attach_live(live);
+        self.build_in_flight(ctx, top_id, sample_rate, sink)?;
+        self.attach_in_flight();
         Ok(())
     }
 
-    /// Build Kira effects into `sink` and return the `Vec<LiveEffect>` detached
-    /// (for async `open` so live handles attach once the device finishes opening).
-    pub(crate) fn build_detached<S: EffectSink>(
+    /// Build Kira effects into `sink` and transition `Pending -> InFlight`
+    /// (for async `open` so live handles stay tracked by the chain until
+    /// `attach_in_flight` or `demote_to_pending`).
+    pub(crate) fn build_in_flight<S: EffectSink>(
         &mut self,
         ctx: &mut ExecCtx<'_>,
         top_id: ExprId,
         sample_rate: Option<u32>,
         sink: &mut S,
-    ) -> Result<Vec<LiveEffect>, AudioError> {
+    ) -> Result<(), AudioError> {
         let prev = std::mem::take(&mut self.state);
         let pending = match prev {
             ChainState::Pending(p) => p,
-            ChainState::Live(l) => l.into_iter().map(LiveEffect::into_pending).collect(),
+            ChainState::Live(l) | ChainState::InFlight(l) => {
+                l.into_iter().map(LiveEffect::into_pending).collect()
+            }
             ChainState::Unset => Vec::new(),
         };
         let mut live = Vec::with_capacity(pending.len());
@@ -1162,12 +1175,19 @@ impl EffectChain {
                 }
             }
         }
-        Ok(live)
+        self.struct_bad = false;
+        self.state = ChainState::InFlight(live);
+        Ok(())
     }
 
-    pub(crate) fn attach_live(&mut self, live: Vec<LiveEffect>) {
+    /// Transition `InFlight -> Live` once an async `open` succeeds.
+    pub(crate) fn attach_in_flight(&mut self) {
         self.struct_bad = false;
-        self.state = ChainState::Live(live);
+        let prev = std::mem::take(&mut self.state);
+        self.state = match prev {
+            ChainState::InFlight(live) => ChainState::Live(live),
+            other => other,
+        };
     }
 
     pub(crate) fn poll_live(
@@ -1196,7 +1216,7 @@ impl EffectChain {
                     e.release(ctx, top_id);
                 }
             }
-            ChainState::Live(l) => {
+            ChainState::InFlight(l) | ChainState::Live(l) => {
                 for e in l {
                     e.release(ctx, top_id);
                 }
@@ -1214,7 +1234,7 @@ impl EffectChain {
                     e.refs(refs);
                 }
             }
-            ChainState::Live(l) => {
+            ChainState::InFlight(l) | ChainState::Live(l) => {
                 for e in l {
                     e.refs(refs);
                 }
@@ -1290,7 +1310,7 @@ impl WatchedSend {
         tween: &mut impl FnMut() -> Result<Tween, AudioError>,
         err: &mut Option<AudioError>,
     ) {
-        if !self.volume.dirty {
+        if !self.volume.dirty.is_dirty() {
             return;
         }
         let Some(v) = self.volume.watch.value() else { return };
@@ -1298,7 +1318,7 @@ impl WatchedSend {
             Ok(db) => db,
             Err(e) => {
                 self.volume.bad = true;
-                self.volume.dirty = false;
+                self.volume.dirty = DirtyState::Clean;
                 first_err(err, Err(e));
                 return;
             }
@@ -1307,7 +1327,9 @@ impl WatchedSend {
             Ok(tw) => tw,
             Err(e) => {
                 self.volume.bad = false;
-                first_err(err, Err(e));
+                if self.volume.dirty.wait() {
+                    first_err(err, Err(e));
+                }
                 return;
             }
         };
@@ -1315,12 +1337,12 @@ impl WatchedSend {
             && let Err(e) = tr.lock().set_send(self.send.id(), db, tw)
         {
             self.volume.bad = true;
-            self.volume.dirty = false;
+            self.volume.dirty = DirtyState::Clean;
             first_err(err, Err(AudioError::msg(format_compact!("set send: {e}"))));
             return;
         }
         self.volume.bad = false;
-        self.volume.dirty = false;
+        self.volume.dirty = DirtyState::Clean;
     }
 }
 
@@ -1335,7 +1357,7 @@ impl SendChain {
         }
         match &self.state {
             SendChainState::Live(live) => {
-                live.iter().all(|w| !w.volume.bad && !w.volume.dirty)
+                live.iter().all(|w| !w.volume.bad && !w.volume.dirty.is_dirty())
             }
             SendChainState::Unset | SendChainState::Pending(_) => true,
         }
@@ -1384,7 +1406,7 @@ impl SendChain {
                         .find(|w| w.send == spec.send)
                         .expect("verified above");
                     if w.volume.watch.rebind(ctx, top_id, spec.volume) {
-                        w.volume.dirty = true;
+                        w.volume.dirty = DirtyState::Fresh;
                     }
                     w.apply(track, tween, &mut err);
                 }
@@ -1469,7 +1491,7 @@ impl SendChain {
                 })?;
             let db = validate_db(val_f64(v, "send volume")?)?;
             w.volume.bad = false;
-            w.volume.dirty = false;
+            w.volume.dirty = DirtyState::Clean;
             builder = builder.with_send(w.send.id(), db);
         }
         Ok(builder)
@@ -1495,7 +1517,7 @@ impl SendChain {
         if let SendChainState::Live(live) = &mut self.state {
             for w in live {
                 if w.volume.watch.poll(ctx, top_id) {
-                    w.volume.dirty = true;
+                    w.volume.dirty = DirtyState::Fresh;
                 }
                 w.apply(Some(track), tween, &mut err);
             }

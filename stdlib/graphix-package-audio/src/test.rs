@@ -1374,6 +1374,250 @@ fn effect_custom_refusal_points_at_user_callback() -> Result<()> {
 }
 
 #[test]
+fn effect_custom_unfusable_callback_points_at_user_callback() -> Result<()> {
+    use graphix_package_core::testing::{Mode, RunFixture, predicate, run_fixture};
+    let code = r#"let result = {
+        let eng = audio::open(#backend: `Mock(u32:1000), null)$;
+        let good = audio::effect::custom(#state: 0.0, |s, _, l, r, _| (s, l, r));
+        let bad = audio::effect::custom(
+            #state: 0.0,
+            |s, _, l, r, _| (s, l * str::parse("0.5")$, r)
+        );
+        audio::track(#effects: [good, bad], eng)
+    }"#;
+    run_fixture(
+        move || RunFixture {
+            name: "effect_custom_unfusable_callback_points_at_user_callback",
+            files: vec![("/test.gx", arcstr::ArcStr::from(code))],
+            pred: predicate(|v| match v {
+                Err(e) => {
+                    let msg = format!("{e:?}");
+                    msg.contains("in module /test")
+                        && msg.contains("str::parse")
+                        && !msg.contains("/audio/effect")
+                }
+                Ok(_) => false,
+            }),
+            expect: FuseExpect::None,
+            shape: None,
+            register: crate::TEST_REGISTER,
+        },
+        Mode::Jit,
+        false,
+    )
+}
+
+// Waiting levels and watched `&` parameters do not refire a bad `#fade` error
+// on unrelated wakes (such as `CustomPoll` driven by `mock_render`), and apply
+// cleanly once `#fade` becomes valid.
+run!(audio_waiting_level_and_param_do_not_refire_bad_fade, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 1.0))$;
+    let mut easing: audio::Easing = `Linear;
+    let mut vol = 0.0;
+    let mut g = 0.0;
+    let tr = audio::track(
+        #volume: vol,
+        #fade: audio::tween(#duration: duration:0.s, #easing),
+        #effects: [
+            audio::effect::volume(#volume: &g),
+            audio::effect::custom(#state: 0.0, |s, _, l, r, _| (s, l, r))
+        ],
+        eng
+    );
+    let mut n = 0;
+    n <- tr ~ n + 1;
+    let is_ok = |r| select r { error as _ => false, _ => true };
+    let p = audio::play(once(tr$), once(tr$) ~ dc)$;
+    seq {
+        let _ = audio::mock_render(p ~ eng, u32:128)$;
+        until live(n) == 1;
+        { easing <- `InPowi(i32:-1); vol <- -20.0; g <- -20.0 };
+        until !is_ok(live(tr));
+        let before = live(n);
+        let _ = audio::mock_render(eng, u32:128)$;
+        let _ = audio::mock_render(eng, u32:128)$;
+        let _ = audio::mock_render(eng, u32:128)$;
+        let after = live(n);
+        easing <- `Linear;
+        until is_ok(live(tr));
+        let _ = audio::mock_render(eng, u32:256)$;
+        let f = audio::mock_render(eng, u32:256)$;
+        (before == after, q((f[200]$).0))
+    }
+}"#, prints("[true, i64:1]"); FuseExpect::Jit; jit_only);
+
+// A `Player` whose sound ends while `#fade` is invalid and a level is waiting
+// does not refire on intermediate polls, reports `` `Stopped `` when the sound
+// finishes (including when an error arrives in the exact stop cycle), and stays
+// `` `Stopped `` after `#fade` is fixed.
+run!(audio_player_sound_ending_while_fade_bad_reports_stopped, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(600, |_| 1.0))$;
+    let mut easing: audio::Easing = `Linear;
+    let mut vol = 0.0;
+    let st = audio::player(
+        #volume: vol,
+        #fade: audio::tween(#duration: duration:0.s, #easing),
+        eng,
+        dc
+    );
+    let mut n = 0;
+    n <- st ~ n + 1;
+    let show = |r| select r { error as _ => "err", s => "[s.state]" };
+
+    let eng2 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut vol2 = 0.0;
+    let st2 = audio::player(#volume: vol2, #fade: duration:0.s, eng2, dc);
+
+    seq {
+        let _ = audio::mock_render(eng, u32:128)$;
+        until show(live(st)) == "`Playing";
+        { easing <- `InPowi(i32:-1); vol <- -20.0 };
+        until show(live(st)) == "err";
+        let before = live(n);
+        let _ = audio::mock_render(eng, u32:128)$;
+        let after_mid = live(n);
+        let _ = audio::mock_render(eng, u32:1024)$;
+        until show(live(st)) == "`Stopped";
+        easing <- `Linear;
+        until live(easing) == `Linear;
+        let after_fix = show(live(st));
+        vol <- -10.0;
+        until live(vol) == -10.0;
+        let after_vol = show(live(st));
+
+        // Same-cycle bad level + voice stop must still report `Stopped.
+        let _ = audio::mock_render(eng2, u32:128)$;
+        until show(live(st2)) == "`Playing";
+        let _ = {
+            let done = audio::mock_render(eng2, u32:1024)$;
+            vol2 <- done ~ math::nan;
+            done
+        };
+        until show(live(st2)) == "`Stopped";
+        (before == after_mid, after_fix, after_vol, show(live(st2)))
+    }
+}"#, prints(r#"[true, "`Stopped", "`Stopped", "`Stopped"]"#); FuseExpect::Jit);
+
+// `#seek` firing while another `Player` argument is bottom is retained and
+// applied when that argument returns, and dropped if a new source starts first.
+run!(audio_player_seek_while_arg_bottom_applies_on_return, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let ramp = audio::from_pcm(
+        #sample_rate: u32:1000,
+        array::init(8000, |i| cast<f64>(i)$ / 8000.0)
+    )$;
+    let mut have = true;
+    let pan = select have { true => 0.0, false => never() };
+    let mut seek: [null, duration] = null;
+    let mut src = ramp;
+    let st = audio::player(#pan, #seek, #fade: duration:0.s, eng, src);
+    seq {
+        let _ = audio::mock_render(eng, u32:128)$;
+        have <- false;
+        until live(have) == false;
+        seek <- duration:4.s;
+        until live(seek) == duration:4.s;
+        have <- true;
+        until live(have) == true;
+        let _ = audio::mock_render(eng, u32:128)$;
+        let c = audio::mock_render(eng, u32:128)$;
+        let sought = q((c[100]$).0);
+
+        // A new source starting while #pan is bottom drops a stale pending seek.
+        have <- false;
+        until live(have) == false;
+        seek <- duration:6.s;
+        until live(seek) == duration:6.s;
+        src <- ramp;
+        have <- true;
+        until live(have) == true;
+        let _ = audio::mock_render(eng, u32:128)$;
+        let d = audio::mock_render(eng, u32:128)$;
+        let restarted = q((d[100]$).0);
+        (sought > 45 && sought < 60, restarted < 10)
+    }
+}"#, prints("[true, true]"); FuseExpect::Jit);
+
+// A failed creation in `audio::open` or `audio::player` survives sleep/wake
+// and recovers once the invalid level is fixed.
+run!(audio_failed_open_and_player_recover_after_sleep_and_wake, r#"{
+    let eng0 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(4000, |_| 1.0))$;
+    let mut on_ = true;
+    let mut vol = math::nan;
+    let open_st = select on_ {
+        k@ true => audio::open(
+            #backend: `Mock(u32:1000),
+            #volume: vol,
+            #fade: duration:0.s,
+            once(k) ~ null
+        ),
+        false => never()
+    };
+    let play_st = select on_ {
+        k@ true => audio::player(
+            #volume: vol,
+            #fade: duration:0.s,
+            eng0,
+            once(k) ~ dc
+        ),
+        false => never()
+    };
+    let show_open = |r| select r { error as _ => "err", _ => "ok" };
+    let show_play = |r| select r { error as _ => "err", s => "[s.state]" };
+    seq {
+        until show_open(live(open_st)) == "err" && show_play(live(play_st)) == "err";
+        on_ <- false;
+        until live(on_) == false;
+        on_ <- true;
+        until live(on_) == true;
+        vol <- 0.0;
+        until show_open(live(open_st)) == "ok" && show_play(live(play_st)) == "`Playing";
+        (show_open(live(open_st)), show_play(live(play_st)))
+    }
+}"#, prints(r#"["ok", "`Playing"]"#); FuseExpect::Jit);
+
+// Unpausing a `Player` with a non-immediate `#when` while another argument is
+// bottom reports `` `WaitingToResume `` immediately on return, stays silent
+// until the delay expires, and then transitions to `` `Playing ``.
+run!(audio_player_unpause_with_delayed_when_reports_waiting_to_resume, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut have = true;
+    let mut paused = true;
+    let pan = select have { true => 0.0, false => never() };
+    let st = audio::player(
+        #pan,
+        #paused,
+        #when: `Delayed(duration:1.s),
+        #fade: duration:0.s,
+        eng,
+        dc
+    )$;
+    seq {
+        let _ = audio::mock_render(eng, u32:128)$;
+        until live(st).state == `Paused;
+        { have <- false; paused <- false };
+        until live(have) == false && live(paused) == false;
+        have <- true;
+        until live(have) == true;
+        let on_return = live(st).state;
+        let b = audio::mock_render(eng, u32:128)$;
+        until live(st).state == `WaitingToResume;
+        let mid_sample = q((b[100]$).0);
+        let _ = audio::mock_render(eng, u32:1024)$;
+        let c = audio::mock_render(eng, u32:128)$;
+        until live(st).state == `Playing;
+        (on_return, mid_sample, live(st).state, q((c[100]$).0))
+    }
+}"#, prints(r#"["WaitingToResume", i64:0, "Playing", i64:100]"#); FuseExpect::Jit);
+
+#[test]
 fn effect_custom_returns_error_when_fusion_disabled() -> Result<()> {
     use graphix_package_core::testing::{Mode, RunFixture, predicate, run_fixture};
     let code = r#"let result = {

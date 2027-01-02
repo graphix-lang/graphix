@@ -29,7 +29,18 @@ pub struct Ran {
 /// `dir` is the caller's, typically a `tempfile::TempDir`, so a failed
 /// test leaves nothing behind.
 pub fn graphix(dir: &Path, program: &str, args: &[&str], env: &[(&str, &str)]) -> Ran {
-    run_script(command(dir), dir, program, args, env)
+    graphix_within(dir, program, args, env, HANG)
+}
+
+/// [`graphix`] with a caller-chosen hang deadline.
+pub fn graphix_within(
+    dir: &Path,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    hang: Duration,
+) -> Ran {
+    run_script(command(dir), dir, program, args, env, hang)
 }
 
 /// [`graphix`] with no log directory: what is logged goes to stderr.
@@ -41,7 +52,7 @@ pub fn graphix_no_log_dir(
     env: &[(&str, &str)],
 ) -> Ran {
     fs::create_dir_all(dir.join("log")).expect("create the log dir");
-    run_script(bare_command(dir), dir, program, args, env)
+    run_script(bare_command(dir), dir, program, args, env, HANG)
 }
 
 fn run_script(
@@ -50,6 +61,7 @@ fn run_script(
     program: &str,
     args: &[&str],
     env: &[(&str, &str)],
+    hang: Duration,
 ) -> Ran {
     let path = dir.join("main.gx");
     fs::write(&path, program).expect("write the program");
@@ -60,7 +72,7 @@ fn run_script(
         .stdin(Stdio::null())
         .spawn()
         .expect("run graphix");
-    finish(dir, child)
+    finish_within(dir, child, hang)
 }
 
 /// Run the REPL with `args`, its stdin a pipe that holds `input` and then
@@ -106,7 +118,11 @@ fn bare_command(dir: &Path) -> Command {
 
 /// The run of `child`, started by [`command`] over `dir`, once it exits.
 fn finish(dir: &Path, child: Child) -> Ran {
-    let out = within_deadline(child);
+    finish_within(dir, child, HANG)
+}
+
+fn finish_within(dir: &Path, child: Child, hang: Duration) -> Ran {
+    let out = within_deadline_and(child, hang, || None);
     let log = fs::read_dir(dir.join("log"))
         .expect("read the log dir")
         .filter_map(|e| e.ok())
@@ -133,6 +149,21 @@ pub fn output(mut cmd: Command) -> std::process::Output {
 /// test fails naming the pid to read them by.
 pub fn within_deadline(child: Child) -> std::process::Output {
     within_deadline_and(child, HANG, || None)
+}
+
+fn format_streams(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut out = String::new();
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    if !stdout.is_empty() {
+        out.push_str("\nstdout:\n");
+        out.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        out.push_str("\nstderr:\n");
+        out.push_str(&stderr);
+    }
+    out
 }
 
 /// [`within_deadline`] with a caller-chosen hang timeout and an extra
@@ -162,13 +193,11 @@ pub fn within_deadline_and(
         if let Some(reason) = stop() {
             let _ = child.kill();
             let _ = child.wait();
-            let stderr =
-                String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
-            if stderr.is_empty() {
-                panic!("{reason}");
-            } else {
-                panic!("{reason}\nstderr:\n{stderr}");
-            }
+            let streams = format_streams(
+                &stdout.join().unwrap_or_default(),
+                &stderr.join().unwrap_or_default(),
+            );
+            panic!("{reason}{streams}");
         }
         if start.elapsed() > hang {
             let pid = child.id();
@@ -179,12 +208,13 @@ pub fn within_deadline_and(
             #[cfg(not(unix))]
             let _ = child.kill();
             let _ = child.wait();
-            let stderr =
-                String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+            let streams = format_streams(
+                &stdout.join().unwrap_or_default(),
+                &stderr.join().unwrap_or_default(),
+            );
             panic!(
                 "graphix (pid {pid}) ran past {hang:?}: aborted it for a core, read its \
-                 threads with `coredumpctl debug {pid}` then `thread apply all bt`\n\
-                 stderr:\n{stderr}"
+                 threads with `coredumpctl debug {pid}` then `thread apply all bt`{streams}"
             )
         }
         thread::sleep(Duration::from_millis(20));

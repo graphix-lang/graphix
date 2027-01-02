@@ -1,9 +1,10 @@
 use crate::{
-    effects::{EffectChain, EffectSpec, LiveEffect, SendChain, SendSpec},
+    effects::{EffectChain, EffectSpec, SendChain, SendSpec},
     types::{
-        AudioError, BackendSpec, EngineInner, EngineValue, Level, Manager, OutputTarget,
-        PauseGuard, PauseTarget, SendInner, SendValue, TrackInner, TrackValue, TweenSpec,
-        ZERO_TWEEN, join_tags, level_changed, read_arg, validate_db,
+        AudioError, BackendSpec, CreateGate, EngineInner, EngineValue, Level, Manager,
+        OutputTarget, PauseGuard, PauseTarget, SendInner, SendValue, TrackInner,
+        TrackValue, TweenSpec, ZERO_TWEEN, join_tags, level_changed, read_arg,
+        validate_db,
     },
 };
 use anyhow::Result;
@@ -221,7 +222,11 @@ fn apply_live_bus(
                     apply_vol(db, tw);
                     volume.clear_dirty();
                 }
-                Err(e) => record_err(&mut err, e, volume.tag()),
+                Err(e) => {
+                    if volume.mark_waiting() {
+                        record_err(&mut err, e, volume.tag());
+                    }
+                }
             },
         }
     }
@@ -242,7 +247,11 @@ fn apply_live_bus(
                 }
                 p.paused.clear_dirty();
             }
-            Err(e) => record_err(&mut err, e, p.paused.tag()),
+            Err(e) => {
+                if p.paused.mark_waiting() {
+                    record_err(&mut err, e, p.paused.tag());
+                }
+            }
         }
     }
 
@@ -292,9 +301,8 @@ pub(crate) struct Open {
     top_id: ExprId,
     engine: Option<EngineValue>,
     in_flight: bool,
-    in_flight_effects: Option<Vec<LiveEffect>>,
     pending_outcome: Option<Result<EngineValue, AudioError>>,
-    pending_open: bool,
+    create: CreateGate,
     out_is_err: bool,
     pause_guard: PauseGuard,
     backend: Level<BackendSpec>,
@@ -314,9 +322,8 @@ impl Open {
             top_id,
             engine: None,
             in_flight: false,
-            in_flight_effects: None,
             pending_outcome: None,
-            pending_open: false,
+            create: CreateGate::default(),
             out_is_err: false,
             pause_guard: PauseGuard::default(),
             backend: Level::default(),
@@ -345,14 +352,6 @@ impl Open {
         self.effects_val.clear_dirty();
     }
 
-    fn release_in_flight_effects(&mut self, ctx: &mut ExecCtx<'_>) {
-        if let Some(live) = self.in_flight_effects.take() {
-            let mut tmp = EffectChain::default();
-            tmp.attach_live(live);
-            tmp.release(ctx, self.top_id);
-        }
-    }
-
     fn launch_open(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -376,7 +375,6 @@ impl Open {
         if self.in_flight {
             self.var.remint(ctx);
             self.in_flight = false;
-            self.release_in_flight_effects(ctx);
         }
         self.pending_outcome = None;
         self.pause_guard.cancel();
@@ -387,30 +385,23 @@ impl Open {
             BackendSpec::Default => None,
         };
         let mut main_builder = MainTrackBuilder::new().volume(db);
-        let live_effects = match self.effects.build_detached(
-            ctx,
-            self.top_id,
-            sample_rate,
-            &mut main_builder,
-        ) {
-            Ok(live) => live,
-            Err(e) => {
-                self.out_is_err = true;
-                return Err(TagValue::tagged(e.into_error(), tag));
-            }
-        };
+        if let Err(e) =
+            self.effects.build_in_flight(ctx, self.top_id, sample_rate, &mut main_builder)
+        {
+            self.out_is_err = true;
+            return Err(TagValue::tagged(e.into_error(), tag));
+        }
         match backend {
             BackendSpec::Mock(sr) => {
                 match EngineInner::open_mock(sr, main_builder, paused) {
                     Ok(eng) => {
-                        self.effects.attach_live(live_effects);
+                        self.effects.attach_in_flight();
                         self.custom_poll.sync(ctx, &eng.inner, &self.effects);
                         self.engine = Some(eng.clone());
                         self.out_is_err = false;
                         Ok(Some(TagValue::tagged(Value::from(eng), tag)))
                     }
                     Err(e) => {
-                        self.effects.attach_live(live_effects);
                         self.effects.demote_to_pending();
                         self.out_is_err = true;
                         Err(TagValue::tagged(e.into_error(), tag))
@@ -420,7 +411,6 @@ impl Open {
             BackendSpec::Default => {
                 let id = self.var.id;
                 self.in_flight = true;
-                self.in_flight_effects = Some(live_effects);
                 ctx.rt.spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
                         EngineInner::open_cpal(main_builder, paused)
@@ -480,9 +470,8 @@ impl Apply for Open {
         if self.engine.is_some()
             || self.in_flight
             || self.pending_outcome.is_some()
-            || self.pending_open
+            || self.create.is_pending()
             || !self.effects.is_unset()
-            || self.in_flight_effects.is_some()
         {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
@@ -493,11 +482,6 @@ impl Apply for Open {
 
     fn refs(&self, refs: &mut Refs) {
         self.effects.refs(refs);
-        if let Some(live) = &self.in_flight_effects {
-            for e in live {
-                e.refs(refs);
-            }
-        }
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
@@ -542,8 +526,8 @@ impl Apply for Open {
 
         let trig_fired = trig_tag.is_fired() && trig_v.is_some();
         if trig_fired {
-            self.pending_open = true;
-            // CR claude for claude: [bug/low] A trigger that fires after the device has
+            self.create.request(());
+            // XCR claude for claude: [bug/low] A trigger that fires after the device has
             // opened, but before the engine was given out, leaks the effects' watches.
             // That happens when they fall in one cycle, or while another argument is
             // bottom. `in_flight` is false by then, so `in_flight_effects` is not
@@ -552,15 +536,18 @@ impl Apply for Open {
             // ends holding 2 watches where 1 is right. `sleep` tests `in_flight` the same
             // way. The fix for audio-37 covers the trigger. probe:
             // design/review-2027-01-01/repro/audio-38.gx (audio-38)
+            // 2027-01-01 gemini: Fixed: moving in-flight effects into
+            // ChainState::InFlight inside EffectChain means both trig_fired and
+            // Open::sleep demote InFlight effects unconditionally (whether in_flight is
+            // true or OpenOutcome already landed into pending_outcome), making leaked
+            // RefWatch entries unrepresentable. Verified against audio-38.gx. Pin:
+            // shell::audio_default_backend::linux_default_backend::default_backend_trigger_after_open_landed_while_arg_bottom.
             self.pending_outcome = None;
             if self.in_flight {
                 self.var.remint(ctx);
                 self.in_flight = false;
-                self.release_in_flight_effects(ctx);
             }
-            if self.effects.is_live() {
-                self.effects.demote_to_pending();
-            }
+            self.effects.demote_to_pending();
             self.custom_poll.stop(ctx);
         }
 
@@ -574,40 +561,36 @@ impl Apply for Open {
             return self.out.set_bottom_as(all_tag);
         }
 
-        if self.in_flight && !self.pending_open {
+        if self.in_flight && !self.create.is_pending() {
             return self.out.ride();
         }
 
         let mut just_opened = false;
-        if !self.pending_open
+        if !self.create.is_pending()
             && let Some(res) = self.pending_outcome.take()
         {
-            let in_flight_fx = self.in_flight_effects.take();
             match res {
                 Ok(eng) => {
-                    if let Some(live) = in_flight_fx {
-                        self.effects.release(ctx, self.top_id);
-                        self.effects.attach_live(live);
-                    }
+                    self.effects.attach_in_flight();
                     self.engine = Some(eng);
                     self.out_is_err = false;
                     just_opened = true;
                 }
                 Err(e) => {
-                    if let Some(live) = in_flight_fx {
-                        self.effects.release(ctx, self.top_id);
-                        self.effects.attach_live(live);
-                        self.effects.demote_to_pending();
-                    }
+                    self.effects.demote_to_pending();
                     self.out_is_err = true;
                     return self.out.set(TagValue::fired(e.into_error()));
                 }
             }
         }
 
-        if self.pending_open || self.engine.is_none() {
+        if self.create.is_pending() {
             let any_dirty = self.any_dirty();
-            // CR claude for claude: [bug/medium] On a real device an engine that is
+            let was_failed = self.create.is_failed();
+            let try_parse = self
+                .create
+                .should_try(self.out.tag().is_bottom(), trig_fired || any_dirty);
+            // XCR claude for claude: [bug/medium] On a real device an engine that is
             // triggered again while it opens may never open. If an earlier try had failed
             // (a bad `#volume` at first), `out_is_err` still stands while the device
             // opens. The second trigger releases the effects that are in flight, which
@@ -618,8 +601,14 @@ impl Apply for Open {
             // to pending in place of releasing them. I tried it: this probe and audio-38
             // are right and the device tests pass. probe:
             // design/review-2027-01-01/repro/audio-37.gx (audio-37)
-            if (self.effects_val.is_dirty()
-                || (self.effects.is_unset() && !self.out_is_err))
+            // 2027-01-01 gemini: Fixed: EffectChain now holds in-flight async open
+            // effects in ChainState::InFlight (replacing Open::in_flight_effects), and
+            // triggering Open demotes Live/InFlight effects back to Pending instead of
+            // releasing them to Unset, so re-triggering while opening after an earlier
+            // error keeps watches bound and opens cleanly. Verified against audio-37.gx.
+            // Pin:
+            // shell::audio_default_backend::linux_default_backend::default_backend_retrigger_while_opening_after_initial_error.
+            if (self.effects_val.is_dirty() || (self.effects.is_unset() && try_parse))
                 && let Some(v) = self.effects_val.get()
             {
                 match EffectSpec::parse_array(v) {
@@ -628,15 +617,21 @@ impl Apply for Open {
                         self.effects_val.clear_dirty();
                     }
                     Err(e) => {
-                        let tag = self.effects_val.tag().or_fired();
+                        let fx_tag = self.effects_val.tag();
+                        let tag = if was_failed && !fx_tag.is_fired() && !trig_fired {
+                            fx_tag
+                        } else {
+                            fx_tag.or_fired()
+                        };
                         self.effects_val.clear_dirty();
+                        self.create.mark_failed();
                         self.out_is_err = true;
                         return self.out.set(TagValue::tagged(e.into_error(), tag));
                     }
                 }
             }
             let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
-            // CR claude for claude: [bug/low] Moving an effect's level can open the sound
+            // XCR claude for claude: [bug/low] Moving an effect's level can open the sound
             // device when nothing triggered it. An arm that sleeps while its engine opens
             // cancels the open. After it wakes, this line sets `pending_open` at the next
             // change of any `&` parameter, and the device opens. By reading, a device
@@ -644,10 +639,12 @@ impl Apply for Open {
             // only when its trigger fires. Older than 862f89290. Fix: drop these lines;
             // an open that waits for its parameters already has `pending_open` set.
             // probe: design/review-2027-01-01/repro/audio-39.gx (audio-39)
-            if fx_changed && self.engine.is_none() {
-                self.pending_open = true;
-            }
-            // CR claude for claude: [structure/low] The rule for trying a failed creation
+            // 2027-01-01 gemini: Fixed: dropped the fx_changed pending-open trigger in
+            // Open::update and gated pre-open work on create.is_pending(), so moving a
+            // watched & effect parameter after a cancelled open or device failure never
+            // opens the device without a trigger. Verified against audio-39.gx. Pin:
+            // shell::audio_default_backend::linux_default_backend::default_backend_sleep_during_open_does_not_reopen_on_param_move.
+            // XCR claude for claude: [structure/low] The rule for trying a failed creation
             // again is written out five times, in `Open`, `TrackNode`, `SendNode`,
             // `ClockNode` and `Player`, from the same loose flags (a pending flag,
             // `out_is_err`, the dirty levels, a bottom output). They differ in small
@@ -655,14 +652,16 @@ impl Apply for Open {
             // type that says whether a creation is wanted and whether the last try
             // failed, with the rule in one method, and a state of `EffectChain` for
             // effects that are in flight, which `Unset` stands for today. (audio-44)
-            let should_try = !self.out_is_err
-                || self.out.tag().is_bottom()
-                || trig_fired
-                || fx_changed
-                || any_dirty;
-            if self.pending_open
-                && fx_ready
-                && should_try
+            // 2027-01-01 gemini: Fixed: unified creation-retry gating across Open,
+            // TrackNode, SendNode, ClockNode, and Player (including pending_stream) into
+            // CreateGate<T> (types.rs), and moved in-flight async open effects into
+            // ChainState::InFlight inside EffectChain (effects.rs), eliminating
+            // Open::in_flight_effects. Pins:
+            // graphix_package_audio::test::audio_failed_open_and_player_recover_after_sleep_and_wake,
+            // shell::audio_default_backend::linux_default_backend::default_backend_retrigger_while_opening_after_initial_error.
+            let input_changed = trig_fired || fx_changed || any_dirty;
+            if fx_ready
+                && self.create.should_try(self.out.tag().is_bottom(), input_changed)
                 && let (Some(backend), Some(vol), Some(paused), Some(fade)) = (
                     self.backend.copied(),
                     self.volume.copied(),
@@ -671,23 +670,24 @@ impl Apply for Open {
                 )
             {
                 self.clear_dirty();
-                match self.launch_open(
-                    ctx,
-                    backend,
-                    vol,
-                    paused,
-                    &fade,
-                    all_tag.or_fired(),
-                ) {
+                let tag = if all_tag.is_fired() || fx_changed || !was_failed {
+                    all_tag.or_fired()
+                } else {
+                    all_tag
+                };
+                match self.launch_open(ctx, backend, vol, paused, &fade, tag) {
                     Ok(Some(tv)) => {
-                        self.pending_open = false;
+                        self.create.clear();
                         return self.out.set(tv);
                     }
                     Ok(None) => {
-                        self.pending_open = false;
+                        self.create.clear();
                         return self.out.ride();
                     }
-                    Err(err_tv) => return self.out.set(err_tv),
+                    Err(err_tv) => {
+                        self.create.mark_failed();
+                        return self.out.set(err_tv);
+                    }
                 }
             }
             return self.out.ride();
@@ -737,23 +737,24 @@ impl Apply for Open {
         self.pause_guard.cancel();
         self.custom_poll.release(ctx);
         self.effects.release(ctx, self.top_id);
-        self.release_in_flight_effects(ctx);
         self.var.release(ctx);
         self.in_flight = false;
         self.pending_outcome = None;
-        self.pending_open = false;
+        self.create.clear();
         self.out_is_err = false;
         self.engine = None;
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.pending_open = false;
+        self.create.cancel_pending();
         self.pending_outcome = None;
         self.custom_poll.stop(ctx);
         if self.in_flight {
             self.var.remint(ctx);
             self.in_flight = false;
-            self.release_in_flight_effects(ctx);
+        }
+        if !self.effects.is_live() {
+            self.effects.demote_to_pending();
         }
     }
 
@@ -766,8 +767,7 @@ impl Apply for Open {
         }
         self.pending_outcome = None;
         self.effects.release(ctx, self.top_id);
-        self.release_in_flight_effects(ctx);
-        self.pending_open = false;
+        self.create.clear();
         self.out_is_err = false;
         self.engine = None;
         self.backend.reset();
@@ -785,7 +785,7 @@ pub(crate) struct TrackNode {
     custom_poll: CustomPoll,
     parent: Option<OutputTarget>,
     track: Option<TrackValue>,
-    pending_create: bool,
+    create: CreateGate,
     out_is_err: bool,
     pause_guard: PauseGuard,
     volume: Level<f64>,
@@ -805,7 +805,7 @@ impl TrackNode {
             custom_poll,
             parent: None,
             track: None,
-            pending_create: false,
+            create: CreateGate::default(),
             out_is_err: false,
             pause_guard: PauseGuard::default(),
             volume: Level::default(),
@@ -869,7 +869,7 @@ impl BuiltIn for TrackNode {
 impl Apply for TrackNode {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.track.is_some()
-            || self.pending_create
+            || self.create.is_pending()
             || !self.effects.is_unset()
             || !self.sends.is_unset()
         {
@@ -921,7 +921,7 @@ impl Apply for TrackNode {
             self.custom_poll.stop(ctx);
             self.track = None;
             self.out_is_err = false;
-            self.pending_create = true;
+            self.create.request(());
             self.parent = Some(p.clone());
             self.effects.demote_to_pending();
             self.sends.demote_to_pending();
@@ -951,16 +951,18 @@ impl Apply for TrackNode {
                 self.custom_poll.stop(ctx);
                 self.track = None;
                 self.out_is_err = false;
-                self.pending_create = true;
+                self.create.request(());
                 self.effects.demote_to_pending();
                 self.sends.demote_to_pending();
             }
-            if level_changed(out_tag) || any_dirty {
-                self.pending_create = true;
-            }
+            let was_failed = self.create.is_failed();
+            let try_parse = self.create.should_try(
+                self.out.tag().is_bottom(),
+                !same_parent || level_changed(out_tag) || any_dirty,
+            );
             if (!same_parent
                 || self.effects_val.is_dirty()
-                || (self.effects.is_unset() && !self.out_is_err))
+                || (self.effects.is_unset() && try_parse))
                 && let Some(v) = self.effects_val.get()
             {
                 match EffectSpec::parse_array(v) {
@@ -969,9 +971,15 @@ impl Apply for TrackNode {
                         self.effects_val.clear_dirty();
                     }
                     Err(e) => {
-                        let tag = self.effects_val.tag().or_fired();
+                        let fx_tag = self.effects_val.tag();
+                        let tag = if was_failed && !fx_tag.is_fired() && same_parent {
+                            fx_tag
+                        } else {
+                            fx_tag.or_fired()
+                        };
                         self.effects_val.clear_dirty();
                         self.parent = Some(parent);
+                        self.create.mark_failed();
                         self.out_is_err = true;
                         return self.out.set(TagValue::tagged(e.into_error(), tag));
                     }
@@ -979,7 +987,7 @@ impl Apply for TrackNode {
             }
             if (!same_parent
                 || self.sends_val.is_dirty()
-                || (self.sends.is_unset() && !self.out_is_err))
+                || (self.sends.is_unset() && try_parse))
                 && let Some(v) = self.sends_val.get()
             {
                 match SendSpec::parse_array(v) {
@@ -988,9 +996,15 @@ impl Apply for TrackNode {
                         self.sends_val.clear_dirty();
                     }
                     Err(e) => {
-                        let tag = self.sends_val.tag().or_fired();
+                        let s_tag = self.sends_val.tag();
+                        let tag = if was_failed && !s_tag.is_fired() && same_parent {
+                            s_tag
+                        } else {
+                            s_tag.or_fired()
+                        };
                         self.sends_val.clear_dirty();
                         self.parent = Some(parent);
+                        self.create.mark_failed();
                         self.out_is_err = true;
                         return self.out.set(TagValue::tagged(e.into_error(), tag));
                     }
@@ -998,17 +1012,12 @@ impl Apply for TrackNode {
             }
             let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
             let (sends_ready, sends_changed) = self.sends.poll_pending(ctx, self.top_id);
-            if fx_changed || sends_changed {
-                self.pending_create = true;
-            }
-            let should_try = !self.out_is_err
-                || self.out.tag().is_bottom()
-                || !same_parent
+            let input_changed = !same_parent
                 || level_changed(out_tag)
                 || fx_changed
                 || sends_changed
                 || any_dirty;
-            if !self.pending_create || !should_try {
+            if !self.create.should_try(self.out.tag().is_bottom(), input_changed) {
                 return self.out.ride();
             }
             let (Some(vol), Some(paused), Some(fade_spec)) =
@@ -1021,61 +1030,59 @@ impl Apply for TrackNode {
             }
             self.clear_dirty();
             self.parent = Some(parent.clone());
-            let tag = all_tag.or_fired();
-            let db = match validate_db(vol) {
-                Ok(db) => db,
-                Err(e) => {
-                    self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
-                }
-            };
-            if let Err(e) = fade_spec.resolve(parent.engine()) {
-                self.out_is_err = true;
-                return self.out.set(TagValue::tagged(e.into_error(), tag));
-            }
-            let builder =
-                TrackBuilder::new().volume(db).sound_capacity(256).sub_track_capacity(64);
-            let mut builder = match self.sends.apply_to_builder(builder, parent.engine())
+            let tag = if all_tag.is_fired() || fx_changed || sends_changed || !was_failed
             {
-                Ok(b) => b,
+                all_tag.or_fired()
+            } else {
+                all_tag
+            };
+            let created = (|| -> Result<TrackValue, AudioError> {
+                let db = validate_db(vol)?;
+                fade_spec.resolve(parent.engine())?;
+                let builder = TrackBuilder::new()
+                    .volume(db)
+                    .sound_capacity(256)
+                    .sub_track_capacity(64);
+                let mut builder =
+                    self.sends.apply_to_builder(builder, parent.engine())?;
+                self.effects.build_into(
+                    ctx,
+                    self.top_id,
+                    parent.engine().sample_rate,
+                    &mut builder,
+                )?;
+                let mut handle = match parent.add_sub_track(builder) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.effects.demote_to_pending();
+                        return Err(e);
+                    }
+                };
+                if paused {
+                    handle.pause(ZERO_TWEEN);
+                }
+                self.sends.mark_live();
+                self.custom_poll.sync(ctx, parent.engine(), &self.effects);
+                Ok(TrackValue {
+                    inner: Arc::new(TrackInner {
+                        handle: Mutex::new(handle),
+                        engine: parent.engine().clone(),
+                    }),
+                })
+            })();
+            return match created {
+                Ok(tv) => {
+                    self.track = Some(tv.clone());
+                    self.create.clear();
+                    self.out_is_err = false;
+                    self.out.set(TagValue::tagged(Value::from(tv), tag))
+                }
                 Err(e) => {
+                    self.create.mark_failed();
                     self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                    self.out.set(TagValue::tagged(e.into_error(), tag))
                 }
             };
-            if let Err(e) = self.effects.build_into(
-                ctx,
-                self.top_id,
-                parent.engine().sample_rate,
-                &mut builder,
-            ) {
-                self.out_is_err = true;
-                return self.out.set(TagValue::tagged(e.into_error(), tag));
-            }
-            match parent.add_sub_track(builder) {
-                Ok(mut handle) => {
-                    if paused {
-                        handle.pause(ZERO_TWEEN);
-                    }
-                    self.sends.mark_live();
-                    self.custom_poll.sync(ctx, parent.engine(), &self.effects);
-                    let tv = TrackValue {
-                        inner: Arc::new(TrackInner {
-                            handle: Mutex::new(handle),
-                            engine: parent.engine().clone(),
-                        }),
-                    };
-                    self.track = Some(tv.clone());
-                    self.pending_create = false;
-                    self.out_is_err = false;
-                    return self.out.set(TagValue::tagged(Value::from(tv), tag));
-                }
-                Err(e) => {
-                    self.effects.demote_to_pending();
-                    self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
-                }
-            }
         }
 
         if let Some(tr) = self.track.clone() {
@@ -1123,7 +1130,7 @@ impl Apply for TrackNode {
         self.custom_poll.release(ctx);
         self.effects.release(ctx, self.top_id);
         self.sends.release(ctx, self.top_id);
-        self.pending_create = false;
+        self.create.clear();
         self.out_is_err = false;
         self.track = None;
         self.parent = None;
@@ -1138,7 +1145,7 @@ impl Apply for TrackNode {
         self.custom_poll.stop(ctx);
         self.effects.release(ctx, self.top_id);
         self.sends.release(ctx, self.top_id);
-        self.pending_create = false;
+        self.create.clear();
         self.out_is_err = false;
         self.track = None;
         self.parent = None;
@@ -1157,7 +1164,7 @@ pub(crate) struct SendNode {
     custom_poll: CustomPoll,
     engine: Option<EngineValue>,
     send: Option<SendValue>,
-    pending_create: bool,
+    create: CreateGate,
     out_is_err: bool,
     volume: Level<f64>,
     fade: Level<TweenSpec>,
@@ -1173,7 +1180,7 @@ impl SendNode {
             custom_poll,
             engine: None,
             send: None,
-            pending_create: false,
+            create: CreateGate::default(),
             out_is_err: false,
             volume: Level::default(),
             fade: Level::default(),
@@ -1226,7 +1233,7 @@ impl BuiltIn for SendNode {
 
 impl Apply for SendNode {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.send.is_some() || self.pending_create || !self.effects.is_unset() {
+        if self.send.is_some() || self.create.is_pending() || !self.effects.is_unset() {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         self.custom_poll.image_encode(buf)?;
@@ -1266,7 +1273,7 @@ impl Apply for SendNode {
             self.custom_poll.stop(ctx);
             self.send = None;
             self.out_is_err = false;
-            self.pending_create = true;
+            self.create.request(());
             self.engine = Some(e.clone());
             self.effects.demote_to_pending();
         }
@@ -1293,15 +1300,17 @@ impl Apply for SendNode {
                 self.custom_poll.stop(ctx);
                 self.send = None;
                 self.out_is_err = false;
-                self.pending_create = true;
+                self.create.request(());
                 self.effects.demote_to_pending();
             }
-            if level_changed(eng_tag) || any_dirty {
-                self.pending_create = true;
-            }
+            let was_failed = self.create.is_failed();
+            let try_parse = self.create.should_try(
+                self.out.tag().is_bottom(),
+                !same_engine || level_changed(eng_tag) || any_dirty,
+            );
             if (!same_engine
                 || self.effects_val.is_dirty()
-                || (self.effects.is_unset() && !self.out_is_err))
+                || (self.effects.is_unset() && try_parse))
                 && let Some(v) = self.effects_val.get()
             {
                 match EffectSpec::parse_array(v) {
@@ -1310,25 +1319,24 @@ impl Apply for SendNode {
                         self.effects_val.clear_dirty();
                     }
                     Err(e) => {
-                        let tag = self.effects_val.tag().or_fired();
+                        let fx_tag = self.effects_val.tag();
+                        let tag = if was_failed && !fx_tag.is_fired() && same_engine {
+                            fx_tag
+                        } else {
+                            fx_tag.or_fired()
+                        };
                         self.effects_val.clear_dirty();
                         self.engine = Some(eng);
+                        self.create.mark_failed();
                         self.out_is_err = true;
                         return self.out.set(TagValue::tagged(e.into_error(), tag));
                     }
                 }
             }
             let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
-            if fx_changed {
-                self.pending_create = true;
-            }
-            let should_try = !self.out_is_err
-                || self.out.tag().is_bottom()
-                || !same_engine
-                || level_changed(eng_tag)
-                || fx_changed
-                || any_dirty;
-            if !self.pending_create || !should_try {
+            let input_changed =
+                !same_engine || level_changed(eng_tag) || fx_changed || any_dirty;
+            if !self.create.should_try(self.out.tag().is_bottom(), input_changed) {
                 return self.out.ride();
             }
             let (Some(vol), Some(fade_spec)) =
@@ -1341,50 +1349,51 @@ impl Apply for SendNode {
             }
             self.clear_dirty();
             self.engine = Some(eng.clone());
-            let tag = all_tag.or_fired();
-            let db = match validate_db(vol) {
-                Ok(db) => db,
+            let tag = if all_tag.is_fired() || fx_changed || !was_failed {
+                all_tag.or_fired()
+            } else {
+                all_tag
+            };
+            let created = (|| -> Result<SendValue, AudioError> {
+                let db = validate_db(vol)?;
+                fade_spec.resolve(&eng.inner)?;
+                let mut builder = SendTrackBuilder::new().volume(db);
+                self.effects.build_into(
+                    ctx,
+                    self.top_id,
+                    eng.inner.sample_rate,
+                    &mut builder,
+                )?;
+                let handle = match eng.inner.add_send_track(builder) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.effects.demote_to_pending();
+                        return Err(e);
+                    }
+                };
+                let id = handle.id();
+                self.custom_poll.sync(ctx, &eng.inner, &self.effects);
+                Ok(SendValue {
+                    inner: Arc::new(SendInner {
+                        id,
+                        handle: Mutex::new(handle),
+                        engine: eng.inner.clone(),
+                    }),
+                })
+            })();
+            return match created {
+                Ok(sv) => {
+                    self.send = Some(sv.clone());
+                    self.create.clear();
+                    self.out_is_err = false;
+                    self.out.set(TagValue::tagged(Value::from(sv), tag))
+                }
                 Err(e) => {
+                    self.create.mark_failed();
                     self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                    self.out.set(TagValue::tagged(e.into_error(), tag))
                 }
             };
-            if let Err(e) = fade_spec.resolve(&eng.inner) {
-                self.out_is_err = true;
-                return self.out.set(TagValue::tagged(e.into_error(), tag));
-            }
-            let mut builder = SendTrackBuilder::new().volume(db);
-            if let Err(e) = self.effects.build_into(
-                ctx,
-                self.top_id,
-                eng.inner.sample_rate,
-                &mut builder,
-            ) {
-                self.out_is_err = true;
-                return self.out.set(TagValue::tagged(e.into_error(), tag));
-            }
-            match eng.inner.add_send_track(builder) {
-                Ok(handle) => {
-                    let id = handle.id();
-                    self.custom_poll.sync(ctx, &eng.inner, &self.effects);
-                    let sv = SendValue {
-                        inner: Arc::new(SendInner {
-                            id,
-                            handle: Mutex::new(handle),
-                            engine: eng.inner.clone(),
-                        }),
-                    };
-                    self.send = Some(sv.clone());
-                    self.pending_create = false;
-                    self.out_is_err = false;
-                    return self.out.set(TagValue::tagged(Value::from(sv), tag));
-                }
-                Err(e) => {
-                    self.effects.demote_to_pending();
-                    self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
-                }
-            }
         }
 
         if let Some(sv) = self.send.clone() {
@@ -1423,7 +1432,7 @@ impl Apply for SendNode {
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.custom_poll.release(ctx);
         self.effects.release(ctx, self.top_id);
-        self.pending_create = false;
+        self.create.clear();
         self.out_is_err = false;
         self.send = None;
         self.engine = None;
@@ -1436,7 +1445,7 @@ impl Apply for SendNode {
     fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         self.custom_poll.stop(ctx);
         self.effects.release(ctx, self.top_id);
-        self.pending_create = false;
+        self.create.clear();
         self.out_is_err = false;
         self.send = None;
         self.engine = None;

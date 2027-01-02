@@ -1,8 +1,8 @@
 use crate::{
     CompileCtx, Effect, ExecCtx, Refs, Scope, TagValue, TypArc, TypSlice,
     analysis::BuildOnlyRefusal,
-    arg, env,
-    env::KeptView,
+    arg,
+    env::{self, Binder, KeptView},
     expr::{Attr, Expr, ExprId},
     fusion::{
         self,
@@ -759,11 +759,56 @@ impl Attribute for Native {
             }
         }
         Err(BuildOnlyRefusal::at(
-            node.spec(),
+            native_refusal_spec(ctx, node),
             format_compact!(
                 "#[native] expression did not fully fuse to native code:{reasons}"
             ),
         ))
+    }
+}
+
+/// Where to place a `#[native]` refusal: at the caller's callback definition
+/// when a `#[native]` call in another module (such as a library wrapper's
+/// probe) invokes a formal function parameter passed from caller code, and at
+/// `node.spec()` otherwise.
+fn native_refusal_spec<'a>(ctx: &'a CompileCtx, mut node: &'a Node) -> &'a Expr {
+    let fallback = node.spec();
+    loop {
+        if let Some(p) = node.as_prune() {
+            node = p.child();
+            continue;
+        }
+        match node.view() {
+            NodeView::ExplicitParens(ep) => node = &ep.n,
+            NodeView::ForkControl(fc) => node = &fc.n,
+            NodeView::CallSite(cs) => {
+                let mut fn_node = &cs.fnode;
+                loop {
+                    if let Some(p) = fn_node.as_prune() {
+                        fn_node = p.child();
+                        continue;
+                    }
+                    match fn_node.view() {
+                        NodeView::ExplicitParens(ep) => fn_node = &ep.n,
+                        _ => break,
+                    }
+                }
+                if let NodeView::Ref(r) = fn_node.view()
+                    && ctx
+                        .env
+                        .by_id
+                        .get(&r.id)
+                        .is_some_and(|b| matches!(b.binder, Some(Binder::Formal)))
+                    && let Some(cb) =
+                        fusion::standalone::resolve_callback_spec(ctx, fn_node)
+                    && cs.spec().ori.source != cb.ori.source
+                {
+                    return cb;
+                }
+                return fallback;
+            }
+            _ => return fallback,
+        }
     }
 }
 

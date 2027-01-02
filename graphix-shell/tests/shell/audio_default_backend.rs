@@ -75,9 +75,22 @@ seq {
     });
 
     let seen = rx.recv_timeout(Duration::from_secs(15)).is_ok();
-    // Close stdin so the script exits cleanly regardless of outcome.
+    // Close stdin so the script exits cleanly regardless of outcome, bounded
+    // so a stuck child cannot hang the suite.
     drop(stdin);
-    let status = child.wait().expect("wait graphix");
+    let wait_start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("wait graphix") {
+            break st;
+        }
+        if wait_start.elapsed() > Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr_text = reader.join().expect("stderr reader");
+            panic!("graphix did not exit after stdin closed; stderr:\n{stderr_text}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     let stderr_text = reader.join().expect("stderr reader");
     assert!(
         seen,
@@ -86,13 +99,77 @@ seq {
     assert!(status.success(), "graphix failed ({status}):\n{stderr_text}");
 }
 
-// CR claude for claude: [test-gap/low] When one of these programs goes wrong, the test
+/// `within_deadline_and` kills a stalled child and includes both `stdout` and
+/// `stderr` in its failure message so hung audio/shell tests never fail silently.
+#[test]
+fn within_deadline_kills_stalled_child_and_prints_stdout() {
+    use std::{
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("stall.gx");
+    let ready = dir.path().join("ready");
+    let ready_str =
+        ready.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    fs::write(
+        &script,
+        format!(
+            r#"
+seq {{
+    println("stalled_after_step_1");
+    let _ = sys::fs::write_all(#path: "{ready_str}", "ok")$;
+    sys::time::timer(duration:60.s, false);
+    sys::exit(0)
+}}
+"#
+        ),
+    )
+    .expect("write script");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_graphix"))
+        .arg("--no-netidx")
+        .arg("--no-cache")
+        .arg(&script)
+        .env("XDG_CACHE_HOME", dir.path().join("cache"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env_remove("GRAPHIX_MODPATH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn graphix");
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        common::within_deadline_and(child, Duration::from_secs(120), || {
+            ready.exists().then(|| "test stop budget reached".to_string())
+        })
+    }));
+    let err = res.expect_err("stalled child must panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("test stop budget reached") && msg.contains("stalled_after_step_1"),
+        "expected stdout and stop reason in panic message, got:\n{msg}"
+    );
+}
+
+// XCR claude for claude: [test-gap/low] When one of these programs goes wrong, the test
 // does not fail, it hangs, and the gate with it. Each waits with `until` for the right
 // answer, and neither `common::graphix` nor `cargo xtest` has a time limit. With the fix
 // for audio-26 or audio-27 undone, or a loop's stream poll, or the change of `#effects`
 // while opening, the test ran until I stopped it and printed nothing. Fix: a limit on the
 // child in `common::graphix`, a long one as `testing::HANG_GUARD` is, that kills it and
 // prints what it wrote. (audio-43)
+// 2027-01-01 gemini: Fixed: common::within_deadline_and (already enforcing HANG=120s on
+// common::graphix) now joins and prints both stdout and stderr on deadline/stop kills,
+// exposed common::graphix_within, and bounded child exit wait in
+// custom_effect_bottom_logs_promptly_while_running. Pin:
+// shell::audio_default_backend::within_deadline_kills_stalled_child_and_prints_stdout.
 #[cfg(target_os = "linux")]
 mod linux_default_backend {
     use super::{common, fs};
@@ -302,5 +379,170 @@ seq {{
             ran.stdout,
             ran.stderr
         );
+    }
+
+    /// `Default` backend: an engine born with an invalid level, fixed, and then
+    /// re-triggered while the async device open is still in flight keeps its
+    /// effect chain pending and opens cleanly with live `&` watches intact.
+    #[test]
+    fn default_backend_retrigger_while_opening_after_initial_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let mut vol = math::nan;
+let mut trig = 1;
+let mut g = -3.0;
+let eng = audio::open(
+    #backend: `Default,
+    #volume: vol,
+    #effects: [audio::effect::volume(#volume: &g)],
+    trig
+);
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+seq {
+    until show(live(eng)) != "ok";
+    println("born:err");
+    vol <- -60.0;
+    until live(vol) == -60.0;
+    trig <- 2;
+    until show(live(eng)) == "ok";
+    println("reopened:ok");
+    g <- math::nan;
+    until show(live(eng)) != "ok";
+    println("bad_fx:err");
+    g <- -6.0;
+    until show(live(eng)) == "ok";
+    println("recovered:ok");
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["born:err", "reopened:ok", "bad_fx:err", "recovered:ok"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
+    /// `Default` backend: re-triggering or sleeping after `open_cpal` landed
+    /// while another argument was bottom demotes in-flight effects cleanly
+    /// without leaking watches or losing the ability to open again.
+    #[test]
+    fn default_backend_trigger_after_open_landed_while_arg_bottom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let mut have = false;
+let mut trig = 1;
+let mut g = -3.0;
+let mut start = true;
+let vol = select have || start { true => -60.0, false => never() };
+let eng = audio::open(
+    #backend: `Default,
+    #volume: vol,
+    #effects: [audio::effect::volume(#volume: &g)],
+    trig
+);
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+seq {
+    start <- false;
+    sys::time::timer(duration:400.ms, false);
+    trig <- 2;
+    until live(trig) == 2;
+    have <- true;
+    until show(live(eng)) == "ok";
+    println("reopened:ok");
+    g <- math::nan;
+    until show(live(eng)) != "ok";
+    g <- -6.0;
+    until show(live(eng)) == "ok";
+    println("fx_live:ok");
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["reopened:ok", "fx_live:ok"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
+    /// `Default` backend: an arm that sleeps before its open completes cancels
+    /// the open, moving an effect `&` parameter after wake does not open the
+    /// device, and a later explicit trigger still opens cleanly.
+    #[test]
+    fn default_backend_sleep_during_open_does_not_reopen_on_param_move() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let mut on_ = true;
+let mut g: f64 = never();
+let mut trig = 1;
+let eng = select on_ {
+    true => audio::open(
+        #backend: `Default,
+        #volume: -60.0,
+        #effects: [audio::effect::volume(#volume: &g)],
+        trig
+    ),
+    false => never()
+};
+let mut n = 0;
+n <- eng ~ n + 1;
+let show = |r| select r { error as _ => "err", _ => "ok" };
+seq {
+    on_ <- false;
+    until live(on_) == false;
+    on_ <- true;
+    until live(on_) == true;
+    let before = n;
+    g <- -6.0;
+    until live(g) == -6.0;
+    sys::time::timer(duration:300.ms, false);
+    let after_move = n;
+    trig <- 2;
+    until show(live(eng)) == "ok";
+    println("counts:[before]:[after_move]:[show(live(eng))]");
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(ran.stdout.trim(), "counts:0:0:ok", "stderr={}", ran.stderr);
     }
 }

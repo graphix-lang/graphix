@@ -1,6 +1,6 @@
 use crate::types::{
     AudioError, ClockInner, ClockSpeedSpec, ClockStateSpec, ClockTimeVal, ClockValue,
-    EngineValue, Level, TweenSpec, join_tags, level_changed, read_arg,
+    CreateGate, EngineValue, Level, TweenSpec, join_tags, level_changed, read_arg,
 };
 use anyhow::Result;
 use graphix_compiler::{
@@ -22,7 +22,7 @@ use triomphe::Arc;
 pub(crate) struct ClockNode {
     engine: Option<EngineValue>,
     clock: Option<ClockValue>,
-    pending_create: bool,
+    create: CreateGate,
     out_is_err: bool,
     speed: Level<ClockSpeedSpec>,
     state: Level<ClockStateSpec>,
@@ -35,7 +35,7 @@ impl ClockNode {
         Self {
             engine: None,
             clock: None,
-            pending_create: false,
+            create: CreateGate::default(),
             out_is_err: false,
             speed: Level::default(),
             state: Level::default(),
@@ -93,7 +93,7 @@ impl BuiltIn for ClockNode {
 
 impl Apply for ClockNode {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.clock.is_some() || self.pending_create {
+        if self.clock.is_some() || self.create.is_pending() {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         Ok(())
@@ -121,7 +121,7 @@ impl Apply for ClockNode {
         {
             self.clock = None;
             self.out_is_err = false;
-            self.pending_create = true;
+            self.create.request(());
             self.engine = Some(e.clone());
         }
 
@@ -142,17 +142,11 @@ impl Apply for ClockNode {
             if !same_engine {
                 self.clock = None;
                 self.out_is_err = false;
-                self.pending_create = true;
+                self.create.request(());
             }
-            if level_changed(eng_tag) || any_dirty {
-                self.pending_create = true;
-            }
-            let should_try = !self.out_is_err
-                || self.out.tag().is_bottom()
-                || !same_engine
-                || level_changed(eng_tag)
-                || any_dirty;
-            if !self.pending_create || !should_try {
+            let was_failed = self.create.is_failed();
+            let input_changed = !same_engine || level_changed(eng_tag) || any_dirty;
+            if !self.create.should_try(self.out.tag().is_bottom(), input_changed) {
                 return self.out.ride();
             }
             let (Some(speed_spec), Some(state_spec), Some(fade_spec)) =
@@ -162,41 +156,41 @@ impl Apply for ClockNode {
             };
             self.clear_dirty();
             self.engine = Some(eng.clone());
-            let tag = all_tag.or_fired();
-            let speed = match speed_spec.validate() {
-                Ok(s) => s,
+            let tag = if all_tag.is_fired() || !was_failed {
+                all_tag.or_fired()
+            } else {
+                all_tag
+            };
+            let created = (|| -> Result<ClockValue, AudioError> {
+                let speed = speed_spec.validate()?;
+                fade_spec.resolve(&eng.inner)?;
+                let handle = eng.inner.add_clock(speed)?;
+                let id = handle.id();
+                let cv = ClockValue {
+                    inner: Arc::new(ClockInner {
+                        id,
+                        handle: Mutex::new(handle),
+                        engine: eng.inner.clone(),
+                    }),
+                };
+                if state_spec != ClockStateSpec::Stopped {
+                    Self::apply_state(&cv, state_spec);
+                }
+                Ok(cv)
+            })();
+            return match created {
+                Ok(cv) => {
+                    self.clock = Some(cv.clone());
+                    self.create.clear();
+                    self.out_is_err = false;
+                    self.out.set(TagValue::tagged(Value::from(cv), tag))
+                }
                 Err(e) => {
+                    self.create.mark_failed();
                     self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
+                    self.out.set(TagValue::tagged(e.into_error(), tag))
                 }
             };
-            if let Err(e) = fade_spec.resolve(&eng.inner) {
-                self.out_is_err = true;
-                return self.out.set(TagValue::tagged(e.into_error(), tag));
-            }
-            match eng.inner.add_clock(speed) {
-                Ok(handle) => {
-                    let id = handle.id();
-                    let cv = ClockValue {
-                        inner: Arc::new(ClockInner {
-                            id,
-                            handle: Mutex::new(handle),
-                            engine: eng.inner.clone(),
-                        }),
-                    };
-                    if state_spec != ClockStateSpec::Stopped {
-                        Self::apply_state(&cv, state_spec);
-                    }
-                    self.clock = Some(cv.clone());
-                    self.pending_create = false;
-                    self.out_is_err = false;
-                    return self.out.set(TagValue::tagged(Value::from(cv), tag));
-                }
-                Err(e) => {
-                    self.out_is_err = true;
-                    return self.out.set(TagValue::tagged(e.into_error(), tag));
-                }
-            }
         }
 
         if let Some(cv) = &self.clock {
@@ -227,7 +221,11 @@ impl Apply for ClockNode {
                             cv.inner.handle.lock().set_speed(speed, tween);
                             self.speed.clear_dirty();
                         }
-                        Err(e) => record(e, self.speed.tag()),
+                        Err(e) => {
+                            if self.speed.mark_waiting() {
+                                record(e, self.speed.tag());
+                            }
+                        }
                     },
                 }
             }
@@ -269,7 +267,7 @@ impl Apply for ClockNode {
     }
 
     fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
-        self.pending_create = false;
+        self.create.clear();
         self.out_is_err = false;
         self.clock = None;
         self.engine = None;
@@ -278,7 +276,7 @@ impl Apply for ClockNode {
     fn sleep(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
-        self.pending_create = false;
+        self.create.clear();
         self.out_is_err = false;
         self.clock = None;
         self.engine = None;

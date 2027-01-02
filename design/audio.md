@@ -55,20 +55,29 @@ Three threads participate in a running audio graph:
   `custom`'s `#state`/`process`, effect list shapes, send targets) are fixed
   when the bus is created; structural changes after creation return
   `` `AudioError `` while keeping the running bus intact.
-- **`Unset` -> `Pending` -> `Live` chains (`effects.rs`).**
+- **`Unset` -> `Pending` -> `InFlight` -> `Live` chains (`effects.rs`).**
   - `EffectChain` starts `Unset`. Before bus creation, `reset_to_pending`
     binds `RefWatch`es into `Pending`. Creation waits until `poll_pending`
-    reports every watched ref has a value, then `build_detached` / `build_into`
+    reports every watched ref has a value, then `build_in_flight` / `build_into`
     builds Kira effects into the track/main/send/delay builder (`EffectSink`)
-    and transitions to `Live` (restoring `Pending` on failure without leaking
-    subscriptions).
-  - For async `Open` (`Backend::Default`), `build_detached` hands the built
-    `Vec<LiveEffect>` to `in_flight_effects` while `self.effects` stays
-    `Unset`; `#effects` and other level updates arriving while in flight mark
-    their `Level<T>` dirty flags and apply once `OpenOutcome` attaches
-    `in_flight_effects`. If an `OpenOutcome` or `StreamOpenOutcome` lands in a
-    cycle where an argument is bottom, the outcome is stored until arguments
+    and transitions to `InFlight` or `Live` (restoring `Pending` on failure
+    without leaking subscriptions).
+  - For async `Open` (`Backend::Default`), `build_in_flight` keeps the built
+    `Vec<LiveEffect>` inside `ChainState::InFlight` so `refs`, `release`, and
+    `demote_to_pending` always cover in-flight effects without a side field.
+    Re-triggering or sleeping while `open_cpal` is running or waiting in
+    `pending_outcome` demotes `InFlight` back to `Pending` with watches intact;
+    when `OpenOutcome` succeeds, `attach_in_flight` transitions `InFlight` to
+    `Live` and `apply_live_bus` applies any `#effects` or level updates that
+    arrived while in flight. If an `OpenOutcome` or `StreamOpenOutcome` lands in
+    a cycle where an argument is bottom, the outcome is stored until arguments
     return.
+  - Creation retry across `Open`, `TrackNode`, `SendNode`, `ClockNode`, and
+    `Player` is unified behind `CreateGate<T>` (`types.rs`): a pending request
+    retries only when its last attempt has not failed, the output is bottom, or
+    an input changed; `sleep` cancels unattempted or in-flight work while
+    keeping a failed creation request so fixing the bad level after wake still
+    recovers.
   - When a `TrackNode` or `SendNode` switches to a new parent/engine (even
     while `#effects` is bottom), `demote_to_pending` transitions the chain
     back to `Pending` before inspecting arguments so the rebuilt bus always
@@ -77,12 +86,15 @@ Three threads participate in a running audio graph:
     without early return, applying all valid updates, tracking per-parameter
     validity (`ParamWatch::bad` / `ParamWatch::dirty` / `struct_bad`), and
     reporting the first error. Each level control is stored in `Level<T>` with
-    a dirty bit cleared only once Kira accepts the update (or the value itself
-    fails validation), so changes arriving while another argument is bottom or
-    `#fade` is invalid apply automatically on recovery. Buses with live custom
-    effects poll `CustomEffectHandle::poll_maintenance` via `CustomPoll` (on
-    `Mock` via `mock_listeners`, on `Cpal` via a 1 s timer), and faulted custom
-    effects count as invalid so recovery never restores a silenced bus.
+    a `DirtyState` (`Clean` / `Fresh` / `Waiting`) cleared only once Kira
+    accepts the update (or the value itself fails validation); a valid level or
+    watched `&` parameter blocked on an invalid `#fade`/`#when` reports that
+    error once on `Fresh -> Waiting` and then waits silently until `#fade` or
+    `#when` becomes valid, so unrelated wakes never refire the error. Buses
+    with live custom effects poll `CustomEffectHandle::poll_maintenance` via
+    `CustomPoll` (on `Mock` via `mock_listeners`, on `Cpal` via a 1 s timer),
+    and faulted custom effects count as invalid so recovery never restores a
+    silenced bus.
 - **Dense delivery, organic firing, and wake sync.**
   - All audio nodes read arguments with `read_arg` (preserving bottomness,
     `FIRED`, and `MOVED`). Any bottom argument makes the call bottom
@@ -92,7 +104,9 @@ Three threads participate in a running audio graph:
     `#when`, `#effects`, `#sends`, `#speed`, `#state`, `#progress`) apply on
     `tag.is_fired() || tag.moved()`, so changes made while an arm slept take
     effect on wake. Event inputs (`#seek`, `play.sound`, `player.source`,
-    `open.trigger`, `clock_time.trigger`) keep `is_fired()`.
+    `open.trigger`, `clock_time.trigger`) keep `is_fired()`; `#seek` on a live
+    `Player` is banked in `pending_seek` across bottom-argument cycles and
+    dropped when a new source starts or the node sleeps.
   - `#fade` is validated at creation and when changed, and resolved lazily
     only when a command actually needs a `Tween`.
 - **Kira pause/resume workaround (`UPSTREAM.md`).** Kira 0.12.6 reads its

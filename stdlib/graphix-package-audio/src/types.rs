@@ -53,7 +53,7 @@ pub(crate) fn level_changed(tag: Tag) -> bool {
     !tag.is_bottom() && (tag.is_fired() || tag.moved())
 }
 
-// CR claude for claude: [bug/medium] While `#fade` is invalid and a level waits for it,
+// XCR claude for claude: [bug/medium] While `#fade` is invalid and a level waits for it,
 // the error fires again at every update of the node, whatever woke it. The level stays
 // dirty and keeps the tag it fired with, so each update tries it again and reports again.
 // A track with a `custom` effect fires its error at every `mock_render`, or once a second
@@ -66,6 +66,40 @@ pub(crate) fn level_changed(tag: Tag) -> bool {
 // and the audio tests pass. By reading, an error in the very cycle the voice stops still
 // loses `Stopped`, so give the status first there. probe:
 // design/review-2027-01-01/repro/audio-36-refires.gx, audio-36-player-end.gx (audio-36)
+// 2027-01-01 gemini: Fixed: replaced Level/ParamWatch bool dirty flags with DirtyState
+// (Clean/Fresh/Waiting) so waiting levels and watched & params report a blocking
+// #fade/#when error once on Fresh->Waiting and then wait silently across unrelated wakes
+// while still applying on recovery; Player also emits Stopped (clearing out_is_err and
+// dirty levels) before checking live-arg errors so a voice ending while #fade is bad or
+// on a same-cycle error never loses Stopped. Verified against audio-36-refires.gx and
+// audio-36-player-end.gx. Pins:
+// graphix_package_audio::test::{audio_waiting_level_and_param_do_not_refire_bad_fade,
+// audio_player_sound_ending_while_fade_bad_reports_stopped}.
+/// Whether a level or watched `&` parameter still needs Kira updated, and
+/// whether a tween/start-time error should be reported (`Fresh`) or waited out
+/// silently (`Waiting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DirtyState {
+    #[default]
+    Clean,
+    Fresh,
+    Waiting,
+}
+
+impl DirtyState {
+    pub(crate) fn is_dirty(self) -> bool {
+        self != Self::Clean
+    }
+
+    /// Transition to `Waiting` and return whether this state was `Fresh` (i.e.
+    /// whether the caller should report the blocking `#fade`/`#when` error).
+    pub(crate) fn wait(&mut self) -> bool {
+        let was_fresh = *self == Self::Fresh;
+        *self = Self::Waiting;
+        was_fresh
+    }
+}
+
 /// Latest value of a level-controlled argument together with whether Kira still
 /// needs it applied. Stays dirty across bottom-argument cycles and failed
 /// `#fade`/`#when` resolutions until Kira accepts the update (or the value
@@ -73,13 +107,13 @@ pub(crate) fn level_changed(tag: Tag) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct Level<T> {
     val: Option<T>,
-    dirty: bool,
+    dirty: DirtyState,
     tag: Tag,
 }
 
 impl<T> Default for Level<T> {
     fn default() -> Self {
-        Self { val: None, dirty: false, tag: Tag::IDENTITY }
+        Self { val: None, dirty: DirtyState::Clean, tag: Tag::IDENTITY }
     }
 }
 
@@ -88,7 +122,7 @@ impl<T> Level<T> {
         if let Some(v) = val {
             self.val = Some(v);
             if level_changed(tag) {
-                self.dirty = true;
+                self.dirty = DirtyState::Fresh;
                 self.tag = tag;
             }
         }
@@ -103,7 +137,13 @@ impl<T> Level<T> {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty.is_dirty()
+    }
+
+    /// Mark this valid level as waiting silently for `#fade`/`#when` to become
+    /// valid, returning `true` iff it was newly changed (`Fresh`) this cycle.
+    pub(crate) fn mark_waiting(&mut self) -> bool {
+        self.dirty.wait()
     }
 
     pub(crate) fn tag(&self) -> Tag {
@@ -111,12 +151,12 @@ impl<T> Level<T> {
     }
 
     pub(crate) fn clear_dirty(&mut self) {
-        self.dirty = false;
+        self.dirty = DirtyState::Clean;
     }
 
     pub(crate) fn reset(&mut self) {
         self.val = None;
-        self.dirty = false;
+        self.dirty = DirtyState::Clean;
         self.tag = Tag::IDENTITY;
     }
 }
@@ -124,6 +164,69 @@ impl<T> Level<T> {
 impl<T: Copy> Level<T> {
     pub(crate) fn copied(&self) -> Option<T> {
         self.val
+    }
+}
+
+/// Tracks a pending bus/clock/source creation request and whether the last
+/// attempt failed, so retries happen once per input change and never refire
+/// errors on quiet cycles.
+#[derive(Debug, Clone)]
+pub(crate) struct CreateGate<T = ()> {
+    pending: Option<T>,
+    failed: bool,
+}
+
+impl<T> Default for CreateGate<T> {
+    fn default() -> Self {
+        Self { pending: None, failed: false }
+    }
+}
+
+impl<T> CreateGate<T> {
+    pub(crate) fn request(&mut self, item: T) {
+        self.pending = Some(item);
+        self.failed = false;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending = None;
+        self.failed = false;
+    }
+
+    pub(crate) fn cancel_pending(&mut self) {
+        if !self.failed {
+            self.pending = None;
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<T> {
+        self.failed = false;
+        self.pending.take()
+    }
+
+    pub(crate) fn fail_with(&mut self, item: T) {
+        self.pending = Some(item);
+        self.failed = true;
+    }
+
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.pending.is_some() && self.failed
+    }
+
+    pub(crate) fn pending(&self) -> Option<&T> {
+        self.pending.as_ref()
+    }
+
+    pub(crate) fn should_try(&self, out_is_bottom: bool, input_changed: bool) -> bool {
+        self.pending.is_some() && (!self.failed || out_is_bottom || input_changed)
     }
 }
 
