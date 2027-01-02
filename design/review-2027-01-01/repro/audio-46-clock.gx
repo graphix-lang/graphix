@@ -1,0 +1,35 @@
+// a clock's #fade is bad and its speed waits; then #state goes bottom and comes back
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let mut easing: audio::Easing = `Linear;
+let mut speed = 10.0;
+let mut have = true;
+let state = select have { true => `Running, false => never() };
+
+let ck = audio::clock(
+    #speed: `Hz(speed),
+    #state,
+    #fade: audio::tween(#duration: duration:0.s, #easing),
+    eng
+);
+
+let mut done = never();
+
+println(
+    "argument back: the output is [select done ~! ck { error as e => "[e]", _ => "a handle" }] (want the error; no line here means bottom)"
+);
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    easing <- `InPowi(i32:-1);
+    speed <- 20.0;
+    sys::time::timer(duration:30.ms, false);
+    println("bad fade: is_err [is_err(live(ck))]");
+    have <- false;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    done <- true;
+    sys::time::timer(duration:30.ms, false);
+    sys::exit(0)
+}

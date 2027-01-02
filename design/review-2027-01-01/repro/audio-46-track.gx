@@ -1,0 +1,37 @@
+// a track's #fade is bad and its volume waits; then #effects goes bottom and comes back
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let mut easing: audio::Easing = `Linear;
+let mut vol = 0.0;
+let mut have = true;
+let mut g = 0.0;
+let fx = [audio::effect::volume(#volume: &g)];
+let effects = select have { true => fx, false => never() };
+
+let tr = audio::track(
+    #volume: vol,
+    #effects,
+    #fade: audio::tween(#duration: duration:0.s, #easing),
+    eng
+);
+
+let mut done = never();
+
+println(
+    "argument back: the output is [select done ~! tr { error as e => "[e]", _ => "a handle" }] (want the error; no line here means bottom)"
+);
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    easing <- `InPowi(i32:-1);
+    vol <- -20.0;
+    sys::time::timer(duration:30.ms, false);
+    println("bad fade: is_err [is_err(live(tr))]");
+    have <- false;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    done <- true;
+    sys::time::timer(duration:30.ms, false);
+    sys::exit(0)
+}

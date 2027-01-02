@@ -1,0 +1,25 @@
+// real device: an engine born with a bad volume; the volume is fixed; the arm sleeps while the engine opens, and wakes
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+let mut on_ = true;
+
+let mut vol = math::nan;
+
+let eng = select on_ {
+    k@ true => audio::open(#backend: `Default, #volume: vol, once(k) ~ null),
+    false => never()
+};
+
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    println("born: [show(live(eng))]");
+    vol <- -60.0;
+    until live(vol) == -60.0;
+    on_ <- false;
+    sys::time::timer(duration:300.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:500.ms, false);
+    println("awake, volume good: [show(live(eng))]");
+    sys::exit(0)
+}

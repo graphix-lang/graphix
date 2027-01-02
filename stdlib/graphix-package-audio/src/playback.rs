@@ -470,18 +470,6 @@ impl Player {
         }
     }
 
-    // XCR claude for claude: [bug/low] The status can say `Playing` for a voice that
-    // waits. When `#paused` goes false while another argument is bottom and `#when` lies
-    // ahead, the status given on the return is the state asked for, not the one kira will
-    // be in; the next poll says `WaitingToResume`. Fix: give `WaitingToResume` when the
-    // start time is not immediate. probe: design/review-2027-01-01/repro/audio-42.gx
-    // (audio-42)
-    // 2027-01-01 gemini: Fixed: Player::update now sets
-    // PendingPoll::State(WaitingToResume) when unpausing with a non-immediate #when
-    // (clearing on WaitingToResume, Playing, or Stopped), and effective_status reports
-    // WaitingToResume before Kira processes the command. Verified against audio-42.gx.
-    // Pin:
-    // graphix_package_audio::test::audio_player_unpause_with_delayed_when_reports_waiting_to_resume.
     fn effective_status(&self, v: &ActiveVoice) -> StatusVal {
         let mut status = v.status();
         let st = v.state();
@@ -973,6 +961,16 @@ impl Apply for Player {
             out_tag,
             src_tag,
         ]);
+        // CR claude for claude: [bug/medium] On a real device a player can miss the end
+        // of its sound. When the poll timer fires while another argument is bottom, this
+        // return drops the poll, and nothing arms the timer again: `#pan` or `#volume`
+        // coming back does not. The player then says `Playing` for good after the sound
+        // has ended, and `#progress` stops. In the probe `#pan` is bottom for 60 ms just
+        // after an unpause: wrong in 3 runs of 3, and right in 3 of 3 when `#pan` stays.
+        // Older than 46595fba7. A mock engine hides it, since each render polls. Fix:
+        // when the poll variable fired, call `arm_poll` before this return. I tried it:
+        // the probe is right and the audio tests pass. probe:
+        // design/review-2027-01-01/repro/audio-45.gx (audio-45)
         if all_tag.is_bottom() {
             return self.out.set_bottom_as(all_tag);
         }
@@ -1209,6 +1207,17 @@ impl Apply for Player {
                         }
                     }
                 } else {
+                    // CR claude for claude: [bug/medium] A playing voice falls silent
+                    // when `#paused` fires false again. Each such fire resumes the voice
+                    // at `#when`, and kira's `resume` with a start time that is not
+                    // immediate puts a playing voice back to `WaitingToResume`. With ``
+                    // #when: `Delayed(500.ms) `` every repeated false is half a second of
+                    // silence. `#paused` computed from other state repeats often, and so
+                    // does one that comes back from bottom. mod.gxi says `#when`
+                    // schedules `#paused: true -> false`. Older than 46595fba7. Fix:
+                    // remember whether the voice was last told to pause, and resume only
+                    // then. Not tried. probe: design/review-2027-01-01/repro/audio-47.gx
+                    // (audio-47)
                     match resolve_when().and_then(|st| Ok((st, get_tween()?))) {
                         Ok((start_time, tw)) => {
                             self.pause_guard.cancel();
@@ -1230,18 +1239,6 @@ impl Apply for Player {
                     }
                 }
             }
-            // XCR claude for claude: [bug/low] A `#seek` that fires while another argument
-            // is bottom is lost: the bottom return comes first, and nothing keeps the
-            // seek. audio.md's rule for levels does not cover it, since it is an event,
-            // as a sound given to `play` is. In 0578166aa it was made at once, by
-            // reading. Fix: keep the position until it can be made, as `Play` keeps its
-            // sound, and drop it when a new source starts. probe:
-            // design/review-2027-01-01/repro/audio-40.gx (audio-40)
-            // 2027-01-01 gemini: Fixed: Player now banks live #seek events in
-            // pending_seek before the bottom-argument check (applying on return and
-            // clearing on new source, source/seek bottom, stop, sleep, delete, or
-            // rebirth). Verified against audio-40.gx. Pin:
-            // graphix_package_audio::test::audio_player_seek_while_arg_bottom_applies_on_return.
             if let Some(pos) = self.pending_seek.take() {
                 voice_arc.lock().seek_to(pos);
                 if self.pending_poll.is_none() {
@@ -1374,20 +1371,6 @@ impl Apply for Player {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        // XCR claude for claude: [bug/low] A player that was refused for a bad level
-        // forgets what it was to play when its arm sleeps. After the wake, fixing the
-        // level does nothing and the error stands until `source` fires again.
-        // `Open::sleep` does the same to `pending_open`. A track keeps `pending_create`
-        // and recovers, and so does a player that was not put to sleep. A sleep is a
-        // pause, so it should not decide this. Fix: cancel the open that is in flight,
-        // and keep the request that failed. probe:
-        // design/review-2027-01-01/repro/audio-41-player.gx, audio-41-open.gx (audio-41)
-        // 2027-01-01 gemini: Fixed: Open::sleep and Player::sleep now call
-        // CreateGate::cancel_pending(), which aborts unattempted/in-flight requests
-        // while keeping a failed creation request across sleep/wake so fixing the bad
-        // level after wake recovers. Verified against audio-41-open.gx and
-        // audio-41-player.gx. Pin:
-        // graphix_package_audio::test::audio_failed_open_and_player_recover_after_sleep_and_wake.
         self.slept.set();
         self.create.cancel_pending();
         self.pending_stream.cancel_pending();

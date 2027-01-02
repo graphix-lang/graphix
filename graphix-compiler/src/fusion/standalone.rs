@@ -438,34 +438,6 @@ fn cleanup_args(ctx: &mut ExecCtx<'_>, arg_ids: &[BindId]) {
     }
 }
 
-// XCR claude for claude: [risk/low] A refused callback is reported at the library's
-// code, not the program's: "at: line: 60, column: 9 in module /audio/effect, in:
-// process". The message names the captured variable, but with two callbacks that
-// capture `k` it does not say which, and an editor has no place in the user's file to
-// mark. Fix: give the refusal the place of the callback's own definition, or of the
-// variable's use in it. probe: design/review-2027-01-01/repro/audio-04-let.gx
-// (audio-35)
-// 2027-01-01 gemini: Fixed: verify_fused_probe now resolves the user callback's
-// LambdaDef::origin.spec() via ctx.lambda_of / fn_forward_resolutions (instead of
-// /audio/effect's process param or synthetic NOP feeders), reporting build refusals
-// at the user's callback definition. Pin:
-// graphix_package_audio::test::effect_custom_refusal_points_at_user_callback.
-// 2027-01-01 claude: Half fixed in 862f89290: a callback refused for what it captures
-// is now reported at its own place in the user's file, also when it comes through
-// another function's parameter. One that cannot be compiled to native code, the
-// commoner mistake, is still reported only at the library's code: 'at: line: 55,
-// column: 21 in module /audio/effect, in: process(ps, pp, pl, pr, pdt)', then 'lambda
-// process has no kernel: its body: builtin str::parse has no fast-call entry'.
-// Nothing in the message names the user's file. That refusal is made by the #[native]
-// check in traits.rs, not by verify_fused_probe. Fix: when the check refuses the
-// probe of an audio::effect::custom call, give it the place resolve_callback_spec
-// finds. probe: design/review-2027-01-01/repro/audio-35-unfusable.gx
-// 2027-01-01 gemini: Fixed: NativeAttr::check now uses native_refusal_spec
-// (graphix-compiler/src/traits.rs), which resolves cross-module formal callback
-// probes via fusion::standalone::resolve_callback_spec so unfusable
-// audio::effect::custom callbacks report at the user's callback definition rather
-// than /audio/effect. Verified against audio-35-unfusable.gx. Pin:
-// graphix_package_audio::test::effect_custom_unfusable_callback_points_at_user_callback.
 /// Verify at build time that a `#[native]`-fused probe node satisfies the
 /// purity invariants required for off-thread execution by [`StandaloneKernel`]:
 /// no I/O, no catch raises, no abstract value hooks, and no varying captures.

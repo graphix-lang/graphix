@@ -1381,7 +1381,7 @@ fn effect_custom_unfusable_callback_points_at_user_callback() -> Result<()> {
         let good = audio::effect::custom(#state: 0.0, |s, _, l, r, _| (s, l, r));
         let bad = audio::effect::custom(
             #state: 0.0,
-            |s, _, l, r, _| (s, l * str::parse("0.5")$, r)
+            |s, _, l, r, _| (s, array::sort([l, r])[0]$, r)
         );
         audio::track(#effects: [good, bad], eng)
     }"#;
@@ -1393,7 +1393,8 @@ fn effect_custom_unfusable_callback_points_at_user_callback() -> Result<()> {
                 Err(e) => {
                     let msg = format!("{e:?}");
                     msg.contains("in module /test")
-                        && msg.contains("str::parse")
+                        && msg.contains("did not fully fuse to native code")
+                        && msg.contains("array::sort")
                         && !msg.contains("/audio/effect")
                 }
                 Ok(_) => false,
@@ -1426,27 +1427,24 @@ run!(audio_waiting_level_and_param_do_not_refire_bad_fade, r#"{
         ],
         eng
     );
-    let mut n = 0;
-    n <- tr ~ n + 1;
-    let is_ok = |r| select r { error as _ => false, _ => true };
+    let mut fires: Array<string> = [];
+    fires <- tr ~ array::push(fires, select tr { error as _ => "err", _ => "ok" });
     let p = audio::play(once(tr$), once(tr$) ~ dc)$;
     seq {
         let _ = audio::mock_render(p ~ eng, u32:128)$;
-        until live(n) == 1;
+        until array::len(live(fires)) == 1;
         { easing <- `InPowi(i32:-1); vol <- -20.0; g <- -20.0 };
-        until !is_ok(live(tr));
-        let before = live(n);
+        until live(fires)[-1]$ == "err";
         let _ = audio::mock_render(eng, u32:128)$;
         let _ = audio::mock_render(eng, u32:128)$;
         let _ = audio::mock_render(eng, u32:128)$;
-        let after = live(n);
         easing <- `Linear;
-        until is_ok(live(tr));
+        until array::len(live(fires)) > 1 && live(fires)[-1]$ == "ok";
         let _ = audio::mock_render(eng, u32:256)$;
         let f = audio::mock_render(eng, u32:256)$;
-        (before == after, q((f[200]$).0))
+        (live(fires), q((f[200]$).0))
     }
-}"#, prints("[true, i64:1]"); FuseExpect::Jit; jit_only);
+}"#, prints(r#"[["ok", "err", "ok"], i64:1]"#); FuseExpect::Jit; jit_only);
 
 // A `Player` whose sound ends while `#fade` is invalid and a level is waiting
 // does not refire on intermediate polls, reports `` `Stopped `` when the sound

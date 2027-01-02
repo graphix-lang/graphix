@@ -1,0 +1,26 @@
+// a track's #volume is bad; then #paused goes bottom and comes back
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let mut vol = 0.0;
+let mut have = true;
+let paused = select have { true => false, false => never() };
+let tr = audio::track(#volume: vol, #paused, #fade: duration:0.s, eng);
+let mut done = never();
+
+println(
+    "argument back: the output is [select done ~! tr { error as e => "[e]", _ => "a handle" }] (want the error; no line here means bottom)"
+);
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:30.ms, false);
+    println("bad volume: is_err [is_err(live(tr))]");
+    have <- false;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    done <- true;
+    sys::time::timer(duration:30.ms, false);
+    sys::exit(0)
+}

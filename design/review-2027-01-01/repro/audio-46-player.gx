@@ -1,0 +1,38 @@
+// a player's #fade is bad and its volume waits; then #loop goes bottom and comes back
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut easing: audio::Easing = `Linear;
+let mut vol = 0.0;
+let mut have = true;
+let loop_: audio::Loop = select have { true => false, false => never() };
+
+let st = audio::player(
+    #volume: vol,
+    #loop: loop_,
+    #fade: audio::tween(#duration: duration:0.s, #easing),
+    eng,
+    dc
+);
+
+let mut done = never();
+
+println(
+    "argument back: the output is [select done ~! st { error as e => "[e]", _ => "a handle" }] (want the error; no line here means bottom)"
+);
+
+seq {
+    let a = audio::mock_render(eng, u32:128)$;
+    sys::time::timer(duration:30.ms, false);
+    easing <- `InPowi(i32:-1);
+    vol <- -20.0;
+    sys::time::timer(duration:30.ms, false);
+    println("bad fade: is_err [is_err(live(st))]");
+    have <- false;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    done <- true;
+    sys::time::timer(duration:30.ms, false);
+    sys::exit(0)
+}

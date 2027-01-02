@@ -1,0 +1,30 @@
+// real device: #paused goes false and #pan is bottom when the player polls; #pan comes back; does the end of the sound arrive?
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+let eng_r = audio::open(#backend: `Default, #volume: -60.0, null)$;
+
+let eng = sys::time::timer(duration:400.ms, false) ~ eng_r;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(16000, |_| 0.1))$;
+let mut have = true;
+let mut paused = true;
+let pan = select have { true => 0.0, false => never() };
+let st = audio::player(#pan, #paused, #rate: 4.0, #fade: duration:5.ms, eng, dc)$;
+
+seq eng {
+    sys::time::timer(duration:200.ms, false);
+    println("born: [live(st).state]");
+    paused <- false;
+    until live(paused) == false;
+    have <- false;
+    sys::time::timer(duration:60.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    println("#pan is back: [live(st).state] at [live(st).position]");
+    sys::time::timer(duration:4.5s, false);
+    println("4.5 s later: [live(st).state] (want Stopped, 4 s of sound)");
+    have <- false;
+    sys::time::timer(duration:50.ms, false);
+    have <- true;
+    sys::time::timer(duration:50.ms, false);
+    println("asked again: [live(st).state]");
+    sys::exit(0)
+}

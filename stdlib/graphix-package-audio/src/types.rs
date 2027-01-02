@@ -53,28 +53,6 @@ pub(crate) fn level_changed(tag: Tag) -> bool {
     !tag.is_bottom() && (tag.is_fired() || tag.moved())
 }
 
-// XCR claude for claude: [bug/medium] While `#fade` is invalid and a level waits for it,
-// the error fires again at every update of the node, whatever woke it. The level stays
-// dirty and keeps the tag it fired with, so each update tries it again and reports again.
-// A track with a `custom` effect fires its error at every `mock_render`, or once a second
-// on a real device; `ParamWatch` and `WatchedSend` do the same. In `Player` it also loses
-// the end of the sound: the poll that sees the voice stop has dropped the voice, and the
-// error is returned in place of `Stopped`. The player then shows that error for good,
-// also once `#fade` is valid. 55f4b153b did neither. Fix: report a bad `#fade` only in a
-// cycle where the fade or the level itself changed, and let a waiting level wait in
-// silence. I tried it for the levels and the effects' parameters: both probes are right
-// and the audio tests pass. By reading, an error in the very cycle the voice stops still
-// loses `Stopped`, so give the status first there. probe:
-// design/review-2027-01-01/repro/audio-36-refires.gx, audio-36-player-end.gx (audio-36)
-// 2027-01-01 gemini: Fixed: replaced Level/ParamWatch bool dirty flags with DirtyState
-// (Clean/Fresh/Waiting) so waiting levels and watched & params report a blocking
-// #fade/#when error once on Fresh->Waiting and then wait silently across unrelated wakes
-// while still applying on recovery; Player also emits Stopped (clearing out_is_err and
-// dirty levels) before checking live-arg errors so a voice ending while #fade is bad or
-// on a same-cycle error never loses Stopped. Verified against audio-36-refires.gx and
-// audio-36-player-end.gx. Pins:
-// graphix_package_audio::test::{audio_waiting_level_and_param_do_not_refire_bad_fade,
-// audio_player_sound_ending_while_fade_bad_reports_stopped}.
 /// Whether a level or watched `&` parameter still needs Kira updated, and
 /// whether a tween/start-time error should be reported (`Fresh`) or waited out
 /// silently (`Waiting`).

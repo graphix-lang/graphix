@@ -258,6 +258,17 @@ fn apply_live_bus(
     err
 }
 
+// CR claude for claude: [bug/medium] An error is lost when another argument goes bottom
+// and comes back. The bottom overwrites the output, and with `out_is_err` set and a level
+// still bad this function rides it, so the node stays bottom for good where it should
+// give its error again. The same holds in `ClockNode` and `Player`, and by reading in
+// `Open` once the device has failed to open. For a level that waits for a bad `#fade`
+// this is a regression of 46595fba7: the error used to be given again at every update,
+// which hid it. For a bad `#volume` it is older. Fix: keep the error in place of the
+// `out_is_err` flag (an `Option<Value>`), and when the output is bottom and the error
+// still stands, give it again with `all_tag.firing()`, as the handle is given. Not tried.
+// probe: design/review-2027-01-01/repro/audio-46-track.gx, audio-46-player.gx,
+// audio-46-clock.gx, audio-46-volume.gx (audio-46)
 fn finish_bus_output<'a>(
     out: &'a mut TagValue,
     out_is_err: &mut bool,
@@ -527,26 +538,20 @@ impl Apply for Open {
         let trig_fired = trig_tag.is_fired() && trig_v.is_some();
         if trig_fired {
             self.create.request(());
-            // XCR claude for claude: [bug/low] A trigger that fires after the device has
-            // opened, but before the engine was given out, leaks the effects' watches.
-            // That happens when they fall in one cycle, or while another argument is
-            // bottom. `in_flight` is false by then, so `in_flight_effects` is not
-            // released here, and the next open overwrites it. Its references stay
-            // registered for the node for good. With a count in `RefWatch`, the probe
-            // ends holding 2 watches where 1 is right. `sleep` tests `in_flight` the same
-            // way. The fix for audio-37 covers the trigger. probe:
-            // design/review-2027-01-01/repro/audio-38.gx (audio-38)
-            // 2027-01-01 gemini: Fixed: moving in-flight effects into
-            // ChainState::InFlight inside EffectChain means both trig_fired and
-            // Open::sleep demote InFlight effects unconditionally (whether in_flight is
-            // true or OpenOutcome already landed into pending_outcome), making leaked
-            // RefWatch entries unrepresentable. Verified against audio-38.gx. Pin:
-            // shell::audio_default_backend::linux_default_backend::default_backend_trigger_after_open_landed_while_arg_bottom.
             self.pending_outcome = None;
             if self.in_flight {
                 self.var.remint(ctx);
                 self.in_flight = false;
             }
+            // CR claude for claude: [bug/low] An open engine's effects can stop following
+            // their levels. A trigger takes the live chain back to pending here, before
+            // anything is opened. If an argument is bottom at that moment and the arm
+            // then sleeps, the request is cancelled and the old engine is given out
+            // again, but its chain stays pending: moving an effect's `&` level does
+            // nothing any more. Older than 46595fba7. Fix: leave a live chain live here,
+            // and demote it where the pending request is handled, after the bottom check.
+            // I tried it: the probe is right and the audio tests pass. probe:
+            // design/review-2027-01-01/repro/audio-48.gx (audio-48)
             self.effects.demote_to_pending();
             self.custom_poll.stop(ctx);
         }
@@ -590,24 +595,6 @@ impl Apply for Open {
             let try_parse = self
                 .create
                 .should_try(self.out.tag().is_bottom(), trig_fired || any_dirty);
-            // XCR claude for claude: [bug/medium] On a real device an engine that is
-            // triggered again while it opens may never open. If an earlier try had failed
-            // (a bad `#volume` at first), `out_is_err` still stands while the device
-            // opens. The second trigger releases the effects that are in flight, which
-            // leaves the chain `Unset`, and this test does not bind it again: `#effects`
-            // has not changed and `out_is_err` is set. `poll_pending` then says not ready
-            // for ever, and the old error stands. 55f4b153b bound the chain at every open
-            // and was right. Fix: at a trigger, put the effects that are in flight back
-            // to pending in place of releasing them. I tried it: this probe and audio-38
-            // are right and the device tests pass. probe:
-            // design/review-2027-01-01/repro/audio-37.gx (audio-37)
-            // 2027-01-01 gemini: Fixed: EffectChain now holds in-flight async open
-            // effects in ChainState::InFlight (replacing Open::in_flight_effects), and
-            // triggering Open demotes Live/InFlight effects back to Pending instead of
-            // releasing them to Unset, so re-triggering while opening after an earlier
-            // error keeps watches bound and opens cleanly. Verified against audio-37.gx.
-            // Pin:
-            // shell::audio_default_backend::linux_default_backend::default_backend_retrigger_while_opening_after_initial_error.
             if (self.effects_val.is_dirty() || (self.effects.is_unset() && try_parse))
                 && let Some(v) = self.effects_val.get()
             {
@@ -631,34 +618,6 @@ impl Apply for Open {
                 }
             }
             let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
-            // XCR claude for claude: [bug/low] Moving an effect's level can open the sound
-            // device when nothing triggered it. An arm that sleeps while its engine opens
-            // cancels the open. After it wakes, this line sets `pending_open` at the next
-            // change of any `&` parameter, and the device opens. By reading, a device
-            // that failed to open is tried again the same way. `open` is meant to act
-            // only when its trigger fires. Older than 862f89290. Fix: drop these lines;
-            // an open that waits for its parameters already has `pending_open` set.
-            // probe: design/review-2027-01-01/repro/audio-39.gx (audio-39)
-            // 2027-01-01 gemini: Fixed: dropped the fx_changed pending-open trigger in
-            // Open::update and gated pre-open work on create.is_pending(), so moving a
-            // watched & effect parameter after a cancelled open or device failure never
-            // opens the device without a trigger. Verified against audio-39.gx. Pin:
-            // shell::audio_default_backend::linux_default_backend::default_backend_sleep_during_open_does_not_reopen_on_param_move.
-            // XCR claude for claude: [structure/low] The rule for trying a failed creation
-            // again is written out five times, in `Open`, `TrackNode`, `SendNode`,
-            // `ClockNode` and `Player`, from the same loose flags (a pending flag,
-            // `out_is_err`, the dirty levels, a bottom output). They differ in small
-            // ways, and audio-37 and audio-41 are two of the differences. Fix: one small
-            // type that says whether a creation is wanted and whether the last try
-            // failed, with the rule in one method, and a state of `EffectChain` for
-            // effects that are in flight, which `Unset` stands for today. (audio-44)
-            // 2027-01-01 gemini: Fixed: unified creation-retry gating across Open,
-            // TrackNode, SendNode, ClockNode, and Player (including pending_stream) into
-            // CreateGate<T> (types.rs), and moved in-flight async open effects into
-            // ChainState::InFlight inside EffectChain (effects.rs), eliminating
-            // Open::in_flight_effects. Pins:
-            // graphix_package_audio::test::audio_failed_open_and_player_recover_after_sleep_and_wake,
-            // shell::audio_default_backend::linux_default_backend::default_backend_retrigger_while_opening_after_initial_error.
             let input_changed = trig_fired || fx_changed || any_dirty;
             if fx_ready
                 && self.create.should_try(self.out.tag().is_bottom(), input_changed)
@@ -746,6 +705,14 @@ impl Apply for Open {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        // CR claude for claude: [bug/low] An engine refused for a bad level can show that
+        // error for good after the level is fixed. Fixing it starts the open again. If
+        // the arm sleeps before the device is there, the open is cancelled, and after the
+        // wake the output is still the old error, though every level is valid. Had the
+        // arm slept a moment earlier, the refused request would have been kept and would
+        // recover. Older than 46595fba7. Fix: keep the request when a sleep cancels a
+        // retry, or at least clear the output, as `play` does. Not tried. probe:
+        // design/review-2027-01-01/repro/audio-49.gx (audio-49)
         self.create.cancel_pending();
         self.pending_outcome = None;
         self.custom_poll.stop(ctx);

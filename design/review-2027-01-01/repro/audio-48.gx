@@ -1,0 +1,48 @@
+// an open engine is triggered again while #volume is bottom; the arm sleeps and wakes; then the volume is back
+let mut on_ = true;
+
+let mut trig = 1;
+let mut have = true;
+let mut g = 0.0;
+let vol = select have { true => 0.0, false => never() };
+
+let eng = select on_ {
+    true => audio::open(
+        #backend: `Mock(u32:1000),
+        #volume: vol,
+        #fade: duration:0.s,
+        #effects: [audio::effect::volume(#volume: &g)],
+        trig
+    ),
+    false => never()
+};
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let e = once(eng$);
+let p = audio::play(e, e ~ dc)$;
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+
+seq {
+    let r0 = audio::mock_render(p ~ e, u32:256)$;
+    println("born: [show(live(eng))], sample [r0[200]$.0]");
+    g <- -20.0;
+    sys::time::timer(duration:30.ms, false);
+    let r1 = audio::mock_render(e, u32:256)$;
+    println("effect at -20 dB: sample [r1[200]$.0] (want 0.1)");
+    have <- false;
+    sys::time::timer(duration:30.ms, false);
+    trig <- 2;
+    sys::time::timer(duration:30.ms, false);
+    on_ <- false;
+    sys::time::timer(duration:30.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    println("awake, volume back: [show(live(eng))]");
+    g <- 0.0;
+    sys::time::timer(duration:30.ms, false);
+    let r2 = audio::mock_render(eng$, u32:256)$;
+    println("effect at 0 dB: sample [r2[200]$.0] (want 1, or a new engine's 0)");
+    sys::exit(0)
+}

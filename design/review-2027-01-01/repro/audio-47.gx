@@ -1,0 +1,29 @@
+// a player with a delayed #when is playing; #paused is written false again, though it was false already
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut paused = false;
+
+let st = audio::player(
+    #paused,
+    #when: `Delayed(duration:500.ms),
+    #fade: duration:0.s,
+    eng,
+    dc
+);
+
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+
+seq {
+    let a = audio::mock_render(eng, u32:1024)$;
+    sys::time::timer(duration:30.ms, false);
+    println("1 s in: [show(live(st))], sample [a[1000]$.0]");
+    paused <- false;
+    sys::time::timer(duration:30.ms, false);
+    let b = audio::mock_render(eng, u32:256)$;
+    sys::time::timer(duration:30.ms, false);
+    println(
+        "#paused written false again: [show(live(st))], sample [b[200]$.0] (want 1, nothing changed)"
+    );
+    sys::exit(0)
+}
