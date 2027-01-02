@@ -1,6 +1,9 @@
-use crate::types::{
-    AudioError, ClockInner, ClockSpeedSpec, ClockStateSpec, ClockTimeVal, ClockValue,
-    CreateGate, EngineValue, Level, TweenSpec, join_tags, level_changed, read_arg,
+use crate::{
+    engine::finish_bus_output,
+    types::{
+        AudioError, ClockInner, ClockSpeedSpec, ClockStateSpec, ClockTimeVal, ClockValue,
+        CreateGate, EngineValue, Level, TweenSpec, join_tags, level_changed, read_arg,
+    },
 };
 use anyhow::Result;
 use graphix_compiler::{
@@ -23,7 +26,7 @@ pub(crate) struct ClockNode {
     engine: Option<EngineValue>,
     clock: Option<ClockValue>,
     create: CreateGate,
-    out_is_err: bool,
+    last_err: Option<Value>,
     speed: Level<ClockSpeedSpec>,
     state: Level<ClockStateSpec>,
     fade: Level<TweenSpec>,
@@ -36,7 +39,7 @@ impl ClockNode {
             engine: None,
             clock: None,
             create: CreateGate::default(),
-            out_is_err: false,
+            last_err: None,
             speed: Level::default(),
             state: Level::default(),
             fade: Level::default(),
@@ -93,7 +96,7 @@ impl BuiltIn for ClockNode {
 
 impl Apply for ClockNode {
     fn image_encode(&self, _buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.clock.is_some() || self.create.is_pending() {
+        if self.clock.is_some() || self.create.is_active() || self.last_err.is_some() {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         Ok(())
@@ -120,7 +123,7 @@ impl Apply for ClockNode {
             && self.engine.as_ref().is_some_and(|prev| prev != e)
         {
             self.clock = None;
-            self.out_is_err = false;
+            self.last_err = None;
             self.create.request(());
             self.engine = Some(e.clone());
         }
@@ -141,7 +144,7 @@ impl Apply for ClockNode {
             let any_dirty = self.any_dirty();
             if !same_engine {
                 self.clock = None;
-                self.out_is_err = false;
+                self.last_err = None;
                 self.create.request(());
             }
             let was_failed = self.create.is_failed();
@@ -182,18 +185,19 @@ impl Apply for ClockNode {
                 Ok(cv) => {
                     self.clock = Some(cv.clone());
                     self.create.clear();
-                    self.out_is_err = false;
+                    self.last_err = None;
                     self.out.set(TagValue::tagged(Value::from(cv), tag))
                 }
                 Err(e) => {
                     self.create.mark_failed();
-                    self.out_is_err = true;
-                    self.out.set(TagValue::tagged(e.into_error(), tag))
+                    let v = e.into_error();
+                    self.last_err = Some(v.clone());
+                    self.out.set(TagValue::tagged(v, tag))
                 }
             };
         }
 
-        if let Some(cv) = &self.clock {
+        if let Some(cv) = self.clock.clone() {
             let mut err: Option<(AudioError, Tag)> = None;
             let mut record = |e: AudioError, t: Tag| {
                 if err.is_none() {
@@ -232,35 +236,22 @@ impl Apply for ClockNode {
             if self.state.is_dirty()
                 && let Some(state_spec) = self.state.copied()
             {
-                Self::apply_state(cv, state_spec);
+                Self::apply_state(&cv, state_spec);
                 self.state.clear_dirty();
-            }
-            if let Some((e, t)) = err {
-                self.out_is_err = true;
-                return self.out.set(TagValue::tagged(e.into_error(), t.or_fired()));
             }
             let all_valid = self.speed.copied().is_some_and(|s| s.validate().is_ok())
                 && !self.speed.is_dirty()
                 && !self.state.is_dirty()
                 && fade_spec.resolve(&eng.inner).is_ok();
-            if self.out_is_err {
-                if all_valid {
-                    self.out_is_err = false;
-                    return self.out.set(TagValue::tagged(
-                        Value::from(cv.clone()),
-                        all_tag.or_fired(),
-                    ));
-                }
-                return self.out.ride();
-            }
-            if eng_tag.is_fired() {
-                return self.out.set(TagValue::tagged(Value::from(cv.clone()), eng_tag));
-            }
-            if self.out.tag().is_bottom() {
-                return self
-                    .out
-                    .set(TagValue::tagged(Value::from(cv.clone()), all_tag.firing()));
-            }
+            return finish_bus_output(
+                &mut self.out,
+                &mut self.last_err,
+                err,
+                all_valid,
+                all_tag,
+                Some(eng_tag),
+                || Value::from(cv),
+            );
         }
 
         self.out.ride()
@@ -268,7 +259,7 @@ impl Apply for ClockNode {
 
     fn delete(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
         self.clock = None;
         self.engine = None;
     }
@@ -277,7 +268,7 @@ impl Apply for ClockNode {
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
         self.clock = None;
         self.engine = None;
         self.speed.reset();

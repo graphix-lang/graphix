@@ -145,66 +145,117 @@ impl<T: Copy> Level<T> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+enum GateState<T> {
+    #[default]
+    Idle,
+    /// Requested and not yet attempted (or waiting on missing arguments / `&` watches).
+    Pending(T),
+    /// Attempted and failed validation; retries on input change or bottom output
+    /// and survives `sleep`.
+    Failed(T),
+    /// Async creation launched to recover from `Failed`; if `sleep` cancels the
+    /// in-flight task before it completes, returns to `Failed` so wake recovers.
+    Retrying(T),
+}
+
 /// Tracks a pending bus/clock/source creation request and whether the last
-/// attempt failed, so retries happen once per input change and never refire
-/// errors on quiet cycles.
+/// attempt failed, so retries happen once per input change, never refire
+/// errors on quiet cycles, and recover cleanly across `sleep`/`wake`.
 #[derive(Debug, Clone)]
 pub(crate) struct CreateGate<T = ()> {
-    pending: Option<T>,
-    failed: bool,
+    state: GateState<T>,
 }
 
 impl<T> Default for CreateGate<T> {
     fn default() -> Self {
-        Self { pending: None, failed: false }
+        Self { state: GateState::Idle }
     }
 }
 
 impl<T> CreateGate<T> {
     pub(crate) fn request(&mut self, item: T) {
-        self.pending = Some(item);
-        self.failed = false;
+        self.state = GateState::Pending(item);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.pending = None;
-        self.failed = false;
+        self.state = GateState::Idle;
     }
 
-    pub(crate) fn cancel_pending(&mut self) {
-        if !self.failed {
-            self.pending = None;
-        }
+    /// Record that an async open/decode task has been launched: a normal
+    /// `Pending` request becomes `Idle`, while a `Failed` recovery attempt
+    /// becomes `Retrying` until its outcome lands.
+    pub(crate) fn launched_async(&mut self) {
+        self.state = match std::mem::take(&mut self.state) {
+            GateState::Failed(item) | GateState::Retrying(item) => {
+                GateState::Retrying(item)
+            }
+            GateState::Idle | GateState::Pending(_) => GateState::Idle,
+        };
+    }
+
+    /// Drop an unattempted trigger/source on sleep while keeping a failed
+    /// creation request (including an in-flight recovery retry) so wake can
+    /// recover once inputs are valid.
+    pub(crate) fn on_sleep(&mut self) {
+        self.state = match std::mem::take(&mut self.state) {
+            GateState::Failed(item) | GateState::Retrying(item) => {
+                GateState::Failed(item)
+            }
+            GateState::Idle | GateState::Pending(_) => GateState::Idle,
+        };
     }
 
     pub(crate) fn take(&mut self) -> Option<T> {
-        self.failed = false;
-        self.pending.take()
+        match std::mem::take(&mut self.state) {
+            GateState::Pending(item)
+            | GateState::Failed(item)
+            | GateState::Retrying(item) => Some(item),
+            GateState::Idle => None,
+        }
     }
 
     pub(crate) fn fail_with(&mut self, item: T) {
-        self.pending = Some(item);
-        self.failed = true;
+        self.state = GateState::Failed(item);
     }
 
     pub(crate) fn mark_failed(&mut self) {
-        self.failed = true;
+        self.state = match std::mem::take(&mut self.state) {
+            GateState::Pending(item)
+            | GateState::Failed(item)
+            | GateState::Retrying(item) => GateState::Failed(item),
+            GateState::Idle => GateState::Idle,
+        };
     }
 
+    /// Whether a request is waiting to run (`Pending` or `Failed`, not
+    /// `Idle` or an already-launched `Retrying` task).
     pub(crate) fn is_pending(&self) -> bool {
-        self.pending.is_some()
+        matches!(self.state, GateState::Pending(_) | GateState::Failed(_))
+    }
+
+    /// Whether the gate holds any non-idle state (for quiescence checks).
+    pub(crate) fn is_active(&self) -> bool {
+        !matches!(self.state, GateState::Idle)
     }
 
     pub(crate) fn is_failed(&self) -> bool {
-        self.pending.is_some() && self.failed
+        matches!(self.state, GateState::Failed(_))
     }
 
     pub(crate) fn pending(&self) -> Option<&T> {
-        self.pending.as_ref()
+        match &self.state {
+            GateState::Pending(item) | GateState::Failed(item) => Some(item),
+            GateState::Idle | GateState::Retrying(_) => None,
+        }
     }
 
     pub(crate) fn should_try(&self, out_is_bottom: bool, input_changed: bool) -> bool {
-        self.pending.is_some() && (!self.failed || out_is_bottom || input_changed)
+        match self.state {
+            GateState::Pending(_) => true,
+            GateState::Failed(_) => out_is_bottom || input_changed,
+            GateState::Idle | GateState::Retrying(_) => false,
+        }
     }
 }
 

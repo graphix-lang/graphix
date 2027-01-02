@@ -73,11 +73,25 @@ Three threads participate in a running audio graph:
     a cycle where an argument is bottom, the outcome is stored until arguments
     return.
   - Creation retry across `Open`, `TrackNode`, `SendNode`, `ClockNode`, and
-    `Player` is unified behind `CreateGate<T>` (`types.rs`): a pending request
-    retries only when its last attempt has not failed, the output is bottom, or
-    an input changed; `sleep` cancels unattempted or in-flight work while
-    keeping a failed creation request so fixing the bad level after wake still
-    recovers.
+    `Player` is unified behind `CreateGate<T>` (`types.rs`) with states
+    `Idle`, `Pending`, `Failed`, and `Retrying`: a request retries only when
+    not yet failed, the output is bottom, or an input changed; `sleep` drops
+    unattempted `Pending` requests while keeping `Failed` requests and
+    returning an interrupted `Retrying` async recovery back to `Failed` so
+    wake recovers instead of stranding the old error. Triggering a live `Open`
+    leaves its `Live` effect chain intact until arguments are non-bottom so a
+    trigger cancelled by sleep while an argument is bottom never detaches the
+    running engine's `&` effect watches.
+  - Standing errors are stored in `last_err: Option<Value>` on each bus,
+    clock, and player node, so if another argument goes bottom and returns
+    while the error still stands, the error is restored with
+    `all_tag.firing()` instead of leaving the output bottom.
+  - `Open`, `TrackNode`, and `Player` track the last pause state sent to Kira
+    (`bus_paused` / `voice_paused`) so repeated `#paused: false` fires (or
+    `#paused` returning `false` from bottom) do not re-issue `resume_at` with
+    a delayed `#when`/`#fade`. `Player` also tracks `poll_due` and re-arms
+    `arm_poll` when a poll timer fires while another argument is bottom so
+    real-device playback never loses track of stream completion or progress.
   - When a `TrackNode` or `SendNode` switches to a new parent/engine (even
     while `#effects` is bottom), `demote_to_pending` transitions the chain
     back to `Pending` before inspecting arguments so the rebuilt bus always

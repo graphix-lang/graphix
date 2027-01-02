@@ -533,4 +533,100 @@ seq {
         );
         assert_eq!(ran.stdout.trim(), "counts:0:0:ok", "stderr={}", ran.stderr);
     }
+
+    /// `Default` backend: when a player's poll timer fires while another
+    /// argument is bottom, `arm_poll` keeps the poll alive and `poll_due`
+    /// ensures the end of the sound is still reported once the argument returns.
+    #[test]
+    fn default_backend_player_poll_while_arg_bottom_still_reports_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let eng = audio::open(#backend: `Default, #volume: -60.0, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(2000, |_| 0.1))$;
+let mut have = true;
+let mut paused = true;
+let pan = select have { true => 0.0, false => never() };
+let st = audio::player(#pan, #paused, #rate: 4.0, #fade: duration:5.ms, eng, dc)$;
+seq {
+    until live(st).state == `Paused;
+    println("born:Paused");
+    paused <- false;
+    until live(paused) == false;
+    have <- false;
+    sys::time::timer(duration:80.ms, false);
+    have <- true;
+    until live(st).state == `Stopped;
+    println("done:[live(st).state]");
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["born:Paused", "done:`Stopped"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
+    /// `Default` backend: an engine refused for a bad level whose level is
+    /// fixed and whose arm then sleeps while the retry open is in flight
+    /// keeps the recovery request and opens cleanly after wake.
+    #[test]
+    fn default_backend_sleep_during_retry_after_bad_level_still_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let mut on_ = true;
+let mut vol = math::nan;
+let eng = select on_ {
+    k@ true => audio::open(#backend: `Default, #volume: vol, once(k) ~ null),
+    false => never()
+};
+let show = |r| select r { error as _ => "err", _ => "ok" };
+seq {
+    until show(live(eng)) == "err";
+    println("born:err");
+    vol <- -60.0;
+    until live(vol) == -60.0;
+    on_ <- false;
+    until live(on_) == false;
+    sys::time::timer(duration:150.ms, false);
+    on_ <- true;
+    until show(live(eng)) == "ok";
+    println("recovered:ok");
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["born:err", "recovered:ok"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
 }

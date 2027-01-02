@@ -1644,3 +1644,156 @@ fn effect_custom_returns_error_when_fusion_disabled() -> Result<()> {
         true,
     )
 }
+
+// Standing errors on `Open`, `Track`, `Clock`, and `Player` (from bad `#fade`
+// or bad `#volume`) are restored when another argument goes bottom and returns,
+// instead of remaining stuck at bottom.
+run!(audio_standing_error_restored_after_arg_bottom_and_return, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut easing: audio::Easing = `Linear;
+    let mut vol = 0.0;
+    let mut bad_vol = 0.0;
+    let mut speed = 10.0;
+    let mut have = true;
+    let mut g = 0.0;
+    let fx = [audio::effect::volume(#volume: &g)];
+
+    let effects = select have { true => fx, false => never() };
+    let paused = select have { true => false, false => never() };
+    let loop_: audio::Loop = select have { true => false, false => never() };
+    let cstate: audio::ClockState = select have { true => `Running, false => never() };
+    let fade = audio::tween(#duration: duration:0.s, #easing);
+
+    let tr_fade = audio::track(#volume: vol, #effects, #fade, eng);
+    let tr_vol = audio::track(#volume: bad_vol, #paused, #fade: duration:0.s, eng);
+    let st = audio::player(#volume: vol, #loop: loop_, #fade, eng, dc);
+    let ck = audio::clock(#speed: `Hz(speed), #state: cstate, #fade, eng);
+    let eng2 = audio::open(#backend: `Mock(u32:1000), #volume: bad_vol, #paused, #fade: duration:0.s, null);
+
+    let mut done: bool = never();
+    let tag = |x| select x { error as _ => "err", _ => "ok" };
+    let r1 = tag(done ~! tr_fade);
+    let r2 = tag(done ~! tr_vol);
+    let r3 = tag(done ~! st);
+    let r4 = tag(done ~! ck);
+    let r5 = tag(done ~! eng2);
+
+    seq {
+        let _ = audio::mock_render(eng, u32:128)$;
+        until tag(live(tr_fade)) == "ok"
+            && tag(live(tr_vol)) == "ok"
+            && tag(live(st)) == "ok"
+            && tag(live(ck)) == "ok"
+            && tag(live(eng2)) == "ok";
+        { easing <- `InPowi(i32:-1); vol <- -20.0; speed <- 20.0; bad_vol <- math::nan };
+        until tag(live(tr_fade)) == "err"
+            && tag(live(tr_vol)) == "err"
+            && tag(live(st)) == "err"
+            && tag(live(ck)) == "err"
+            && tag(live(eng2)) == "err";
+        have <- false;
+        until live(have) == false;
+        have <- true;
+        until live(have) == true;
+        done <- true;
+        (live(r1), live(r2), live(r3), live(r4), live(r5))
+    }
+}"#, prints(r#"["err", "err", "err", "err", "err"]"#); FuseExpect::Jit);
+
+// Repeated `#paused: false` (directly or returning from bottom) on a playing
+// voice does not re-call `resume_at(#when)` and introduce silence, while a real
+// `true -> false` transition still schedules at `#when`.
+run!(audio_player_repeated_paused_false_does_not_retrigger_when_delay, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut have = true;
+    let mut paused_raw = false;
+    let paused = select have { true => paused_raw, false => never() };
+    let st = audio::player(
+        #paused,
+        #when: `Delayed(duration:500.ms),
+        #fade: duration:0.s,
+        eng,
+        dc
+    )$;
+    seq {
+        let a = audio::mock_render(eng, u32:1024)$;
+        until live(st).state == `Playing;
+        let s0 = q((a[1000]$).0);
+
+        // Repeated false fire must keep playing without silence.
+        paused_raw <- false;
+        let b = audio::mock_render(eng, u32:256)$;
+        let s1 = q((b[200]$).0);
+        let st1 = live(st).state;
+
+        // #paused returning false from bottom must also keep playing.
+        have <- false;
+        until live(have) == false;
+        have <- true;
+        until live(have) == true;
+        let c = audio::mock_render(eng, u32:256)$;
+        let s2 = q((c[200]$).0);
+        let st2 = live(st).state;
+
+        // Real true -> false transition still honors #when delay.
+        paused_raw <- true;
+        let _ = audio::mock_render(eng, u32:128)$;
+        until live(st).state == `Paused;
+        paused_raw <- false;
+        let d = audio::mock_render(eng, u32:256)$;
+        until live(st).state == `WaitingToResume;
+        let s3 = q((d[200]$).0);
+        let _ = audio::mock_render(eng, u32:512)$;
+        let e = audio::mock_render(eng, u32:128)$;
+        until live(st).state == `Playing;
+        (s0, st1, s1, st2, s2, s3, q((e[100]$).0))
+    }
+}"#, prints(r#"[i64:100, "Playing", i64:100, "Playing", i64:100, i64:0, i64:100]"#); FuseExpect::Jit);
+
+// Re-triggering an open engine while another argument is bottom, followed by
+// sleep/wake cancelling the unattempted request, keeps the live effect chain
+// attached so `&` effect parameters keep updating the running engine.
+run!(audio_open_trigger_while_arg_bottom_and_sleep_keeps_live_effects, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let mut on_ = true;
+    let mut trig = 1;
+    let mut have = true;
+    let mut g = 0.0;
+    let vol = select have { true => 0.0, false => never() };
+    let eng = select on_ {
+        true => audio::open(
+            #backend: `Mock(u32:1000),
+            #volume: vol,
+            #fade: duration:0.s,
+            #effects: [audio::effect::volume(#volume: &g)],
+            trig
+        )$,
+        false => never()
+    };
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let e = once(eng);
+    let p = audio::play(e, e ~ dc)$;
+    seq {
+        let r0 = audio::mock_render(p ~ e, u32:256)$;
+        g <- -20.0;
+        until live(g) == -20.0;
+        let r1 = audio::mock_render(e, u32:256)$;
+        have <- false;
+        until live(have) == false;
+        trig <- 2;
+        until live(trig) == 2;
+        on_ <- false;
+        until live(on_) == false;
+        on_ <- true;
+        until live(on_) == true;
+        have <- true;
+        until live(have) == true;
+        g <- 0.0;
+        until live(g) == 0.0;
+        let r2 = audio::mock_render(live(eng), u32:256)$;
+        (q((r0[200]$).0), q((r1[200]$).0), q((r2[200]$).0))
+    }
+}"#, prints("[i64:100, i64:10, i64:100]"); FuseExpect::Jit);

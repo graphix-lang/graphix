@@ -135,6 +135,7 @@ fn record_err(acc: &mut Option<(AudioError, Tag)>, e: AudioError, tag: Tag) {
 
 struct BusPause<'a> {
     paused: &'a mut Level<bool>,
+    bus_paused: &'a mut bool,
     guard: &'a mut PauseGuard,
     handle: &'a Mutex<TrackHandle>,
     target: PauseTarget,
@@ -235,21 +236,26 @@ fn apply_live_bus(
         && p.paused.is_dirty()
         && let Some(paused) = p.paused.copied()
     {
-        match get_tween() {
-            Ok(tw) => {
-                if paused {
-                    p.handle.lock().pause(tw);
-                    p.guard.arm(engine, p.target, tw);
-                } else {
-                    p.guard.cancel();
-                    let (st, tw) = resume_tween(tw);
-                    p.handle.lock().resume_at(st, tw);
+        if paused == *p.bus_paused {
+            p.paused.clear_dirty();
+        } else {
+            match get_tween() {
+                Ok(tw) => {
+                    if paused {
+                        p.handle.lock().pause(tw);
+                        p.guard.arm(engine, p.target, tw);
+                    } else {
+                        p.guard.cancel();
+                        let (st, tw) = resume_tween(tw);
+                        p.handle.lock().resume_at(st, tw);
+                    }
+                    *p.bus_paused = paused;
+                    p.paused.clear_dirty();
                 }
-                p.paused.clear_dirty();
-            }
-            Err(e) => {
-                if p.paused.mark_waiting() {
-                    record_err(&mut err, e, p.paused.tag());
+                Err(e) => {
+                    if p.paused.mark_waiting() {
+                        record_err(&mut err, e, p.paused.tag());
+                    }
                 }
             }
         }
@@ -258,7 +264,7 @@ fn apply_live_bus(
     err
 }
 
-// CR claude for claude: [bug/medium] An error is lost when another argument goes bottom
+// XCR claude for claude: [bug/medium] An error is lost when another argument goes bottom
 // and comes back. The bottom overwrites the output, and with `out_is_err` set and a level
 // still bad this function rides it, so the node stays bottom for good where it should
 // give its error again. The same holds in `ClockNode` and `Player`, and by reading in
@@ -269,9 +275,15 @@ fn apply_live_bus(
 // still stands, give it again with `all_tag.firing()`, as the handle is given. Not tried.
 // probe: design/review-2027-01-01/repro/audio-46-track.gx, audio-46-player.gx,
 // audio-46-clock.gx, audio-46-volume.gx (audio-46)
-fn finish_bus_output<'a>(
+// 2027-01-01 gemini: Fixed: replaced out_is_err: bool with last_err: Option<Value> across
+// Open, TrackNode, SendNode, ClockNode (now sharing finish_bus_output), and Player,
+// restoring the standing error with all_tag.firing() whenever the output is bottom and
+// the error still stands. Verified against audio-46-track.gx, audio-46-player.gx,
+// audio-46-clock.gx, and audio-46-volume.gx. Pin:
+// graphix_package_audio::test::audio_standing_error_restored_after_arg_bottom_and_return.
+pub(crate) fn finish_bus_output<'a>(
     out: &'a mut TagValue,
-    out_is_err: &mut bool,
+    last_err: &mut Option<Value>,
     err: Option<(AudioError, Tag)>,
     all_valid: bool,
     all_tag: Tag,
@@ -279,13 +291,17 @@ fn finish_bus_output<'a>(
     handle: impl FnOnce() -> Value,
 ) -> &'a TagValue {
     if let Some((e, t)) = err {
-        *out_is_err = true;
-        return out.set(TagValue::tagged(e.into_error(), t.or_fired()));
+        let v = e.into_error();
+        *last_err = Some(v.clone());
+        return out.set(TagValue::tagged(v, t.or_fired()));
     }
-    if *out_is_err {
+    if let Some(err_v) = last_err.as_ref() {
         if all_valid {
-            *out_is_err = false;
+            *last_err = None;
             return out.set(TagValue::tagged(handle(), all_tag.or_fired()));
+        }
+        if out.tag().is_bottom() {
+            return out.set(TagValue::tagged(err_v.clone(), all_tag.firing()));
         }
         return out.ride();
     }
@@ -314,7 +330,8 @@ pub(crate) struct Open {
     in_flight: bool,
     pending_outcome: Option<Result<EngineValue, AudioError>>,
     create: CreateGate,
-    out_is_err: bool,
+    last_err: Option<Value>,
+    bus_paused: bool,
     pause_guard: PauseGuard,
     backend: Level<BackendSpec>,
     volume: Level<f64>,
@@ -335,7 +352,8 @@ impl Open {
             in_flight: false,
             pending_outcome: None,
             create: CreateGate::default(),
-            out_is_err: false,
+            last_err: None,
+            bus_paused: false,
             pause_guard: PauseGuard::default(),
             backend: Level::default(),
             volume: Level::default(),
@@ -375,13 +393,15 @@ impl Open {
         let db = match validate_db(volume) {
             Ok(db) => db,
             Err(e) => {
-                self.out_is_err = true;
-                return Err(TagValue::tagged(e.into_error(), tag));
+                let v = e.into_error();
+                self.last_err = Some(v.clone());
+                return Err(TagValue::tagged(v, tag));
             }
         };
         if let Err(e) = fade.validate_without_engine() {
-            self.out_is_err = true;
-            return Err(TagValue::tagged(e.into_error(), tag));
+            let v = e.into_error();
+            self.last_err = Some(v.clone());
+            return Err(TagValue::tagged(v, tag));
         }
         if self.in_flight {
             self.var.remint(ctx);
@@ -399,8 +419,9 @@ impl Open {
         if let Err(e) =
             self.effects.build_in_flight(ctx, self.top_id, sample_rate, &mut main_builder)
         {
-            self.out_is_err = true;
-            return Err(TagValue::tagged(e.into_error(), tag));
+            let v = e.into_error();
+            self.last_err = Some(v.clone());
+            return Err(TagValue::tagged(v, tag));
         }
         match backend {
             BackendSpec::Mock(sr) => {
@@ -409,18 +430,21 @@ impl Open {
                         self.effects.attach_in_flight();
                         self.custom_poll.sync(ctx, &eng.inner, &self.effects);
                         self.engine = Some(eng.clone());
-                        self.out_is_err = false;
+                        self.bus_paused = paused;
+                        self.last_err = None;
                         Ok(Some(TagValue::tagged(Value::from(eng), tag)))
                     }
                     Err(e) => {
                         self.effects.demote_to_pending();
-                        self.out_is_err = true;
-                        Err(TagValue::tagged(e.into_error(), tag))
+                        let v = e.into_error();
+                        self.last_err = Some(v.clone());
+                        Err(TagValue::tagged(v, tag))
                     }
                 }
             }
             BackendSpec::Default => {
                 let id = self.var.id;
+                self.bus_paused = paused;
                 self.in_flight = true;
                 ctx.rt.spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
@@ -481,7 +505,8 @@ impl Apply for Open {
         if self.engine.is_some()
             || self.in_flight
             || self.pending_outcome.is_some()
-            || self.create.is_pending()
+            || self.create.is_active()
+            || self.last_err.is_some()
             || !self.effects.is_unset()
         {
             return Err(PackError::Application(image::NOT_QUIESCENT));
@@ -543,7 +568,7 @@ impl Apply for Open {
                 self.var.remint(ctx);
                 self.in_flight = false;
             }
-            // CR claude for claude: [bug/low] An open engine's effects can stop following
+            // XCR claude for claude: [bug/low] An open engine's effects can stop following
             // their levels. A trigger takes the live chain back to pending here, before
             // anything is opened. If an argument is bottom at that moment and the arm
             // then sleeps, the request is cancelled and the old engine is given out
@@ -552,8 +577,16 @@ impl Apply for Open {
             // and demote it where the pending request is handled, after the bottom check.
             // I tried it: the probe is right and the audio tests pass. probe:
             // design/review-2027-01-01/repro/audio-48.gx (audio-48)
-            self.effects.demote_to_pending();
-            self.custom_poll.stop(ctx);
+            // 2027-01-01 gemini: Fixed: Open::update now leaves a Live effect chain
+            // untouched on trig_fired and demotes it only after the bottom-argument check
+            // when handling a pending creation request, so a trigger cancelled by sleep
+            // while an argument is bottom keeps the running engine's live & effect
+            // watches attached. Verified against audio-48.gx. Pin:
+            // graphix_package_audio::test::audio_open_trigger_while_arg_bottom_and_sleep_keeps_live_effects.
+            if !self.effects.is_live() {
+                self.effects.demote_to_pending();
+                self.custom_poll.stop(ctx);
+            }
         }
 
         let all_tag =
@@ -574,22 +607,28 @@ impl Apply for Open {
         if !self.create.is_pending()
             && let Some(res) = self.pending_outcome.take()
         {
+            self.create.clear();
             match res {
                 Ok(eng) => {
                     self.effects.attach_in_flight();
                     self.engine = Some(eng);
-                    self.out_is_err = false;
+                    self.last_err = None;
                     just_opened = true;
                 }
                 Err(e) => {
                     self.effects.demote_to_pending();
-                    self.out_is_err = true;
-                    return self.out.set(TagValue::fired(e.into_error()));
+                    let v = e.into_error();
+                    self.last_err = Some(v.clone());
+                    return self.out.set(TagValue::fired(v));
                 }
             }
         }
 
         if self.create.is_pending() {
+            if self.effects.is_live() {
+                self.effects.demote_to_pending();
+                self.custom_poll.stop(ctx);
+            }
             let any_dirty = self.any_dirty();
             let was_failed = self.create.is_failed();
             let try_parse = self
@@ -612,8 +651,9 @@ impl Apply for Open {
                         };
                         self.effects_val.clear_dirty();
                         self.create.mark_failed();
-                        self.out_is_err = true;
-                        return self.out.set(TagValue::tagged(e.into_error(), tag));
+                        let v = e.into_error();
+                        self.last_err = Some(v.clone());
+                        return self.out.set(TagValue::tagged(v, tag));
                     }
                 }
             }
@@ -640,7 +680,7 @@ impl Apply for Open {
                         return self.out.set(tv);
                     }
                     Ok(None) => {
-                        self.create.clear();
+                        self.create.launched_async();
                         return self.out.ride();
                     }
                     Err(err_tv) => {
@@ -665,6 +705,7 @@ impl Apply for Open {
                 |db, tw| eng.inner.set_main_volume(db, tw),
                 Some(BusPause {
                     paused: &mut self.paused,
+                    bus_paused: &mut self.bus_paused,
                     guard: &mut self.pause_guard,
                     handle: &eng.inner.master,
                     target: PauseTarget::Master,
@@ -680,13 +721,20 @@ impl Apply for Open {
             let primary = just_opened.then_some(Tag::FIRED);
             return finish_bus_output(
                 &mut self.out,
-                &mut self.out_is_err,
+                &mut self.last_err,
                 err,
                 all_valid,
                 all_tag,
                 primary,
                 || Value::from(eng),
             );
+        }
+
+        if self.out.tag().is_bottom()
+            && !self.in_flight
+            && let Some(err_v) = &self.last_err
+        {
+            return self.out.set(TagValue::tagged(err_v.clone(), all_tag.firing()));
         }
 
         self.out.ride()
@@ -700,12 +748,13 @@ impl Apply for Open {
         self.in_flight = false;
         self.pending_outcome = None;
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
+        self.bus_paused = false;
         self.engine = None;
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        // CR claude for claude: [bug/low] An engine refused for a bad level can show that
+        // XCR claude for claude: [bug/low] An engine refused for a bad level can show that
         // error for good after the level is fixed. Fixing it starts the open again. If
         // the arm sleeps before the device is there, the open is cancelled, and after the
         // wake the output is still the old error, though every level is valid. Had the
@@ -713,7 +762,14 @@ impl Apply for Open {
         // recover. Older than 46595fba7. Fix: keep the request when a sleep cancels a
         // retry, or at least clear the output, as `play` does. Not tried. probe:
         // design/review-2027-01-01/repro/audio-49.gx (audio-49)
-        self.create.cancel_pending();
+        // 2027-01-01 gemini: Fixed: CreateGate<T> now represents
+        // Idle/Pending/Failed/Retrying explicitly; launching an async recovery
+        // transitions Failed -> Retrying, and on_sleep() transitions Retrying -> Failed
+        // so cancelling an in-flight retry recovers cleanly on wake instead of stranding
+        // the old error (covering both Open and streaming Player). Verified against
+        // audio-49.gx. Pin:
+        // shell::audio_default_backend::linux_default_backend::default_backend_sleep_during_retry_after_bad_level_still_recovers.
+        self.create.on_sleep();
         self.pending_outcome = None;
         self.custom_poll.stop(ctx);
         if self.in_flight {
@@ -735,7 +791,8 @@ impl Apply for Open {
         self.pending_outcome = None;
         self.effects.release(ctx, self.top_id);
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
+        self.bus_paused = false;
         self.engine = None;
         self.backend.reset();
         self.volume.reset();
@@ -753,7 +810,8 @@ pub(crate) struct TrackNode {
     parent: Option<OutputTarget>,
     track: Option<TrackValue>,
     create: CreateGate,
-    out_is_err: bool,
+    last_err: Option<Value>,
+    bus_paused: bool,
     pause_guard: PauseGuard,
     volume: Level<f64>,
     paused: Level<bool>,
@@ -773,7 +831,8 @@ impl TrackNode {
             parent: None,
             track: None,
             create: CreateGate::default(),
-            out_is_err: false,
+            last_err: None,
+            bus_paused: false,
             pause_guard: PauseGuard::default(),
             volume: Level::default(),
             paused: Level::default(),
@@ -836,7 +895,8 @@ impl BuiltIn for TrackNode {
 impl Apply for TrackNode {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         if self.track.is_some()
-            || self.create.is_pending()
+            || self.create.is_active()
+            || self.last_err.is_some()
             || !self.effects.is_unset()
             || !self.sends.is_unset()
         {
@@ -887,7 +947,8 @@ impl Apply for TrackNode {
             self.pause_guard.cancel();
             self.custom_poll.stop(ctx);
             self.track = None;
-            self.out_is_err = false;
+            self.last_err = None;
+            self.bus_paused = false;
             self.create.request(());
             self.parent = Some(p.clone());
             self.effects.demote_to_pending();
@@ -917,7 +978,8 @@ impl Apply for TrackNode {
                 self.pause_guard.cancel();
                 self.custom_poll.stop(ctx);
                 self.track = None;
-                self.out_is_err = false;
+                self.last_err = None;
+                self.bus_paused = false;
                 self.create.request(());
                 self.effects.demote_to_pending();
                 self.sends.demote_to_pending();
@@ -947,8 +1009,9 @@ impl Apply for TrackNode {
                         self.effects_val.clear_dirty();
                         self.parent = Some(parent);
                         self.create.mark_failed();
-                        self.out_is_err = true;
-                        return self.out.set(TagValue::tagged(e.into_error(), tag));
+                        let v = e.into_error();
+                        self.last_err = Some(v.clone());
+                        return self.out.set(TagValue::tagged(v, tag));
                     }
                 }
             }
@@ -972,8 +1035,9 @@ impl Apply for TrackNode {
                         self.sends_val.clear_dirty();
                         self.parent = Some(parent);
                         self.create.mark_failed();
-                        self.out_is_err = true;
-                        return self.out.set(TagValue::tagged(e.into_error(), tag));
+                        let v = e.into_error();
+                        self.last_err = Some(v.clone());
+                        return self.out.set(TagValue::tagged(v, tag));
                     }
                 }
             }
@@ -1040,14 +1104,16 @@ impl Apply for TrackNode {
             return match created {
                 Ok(tv) => {
                     self.track = Some(tv.clone());
+                    self.bus_paused = paused;
                     self.create.clear();
-                    self.out_is_err = false;
+                    self.last_err = None;
                     self.out.set(TagValue::tagged(Value::from(tv), tag))
                 }
                 Err(e) => {
                     self.create.mark_failed();
-                    self.out_is_err = true;
-                    self.out.set(TagValue::tagged(e.into_error(), tag))
+                    let v = e.into_error();
+                    self.last_err = Some(v.clone());
+                    self.out.set(TagValue::tagged(v, tag))
                 }
             };
         }
@@ -1065,6 +1131,7 @@ impl Apply for TrackNode {
                 |db, tw| tr.inner.handle.lock().set_volume(db, tw),
                 Some(BusPause {
                     paused: &mut self.paused,
+                    bus_paused: &mut self.bus_paused,
                     guard: &mut self.pause_guard,
                     handle: &tr.inner.handle,
                     target: PauseTarget::Track(tr.inner.clone()),
@@ -1080,7 +1147,7 @@ impl Apply for TrackNode {
                 && self.sends.all_valid();
             return finish_bus_output(
                 &mut self.out,
-                &mut self.out_is_err,
+                &mut self.last_err,
                 err,
                 all_valid,
                 all_tag,
@@ -1098,7 +1165,8 @@ impl Apply for TrackNode {
         self.effects.release(ctx, self.top_id);
         self.sends.release(ctx, self.top_id);
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
+        self.bus_paused = false;
         self.track = None;
         self.parent = None;
     }
@@ -1113,7 +1181,8 @@ impl Apply for TrackNode {
         self.effects.release(ctx, self.top_id);
         self.sends.release(ctx, self.top_id);
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
+        self.bus_paused = false;
         self.track = None;
         self.parent = None;
         self.volume.reset();
@@ -1132,7 +1201,7 @@ pub(crate) struct SendNode {
     engine: Option<EngineValue>,
     send: Option<SendValue>,
     create: CreateGate,
-    out_is_err: bool,
+    last_err: Option<Value>,
     volume: Level<f64>,
     fade: Level<TweenSpec>,
     effects_val: Level<Value>,
@@ -1148,7 +1217,7 @@ impl SendNode {
             engine: None,
             send: None,
             create: CreateGate::default(),
-            out_is_err: false,
+            last_err: None,
             volume: Level::default(),
             fade: Level::default(),
             effects_val: Level::default(),
@@ -1200,7 +1269,11 @@ impl BuiltIn for SendNode {
 
 impl Apply for SendNode {
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.send.is_some() || self.create.is_pending() || !self.effects.is_unset() {
+        if self.send.is_some()
+            || self.create.is_active()
+            || self.last_err.is_some()
+            || !self.effects.is_unset()
+        {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         self.custom_poll.image_encode(buf)?;
@@ -1239,7 +1312,7 @@ impl Apply for SendNode {
         {
             self.custom_poll.stop(ctx);
             self.send = None;
-            self.out_is_err = false;
+            self.last_err = None;
             self.create.request(());
             self.engine = Some(e.clone());
             self.effects.demote_to_pending();
@@ -1266,7 +1339,7 @@ impl Apply for SendNode {
             if !same_engine {
                 self.custom_poll.stop(ctx);
                 self.send = None;
-                self.out_is_err = false;
+                self.last_err = None;
                 self.create.request(());
                 self.effects.demote_to_pending();
             }
@@ -1295,8 +1368,9 @@ impl Apply for SendNode {
                         self.effects_val.clear_dirty();
                         self.engine = Some(eng);
                         self.create.mark_failed();
-                        self.out_is_err = true;
-                        return self.out.set(TagValue::tagged(e.into_error(), tag));
+                        let v = e.into_error();
+                        self.last_err = Some(v.clone());
+                        return self.out.set(TagValue::tagged(v, tag));
                     }
                 }
             }
@@ -1352,13 +1426,14 @@ impl Apply for SendNode {
                 Ok(sv) => {
                     self.send = Some(sv.clone());
                     self.create.clear();
-                    self.out_is_err = false;
+                    self.last_err = None;
                     self.out.set(TagValue::tagged(Value::from(sv), tag))
                 }
                 Err(e) => {
                     self.create.mark_failed();
-                    self.out_is_err = true;
-                    self.out.set(TagValue::tagged(e.into_error(), tag))
+                    let v = e.into_error();
+                    self.last_err = Some(v.clone());
+                    self.out.set(TagValue::tagged(v, tag))
                 }
             };
         }
@@ -1384,7 +1459,7 @@ impl Apply for SendNode {
                 && self.effects.all_valid();
             return finish_bus_output(
                 &mut self.out,
-                &mut self.out_is_err,
+                &mut self.last_err,
                 err,
                 all_valid,
                 all_tag,
@@ -1400,7 +1475,7 @@ impl Apply for SendNode {
         self.custom_poll.release(ctx);
         self.effects.release(ctx, self.top_id);
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
         self.send = None;
         self.engine = None;
     }
@@ -1413,7 +1488,7 @@ impl Apply for SendNode {
         self.custom_poll.stop(ctx);
         self.effects.release(ctx, self.top_id);
         self.create.clear();
-        self.out_is_err = false;
+        self.last_err = None;
         self.send = None;
         self.engine = None;
         self.volume.reset();
