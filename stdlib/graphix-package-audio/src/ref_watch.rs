@@ -75,6 +75,10 @@ impl RefWatch {
         }
     }
 
+    pub(crate) fn cell(&self) -> BindId {
+        self.cell
+    }
+
     pub(crate) fn value(&self) -> Option<&Value> {
         self.last.as_ref()
     }

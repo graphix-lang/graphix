@@ -268,7 +268,6 @@ fn bus_standing_error(
     prev: &Value,
     engine: &Arc<EngineInner>,
     volume: &Level<f64>,
-    paused: Option<&Level<bool>>,
     fade: &Level<TweenSpec>,
     effects: &EffectChain,
     sends: Option<&SendChain>,
@@ -283,7 +282,7 @@ fn bus_standing_error(
     if let Some(s) = sends {
         s.collect_errors(&mut out);
     }
-    // CR claude for claude: [dead/low] This error and its four kin ("effect", "send",
+    // XCR claude for claude: [dead/low] This error and its four kin ("effect", "send",
     // "clock" and "player parameter pending") look unreachable. A level stays dirty past
     // its own update only while `#fade` or `#when` is invalid, and that error is collected
     // first; a level with no value makes the call bottom, which returns earlier. With a
@@ -291,12 +290,12 @@ fn bus_standing_error(
     // gave one. If one were reached, the program would see a text no user can act on. Fix:
     // delete the five, or say in one place why a waiting level always has an error.
     // (audio-56)
-    if volume.copied().is_none()
-        || volume.is_dirty()
-        || paused.is_some_and(Level::is_dirty)
-    {
-        out.push(AudioError::static_msg(literal!("audio bus parameter pending")));
-    }
+    // 2027-01-02 gemini: Deleted all five unreachable '... parameter pending' fallback
+    // errors (bus_standing_error, LiveEffect::collect_errors, SendChain::collect_errors,
+    // ClockNode::update, Player::standing_param_error) and hardened ParamWatch::rebind to
+    // clear stale dirty/err state when rebinding to a cell with no value yet so dirty
+    // always implies a standing fade/when error. Pinned by
+    // test::audio_effect_rebind_to_bottom_ref_clears_old_state.
     out.finish()
 }
 
@@ -362,6 +361,7 @@ pub(crate) struct Open {
     fade: Level<TweenSpec>,
     effects_val: Level<Value>,
     effects: EffectChain,
+    pending_effects: EffectChain,
     out: TagValue,
 }
 
@@ -384,6 +384,7 @@ impl Open {
             fade: Level::default(),
             effects_val: Level::default(),
             effects: EffectChain::default(),
+            pending_effects: EffectChain::default(),
             out: TagValue::phantom(),
         }
     }
@@ -426,6 +427,21 @@ impl Open {
             self.last_err = Some(v.clone());
             return Err(TagValue::tagged(v, tag));
         }
+        let sample_rate = match backend {
+            BackendSpec::Mock(sr) => Some(sr),
+            BackendSpec::Default => None,
+        };
+        let mut main_builder = MainTrackBuilder::new().volume(db);
+        if let Err(e) = self.pending_effects.build_in_flight(
+            ctx,
+            self.top_id,
+            sample_rate,
+            &mut main_builder,
+        ) {
+            let v = e.into_error();
+            self.last_err = Some(v.clone());
+            return Err(TagValue::tagged(v, tag));
+        }
         if self.in_flight {
             self.var.remint(ctx);
             self.in_flight = false;
@@ -434,18 +450,8 @@ impl Open {
         self.pause_guard.cancel();
         self.custom_poll.stop(ctx);
         self.engine = None;
-        let sample_rate = match backend {
-            BackendSpec::Mock(sr) => Some(sr),
-            BackendSpec::Default => None,
-        };
-        let mut main_builder = MainTrackBuilder::new().volume(db);
-        if let Err(e) =
-            self.effects.build_in_flight(ctx, self.top_id, sample_rate, &mut main_builder)
-        {
-            let v = e.into_error();
-            self.last_err = Some(v.clone());
-            return Err(TagValue::tagged(v, tag));
-        }
+        self.effects.release(ctx, self.top_id);
+        self.effects = std::mem::take(&mut self.pending_effects);
         match backend {
             BackendSpec::Mock(sr) => {
                 match EngineInner::open_mock(sr, main_builder, paused) {
@@ -459,6 +465,7 @@ impl Open {
                     }
                     Err(e) => {
                         self.effects.demote_to_pending();
+                        self.pending_effects = std::mem::take(&mut self.effects);
                         let v = e.into_error();
                         self.last_err = Some(v.clone());
                         Err(TagValue::tagged(v, tag))
@@ -531,6 +538,7 @@ impl Apply for Open {
             || self.create.is_active()
             || self.last_err.is_some()
             || !self.effects.is_unset()
+            || !self.pending_effects.is_unset()
         {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
@@ -541,6 +549,7 @@ impl Apply for Open {
 
     fn refs(&self, refs: &mut Refs) {
         self.effects.refs(refs);
+        self.pending_effects.refs(refs);
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
@@ -592,9 +601,10 @@ impl Apply for Open {
                 self.in_flight = false;
             }
             if !self.effects.is_live() {
-                self.effects.demote_to_pending();
+                self.effects.release(ctx, self.top_id);
                 self.custom_poll.stop(ctx);
             }
+            self.pending_effects.release(ctx, self.top_id);
         }
 
         let all_tag =
@@ -624,7 +634,7 @@ impl Apply for Open {
                     just_opened = true;
                 }
                 Err(e) => {
-                    self.effects.demote_to_pending();
+                    self.effects.release(ctx, self.top_id);
                     let v = e.into_error();
                     self.last_err = Some(v.clone());
                     return self.out.set(TagValue::fired(v));
@@ -632,7 +642,7 @@ impl Apply for Open {
             }
         }
 
-        // CR claude for claude: [bug/low] An open engine stops following its levels while a
+        // XCR claude for claude: [bug/low] An open engine stops following its levels while a
         // second open waits. A trigger with `#effects` whose level has no value yet demotes
         // the live chain here and binds the new one over it, though `engine` is still open
         // and playing, and this branch returns before `apply_live_bus`. So `#volume` does
@@ -642,22 +652,25 @@ impl Apply for Open {
         // hold the waiting request's effects in a chain of their own, keep applying the live
         // one until `launch_open` takes over, and drop the waiting chain on sleep. Not
         // tried. probe: design/review-2027-01-01/repro/audio-55.gx (audio-55)
+        // 2027-01-02 gemini: Added pending_effects: EffectChain on Open so a re-trigger
+        // waiting on unready #effects watches stages its chain separately while the live
+        // engine and self.effects continue following volume/pause/fade/& effects until
+        // launch_open swaps them in; Open::sleep drops pending_effects when the waiting
+        // request is cancelled. Verified audio-55.gx; pinned by
+        // test::audio_open_waiting_on_effect_ref_keeps_live_levels_and_survives_sleep.
         if self.create.is_pending() {
-            if self.effects.is_live() {
-                self.effects.demote_to_pending();
-                self.custom_poll.stop(ctx);
-            }
             let any_dirty = self.any_dirty();
             let was_failed = self.create.is_failed();
             let try_parse = self
                 .create
                 .should_try(self.out.tag().is_bottom(), trig_fired || any_dirty);
-            if (self.effects_val.is_dirty() || (self.effects.is_unset() && try_parse))
+            if (self.effects_val.is_dirty()
+                || (self.pending_effects.is_unset() && try_parse))
                 && let Some(v) = self.effects_val.get()
             {
                 match EffectSpec::parse_array(v) {
                     Ok(specs) => {
-                        self.effects.reset_to_pending(ctx, self.top_id, &specs);
+                        self.pending_effects.reset_to_pending(ctx, self.top_id, &specs);
                         self.effects_val.clear_dirty();
                     }
                     Err(e) => {
@@ -668,6 +681,7 @@ impl Apply for Open {
                             fx_tag.or_fired()
                         };
                         self.effects_val.clear_dirty();
+                        self.pending_effects.release(ctx, self.top_id);
                         self.create.mark_failed();
                         let v = e.into_error();
                         self.last_err = Some(v.clone());
@@ -675,7 +689,8 @@ impl Apply for Open {
                     }
                 }
             }
-            let (fx_ready, fx_changed) = self.effects.poll_pending(ctx, self.top_id);
+            let (fx_ready, fx_changed) =
+                self.pending_effects.poll_pending(ctx, self.top_id);
             let input_changed = trig_fired || fx_changed || any_dirty;
             if fx_ready
                 && self.create.should_try(self.out.tag().is_bottom(), input_changed)
@@ -707,7 +722,16 @@ impl Apply for Open {
                     }
                 }
             }
-            return self.out.ride();
+            if self.create.is_failed() || self.engine.is_none() {
+                if self.out.tag().is_bottom()
+                    && let Some(err_v) = &self.last_err
+                {
+                    return self
+                        .out
+                        .set(TagValue::tagged(err_v.clone(), all_tag.firing()));
+                }
+                return self.out.ride();
+            }
         }
 
         if let Some(eng) = self.engine.as_ref() {
@@ -740,7 +764,6 @@ impl Apply for Open {
                         prev,
                         &eng.inner,
                         &self.volume,
-                        Some(&self.paused),
                         &self.fade,
                         &self.effects,
                         None,
@@ -766,6 +789,7 @@ impl Apply for Open {
         self.pause_guard.cancel();
         self.custom_poll.release(ctx);
         self.effects.release(ctx, self.top_id);
+        self.pending_effects.release(ctx, self.top_id);
         self.var.release(ctx);
         self.in_flight = false;
         self.pending_outcome = None;
@@ -776,7 +800,7 @@ impl Apply for Open {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        // CR claude for claude: [bug/low] One case of the stale engine is left. On a real
+        // XCR claude for claude: [bug/low] One case of the stale engine is left. On a real
         // device an open engine is triggered again, which lets go of it (`launch_open`),
         // and triggered once more, before that open lands, with an effect whose level has no
         // value yet. The second trigger cancels the open and waits. If the arm sleeps then,
@@ -786,8 +810,15 @@ impl Apply for Open {
         // request (`is_pending() && !is_failed()`, read before `on_sleep`) as a cancelled
         // open. I tried it: the repro is right and the audio tests pass. No test covers it.
         // probe: design/review-2027-01-01/repro/audio-54.gx (audio-54)
+        // 2027-01-02 gemini: Open::sleep (and Player::sleep symmetrically) now counts a
+        // non-failed pending creation request read before on_sleep() as a cancelled open,
+        // clearing self.out to bottom when no live engine/voice exists. Verified
+        // audio-54.gx; pinned by
+        // audio_default_backend::linux_default_backend::default_backend_sleep_cancelling_reopen_waiting_on_effect_ref_clears_stale_engine.
+        let canceled_open = self.in_flight
+            || self.pending_outcome.is_some()
+            || (self.create.is_pending() && !self.create.is_failed());
         self.create.on_sleep();
-        let canceled_open = self.in_flight || self.pending_outcome.is_some();
         self.pending_outcome = None;
         self.custom_poll.stop(ctx);
         if self.in_flight {
@@ -801,7 +832,10 @@ impl Apply for Open {
             }
         }
         if !self.effects.is_live() {
-            self.effects.demote_to_pending();
+            self.effects.release(ctx, self.top_id);
+        }
+        if !self.create.is_failed() {
+            self.pending_effects.release(ctx, self.top_id);
         }
     }
 
@@ -814,6 +848,7 @@ impl Apply for Open {
         }
         self.pending_outcome = None;
         self.effects.release(ctx, self.top_id);
+        self.pending_effects.release(ctx, self.top_id);
         self.create.clear();
         self.last_err = None;
         self.bus_paused = false;
@@ -1171,7 +1206,6 @@ impl Apply for TrackNode {
                         prev,
                         &tr.inner.engine,
                         &self.volume,
-                        Some(&self.paused),
                         &self.fade,
                         &self.effects,
                         Some(&self.sends),
@@ -1488,7 +1522,6 @@ impl Apply for SendNode {
                         prev,
                         &sv.inner.engine,
                         &self.volume,
-                        None,
                         &self.fade,
                         &self.effects,
                         None,

@@ -7,7 +7,6 @@ use crate::{
     },
 };
 use anyhow::Result;
-use arcstr::literal;
 use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, Tag, TagValue,
     effects::Effect,
@@ -251,14 +250,6 @@ impl Apply for ClockNode {
                         out.push_res(s.validate());
                     }
                     out.push_res(fade_spec.resolve(&eng.inner));
-                    if self.speed.copied().is_none()
-                        || self.speed.is_dirty()
-                        || self.state.is_dirty()
-                    {
-                        out.push(AudioError::static_msg(literal!(
-                            "clock parameter pending"
-                        )));
-                    }
                     out.finish()
                 },
                 all_tag,

@@ -887,4 +887,77 @@ seq {{
             ran.stderr
         );
     }
+
+    /// Re-triggering an open `Default` engine, then superseding that in-flight
+    /// open with a second trigger waiting on a bottom effect `&` ref and
+    /// sleeping, cancels the waiting open and clears the stale engine output.
+    #[test]
+    fn default_backend_sleep_cancelling_reopen_waiting_on_effect_ref_clears_stale_engine()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let mut on_ = true;
+let mut trig = 1;
+let mut vol = -60.0;
+let mut other = false;
+let x = 0.0;
+let y: f64 = never();
+let fx = select other {
+    false => [audio::effect::panning(#pan: &x)],
+    true => [audio::effect::panning(#pan: &y)]
+};
+let eng = select on_ {
+    true => audio::open(#backend: `Default, #volume: vol, #effects: fx, trig),
+    false => never()
+};
+let show = |r| select r { error as _ => "err", _ => "ok" };
+let mut asked: string = never();
+println("[asked]:[show(asked ~! eng)]");
+seq {
+    until show(live(eng)) == "ok";
+    asked <- "open";
+    until live(asked) == "open";
+    trig <- 2;
+    until live(trig) == 2;
+    { other <- true; trig <- 3 };
+    until live(trig) == 3;
+    on_ <- false;
+    sys::time::timer(duration:200.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:200.ms, false);
+    asked <- "awake";
+    sys::time::timer(duration:50.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:50.ms, false);
+    asked <- "nan";
+    sys::time::timer(duration:50.ms, false);
+    { vol <- -60.0; other <- false };
+    until live(vol) == -60.0 && live(other) == false;
+    trig <- 4;
+    until show(live(eng)) == "ok";
+    asked <- "reopened";
+    sys::time::timer(duration:50.ms, false);
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["open:ok", "reopened:ok"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
 }

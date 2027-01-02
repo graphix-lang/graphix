@@ -512,20 +512,6 @@ impl Player {
         if let Some(p) = self.progress.copied() {
             out.push_res(validate_progress(p));
         }
-        if self.volume.copied().is_none()
-            || self.volume.is_dirty()
-            || self.rate.copied().is_none()
-            || self.rate.is_dirty()
-            || self.pan.copied().is_none()
-            || self.pan.is_dirty()
-            || self.paused.is_dirty()
-            || self.loop_spec.copied().is_none()
-            || self.loop_spec.is_dirty()
-            || self.progress.copied().is_none()
-            || self.progress.is_dirty()
-        {
-            out.push(AudioError::static_msg(literal!("player parameter pending")));
-        }
         out.finish()
     }
 
@@ -1426,18 +1412,20 @@ impl Apply for Player {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
+        let canceled_open = self.in_flight
+            || (self.pending_stream.is_pending() && !self.pending_stream.is_failed())
+            || (self.create.is_pending() && !self.create.is_failed());
         self.create.on_sleep();
         self.pending_stream.on_sleep();
         self.pending_seek = None;
         self.poll_due = false;
-        let canceled_open = self.in_flight;
         if self.in_flight {
             self.open_var.remint(ctx);
             self.in_flight = false;
         }
         if canceled_open && self.voice.is_none() {
             self.out = TagValue::phantom();
-            if !self.create.is_pending() {
+            if !self.create.is_pending() && !self.pending_stream.is_pending() {
                 self.last_err = None;
                 self.has_emitted = false;
             }

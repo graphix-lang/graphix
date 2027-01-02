@@ -307,6 +307,22 @@ impl ParamWatch {
             dirty: DirtyState::Clean,
         }
     }
+
+    fn rebind(&mut self, ctx: &mut ExecCtx<'_>, top_id: ExprId, cell: BindId) {
+        let changed_cell = cell != self.watch.cell();
+        if self.watch.rebind(ctx, top_id, cell) {
+            self.dirty = DirtyState::Fresh;
+        } else if changed_cell {
+            if self.watch.value().is_some() {
+                if self.err.is_some() {
+                    self.dirty = DirtyState::Fresh;
+                }
+            } else {
+                self.dirty = DirtyState::Clean;
+                self.err = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -797,10 +813,6 @@ impl LiveEffect {
                 for p in params.iter() {
                     if let Some(e) = &p.err {
                         out.push(e.clone());
-                    } else if p.dirty.is_dirty() {
-                        out.push(AudioError::static_msg(literal!(
-                            "effect parameter pending"
-                        )));
                     }
                 }
                 if let Some((_, nested)) = delay {
@@ -883,9 +895,7 @@ impl LiveEffect {
                 EffectSpec::Builtin { params: cells, delay: spec_delay, .. },
             ) => {
                 for (i, (pw, &cell)) in params.iter_mut().zip(cells.iter()).enumerate() {
-                    if pw.watch.rebind(ctx, top_id, cell) {
-                        pw.dirty = DirtyState::Fresh;
-                    }
+                    pw.rebind(ctx, top_id, cell);
                     Self::apply_watched_param(handle, i, pw, tween, &mut err);
                 }
                 if let (Some((_, live_nested)), Some((_, spec_nested))) =
@@ -1376,8 +1386,6 @@ impl SendChain {
             for w in live {
                 if let Some(e) = &w.volume.err {
                     out.push(e.clone());
-                } else if w.volume.dirty.is_dirty() {
-                    out.push(AudioError::static_msg(literal!("send parameter pending")));
                 }
             }
         }
@@ -1426,9 +1434,7 @@ impl SendChain {
                         .iter_mut()
                         .find(|w| w.send == spec.send)
                         .expect("verified above");
-                    if w.volume.watch.rebind(ctx, top_id, spec.volume) {
-                        w.volume.dirty = DirtyState::Fresh;
-                    }
+                    w.volume.rebind(ctx, top_id, spec.volume);
                     w.apply(track, tween, &mut err);
                 }
                 match err {

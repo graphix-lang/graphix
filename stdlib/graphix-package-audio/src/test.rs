@@ -2037,3 +2037,97 @@ run!(audio_player_pause_waiting_at_sleep_is_paused_at_wake, r#"{
         show(live(st))
     }
 }"#, prints(r#""`Paused""#); FuseExpect::Jit);
+
+// An open engine triggered again with `#effects` whose `&` level has no value
+// yet keeps applying live `#volume` and `&` effects while the second open
+// waits, survives sleep/wake cancelling the waiting request, and still opens
+// the new engine once a later trigger's `&` level arrives.
+run!(audio_open_waiting_on_effect_ref_keeps_live_levels_and_survives_sleep, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let mut on_ = true;
+    let mut trig = 1;
+    let mut other = false;
+    let mut vol = 0.0;
+    let mut x = 0.0;
+    let mut y: f64 = never();
+    let fx = select other {
+        false => [audio::effect::volume(#volume: &x)],
+        true => [audio::effect::panning(#pan: &y)]
+    };
+    let eng = select on_ {
+        true => audio::open(
+            #backend: `Mock(u32:1000),
+            #volume: vol,
+            #fade: duration:0.s,
+            #effects: fx,
+            trig
+        ),
+        false => never()
+    };
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+    let first = once(eng$);
+    let p = audio::play(first, first ~ dc)$;
+    let eng_count = count(eng$);
+    seq {
+        let r0 = audio::mock_render(p ~ first, u32:256)$;
+        { other <- true; trig <- 2 };
+        until live(trig) == 2;
+        vol <- -20.0;
+        until live(vol) == -20.0;
+        let r1 = audio::mock_render(live(eng)$, u32:256)$;
+        x <- -20.0;
+        until live(x) == -20.0;
+        let r2 = audio::mock_render(live(eng)$, u32:256)$;
+        on_ <- false;
+        until live(on_) == false;
+        { on_ <- true; vol <- 0.0; x <- 0.0 };
+        until live(on_) == true && live(vol) == 0.0 && live(x) == 0.0;
+        other <- false;
+        until live(other) == false;
+        x <- -20.0;
+        until live(x) == -20.0;
+        let r3 = audio::mock_render(live(eng)$, u32:256)$;
+        { other <- true; trig <- 3 };
+        until live(trig) == 3;
+        let before = live(eng_count);
+        y <- 0.0;
+        until live(eng_count) == before + 1;
+        let r4 = audio::mock_render(live(eng)$, u32:256)$;
+        (q((r0[200]$).0), q((r1[200]$).0), q((r2[200]$).0), q((r3[200]$).0), q((r4[200]$).0))
+    }
+}"#, prints("[i64:100, i64:10, i64:1, i64:10, i64:0]"); FuseExpect::Jit);
+
+// Rebinding a live effect `&` parameter whose previous cell had a waiting
+// update or validation error to a cell with no value yet clears the old cell's
+// error/waiting state once `#fade` is fixed and applies when the new cell fires.
+run!(audio_effect_rebind_to_bottom_ref_clears_old_state, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+    let mut a = 0.0;
+    let mut b: f64 = never();
+    let mut use_b = false;
+    let mut easing: audio::Easing = `Linear;
+    let fade = audio::tween(#duration: duration:0.s, #easing);
+    let fx = select use_b {
+        false => [audio::effect::volume(#volume: &a)],
+        true => [audio::effect::volume(#volume: &b)]
+    };
+    let tr = audio::track(#fade, #effects: fx, eng);
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    let first = once(tr$);
+    let p = audio::play(first, first ~ dc)$;
+    seq {
+        let r0 = audio::mock_render(p ~ eng, u32:256)$;
+        { easing <- `InPowi(i32:-1); a <- -6.0 };
+        until show(live(tr)) == "err";
+        use_b <- true;
+        until live(use_b) == true;
+        easing <- `Linear;
+        until show(live(tr)) == "ok";
+        b <- -20.0;
+        until live(b) == -20.0;
+        let r1 = audio::mock_render(eng, u32:256)$;
+        (q((r0[200]$).0), show(live(tr)), q((r1[200]$).0))
+    }
+}"#, prints(r#"[i64:100, "ok", i64:10]"#); FuseExpect::Jit);
