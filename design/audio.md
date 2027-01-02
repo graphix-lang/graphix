@@ -85,13 +85,15 @@ Three threads participate in a running audio graph:
   - Standing errors are stored in `last_err: Option<Value>` on each bus,
     clock, and player node, so if another argument goes bottom and returns
     while the error still stands, the error is restored with
-    `all_tag.firing()` instead of leaving the output bottom.
+    `all_tag.firing()` instead of leaving the output bottom. When a newer
+    invalid level is mended while an earlier one is still invalid, `StandingErr`
+    surfaces the remaining error without oscillating on unrelated ticks.
   - `Open`, `TrackNode`, and `Player` track the last pause state sent to Kira
     (`bus_paused` / `voice_paused`) so repeated `#paused: false` fires (or
     `#paused` returning `false` from bottom) do not re-issue `resume_at` with
-    a delayed `#when`/`#fade`. `Player` also tracks `poll_due` and re-arms
-    `arm_poll` when a poll timer fires while another argument is bottom so
-    real-device playback never loses track of stream completion or progress.
+    a delayed `#when`/`#fade`. `Player` records `poll_due` when a poll timer
+    fires while another argument is bottom so the poll runs and re-arms once
+    arguments return without waking the program during bottom cycles.
   - When a `TrackNode` or `SendNode` switches to a new parent/engine (even
     while `#effects` is bottom), `demote_to_pending` transitions the chain
     back to `Pending` before inspecting arguments so the rebuilt bus always

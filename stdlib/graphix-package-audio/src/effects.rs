@@ -2,8 +2,8 @@ use crate::{
     custom::{CustomEffectBuilder, CustomEffectHandle, CustomValue},
     ref_watch::{RefWatch, ref_cell},
     types::{
-        AudioError, DirtyState, EngineInner, MAX_DB, SendValue, first_err, validate_db,
-        validate_mix, validate_pan, validate_positive, validate_unit,
+        AudioError, DirtyState, EngineInner, MAX_DB, SendValue, StandingErr, first_err,
+        validate_db, validate_mix, validate_pan, validate_positive, validate_unit,
     },
 };
 use arcstr::literal;
@@ -295,7 +295,7 @@ impl EffectSpec {
 #[derive(Debug)]
 pub(crate) struct ParamWatch {
     watch: RefWatch,
-    bad: bool,
+    err: Option<AudioError>,
     dirty: DirtyState,
 }
 
@@ -303,7 +303,7 @@ impl ParamWatch {
     fn bind(ctx: &mut ExecCtx<'_>, top_id: ExprId, cell: BindId) -> Self {
         Self {
             watch: RefWatch::bind(ctx, top_id, cell),
-            bad: false,
+            err: None,
             dirty: DirtyState::Clean,
         }
     }
@@ -417,7 +417,7 @@ impl PendingEffect {
             Self::Builtin { kind, params, delay } => {
                 let kind = *kind;
                 for p in params.iter_mut() {
-                    p.bad = false;
+                    p.err = None;
                     p.dirty = DirtyState::Clean;
                 }
                 if kind == EffectKind::Delay {
@@ -791,15 +791,29 @@ impl LiveEffect {
         }
     }
 
-    fn all_valid(&self) -> bool {
+    fn collect_errors(&self, out: &mut StandingErr<'_>) {
         match self {
             Self::Builtin { params, delay, .. } => {
-                params.iter().all(|p| !p.bad && !p.dirty.is_dirty())
-                    && delay
-                        .as_ref()
-                        .is_none_or(|(_, nested)| nested.iter().all(Self::all_valid))
+                for p in params.iter() {
+                    if let Some(e) = &p.err {
+                        out.push(e.clone());
+                    } else if p.dirty.is_dirty() {
+                        out.push(AudioError::static_msg(literal!(
+                            "effect parameter pending"
+                        )));
+                    }
+                }
+                if let Some((_, nested)) = delay {
+                    for e in nested {
+                        e.collect_errors(out);
+                    }
+                }
             }
-            Self::Custom { handle, .. } => !handle.is_faulted(),
+            Self::Custom { handle, .. } => {
+                if let Some(e) = handle.fault_error() {
+                    out.push(e);
+                }
+            }
         }
     }
 
@@ -837,16 +851,16 @@ impl LiveEffect {
         {
             match handle.apply_param(idx, v, tween) {
                 ApplyParamOutcome::Applied => {
-                    pw.bad = false;
+                    pw.err = None;
                     pw.dirty = DirtyState::Clean;
                 }
                 ApplyParamOutcome::BadParam(e) => {
-                    pw.bad = true;
+                    pw.err = Some(e.clone());
                     pw.dirty = DirtyState::Clean;
                     first_err(err, Err(e));
                 }
                 ApplyParamOutcome::BadTween(e) => {
-                    pw.bad = false;
+                    pw.err = None;
                     if pw.dirty.wait() {
                         first_err(err, Err(e));
                     }
@@ -983,7 +997,7 @@ enum ChainState {
 #[derive(Debug, Default)]
 pub(crate) struct EffectChain {
     state: ChainState,
-    struct_bad: bool,
+    struct_err: Option<AudioError>,
 }
 
 impl EffectChain {
@@ -995,13 +1009,14 @@ impl EffectChain {
         matches!(self.state, ChainState::Live(_))
     }
 
-    pub(crate) fn all_valid(&self) -> bool {
-        if self.struct_bad {
-            return false;
+    pub(crate) fn collect_errors(&self, out: &mut StandingErr<'_>) {
+        if let Some(e) = &self.struct_err {
+            out.push(e.clone());
         }
-        match &self.state {
-            ChainState::Live(live) => live.iter().all(LiveEffect::all_valid),
-            ChainState::Unset | ChainState::Pending(_) | ChainState::InFlight(_) => true,
+        if let ChainState::Live(live) = &self.state {
+            for e in live {
+                e.collect_errors(out);
+            }
         }
     }
 
@@ -1021,7 +1036,7 @@ impl EffectChain {
     }
 
     /// Parse `#effects` and replace pending spec or validate/rebind when live,
-    /// marking `struct_bad` on parse errors too so invalid arrays stay bad.
+    /// recording `struct_err` on parse errors too so invalid arrays stay bad.
     pub(crate) fn set_spec_value(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -1032,7 +1047,7 @@ impl EffectChain {
         match EffectSpec::parse_array(v) {
             Ok(specs) => self.set_spec(ctx, top_id, &specs, tween),
             Err(e) => {
-                self.struct_bad = true;
+                self.struct_err = Some(e.clone());
                 Err(e)
             }
         }
@@ -1054,12 +1069,13 @@ impl EffectChain {
                         .zip(specs.iter())
                         .all(|(le, se)| le.matches_structure(se));
                 if !same {
-                    self.struct_bad = true;
-                    return Err(AudioError::static_msg(literal!(
+                    let e = AudioError::static_msg(literal!(
                         "cannot change effects structurally after creation"
-                    )));
+                    ));
+                    self.struct_err = Some(e.clone());
+                    return Err(e);
                 }
-                self.struct_bad = false;
+                self.struct_err = None;
                 let mut err: Option<AudioError> = None;
                 for (le, se) in live.iter_mut().zip(specs.iter()) {
                     first_err(&mut err, le.rebind(ctx, top_id, se, tween));
@@ -1085,7 +1101,7 @@ impl EffectChain {
         specs: &[EffectSpec],
     ) {
         self.release(ctx, top_id);
-        self.struct_bad = false;
+        self.struct_err = None;
         let pending = specs.iter().map(|s| PendingEffect::bind(ctx, top_id, s)).collect();
         self.state = ChainState::Pending(pending);
     }
@@ -1094,7 +1110,7 @@ impl EffectChain {
     /// losing bindings (used when re-opening, cancelling an in-flight open, or
     /// changing parent).
     pub(crate) fn demote_to_pending(&mut self) {
-        self.struct_bad = false;
+        self.struct_err = None;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
             ChainState::Live(live) | ChainState::InFlight(live) => ChainState::Pending(
@@ -1175,14 +1191,14 @@ impl EffectChain {
                 }
             }
         }
-        self.struct_bad = false;
+        self.struct_err = None;
         self.state = ChainState::InFlight(live);
         Ok(())
     }
 
     /// Transition `InFlight -> Live` once an async `open` succeeds.
     pub(crate) fn attach_in_flight(&mut self) {
-        self.struct_bad = false;
+        self.struct_err = None;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
             ChainState::InFlight(live) => ChainState::Live(live),
@@ -1222,7 +1238,7 @@ impl EffectChain {
                 }
             }
         }
-        self.struct_bad = false;
+        self.struct_err = None;
         self.state = ChainState::Unset;
     }
 
@@ -1300,7 +1316,7 @@ enum SendChainState {
 #[derive(Debug, Default)]
 pub(crate) struct SendChain {
     state: SendChainState,
-    struct_bad: bool,
+    struct_err: Option<AudioError>,
 }
 
 impl WatchedSend {
@@ -1317,7 +1333,7 @@ impl WatchedSend {
         let db = match val_f64(v, "send volume").and_then(validate_db) {
             Ok(db) => db,
             Err(e) => {
-                self.volume.bad = true;
+                self.volume.err = Some(e.clone());
                 self.volume.dirty = DirtyState::Clean;
                 first_err(err, Err(e));
                 return;
@@ -1326,7 +1342,7 @@ impl WatchedSend {
         let tw = match tween() {
             Ok(tw) => tw,
             Err(e) => {
-                self.volume.bad = false;
+                self.volume.err = None;
                 if self.volume.dirty.wait() {
                     first_err(err, Err(e));
                 }
@@ -1336,12 +1352,13 @@ impl WatchedSend {
         if let Some(tr) = track
             && let Err(e) = tr.lock().set_send(self.send.id(), db, tw)
         {
-            self.volume.bad = true;
+            let err_val = AudioError::msg(format_compact!("set send: {e}"));
+            self.volume.err = Some(err_val.clone());
             self.volume.dirty = DirtyState::Clean;
-            first_err(err, Err(AudioError::msg(format_compact!("set send: {e}"))));
+            first_err(err, Err(err_val));
             return;
         }
-        self.volume.bad = false;
+        self.volume.err = None;
         self.volume.dirty = DirtyState::Clean;
     }
 }
@@ -1351,15 +1368,18 @@ impl SendChain {
         matches!(self.state, SendChainState::Unset)
     }
 
-    pub(crate) fn all_valid(&self) -> bool {
-        if self.struct_bad {
-            return false;
+    pub(crate) fn collect_errors(&self, out: &mut StandingErr<'_>) {
+        if let Some(e) = &self.struct_err {
+            out.push(e.clone());
         }
-        match &self.state {
-            SendChainState::Live(live) => {
-                live.iter().all(|w| !w.volume.bad && !w.volume.dirty.is_dirty())
+        if let SendChainState::Live(live) = &self.state {
+            for w in live {
+                if let Some(e) = &w.volume.err {
+                    out.push(e.clone());
+                } else if w.volume.dirty.is_dirty() {
+                    out.push(AudioError::static_msg(literal!("send parameter pending")));
+                }
             }
-            SendChainState::Unset | SendChainState::Pending(_) => true,
         }
     }
 
@@ -1374,7 +1394,7 @@ impl SendChain {
         match SendSpec::parse_array(v) {
             Ok(specs) => self.set_spec(ctx, top_id, &specs, track, tween),
             Err(e) => {
-                self.struct_bad = true;
+                self.struct_err = Some(e.clone());
                 Err(e)
             }
         }
@@ -1393,12 +1413,13 @@ impl SendChain {
                 let same = live.len() == specs.len()
                     && specs.iter().all(|s| live.iter().any(|w| w.send == s.send));
                 if !same {
-                    self.struct_bad = true;
-                    return Err(AudioError::static_msg(literal!(
+                    let e = AudioError::static_msg(literal!(
                         "cannot change track sends structurally after creation"
-                    )));
+                    ));
+                    self.struct_err = Some(e.clone());
+                    return Err(e);
                 }
-                self.struct_bad = false;
+                self.struct_err = None;
                 let mut err: Option<AudioError> = None;
                 for spec in specs {
                     let w = live
@@ -1429,7 +1450,7 @@ impl SendChain {
         specs: &[SendSpec],
     ) {
         self.release(ctx, top_id);
-        self.struct_bad = false;
+        self.struct_err = None;
         let pending = specs
             .iter()
             .map(|s| WatchedSend {
@@ -1441,7 +1462,7 @@ impl SendChain {
     }
 
     pub(crate) fn demote_to_pending(&mut self) {
-        self.struct_bad = false;
+        self.struct_err = None;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
             SendChainState::Live(live) => SendChainState::Pending(live),
@@ -1490,7 +1511,7 @@ impl SendChain {
                     AudioError::static_msg(literal!("send volume missing"))
                 })?;
             let db = validate_db(val_f64(v, "send volume")?)?;
-            w.volume.bad = false;
+            w.volume.err = None;
             w.volume.dirty = DirtyState::Clean;
             builder = builder.with_send(w.send.id(), db);
         }
@@ -1498,7 +1519,7 @@ impl SendChain {
     }
 
     pub(crate) fn mark_live(&mut self) {
-        self.struct_bad = false;
+        self.struct_err = None;
         let prev = std::mem::take(&mut self.state);
         self.state = match prev {
             SendChainState::Pending(p) => SendChainState::Live(p),
@@ -1537,7 +1558,7 @@ impl SendChain {
                 }
             }
         }
-        self.struct_bad = false;
+        self.struct_err = None;
         self.state = SendChainState::Unset;
     }
 

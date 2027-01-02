@@ -730,4 +730,139 @@ seq {
             ran.stderr
         );
     }
+
+    /// Re-triggering an open `Default` engine and sleeping while the new open
+    /// is in flight cancels the open and clears the output to bottom on wake
+    /// instead of leaving a dead, uncontrolled engine as the output.
+    #[test]
+    fn default_backend_sleep_cancelling_reopen_clears_stale_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = write_null_alsa(dir.path());
+        let prog = r#"
+let mut on_ = true;
+let mut trig = 1;
+let mut vol = -60.0;
+let eng = select on_ {
+    true => audio::open(#backend: `Default, #volume: vol, trig),
+    false => never()
+};
+let show = |r| select r { error as _ => "err", _ => "ok" };
+let mut asked: string = never();
+println("[asked]:[show(asked ~! eng)]");
+seq {
+    until show(live(eng)) == "ok";
+    asked <- "open";
+    until live(asked) == "open";
+    trig <- 2;
+    until live(trig) == 2;
+    on_ <- false;
+    sys::time::timer(duration:200.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:200.ms, false);
+    asked <- "awake";
+    sys::time::timer(duration:50.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:50.ms, false);
+    asked <- "nan";
+    sys::time::timer(duration:50.ms, false);
+    vol <- -60.0;
+    until live(vol) == -60.0;
+    trig <- 3;
+    until show(live(eng)) == "ok";
+    asked <- "reopened";
+    sys::time::timer(duration:50.ms, false);
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["open:ok", "reopened:ok"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
+    /// Switching a playing player to a streaming source and sleeping while the
+    /// stream decode is in flight cancels the open and clears the output to
+    /// bottom on wake instead of leaving the stopped sound's status behind.
+    #[test]
+    fn player_sleep_cancelling_stream_switch_clears_stale_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("tone.wav");
+        fs::write(&wav, make_truncated_wav(8000, 8000, 32000)).expect("write wav");
+        let prog = format!(
+            r#"
+let eng = audio::open(#backend: `Mock(u32:8000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:8000, array::init(32000, |_| 1.0))$;
+let mut on_ = true;
+let mut vol = 0.0;
+let mut src: [audio::Source, null] = dc;
+let st = select on_ {{
+    true => audio::player(#volume: vol, #fade: duration:0.s, eng, src),
+    false => never()
+}};
+let show = |r| select r {{ error as _ => "err", s => "[s.state]" }};
+let mut asked: string = never();
+println("[asked]:[show(asked ~! st)]");
+seq {{
+    let _ = audio::mock_render(eng, u32:256)$;
+    until show(live(st)) == "`Playing";
+    asked <- "playing";
+    until live(asked) == "playing";
+    src <- `File("{}");
+    on_ <- false;
+    sys::time::timer(duration:150.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:50.ms, false);
+    asked <- "awake";
+    sys::time::timer(duration:50.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:50.ms, false);
+    asked <- "nan";
+    sys::time::timer(duration:50.ms, false);
+    vol <- 0.0;
+    until live(vol) == 0.0;
+    src <- dc;
+    let _ = audio::mock_render(eng, u32:256)$;
+    until show(live(st)) == "`Playing";
+    asked <- "restarted";
+    sys::time::timer(duration:50.ms, false);
+    sys::exit(0)
+}}
+"#,
+            escape(&wav)
+        );
+        let ran = graphix(dir.path(), &prog, &["--no-cache"], &[]);
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        let lines: Vec<&str> = ran.stdout.lines().collect();
+        assert!(
+            lines == vec!["playing:`Playing", "restarted:`Playing"]
+                || lines
+                    == vec![
+                        "playing:`Playing",
+                        "awake:`Playing",
+                        "nan:err",
+                        "restarted:`Playing"
+                    ],
+            "unexpected lines={lines:?}\nstderr={}",
+            ran.stderr
+        );
+    }
 }

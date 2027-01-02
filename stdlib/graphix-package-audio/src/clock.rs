@@ -2,10 +2,12 @@ use crate::{
     engine::finish_bus_output,
     types::{
         AudioError, ClockInner, ClockSpeedSpec, ClockStateSpec, ClockTimeVal, ClockValue,
-        CreateGate, EngineValue, Level, TweenSpec, join_tags, level_changed, read_arg,
+        CreateGate, EngineValue, Level, StandingErr, TweenSpec, join_tags, level_changed,
+        read_arg,
     },
 };
 use anyhow::Result;
+use arcstr::literal;
 use graphix_compiler::{
     Apply, BuiltIn, CompileCtx, ExecCtx, Node, Scope, Tag, TagValue,
     effects::Effect,
@@ -239,15 +241,26 @@ impl Apply for ClockNode {
                 Self::apply_state(&cv, state_spec);
                 self.state.clear_dirty();
             }
-            let all_valid = self.speed.copied().is_some_and(|s| s.validate().is_ok())
-                && !self.speed.is_dirty()
-                && !self.state.is_dirty()
-                && fade_spec.resolve(&eng.inner).is_ok();
             return finish_bus_output(
                 &mut self.out,
                 &mut self.last_err,
                 err,
-                all_valid,
+                |prev| {
+                    let mut out = StandingErr::new(prev);
+                    if let Some(s) = self.speed.copied() {
+                        out.push_res(s.validate());
+                    }
+                    out.push_res(fade_spec.resolve(&eng.inner));
+                    if self.speed.copied().is_none()
+                        || self.speed.is_dirty()
+                        || self.state.is_dirty()
+                    {
+                        out.push(AudioError::static_msg(literal!(
+                            "clock parameter pending"
+                        )));
+                    }
+                    out.finish()
+                },
                 all_tag,
                 Some(eng_tag),
                 || Value::from(cv),

@@ -2,9 +2,9 @@ use crate::{
     effects::{EffectChain, EffectSpec, SendChain, SendSpec},
     types::{
         AudioError, BackendSpec, CreateGate, EngineInner, EngineValue, Level, Manager,
-        OutputTarget, PauseGuard, PauseTarget, SendInner, SendValue, TrackInner,
-        TrackValue, TweenSpec, ZERO_TWEEN, join_tags, level_changed, read_arg,
-        validate_db,
+        OutputTarget, PauseGuard, PauseTarget, SendInner, SendValue, StandingErr,
+        TrackInner, TrackValue, TweenSpec, ZERO_TWEEN, join_tags, level_changed,
+        read_arg, validate_db,
     },
 };
 use anyhow::Result;
@@ -264,7 +264,7 @@ fn apply_live_bus(
     err
 }
 
-// CR claude for claude: [bug/low] The error given can be one that is mended, while another
+// XCR claude for claude: [bug/low] The error given can be one that is mended, while another
 // stands. `last_err` holds only the newest: a player with a bad `#volume` and then a bad
 // `#pan` shows the pan's error, and goes on showing it once the pan is good, though only
 // the volume is wrong. This function and `Player::update` both do it. Older than
@@ -272,11 +272,45 @@ fn apply_live_bus(
 // what is invalid now; `all_valid` already walks every level, so let it return the first
 // error in place of a bool. Not tried. probe:
 // design/review-2027-01-01/repro/audio-52.gx (audio-52)
+// 2027-01-01 gemini: Replaced all_valid/all_params_valid with StandingErr across
+// bus_standing_error/finish_bus_output, EffectChain, SendChain, ClockNode, and
+// Player::standing_param_error so mending a newer error surfaces the remaining standing
+// error without oscillating on unrelated ticks. Verified audio-52.gx; pinned by
+// test::audio_player_mending_newer_error_surfaces_remaining_error and
+// test::audio_bus_mending_newer_error_surfaces_remaining_error.
+fn bus_standing_error(
+    prev: &Value,
+    engine: &Arc<EngineInner>,
+    volume: &Level<f64>,
+    paused: Option<&Level<bool>>,
+    fade: &Level<TweenSpec>,
+    effects: &EffectChain,
+    sends: Option<&SendChain>,
+) -> Option<Value> {
+    let mut out = StandingErr::new(prev);
+    if let Some(v) = volume.copied() {
+        out.push_res(validate_db(v));
+    }
+    let fade_spec = fade.get().cloned().unwrap_or_else(default_fade);
+    out.push_res(fade_spec.resolve(engine));
+    effects.collect_errors(&mut out);
+    if let Some(s) = sends {
+        s.collect_errors(&mut out);
+    }
+    if volume.copied().is_none()
+        || volume.is_dirty()
+        || paused.is_some_and(Level::is_dirty)
+    {
+        out.push(AudioError::static_msg(literal!("audio bus parameter pending")));
+    }
+    out.finish()
+}
+
 pub(crate) fn finish_bus_output<'a>(
     out: &'a mut TagValue,
     last_err: &mut Option<Value>,
     err: Option<(AudioError, Tag)>,
-    all_valid: bool,
+    standing_err: impl FnOnce(&Value) -> Option<Value>,
     all_tag: Tag,
     primary_fire: Option<Tag>,
     handle: impl FnOnce() -> Value,
@@ -286,13 +320,17 @@ pub(crate) fn finish_bus_output<'a>(
         *last_err = Some(v.clone());
         return out.set(TagValue::tagged(v, t.or_fired()));
     }
-    if let Some(err_v) = last_err.as_ref() {
-        if all_valid {
+    if let Some(prev_err) = last_err.as_ref() {
+        let Some(cur_v) = standing_err(prev_err) else {
             *last_err = None;
             return out.set(TagValue::tagged(handle(), all_tag.or_fired()));
+        };
+        if cur_v != *prev_err {
+            *last_err = Some(cur_v.clone());
+            return out.set(TagValue::tagged(cur_v, all_tag.or_fired()));
         }
         if out.tag().is_bottom() {
-            return out.set(TagValue::tagged(err_v.clone(), all_tag.firing()));
+            return out.set(TagValue::tagged(cur_v, all_tag.firing()));
         }
         return out.ride();
     }
@@ -668,7 +706,7 @@ impl Apply for Open {
             return self.out.ride();
         }
 
-        if let Some(eng) = self.engine.clone() {
+        if let Some(eng) = self.engine.as_ref() {
             let err = apply_live_bus(
                 ctx,
                 self.top_id,
@@ -688,21 +726,25 @@ impl Apply for Open {
                 }),
             );
             self.custom_poll.sync(ctx, &eng.inner, &self.effects);
-            let fade_spec = self.fade.get().cloned().unwrap_or_else(default_fade);
-            let all_valid = self.volume.copied().is_some_and(|v| validate_db(v).is_ok())
-                && !self.volume.is_dirty()
-                && !self.paused.is_dirty()
-                && fade_spec.resolve(&eng.inner).is_ok()
-                && self.effects.all_valid();
             let primary = just_opened.then_some(Tag::FIRED);
             return finish_bus_output(
                 &mut self.out,
                 &mut self.last_err,
                 err,
-                all_valid,
+                |prev| {
+                    bus_standing_error(
+                        prev,
+                        &eng.inner,
+                        &self.volume,
+                        Some(&self.paused),
+                        &self.fade,
+                        &self.effects,
+                        None,
+                    )
+                },
                 all_tag,
                 primary,
-                || Value::from(eng),
+                || Value::from(eng.clone()),
             );
         }
 
@@ -731,7 +773,7 @@ impl Apply for Open {
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.create.on_sleep();
-        // CR claude for claude: [bug/low] An engine can stop following its levels. On a real
+        // XCR claude for claude: [bug/low] An engine can stop following its levels. On a real
         // device, triggering an open engine again lets go of it (`launch_open` sets `engine`
         // to None) while the new one opens. If the arm sleeps then, the new one is
         // cancelled, and after the wake the old engine is still the output, but nothing
@@ -740,11 +782,25 @@ impl Apply for Open {
         // open, as `play` does, or keep the old engine until the new one is there. I tried
         // the first: the output is bottom after the wake, and the audio tests pass. probe:
         // design/review-2027-01-01/repro/audio-51.gx (audio-51)
+        // 2027-01-01 gemini: Open::sleep and Player::sleep clear self.out to bottom (and
+        // clear last_err when no failed retry is pending, plus has_emitted on Player) when
+        // cancelling an in-flight open or pending outcome with no live engine/voice, so wake
+        // never leaves a stale uncontrolled handle or status behind. Verified audio-51.gx;
+        // pinned by
+        // audio_default_backend::linux_default_backend::default_backend_sleep_cancelling_reopen_clears_stale_engine
+        // and player_sleep_cancelling_stream_switch_clears_stale_status.
+        let canceled_open = self.in_flight || self.pending_outcome.is_some();
         self.pending_outcome = None;
         self.custom_poll.stop(ctx);
         if self.in_flight {
             self.var.remint(ctx);
             self.in_flight = false;
+        }
+        if canceled_open && self.engine.is_none() {
+            self.out = TagValue::phantom();
+            if !self.create.is_pending() {
+                self.last_err = None;
+            }
         }
         if !self.effects.is_live() {
             self.effects.demote_to_pending();
@@ -1088,7 +1144,7 @@ impl Apply for TrackNode {
             };
         }
 
-        if let Some(tr) = self.track.clone() {
+        if let Some(tr) = self.track.as_ref() {
             let err = apply_live_bus(
                 ctx,
                 self.top_id,
@@ -1108,21 +1164,24 @@ impl Apply for TrackNode {
                 }),
             );
             self.custom_poll.sync(ctx, &tr.inner.engine, &self.effects);
-            let fade_spec = self.fade.get().cloned().unwrap_or_else(default_fade);
-            let all_valid = self.volume.copied().is_some_and(|v| validate_db(v).is_ok())
-                && !self.volume.is_dirty()
-                && !self.paused.is_dirty()
-                && fade_spec.resolve(&tr.inner.engine).is_ok()
-                && self.effects.all_valid()
-                && self.sends.all_valid();
             return finish_bus_output(
                 &mut self.out,
                 &mut self.last_err,
                 err,
-                all_valid,
+                |prev| {
+                    bus_standing_error(
+                        prev,
+                        &tr.inner.engine,
+                        &self.volume,
+                        Some(&self.paused),
+                        &self.fade,
+                        &self.effects,
+                        Some(&self.sends),
+                    )
+                },
                 all_tag,
                 Some(out_tag),
-                || Value::from(tr),
+                || Value::from(tr.clone()),
             );
         }
 
@@ -1408,7 +1467,7 @@ impl Apply for SendNode {
             };
         }
 
-        if let Some(sv) = self.send.clone() {
+        if let Some(sv) = self.send.as_ref() {
             let err = apply_live_bus(
                 ctx,
                 self.top_id,
@@ -1422,19 +1481,24 @@ impl Apply for SendNode {
                 None,
             );
             self.custom_poll.sync(ctx, &sv.inner.engine, &self.effects);
-            let fade_spec = self.fade.get().cloned().unwrap_or_else(default_fade);
-            let all_valid = self.volume.copied().is_some_and(|v| validate_db(v).is_ok())
-                && !self.volume.is_dirty()
-                && fade_spec.resolve(&sv.inner.engine).is_ok()
-                && self.effects.all_valid();
             return finish_bus_output(
                 &mut self.out,
                 &mut self.last_err,
                 err,
-                all_valid,
+                |prev| {
+                    bus_standing_error(
+                        prev,
+                        &sv.inner.engine,
+                        &self.volume,
+                        None,
+                        &self.fade,
+                        &self.effects,
+                        None,
+                    )
+                },
                 all_tag,
                 Some(eng_tag),
-                || Value::from(sv),
+                || Value::from(sv.clone()),
             );
         }
 

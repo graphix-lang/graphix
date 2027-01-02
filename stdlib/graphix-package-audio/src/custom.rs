@@ -328,6 +328,11 @@ impl CustomEffectHandle {
     pub(crate) fn is_faulted(&self) -> bool {
         self.shared.is_faulted()
     }
+
+    pub(crate) fn fault_error(&self) -> Option<AudioError> {
+        let code = self.shared.fault.load(Ordering::Acquire);
+        CustomShared::fault_message(code).map(AudioError::static_msg)
+    }
 }
 
 impl Drop for CustomEffectHandle {

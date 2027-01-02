@@ -273,6 +273,41 @@ pub(crate) fn first_err(acc: &mut Option<AudioError>, res: Result<(), AudioError
     }
 }
 
+/// Collects active errors across a live bus, clock, or player: keeps `prev` if
+/// it is still active so unrelated updates never oscillate between two standing
+/// errors, otherwise yields the first active error.
+pub(crate) struct StandingErr<'a> {
+    prev: &'a Value,
+    first: Option<Value>,
+    kept_prev: bool,
+}
+
+impl<'a> StandingErr<'a> {
+    pub(crate) fn new(prev: &'a Value) -> Self {
+        Self { prev, first: None, kept_prev: false }
+    }
+
+    pub(crate) fn push(&mut self, e: AudioError) {
+        let v = e.into_error();
+        if v == *self.prev {
+            self.kept_prev = true;
+        }
+        if self.first.is_none() {
+            self.first = Some(v);
+        }
+    }
+
+    pub(crate) fn push_res<T>(&mut self, r: Result<T, AudioError>) {
+        if let Err(e) = r {
+            self.push(e);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Option<Value> {
+        if self.kept_prev { Some(self.prev.clone()) } else { self.first }
+    }
+}
+
 /// Convert a duration to the nearest frame index within `0..=max_frames`.
 pub(crate) fn duration_to_frame(
     d: Duration,
