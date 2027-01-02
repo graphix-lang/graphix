@@ -1,0 +1,41 @@
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+// real device: re-trigger, and trigger again with an effect whose level has no value yet, so that open waits (audio-54 without the sleep)
+let mut trig = 1;
+
+let mut vol = -60.0;
+let mut other = false;
+let x = 0.0;
+let mut y: f64 = never();
+
+let fx = select other {
+    false => [audio::effect::panning(#pan: &x)],
+    true => [audio::effect::panning(#pan: &y)]
+};
+
+let eng = audio::open(#backend: `Default, #volume: vol, #effects: fx, trig);
+let show = |r| select r { error as e => "[e]", _ => "an engine" };
+let first = once(eng$);
+let same = eng$ == first;
+let mut asked: string = never();
+println("[asked]: [show(asked ~! eng)], the first one [asked ~! same]");
+
+seq {
+    until show(live(eng)) == "an engine";
+    asked <- "open";
+    until live(asked) == "open";
+    trig <- 2;
+    until live(trig) == 2;
+    { other <- true; trig <- 3 };
+    sys::time::timer(duration:300.ms, false);
+    asked <- "waiting";
+    sys::time::timer(duration:40.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:40.ms, false);
+    asked <- "waiting, volume nan (want its error, or no line)";
+    sys::time::timer(duration:40.ms, false);
+    { vol <- -60.0; y <- 0.0 };
+    sys::time::timer(duration:400.ms, false);
+    asked <- "the level came";
+    sys::time::timer(duration:40.ms, false);
+    sys::exit(0)
+}

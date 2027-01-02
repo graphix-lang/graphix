@@ -1,0 +1,44 @@
+// a track moves to another engine with an effect whose level has no value yet, so the new track waits
+let e1 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let e2 = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let mut moved = false;
+let mut vol = 0.0;
+let x = 0.0;
+let mut y: f64 = never();
+
+let fx = select moved {
+    false => [audio::effect::volume(#volume: &x)],
+    true => [audio::effect::volume(#volume: &y)]
+};
+
+let to = select moved { false => e1, true => e2 };
+let tr = audio::track(#volume: vol, #fade: duration:0.s, #effects: fx, to);
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+let first = once(tr$);
+let p = audio::play(first, first ~ dc)$;
+let show = |r| select r { error as e => "[e]", _ => "a track" };
+let mut asked: string = never();
+println("[asked]: [show(asked ~! tr)]");
+
+seq {
+    let a = audio::mock_render(p ~ e1, u32:256)$;
+    asked <- "on the first engine, sample [a[200]$.0]";
+    sys::time::timer(duration:40.ms, false);
+    moved <- true;
+    sys::time::timer(duration:40.ms, false);
+    vol <- -20.0;
+    sys::time::timer(duration:40.ms, false);
+    let b = audio::mock_render(e1, u32:256)$;
+    asked <- "moved and waiting, #volume -20, sample [b[200]$.0] (want no line)";
+    sys::time::timer(duration:40.ms, false);
+    vol <- math::nan;
+    sys::time::timer(duration:40.ms, false);
+    asked <- "bad #volume (want its error, or no line)";
+    sys::time::timer(duration:40.ms, false);
+    { vol <- 0.0; y <- 0.0 };
+    sys::time::timer(duration:40.ms, false);
+    asked <- "the level came";
+    sys::time::timer(duration:40.ms, false);
+    sys::exit(0)
+}

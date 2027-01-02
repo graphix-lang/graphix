@@ -2131,3 +2131,34 @@ run!(audio_effect_rebind_to_bottom_ref_clears_old_state, r#"{
         (q((r0[200]$).0), show(live(tr)), q((r1[200]$).0))
     }
 }"#, prints(r#"[i64:100, "ok", i64:10]"#); FuseExpect::Jit);
+
+// An invalid effect level stops being an error once `#effects` names a cell with
+// no value yet, and is one again when `#effects` names it again.
+run!(audio_effect_rebind_from_bad_level_to_bottom_ref_clears_error, r#"{
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let mut a = 0.0;
+    let b: f64 = never();
+    let mut use_b = false;
+    let fx = select use_b {
+        false => [audio::effect::panning(#pan: &a)],
+        true => [audio::effect::panning(#pan: &b)]
+    };
+    let tr = audio::track(#fade: duration:0.s, #effects: fx, eng);
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    let mut log = [];
+    let note = uniq(show(tr));
+    log <- note ~ array::push(log, note);
+    seq {
+        until live(note) == "ok";
+        a <- math::nan;
+        until live(note) == "err";
+        use_b <- true;
+        until live(note) == "ok";
+        use_b <- false;
+        until live(note) == "err";
+        a <- 0.5;
+        until live(note) == "ok";
+        until array::len(live(log)) == 5;
+        live(log)
+    }
+}"#, prints(r#"["ok", "err", "ok", "err", "ok"]"#); FuseExpect::Jit);

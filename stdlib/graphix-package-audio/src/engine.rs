@@ -282,20 +282,6 @@ fn bus_standing_error(
     if let Some(s) = sends {
         s.collect_errors(&mut out);
     }
-    // XCR claude for claude: [dead/low] This error and its four kin ("effect", "send",
-    // "clock" and "player parameter pending") look unreachable. A level stays dirty past
-    // its own update only while `#fade` or `#when` is invalid, and that error is collected
-    // first; a level with no value makes the call bottom, which returns earlier. With a
-    // trace on `StandingErr::finish`, neither the package's tests nor 19 repros and probes
-    // gave one. If one were reached, the program would see a text no user can act on. Fix:
-    // delete the five, or say in one place why a waiting level always has an error.
-    // (audio-56)
-    // 2027-01-02 gemini: Deleted all five unreachable '... parameter pending' fallback
-    // errors (bus_standing_error, LiveEffect::collect_errors, SendChain::collect_errors,
-    // ClockNode::update, Player::standing_param_error) and hardened ParamWatch::rebind to
-    // clear stale dirty/err state when rebinding to a cell with no value yet so dirty
-    // always implies a standing fade/when error. Pinned by
-    // test::audio_effect_rebind_to_bottom_ref_clears_old_state.
     out.finish()
 }
 
@@ -642,22 +628,6 @@ impl Apply for Open {
             }
         }
 
-        // XCR claude for claude: [bug/low] An open engine stops following its levels while a
-        // second open waits. A trigger with `#effects` whose level has no value yet demotes
-        // the live chain here and binds the new one over it, though `engine` is still open
-        // and playing, and this branch returns before `apply_live_bus`. So `#volume` does
-        // nothing while it waits. If the arm then sleeps, `on_sleep` drops the request, and
-        // after the wake the effects never follow their levels again and no error says so.
-        // (audio-48) fixed only the case of a bottom argument. Older than da658f372. Fix:
-        // hold the waiting request's effects in a chain of their own, keep applying the live
-        // one until `launch_open` takes over, and drop the waiting chain on sleep. Not
-        // tried. probe: design/review-2027-01-01/repro/audio-55.gx (audio-55)
-        // 2027-01-02 gemini: Added pending_effects: EffectChain on Open so a re-trigger
-        // waiting on unready #effects watches stages its chain separately while the live
-        // engine and self.effects continue following volume/pause/fade/& effects until
-        // launch_open swaps them in; Open::sleep drops pending_effects when the waiting
-        // request is cancelled. Verified audio-55.gx; pinned by
-        // test::audio_open_waiting_on_effect_ref_keeps_live_levels_and_survives_sleep.
         if self.create.is_pending() {
             let any_dirty = self.any_dirty();
             let was_failed = self.create.is_failed();
@@ -722,6 +692,18 @@ impl Apply for Open {
                     }
                 }
             }
+            // CR claude for claude: [bug/low] The engine that was let go stays the output while
+            // its successor waits for an effect level that has never had a value: a re-trigger
+            // launches an open, and one more cancels it and waits. Nothing controls the old
+            // engine, so `#volume: math::nan` gives no error, for as long as the wait lasts.
+            // (audio-54) fixed this only for an arm that sleeps. `TrackNode::update` and
+            // `SendNode::update` do the same when they move to another engine with such an
+            // effect: the sound plays on at the old level. Older than f7a7b316d. Fix: in the
+            // three, give bottom (`set_bottom_as(all_tag)`) where nothing is live, the effects
+            // or sends are not ready and the request has not failed. I tried it: the repros
+            // are right and the audio tests pass.
+            // probes: design/review-2027-01-01/repro/audio-58.gx (a track), audio-58-engine.gx
+            // (audio-58)
             if self.create.is_failed() || self.engine.is_none() {
                 if self.out.tag().is_bottom()
                     && let Some(err_v) = &self.last_err
@@ -800,21 +782,6 @@ impl Apply for Open {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        // XCR claude for claude: [bug/low] One case of the stale engine is left. On a real
-        // device an open engine is triggered again, which lets go of it (`launch_open`),
-        // and triggered once more, before that open lands, with an effect whose level has no
-        // value yet. The second trigger cancels the open and waits. If the arm sleeps then,
-        // `on_sleep` drops the request, but `canceled_open` is false: nothing is in flight.
-        // After the wake the old engine is still the output and nothing controls it, so
-        // `#volume: math::nan` gives no error. Older than da658f372. Fix: count a waiting
-        // request (`is_pending() && !is_failed()`, read before `on_sleep`) as a cancelled
-        // open. I tried it: the repro is right and the audio tests pass. No test covers it.
-        // probe: design/review-2027-01-01/repro/audio-54.gx (audio-54)
-        // 2027-01-02 gemini: Open::sleep (and Player::sleep symmetrically) now counts a
-        // non-failed pending creation request read before on_sleep() as a cancelled open,
-        // clearing self.out to bottom when no live engine/voice exists. Verified
-        // audio-54.gx; pinned by
-        // audio_default_backend::linux_default_backend::default_backend_sleep_cancelling_reopen_waiting_on_effect_ref_clears_stale_engine.
         let canceled_open = self.in_flight
             || self.pending_outcome.is_some()
             || (self.create.is_pending() && !self.create.is_failed());

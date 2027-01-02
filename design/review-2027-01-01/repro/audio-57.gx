@@ -1,0 +1,34 @@
+// a sound has ended, a new source fires while #pan has no value, and the arm sleeps, which drops the request
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let s1 = audio::from_pcm(#sample_rate: u32:1000, array::init(300, |_| 1.0))$;
+let s2 = audio::from_pcm(#sample_rate: u32:1000, array::init(900, |_| 1.0))$;
+let mut on_ = true;
+let mut src: [null, audio::Sound] = null;
+let mut nopan = false;
+let none: f64 = never();
+let pan = select nopan { false => 0.0, true => none };
+
+let st = select on_ {
+    true => audio::player(#fade: duration:0.s, #pan, eng, src),
+    false => never()
+};
+
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+println("  status: [show(st)]");
+
+seq {
+    src <- s1;
+    until show(live(st)) == "`Playing";
+    let a = audio::mock_render(eng, u32:1024)$;
+    until show(live(st)) == "`Stopped";
+    { nopan <- true; src <- s2 };
+    sys::time::timer(duration:40.ms, false);
+    on_ <- false;
+    sys::time::timer(duration:40.ms, false);
+    println("awake (want the status `Stopped again)");
+    { on_ <- true; nopan <- false };
+    sys::time::timer(duration:40.ms, false);
+    println("done");
+    sys::exit(0)
+}

@@ -66,12 +66,12 @@ Three threads participate in a running audio graph:
     `Vec<LiveEffect>` inside `ChainState::InFlight` so `refs`, `release`, and
     `demote_to_pending` always cover in-flight effects without a side field.
     Re-triggering or sleeping while `open_cpal` is running or waiting in
-    `pending_outcome` demotes `InFlight` back to `Pending` with watches intact;
-    when `OpenOutcome` succeeds, `attach_in_flight` transitions `InFlight` to
-    `Live` and `apply_live_bus` applies any `#effects` or level updates that
-    arrived while in flight. If an `OpenOutcome` or `StreamOpenOutcome` lands in
-    a cycle where an argument is bottom, the outcome is stored until arguments
-    return.
+    `pending_outcome` releases the in-flight chain, and the next attempt binds
+    `#effects` again; when `OpenOutcome` succeeds, `attach_in_flight`
+    transitions `InFlight` to `Live` and `apply_live_bus` applies any
+    `#effects` or level updates that arrived while in flight. If an
+    `OpenOutcome` or `StreamOpenOutcome` lands in a cycle where an argument is
+    bottom, the outcome is stored until arguments return.
   - Creation retry across `Open`, `TrackNode`, `SendNode`, `ClockNode`, and
     `Player` is unified behind `CreateGate<T>` (`types.rs`) with states
     `Idle`, `Pending`, `Failed`, and `Retrying`: a request retries only when
@@ -79,9 +79,10 @@ Three threads participate in a running audio graph:
     unattempted `Pending` requests while keeping `Failed` requests and
     returning an interrupted `Retrying` async recovery back to `Failed` so
     wake recovers instead of stranding the old error. Triggering a live `Open`
-    leaves its `Live` effect chain intact until arguments are non-bottom so a
-    trigger cancelled by sleep while an argument is bottom never detaches the
-    running engine's `&` effect watches.
+    binds the new request's effects in a chain of their own (`pending_effects`),
+    so the running engine keeps its `Live` chain and follows its levels until
+    `launch_open` swaps the new one in. A sleep that drops the request drops
+    that chain alone.
   - Standing errors are stored in `last_err: Option<Value>` on each bus,
     clock, and player node, so if another argument goes bottom and returns
     while the error still stands, the error is restored with

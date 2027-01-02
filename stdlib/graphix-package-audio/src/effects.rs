@@ -1117,8 +1117,7 @@ impl EffectChain {
     }
 
     /// Move a live or in-flight chain's watched refs back to `Pending` without
-    /// losing bindings (used when re-opening, cancelling an in-flight open, or
-    /// changing parent).
+    /// losing bindings (used when a bus changes parent or its creation fails).
     pub(crate) fn demote_to_pending(&mut self) {
         self.struct_err = None;
         let prev = std::mem::take(&mut self.state);
@@ -1170,7 +1169,7 @@ impl EffectChain {
 
     /// Build Kira effects into `sink` and transition `Pending -> InFlight`
     /// (for async `open` so live handles stay tracked by the chain until
-    /// `attach_in_flight` or `demote_to_pending`).
+    /// `attach_in_flight`, `demote_to_pending` or `release`).
     pub(crate) fn build_in_flight<S: EffectSink>(
         &mut self,
         ctx: &mut ExecCtx<'_>,
