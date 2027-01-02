@@ -56,6 +56,13 @@ pub fn keep_equal<K: Eq + Hash, T>(
         .collect()
 }
 
+// CR claude for claude: [structure/low] Keeping the equal items, compiling the rest and
+// putting both back in order is written five times: here, in `reconcile_sync`, in the GUI's
+// `Children::update`, in the TUI's `reconcile_batch` and in `LayoutW::set_children`, each
+// with its own pair of `expect`s. One function that says which values to compile and one
+// that merges the results would serve them all. This async form has no caller left but its
+// own tests: delete it. (reuse-04)
+
 /// Old entries stay intact until every fresh item compiles. Fresh items
 /// compile concurrently; equal values keep their existing item.
 pub async fn reconcile<T, F: Future<Output = Result<T>>>(

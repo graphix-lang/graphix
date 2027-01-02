@@ -2306,6 +2306,22 @@ impl GX {
                     .and_then(|v| v.downcast_ref::<LambdaDef>())
                     .is_some_and(|lb| !lb.env.load.is_retired())
                 && park::can_park_callable(&n, &self.ctx.cx, &self.ctx.rt);
+            // CR claude for claude: [bug/medium] A write the callable queued to a `let mut`
+            // of its own outlives the drop, and the next mount gets it. Only the arguments'
+            // writes are forgotten above; `Node::delete` forgets the body's
+            // (`RtView::store_release`), `Node::sleep` does not. A variable takes one write
+            // a cycle, so `|c| { let mut n = 0; n <- c; n <- c + 1; n <- c + 2; n }` still
+            // has two waiting a cycle after its call; dropped and mounted again then, it
+            // shows 0, 3, 4 where a compiled one shows 0, fused and not. It needs the
+            // remount before the queue drains, so a GUI meets it rarely, but it breaks the
+            // rule of `callable_reuse.md`.
+            //
+            // Before the sleep, collect `n.refs(&mut refs)` and `forget_writes` each of
+            // `refs.bound`: tried, and the repro and ten such bodies then agree in both
+            // engines. `Route::DispatchRecycle` cannot find this, since it holds the program
+            // so that no cycle runs between the call, the drop and the compile: let it step
+            // one there. repro: design/review-2027-01-01/repro/reuse-01-queued-write.rs
+            // (reuse-01)
             if can_park {
                 n.sleep(&mut self.ctx.view());
                 for a in c.args.iter() {
