@@ -1,0 +1,26 @@
+// a player born with a bad volume sleeps and wakes before the volume is fixed
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut on_ = true;
+let mut vol = math::nan;
+
+let st = select on_ {
+    k@ true => audio::player(#volume: vol, #fade: duration:0.s, eng, once(k) ~ dc),
+    false => never()
+};
+
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    println("born: [show(live(st))]");
+    on_ <- false;
+    sys::time::timer(duration:30.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:30.ms, false);
+    vol <- 0.0;
+    sys::time::timer(duration:30.ms, false);
+    println("awake, volume fixed: [show(live(st))] (want `Playing)");
+    sys::exit(0)
+}

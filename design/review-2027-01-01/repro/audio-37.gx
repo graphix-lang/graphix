@@ -1,0 +1,28 @@
+// real device: born with a bad volume, fixed, then triggered again while it opens
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+let mut vol = math::nan;
+
+let mut trig = 1;
+let mut g = -3.0;
+
+let eng = audio::open(
+    #backend: `Default,
+    #volume: vol,
+    #effects: [audio::effect::volume(#volume: &g)],
+    trig
+);
+
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+
+seq {
+    println("born: [show(live(eng))]");
+    vol <- -60.0;
+    until live(vol) == -60.0;
+    trig <- 2;
+    sys::time::timer(duration:800.ms, false);
+    println("0.8 s after the second trigger: [show(live(eng))] (want ok)");
+    g <- math::nan;
+    sys::time::timer(duration:100.ms, false);
+    println("effect's level made bad: [show(live(eng))] (want an error)");
+    sys::exit(0)
+}

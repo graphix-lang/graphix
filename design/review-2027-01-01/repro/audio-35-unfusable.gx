@@ -1,0 +1,13 @@
+// a callback that cannot be compiled, two callbacks in the file
+let eng = audio::open(#backend: `Mock(u32:1000), null)$;
+
+let good = audio::effect::custom(#state: 0.0, |s, _, l, r, _| (s, l, r));
+
+let bad = audio::effect::custom(
+    #state: 0.0,
+    |s, _, l, r, _| (s, l * str::parse("0.5")$, r)
+);
+
+let tr = audio::track(#effects: [good, bad], eng);
+println("[is_err(tr)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

@@ -272,24 +272,6 @@ impl CustomShared {
         drop(retired);
     }
 
-    // XCR claude for claude: [bug/medium] A `custom` callback that fails may never be
-    // reported. This is the only reader of `saw_bottom` and `fault`, and it runs only
-    // when the bus node updates for some other reason, so an effect that has gone
-    // silent says nothing until something else moves or the program ends. Before
-    // 68b719515 the audio thread logged it at once. Also, by reading, after a fault the
-    // next update hands the working handle back, since a custom effect always counts as
-    // valid, though the effect is silent for good. Fix: have the node poll while a
-    // custom effect is live, about once a second, as `Player::arm_poll` does for a
-    // stream, and count a faulted effect as not valid. probe:
-    // design/review-2027-01-01/repro/audio-32.gx (audio-32)
-    // 2027-01-01 gemini: Fixed: added CustomPoll to Open, TrackNode, and SendNode
-    // (making TrackNode/SendNode Effect::Async; mock_listeners on Mock, 1s timer on
-    // Cpal) so CustomShared::poll_maintenance runs promptly while a custom effect is
-    // live, and LiveEffect::Custom::all_valid now checks !handle.is_faulted() so a
-    // permanently silenced custom effect never restores the bus handle. Pins:
-    // graphix_shell
-    // audio_default_backend::custom_effect_bottom_logs_promptly_while_running,
-    // graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults.
     fn maintain_background(&self) {
         self.drain_retired();
         if self.saw_bottom.swap(false, Ordering::AcqRel)
@@ -467,28 +449,6 @@ impl KiraCustomEffect {
     }
 }
 
-// XCR claude for claude: [risk/low] Three things here can stall the audio thread.
-// `on_start_processing` drops the old param, whose free may be large; each frame's result
-// is a tuple `Value`, built and dropped; and `log::error!` runs here, whose sink may lock
-// or write. Throughput is fine: a one-pole filter costs about 13 ms for each second of 48
-// kHz audio (quick profile). Fix: hand the old param back through the inbox for the
-// runtime to drop, and report a failure through a flag the node polls, which would also
-// let the program see it as an `AudioError`. (audio-18)
-// 2027-01-01 gemini: Fixed: CustomShared now swaps the old #param into a retired slot
-// drained on the Graphix runtime thread (never dropping Value on the audio thread) and
-// reports bottoms and fatal faults via atomic flags polled by
-// CustomEffectHandle::poll_maintenance (never calling log::error! on the audio thread,
-// surfacing fatal faults as AudioError). Pin:
-// graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults.
-// 2027-01-01 claude: Mostly fixed in 68b719515: the audio thread no longer drops the old param and no
-// longer logs. Each frame's result is still a tuple Value built and dropped there. The new way of
-// reporting has a fault of its own, audio-32.
-// 2027-01-01 gemini: Follow-up: fixed the reporting gap in (audio-32) via CustomPoll on
-// Open/TrackNode/SendNode and CustomEffectHandle::is_faulted. The per-frame 3-tuple Value uses ValArray's
-// thread-local LPooled pool (no allocator calls after warmup on the audio thread); avoiding the tuple
-// altogether would require a multi-return JIT ABI. Pins:
-// graphix_package_audio::custom::test::custom_effect_retires_old_param_off_audio_thread_and_polls_faults,
-// graphix_shell audio_default_backend::custom_effect_bottom_logs_promptly_while_running.
 impl kira::effect::Effect for KiraCustomEffect {
     fn on_start_processing(&mut self) {
         // Never block or drop a param on the real-time audio thread: wait until

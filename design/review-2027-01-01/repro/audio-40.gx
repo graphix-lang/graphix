@@ -1,0 +1,26 @@
+// #seek fires while #pan is bottom; then #pan comes back
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(
+    #sample_rate: u32:1000,
+    array::init(8000, |i| cast<f64>(i)$ / 8000.0)
+)$;
+
+let mut have = true;
+let pan = select have { true => 0.0, false => never() };
+let mut seek: [null, duration] = null;
+let st = audio::player(#pan, #seek, #fade: duration:0.s, eng, dc);
+
+seq {
+    let a = audio::mock_render(eng, u32:128)$;
+    have <- false;
+    until live(have) == false;
+    seek <- duration:4.s;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    let b = audio::mock_render(eng, u32:128)$;
+    let c = audio::mock_render(eng, u32:128)$;
+    println("sample [c[100]$.0] (about 0.53 if the seek was made, 0.04 if it was lost)");
+    sys::exit(0)
+}

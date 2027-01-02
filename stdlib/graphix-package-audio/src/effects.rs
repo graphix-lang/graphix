@@ -140,16 +140,6 @@ fn validate_threshold(v: &Value) -> Result<f64, AudioError> {
     Ok(th)
 }
 
-// XCR claude for claude: [bug/medium] A delay on a slow `Mock` engine kills the runtime.
-// 1 ms is under one frame below 1000 Hz, and kira then panics on a buffer of no frames;
-// with `Mock(u32:400)` that is the runtime thread, and the program ends with "runtime
-// did not respond". The check against the engine's own rate, which 68b719515 removed,
-// refused it. Fix: keep both checks, the fixed minimum and, where the rate is known,
-// one whole frame; or refuse a `Mock` rate under 1000 Hz. probe:
-// design/review-2027-01-01/repro/audio-31.gx (audio-31)
-// 2027-01-01 gemini: Fixed: validate_delay_time now enforces both the fixed 1ms minimum
-// and at least one whole frame at EngineInner::sample_rate when known (Mock engines).
-// Pin: graphix_package_audio::test::delay_below_one_frame_at_mock_rate_refused.
 fn validate_delay_time(
     d: Duration,
     sample_rate: Option<u32>,

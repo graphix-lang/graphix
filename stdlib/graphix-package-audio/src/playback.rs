@@ -95,23 +95,6 @@ impl Apply for Play {
         let all_tag = join_tags(&[
             vol_tag, rate_tag, pan_tag, start_tag, fade_tag, when_tag, out_tag, sound_tag,
         ]);
-        // XCR claude for claude: [bug/high] A sound that fires while another argument is
-        // still bottom is lost. The return here comes before `pending` is set, so
-        // `audio::play(eng, sound)` with a sound that is ready before the engine, as
-        // every `from_pcm` is with a real device, never plays. Before 68b719515 it
-        // played when the engine came. `ClockTimeNode::update` has the same fault: it
-        // clears `pending` at any bottom, and a trigger that fired before the clock
-        // existed gives nothing. Fix: set `pending` before the return, in both, and
-        // clear it only at a bottom sound or trigger. probe:
-        // design/review-2027-01-01/repro/audio-27-play.gx, audio-27-clock-time.gx
-        // (audio-27)
-        // 2027-01-01 gemini: Fixed: Play::update and ClockTimeNode::update now set
-        // pending on fired sound/trigger and clear it only on bottom sound/trigger
-        // before the all_tag.is_bottom() return, so events firing before the
-        // engine/clock exists are retained and run once the target arrives. Pins:
-        // graphix_package_audio::test::audio_play_and_clock_time_fire_before_target_arrives,
-        // graphix_shell
-        // audio_default_backend::linux_default_backend::default_backend_open_track_play_and_player.
         if sound_tag.is_bottom() {
             self.pending = false;
         } else if sound_tag.is_fired() {
@@ -485,6 +468,12 @@ impl Player {
         }
     }
 
+    // CR claude for claude: [bug/low] The status can say `Playing` for a voice that
+    // waits. When `#paused` goes false while another argument is bottom and `#when` lies
+    // ahead, the status given on the return is the state asked for, not the one kira will
+    // be in; the next poll says `WaitingToResume`. Fix: give `WaitingToResume` when the
+    // start time is not immediate. probe: design/review-2027-01-01/repro/audio-42.gx
+    // (audio-42)
     fn effective_status(&self, v: &ActiveVoice) -> StatusVal {
         let mut status = v.status();
         if let Some(PendingPoll::State(target)) = self.pending_poll
@@ -870,17 +859,6 @@ impl Apply for Player {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::audio_player::index as a;
-        // XCR claude for claude: [bug/medium] A player whose arm wakes while an argument
-        // is bottom stays paused for good. `slept` is taken here, the bottom return
-        // below comes before the branch that resumes the voice, and the next update no
-        // longer knows that it woke. Before 68b719515 it resumed. Fix: take `slept`
-        // only where the voice is resumed. probe:
-        // design/review-2027-01-01/repro/audio-29.gx (audio-29)
-        // 2027-01-01 gemini: Fixed: moved self.slept.take() after the
-        // all_tag.is_bottom() return in Player::update (and ClockTicksNode::update) so
-        // waking while an argument is bottom preserves the wake and resumes once
-        // arguments return. Pin:
-        // lib_tests::audio::audio_player_waking_while_arg_bottom_resumes_on_return.
         let (vol_v, vol_tag) = read_arg(ctx, &mut from[a::volume]);
         let (rate_v, rate_tag) = read_arg(ctx, &mut from[a::rate]);
         let (pan_v, pan_tag) = read_arg(ctx, &mut from[a::pan]);
@@ -970,17 +948,6 @@ impl Apply for Player {
             out_tag,
             src_tag,
         ]);
-        // XCR claude for claude: [bug/medium] A stream that finishes opening in a cycle
-        // where an argument is bottom is never reported. `landed_stream` has been taken
-        // from the event, and this return drops it: a failed open says nothing, ever,
-        // and a good one plays without giving a status. Before 68b719515 both were
-        // reported. Fix: keep the outcome in the node until it can be given. probe:
-        // design/review-2027-01-01/repro/audio-30.gx (audio-30)
-        // 2027-01-01 gemini: Fixed: stored landed async open outcomes in
-        // Player::pending_stream (and Open::pending_outcome) until all_tag is
-        // non-bottom so neither decoded streams nor open errors are dropped during
-        // bottom-argument cycles. Pin:
-        // lib_tests::audio::audio_stream_finishing_while_arg_bottom_reports_on_return.
         if all_tag.is_bottom() {
             return self.out.set_bottom_as(all_tag);
         }
@@ -1213,6 +1180,13 @@ impl Apply for Player {
                     }
                 }
             }
+            // CR claude for claude: [bug/low] A `#seek` that fires while another argument
+            // is bottom is lost: the bottom return comes first, and nothing keeps the
+            // seek. audio.md's rule for levels does not cover it, since it is an event,
+            // as a sound given to `play` is. In 0578166aa it was made at once, by
+            // reading. Fix: keep the position until it can be made, as `Play` keeps its
+            // sound, and drop it when a new source starts. probe:
+            // design/review-2027-01-01/repro/audio-40.gx (audio-40)
             if seek_tag.is_fired()
                 && let Some(Value::Duration(pos)) = seek_v
             {
@@ -1343,6 +1317,14 @@ impl Apply for Player {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
+        // CR claude for claude: [bug/low] A player that was refused for a bad level
+        // forgets what it was to play when its arm sleeps. After the wake, fixing the
+        // level does nothing and the error stands until `source` fires again.
+        // `Open::sleep` does the same to `pending_open`. A track keeps `pending_create`
+        // and recovers, and so does a player that was not put to sleep. A sleep is a
+        // pause, so it should not decide this. Fix: cancel the open that is in flight,
+        // and keep the request that failed. probe:
+        // design/review-2027-01-01/repro/audio-41-player.gx, audio-41-open.gx (audio-41)
         self.slept.set();
         self.pending_source = None;
         self.cancel_open(ctx);

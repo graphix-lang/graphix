@@ -53,6 +53,19 @@ pub(crate) fn level_changed(tag: Tag) -> bool {
     !tag.is_bottom() && (tag.is_fired() || tag.moved())
 }
 
+// CR claude for claude: [bug/medium] While `#fade` is invalid and a level waits for it,
+// the error fires again at every update of the node, whatever woke it. The level stays
+// dirty and keeps the tag it fired with, so each update tries it again and reports again.
+// A track with a `custom` effect fires its error at every `mock_render`, or once a second
+// on a real device; `ParamWatch` and `WatchedSend` do the same. In `Player` it also loses
+// the end of the sound: the poll that sees the voice stop has dropped the voice, and the
+// error is returned in place of `Stopped`. The player then shows that error for good,
+// also once `#fade` is valid. 55f4b153b did neither. Fix: report a bad `#fade` only in a
+// cycle where the fade or the level itself changed, and let a waiting level wait in
+// silence. I tried it for the levels and the effects' parameters: both probes are right
+// and the audio tests pass. By reading, an error in the very cycle the voice stops still
+// loses `Stopped`, so give the status first there. probe:
+// design/review-2027-01-01/repro/audio-36-refires.gx, audio-36-player-end.gx (audio-36)
 /// Latest value of a level-controlled argument together with whether Kira still
 /// needs it applied. Stays dirty across bottom-argument cycles and failed
 /// `#fade`/`#when` resolutions until Kira accepts the update (or the value

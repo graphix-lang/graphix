@@ -1,0 +1,35 @@
+// unpaused with a #when one second away, while #pan is bottom
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+let mut have = true;
+let mut paused = true;
+let pan = select have { true => 0.0, false => never() };
+
+let st = audio::player(
+    #pan,
+    #paused,
+    #when: `Delayed(duration:1.s),
+    #fade: duration:0.s,
+    eng,
+    dc
+);
+
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+
+seq {
+    let a = audio::mock_render(eng, u32:128)$;
+    sys::time::timer(duration:30.ms, false);
+    println("born: [show(live(st))]");
+    have <- false;
+    paused <- false;
+    until live(paused) == false;
+    sys::time::timer(duration:30.ms, false);
+    have <- true;
+    sys::time::timer(duration:30.ms, false);
+    println("pan is back: [show(live(st))] (want `WaitingToResume)");
+    let b = audio::mock_render(eng, u32:128)$;
+    sys::time::timer(duration:30.ms, false);
+    println("one render later: [show(live(st))], sample [b[100]$.0]");
+    sys::exit(0)
+}

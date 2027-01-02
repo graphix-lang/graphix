@@ -1,0 +1,28 @@
+// real device: the engine opens while #volume is bottom, and the trigger fires before it is back
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+let mut have = false;
+
+let mut trig = 1;
+let mut g = -3.0;
+let mut start = true;
+let vol = select have || start { true => -60.0, false => never() };
+
+let eng = audio::open(
+    #backend: `Default,
+    #volume: vol,
+    #effects: [audio::effect::volume(#volume: &g)],
+    trig
+);
+
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+
+seq {
+    start <- false;
+    sys::time::timer(duration:400.ms, false);
+    trig <- 2;
+    until live(trig) == 2;
+    have <- true;
+    sys::time::timer(duration:600.ms, false);
+    println("open again: [show(live(eng))]");
+    sys::exit(0)
+}

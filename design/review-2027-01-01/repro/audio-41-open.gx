@@ -1,0 +1,29 @@
+// an engine whose trigger came while the volume was bad sleeps and wakes before it is fixed
+let mut on_ = true;
+
+let mut vol = math::nan;
+
+let st = select on_ {
+    k@ true => audio::open(
+        #backend: `Mock(u32:1000),
+        #volume: vol,
+        #fade: duration:0.s,
+        once(k) ~ null
+    ),
+    false => never()
+};
+
+let show = |r| select r { error as e => "[e]", _ => "ok" };
+
+seq {
+    sys::time::timer(duration:30.ms, false);
+    println("born: [show(live(st))]");
+    on_ <- false;
+    sys::time::timer(duration:30.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:30.ms, false);
+    vol <- 0.0;
+    sys::time::timer(duration:30.ms, false);
+    println("awake, volume fixed: [show(live(st))] (want ok)");
+    sys::exit(0)
+}

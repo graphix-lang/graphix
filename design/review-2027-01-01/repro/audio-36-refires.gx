@@ -1,0 +1,31 @@
+// #fade is invalid and the volume has changed: how often does the track's error fire?
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let mut easing: audio::Easing = `Linear;
+let mut vol = 0.0;
+
+let tr = audio::track(
+    #volume: vol,
+    #fade: audio::tween(#duration: duration:0.s, #easing),
+    #effects: [audio::effect::custom(#state: 0.0, |s, _, l, r, _| (s, l, r))],
+    eng
+);
+
+let mut n = 0;
+n <- tr ~ n + 1;
+
+seq {
+    until live(n) == 1;
+    easing <- `InPowi(i32:-1);
+    vol <- -20.0;
+    sys::time::timer(duration:30.ms, false);
+    let before = live(n);
+    let a = audio::mock_render(eng, u32:128)$;
+    let b = audio::mock_render(eng, u32:128)$;
+    let c = audio::mock_render(eng, u32:128)$;
+    sys::time::timer(duration:30.ms, false);
+    println(
+        "track fires: [before] before three renders, [live(n)] after (want the same)"
+    );
+    sys::exit(0)
+}

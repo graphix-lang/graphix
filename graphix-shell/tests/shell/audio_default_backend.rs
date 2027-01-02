@@ -86,6 +86,13 @@ seq {
     assert!(status.success(), "graphix failed ({status}):\n{stderr_text}");
 }
 
+// CR claude for claude: [test-gap/low] When one of these programs goes wrong, the test
+// does not fail, it hangs, and the gate with it. Each waits with `until` for the right
+// answer, and neither `common::graphix` nor `cargo xtest` has a time limit. With the fix
+// for audio-26 or audio-27 undone, or a loop's stream poll, or the change of `#effects`
+// while opening, the test ran until I stopped it and printed nothing. Fix: a limit on the
+// child in `common::graphix`, a long one as `testing::HANG_GUARD` is, that kills it and
+// prints what it wrote. (audio-43)
 #[cfg(target_os = "linux")]
 mod linux_default_backend {
     use super::{common, fs};

@@ -1,0 +1,40 @@
+// a player's sound ends while #fade is invalid and a level waits; then #fade is fixed
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(600, |_| 1.0))$;
+let mut easing: audio::Easing = `Linear;
+let mut vol = 0.0;
+
+let st = audio::player(
+    #volume: vol,
+    #fade: audio::tween(#duration: duration:0.s, #easing),
+    eng,
+    dc
+);
+
+let mut n = 0;
+n <- st ~ n + 1;
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+
+seq {
+    let a = audio::mock_render(eng, u32:128)$;
+    sys::time::timer(duration:30.ms, false);
+    println("playing: [show(live(st))]");
+    easing <- `InPowi(i32:-1);
+    vol <- -20.0;
+    sys::time::timer(duration:30.ms, false);
+    println("bad fade: [show(live(st))], fires [live(n)]");
+    let b = audio::mock_render(eng, u32:128)$;
+    sys::time::timer(duration:30.ms, false);
+    println("one render later: fires [live(n)]");
+    let c = audio::mock_render(eng, u32:1024)$;
+    sys::time::timer(duration:30.ms, false);
+    println("the sound has ended: [show(live(st))]");
+    easing <- `Linear;
+    sys::time::timer(duration:30.ms, false);
+    println("fade valid again: [show(live(st))] (want Stopped)");
+    vol <- -10.0;
+    sys::time::timer(duration:30.ms, false);
+    println("volume moved: [show(live(st))] (want Stopped)");
+    sys::exit(0)
+}

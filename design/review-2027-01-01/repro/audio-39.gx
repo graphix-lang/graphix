@@ -1,0 +1,30 @@
+// real device: an arm sleeps while its engine opens; it wakes with no trigger; then an effect's level moves
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+let mut on_ = true;
+
+let mut g = -3.0;
+
+let eng = select on_ {
+    k@ true => audio::open(
+        #backend: `Default,
+        #volume: -60.0,
+        #effects: [audio::effect::volume(#volume: &g)],
+        once(k) ~ null
+    ),
+    false => never()
+};
+
+let mut n = 0;
+n <- eng ~ n + 1;
+
+seq {
+    on_ <- false;
+    sys::time::timer(duration:300.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:400.ms, false);
+    println("awake: engine fires [live(n)]");
+    g <- -6.0;
+    sys::time::timer(duration:400.ms, false);
+    println("level moved: engine fires [live(n)] (want no change)");
+    sys::exit(0)
+}
