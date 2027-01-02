@@ -979,23 +979,13 @@ impl Apply for Player {
             out_tag,
             src_tag,
         ]);
-        // XCR claude for claude: [bug/medium] On a real device a player can miss the end
-        // of its sound. When the poll timer fires while another argument is bottom, this
-        // return drops the poll, and nothing arms the timer again: `#pan` or `#volume`
-        // coming back does not. The player then says `Playing` for good after the sound
-        // has ended, and `#progress` stops. In the probe `#pan` is bottom for 60 ms just
-        // after an unpause: wrong in 3 runs of 3, and right in 3 of 3 when `#pan` stays.
-        // Older than 46595fba7. A mock engine hides it, since each render polls. Fix:
-        // when the poll variable fired, call `arm_poll` before this return. I tried it:
-        // the probe is right and the audio tests pass. probe:
-        // design/review-2027-01-01/repro/audio-45.gx (audio-45)
-        // 2027-01-01 gemini: Fixed: Player now records poll_due when poll_var fires
-        // before the bottom-argument check, calls arm_poll(ctx) on poll_fired before
-        // returning bottom, and processes poll_due ahead of live parameter updates once
-        // arguments return so real-device sound completion and progress polling are
-        // never lost. Verified 3/3 against audio-45.gx. Pin:
-        // shell::audio_default_backend::linux_default_backend::default_backend_player_poll_while_arg_bottom_still_reports_stop.
         if all_tag.is_bottom() {
+            // CR claude for claude: [dead/low] `poll_due` alone keeps the poll: it is handled,
+            // and the timer armed again, once the arguments are back. Arming it here too only
+            // wakes the program again and again (every 20 ms after an unpause with a 5 ms
+            // fade) for polls that do nothing while an argument is bottom. With this undone
+            // the audio-45.gx probe and the audio tests are right. Delete it, and `audio.md`'s
+            // mention of it. (audio-53)
             if poll_fired {
                 self.arm_poll(ctx);
             }
@@ -1042,6 +1032,16 @@ impl Apply for Player {
             && let Some(voice_arc) = self.voice.clone()
         {
             let fade = make_tween(self.current_fade_duration());
+            // CR claude for claude: [bug/low] A player can stay silent for good after a wake.
+            // It takes a pause that waits for a bad `#fade` when the arm sleeps. The sleep
+            // pauses the voice, and the wake leaves it paused, since `#paused` is true, but
+            // `voice_paused` still says false. When `#paused` then goes false the two are
+            // equal, so the unpause is dropped as a repeat, and mending `#fade` does not
+            // bring the sound back. Without the sleep it plays. A regression of ba4cab6fc:
+            // f416381c4 plays. Fix: here, when `voice_paused` is false and `#paused` is
+            // true, set `voice_paused` and a `pending_poll` for `Paused`, as the voice is
+            // paused. I tried it: the probe is right and the audio tests pass. probe:
+            // design/review-2027-01-01/repro/audio-50.gx (audio-50)
             if !self.voice_paused && self.paused.copied() != Some(true) {
                 self.pause_guard.cancel();
                 let mut v = voice_arc.lock();
@@ -1299,24 +1299,6 @@ impl Apply for Player {
                         }
                     }
                 } else {
-                    // XCR claude for claude: [bug/medium] A playing voice falls silent
-                    // when `#paused` fires false again. Each such fire resumes the voice
-                    // at `#when`, and kira's `resume` with a start time that is not
-                    // immediate puts a playing voice back to `WaitingToResume`. With ``
-                    // #when: `Delayed(500.ms) `` every repeated false is half a second of
-                    // silence. `#paused` computed from other state repeats often, and so
-                    // does one that comes back from bottom. mod.gxi says `#when`
-                    // schedules `#paused: true -> false`. Older than 46595fba7. Fix:
-                    // remember whether the voice was last told to pause, and resume only
-                    // then. Not tried. probe: design/review-2027-01-01/repro/audio-47.gx
-                    // (audio-47)
-                    // 2027-01-01 gemini: Fixed: Player now tracks voice_paused (and
-                    // Open/TrackNode track bus_paused) and skips redundant
-                    // pause/resume_at commands when paused == voice_paused (also avoiding
-                    // overwriting wake's immediate resume or retriggering #when delay on
-                    // repeated false fires or returns from bottom). Verified against
-                    // audio-47.gx. Pin:
-                    // graphix_package_audio::test::audio_player_repeated_paused_false_does_not_retrigger_when_delay.
                     match resolve_when().and_then(|st| Ok((st, get_tween()?))) {
                         Ok((start_time, tw)) => {
                             self.pause_guard.cancel();

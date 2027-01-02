@@ -1,0 +1,22 @@
+// two levels go bad one after the other; the second is fixed
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+let mut vol = 0.0;
+let mut pan = 0.0;
+let st = audio::player(#volume: vol, #pan, #fade: duration:0.s, eng, dc);
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+seq {
+    let _ = audio::mock_render(eng, u32:256)$;
+    sys::time::timer(duration:30.ms, false);
+    println("playing: [show(live(st))]");
+    vol <- math::nan;
+    sys::time::timer(duration:30.ms, false);
+    println("bad volume: [show(live(st))]");
+    pan <- math::nan;
+    sys::time::timer(duration:30.ms, false);
+    println("bad pan too: [show(live(st))]");
+    pan <- 0.0;
+    sys::time::timer(duration:30.ms, false);
+    println("pan fixed: [show(live(st))] (the volume is what is wrong)");
+    sys::exit(0)
+}

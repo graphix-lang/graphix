@@ -1,0 +1,33 @@
+// real device: an open engine is triggered again, and the arm sleeps while the new one opens;
+// after the wake the old engine is given out, and it no longer follows #volume
+// run it without a sound card: ALSA_CONFIG_PATH=design/review-2027-01-01/repro/audio-null-device.conf
+let mut on_ = true;
+let mut trig = 1;
+let mut vol = -60.0;
+
+let eng = select on_ {
+    true => audio::open(#backend: `Default, #volume: vol, trig),
+    false => never()
+};
+
+let show = |r| select r { error as e => "[e]", _ => "an engine" };
+let mut asked: string = never();
+println("[asked]: [show(asked ~! eng)]");
+
+seq {
+    sys::time::timer(duration:500.ms, false);
+    asked <- "open";
+    sys::time::timer(duration:50.ms, false);
+    trig <- 2;
+    until live(trig) == 2;
+    on_ <- false;
+    sys::time::timer(duration:300.ms, false);
+    on_ <- true;
+    sys::time::timer(duration:500.ms, false);
+    asked <- "awake";
+    vol <- math::nan;
+    sys::time::timer(duration:100.ms, false);
+    asked <- "volume nan (want its error, or no line: no engine)";
+    sys::time::timer(duration:50.ms, false);
+    sys::exit(0)
+}

@@ -535,15 +535,16 @@ seq {
     }
 
     /// `Default` backend: when a player's poll timer fires while another
-    /// argument is bottom, `arm_poll` keeps the poll alive and `poll_due`
-    /// ensures the end of the sound is still reported once the argument returns.
+    /// argument is bottom, the end of the sound is still reported once the
+    /// argument returns. The sound outlasts the bottom: a player whose sound has
+    /// ended by then says `Stopped` without any poll.
     #[test]
     fn default_backend_player_poll_while_arg_bottom_still_reports_stop() {
         let dir = tempfile::tempdir().expect("tempdir");
         let conf = write_null_alsa(dir.path());
         let prog = r#"
 let eng = audio::open(#backend: `Default, #volume: -60.0, null)$;
-let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(2000, |_| 0.1))$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(64000, |_| 0.1))$;
 let mut have = true;
 let mut paused = true;
 let pan = select have { true => 0.0, false => never() };
@@ -556,6 +557,8 @@ seq {
     have <- false;
     sys::time::timer(duration:80.ms, false);
     have <- true;
+    until live(st).state == `Playing;
+    println("back:Playing");
     until live(st).state == `Stopped;
     println("done:[live(st).state]");
     sys::exit(0)
@@ -575,7 +578,7 @@ seq {
         );
         assert_eq!(
             ran.stdout.lines().collect::<Vec<_>>(),
-            vec!["born:Paused", "done:`Stopped"],
+            vec!["born:Paused", "back:Playing", "done:`Stopped"],
             "stderr={}",
             ran.stderr
         );
@@ -625,6 +628,104 @@ seq {
         assert_eq!(
             ran.stdout.lines().collect::<Vec<_>>(),
             vec!["born:err", "recovered:ok"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
+    /// A stream refused for a bad level whose level is fixed and whose arm then
+    /// sleeps while the stream opens keeps its request and plays after the wake.
+    #[test]
+    fn player_sleep_during_stream_retry_after_bad_level_still_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("tone.wav");
+        fs::write(&wav, make_truncated_wav(8000, 8000, 32000)).expect("write wav");
+        let prog = format!(
+            r#"
+let eng = audio::open(#backend: `Mock(u32:8000), #fade: duration:0.s, null)$;
+let mut on_ = true;
+let mut vol = math::nan;
+let st = select on_ {{
+    k@ true => audio::player(
+        #volume: vol,
+        #loop: true,
+        #fade: duration:0.s,
+        eng,
+        once(k) ~ `File("{}")
+    ),
+    false => never()
+}};
+let show = |r| select r {{ error as _ => "err", s => "[s.state]" }};
+seq {{
+    until show(live(st)) == "err";
+    println("born:err");
+    vol <- 0.0;
+    until live(vol) == 0.0;
+    on_ <- false;
+    until live(on_) == false;
+    sys::time::timer(duration:150.ms, false);
+    on_ <- true;
+    until show(live(st)) == "`Playing";
+    println("recovered:Playing");
+    sys::exit(0)
+}}
+"#,
+            escape(&wav)
+        );
+        let ran = graphix(dir.path(), &prog, &["--no-cache"], &[]);
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["born:err", "recovered:Playing"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
+    /// An engine whose device could not be opened gives its error again when
+    /// another argument goes bottom and comes back.
+    #[test]
+    fn default_backend_open_error_restored_after_arg_bottom_and_return() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = dir.path().join("alsa-none.conf");
+        fs::write(&conf, "pcm.!default { type hw card 99 }\n").expect("write alsa conf");
+        let prog = r#"
+let mut have = true;
+let vol = select have { true => -60.0, false => never() };
+let eng = audio::open(#backend: `Default, #volume: vol, null);
+let show = |r| select r { error as _ => "err", _ => "ok" };
+seq {
+    until show(live(eng)) == "err";
+    println("born:err");
+    have <- false;
+    until live(have) == false;
+    have <- true;
+    until live(have) == true;
+    until show(live(eng)) == "err";
+    println("back:err");
+    sys::exit(0)
+}
+"#;
+        let ran = graphix(
+            dir.path(),
+            prog,
+            &["--no-cache"],
+            &[("ALSA_CONFIG_PATH", conf.to_str().unwrap())],
+        );
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["born:err", "back:err"],
             "stderr={}",
             ran.stderr
         );

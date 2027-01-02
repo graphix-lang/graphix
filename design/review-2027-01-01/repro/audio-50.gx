@@ -1,0 +1,37 @@
+// run from the repository root
+// a playing player; #fade goes bad and #paused goes true, so the pause waits; SLEEP; then #paused is false again and #fade is good
+let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(30000, |_| 1.0))$;
+let mut on_ = true;
+let mut paused = false;
+let mut easing: audio::Easing = `Linear;
+let fade = audio::tween(#duration: duration:0.s, #easing);
+let st = select on_ {
+    true => audio::player(#paused, #fade, eng, dc),
+    false => never()
+};
+let show = |r| select r { error as e => "[e]", s => "[s.state]" };
+seq {
+    let a = audio::mock_render(eng, u32:256)$;
+    sys::time::timer(duration:30.ms, false);
+    println("playing: [show(live(st))], sample [a[200]$.0]");
+    { easing <- `InPowi(i32:-1); paused <- true };
+    sys::time::timer(duration:30.ms, false);
+    println("pause waits for the bad fade: [show(live(st))]");
+    on_ <- false;
+    sys::time::timer(duration:30.ms, false);
+    let _ = audio::mock_render(eng, u32:256)$;
+    on_ <- true;
+    sys::time::timer(duration:30.ms, false);
+    let _ = audio::mock_render(eng, u32:256)$;
+    paused <- false;
+    sys::time::timer(duration:30.ms, false);
+    easing <- `Linear;
+    sys::time::timer(duration:30.ms, false);
+    let b = audio::mock_render(eng, u32:256)$;
+    sys::time::timer(duration:30.ms, false);
+    let c = audio::mock_render(eng, u32:256)$;
+    sys::time::timer(duration:30.ms, false);
+    println("unpaused, fade good: [show(live(st))], samples [b[200]$.0] [c[200]$.0] (want 1)");
+    sys::exit(0)
+}

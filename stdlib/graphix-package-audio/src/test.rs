@@ -1797,3 +1797,54 @@ run!(audio_open_trigger_while_arg_bottom_and_sleep_keeps_live_effects, r#"{
         (q((r0[200]$).0), q((r1[200]$).0), q((r2[200]$).0))
     }
 }"#, prints("[i64:100, i64:10, i64:100]"); FuseExpect::Jit);
+
+// Writing `false` again to the `#paused` of a playing track does not schedule
+// a resume at a delayed `#fade`, which would silence it until then.
+run!(audio_track_repeated_paused_false_keeps_playing, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut paused = false;
+    let fade = audio::tween(#start_time: `Delayed(duration:500.ms), #duration: duration:0.s);
+    let tr = audio::track(#paused, #fade, eng)$;
+    let t = once(tr);
+    let p = audio::play(t, t ~ dc)$;
+    seq {
+        let a = audio::mock_render(p ~ eng, u32:1024)$;
+        paused <- false;
+        let b = audio::mock_render(eng, u32:256)$;
+        (q((a[1000]$).0), q((b[200]$).0))
+    }
+}"#, prints("[i64:100, i64:100]"); FuseExpect::Jit);
+
+// A paused player unpaused while its arm sleeps, with `#fade` gone bad too,
+// stays silent at the wake and plays once `#fade` is good.
+run!(audio_player_unpaused_while_asleep_waits_for_bad_fade, r#"{
+    let q = |x: f64| cast<i64>(math::round(x * 100.0))$;
+    let eng = audio::open(#backend: `Mock(u32:1000), #fade: duration:0.s, null)$;
+    let dc = audio::from_pcm(#sample_rate: u32:1000, array::init(8000, |_| 1.0))$;
+    let mut on_ = true;
+    let mut paused = true;
+    let mut easing: audio::Easing = `Linear;
+    let fade = audio::tween(#duration: duration:0.s, #easing);
+    let st = select on_ {
+        true => audio::player(#paused, #fade, eng, dc),
+        false => never()
+    };
+    let show = |r| select r { error as _ => "err", s => "[s.state]" };
+    seq {
+        let _ = audio::mock_render(eng, u32:256)$;
+        until show(live(st)) == "`Paused";
+        on_ <- false;
+        until live(on_) == false;
+        { easing <- `InPowi(i32:-1); paused <- false };
+        until live(paused) == false;
+        on_ <- true;
+        until show(live(st)) == "err";
+        let a = audio::mock_render(eng, u32:256)$;
+        easing <- `Linear;
+        until show(live(st)) == "`Playing";
+        let b = audio::mock_render(eng, u32:256)$;
+        (q((a[200]$).0), q((b[200]$).0))
+    }
+}"#, prints("[i64:0, i64:100]"); FuseExpect::Jit);
