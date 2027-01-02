@@ -1,10 +1,13 @@
 use super::{
-    SizeReport, TuiW, TuiWidget, compile, layout::ConstraintV, reconcile, update_children,
+    SizeReport, TuiW, TuiWidget, compile_in, compile_list_in, layout::ConstraintV,
+    reconcile_batch, update_children,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, Ref};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref},
+};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -27,16 +30,16 @@ struct LayerW {
 }
 
 impl LayerW {
-    async fn compile(gx: GXHandle, v: Value) -> Result<Self> {
-        let p = LayerProps::compile(&gx, &v).await.context("layer")?;
-        let size = SizeReport::compile(&gx, &v).await?;
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self> {
+        let p = LayerProps::compile_in(b, &v).context("layer")?;
+        let size = SizeReport::compile_in(b, &v)?;
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
             child: Value,
         }
         let Fields { child } = v.cast_to().context("layer fields")?;
-        let child = compile(gx, child).await.context("compiling layer child")?;
+        let child = compile_in(b, child).context("compiling layer child")?;
         Ok(Self { p, child, size })
     }
 
@@ -59,28 +62,30 @@ pub(super) struct OverlayW {
 }
 
 impl OverlayW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
             base: Value,
         }
         let Fields { base } = v.clone().cast_to().context("overlay fields")?;
-        let base = compile(gx.clone(), base).await.context("compiling overlay base")?;
-        let layers_ref =
-            gx.compile_field(&v, "layers").await.context("compiling layers ref")?;
-        let mut t = Self { gx, base, layers: vec![], layers_ref };
+        let base = compile_in(b, base).context("compiling overlay base")?;
+        let layers_ref = b.compile_field(&v, "layers").context("compiling layers ref")?;
+        let mut t = Self { gx: b.handle().clone(), base, layers: vec![], layers_ref };
         if let Some(v) = t.layers_ref.last.clone() {
-            t.set_layers(v).await?;
+            compile_list_in(b, v, &mut t.layers, LayerW::compile_in)?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_layers(&mut self, v: Value) -> Result<()> {
         self.layers_ref.last = None;
-        reconcile(&mut self.layers, v.clone().cast_to()?, |v| {
-            LayerW::compile(self.gx.clone(), v)
-        })
+        reconcile_batch(
+            &self.gx,
+            &mut self.layers,
+            v.clone().cast_to()?,
+            LayerW::compile_in,
+        )
         .await?;
         self.layers_ref.last = Some(v);
         Ok(())

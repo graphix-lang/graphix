@@ -1,18 +1,27 @@
 use super::{
-    DirectionV, FlexV, SizeReport, TuiW, TuiWidget, compile, reconcile, update_children,
+    BATCH_VALUES, DirectionV, FlexV, SizeReport, TuiW, TuiWidget, compile_in,
+    update_children,
     validate::{Dim, Index, Offset, Percent},
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use graphix_compiler::rt::{GXHandle, Ref};
-use graphix_compiler::{BindId, expr::ExprId};
+use graphix_compiler::{
+    BindId,
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref, keep_equal},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
-use poolshark::local::LPooled;
+use poolshark::{global::Pool, local::LPooled};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect, Spacing},
 };
+use std::sync::LazyLock;
+
+static FRESH_CHILDREN: LazyLock<Pool<Vec<TuiW>>> = LazyLock::new(|| Pool::new(32, 4096));
+static SIZE_IDS: LazyLock<Pool<Vec<BindId>>> = LazyLock::new(|| Pool::new(32, 4096));
+static SIZE_REFS: LazyLock<Pool<Vec<Ref>>> = LazyLock::new(|| Pool::new(32, 4096));
 
 #[derive(Clone, Copy)]
 pub(super) struct ConstraintV(pub Constraint);
@@ -99,12 +108,20 @@ pub(super) struct LayoutW {
 }
 
 impl LayoutW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("layout")?;
-        let children_ref = gx.compile_field(&v, "children").await?;
-        let mut t = Self { gx, p, children: vec![], children_ref };
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("layout")?;
+        let children_ref = b.compile_field(&v, "children")?;
+        let mut t = Self { gx: b.handle().clone(), p, children: vec![], children_ref };
         if let Some(v) = t.children_ref.last.clone() {
-            t.set_children(v).await?;
+            let mut children: LPooled<Vec<ChildV>> = v.cast_to()?;
+            t.children.reserve(children.len());
+            for c in children.drain(..) {
+                let child = compile_in(b, c.child.clone()).context("compiling child")?;
+                let mut size = SizeReport::none();
+                size.retarget_in(b, c.size)?;
+                t.children
+                    .push((c.child, Slot { size, constraint: c.constraint.0, child }));
+            }
         }
         Ok(TuiW::new(t))
     }
@@ -112,20 +129,73 @@ impl LayoutW {
     async fn set_children(&mut self, v: Value) -> Result<()> {
         self.children_ref.last = None;
         let children: LPooled<Vec<ChildV>> = v.clone().cast_to()?;
-        let gx = &self.gx;
-        let tuis = children.iter().map(|c| c.child.clone()).collect();
-        reconcile(&mut self.children, tuis, |v| async move {
-            let child = compile(gx.clone(), v).await.context("compiling child")?;
-            Ok(Slot { size: SizeReport::none(), constraint: Constraint::Min(0), child })
-        })
-        .await?;
-        // every constraint is set before a size output can fail
-        for ((_, slot), c) in self.children.iter_mut().zip(children.iter()) {
-            slot.constraint = c.constraint.0;
+        let mut tuis: LPooled<Vec<Value>> =
+            children.iter().map(|c| c.child.clone()).collect();
+        let mut kept = keep_equal(
+            self.children.iter().enumerate().map(|(i, (v, _))| (v.clone(), i)),
+            &tuis,
+        );
+        let mut to_compile = BATCH_VALUES.take();
+        let mut size_ids = SIZE_IDS.take();
+        for (c, k) in children.iter().zip(kept.iter()) {
+            let cur_bid = k.and_then(|i| self.children[i].1.size.bid());
+            if k.is_none() {
+                to_compile.push(c.child.clone());
+            }
+            if cur_bid != c.size
+                && let Some(id) = c.size
+            {
+                size_ids.push(id);
+            }
         }
-        for ((_, slot), c) in self.children.iter_mut().zip(children.iter()) {
-            slot.size.retarget(gx, c.size).await?;
-        }
+        let (mut fresh, mut size_refs) = if to_compile.is_empty() && size_ids.is_empty() {
+            (None, None)
+        } else {
+            let (fresh, size_refs) = self
+                .gx
+                .with_batch(move |b| {
+                    let mut fresh = FRESH_CHILDREN.take();
+                    fresh.reserve(to_compile.len());
+                    for v in to_compile.drain(..) {
+                        fresh.push(compile_in(b, v).context("compiling child")?);
+                    }
+                    let mut size_refs = SIZE_REFS.take();
+                    size_refs.reserve(size_ids.len());
+                    for id in size_ids.drain(..) {
+                        size_refs.push(b.compile_ref(id)?);
+                    }
+                    Ok::<_, anyhow::Error>((fresh, size_refs))
+                })
+                .await??;
+            (Some(fresh), Some(size_refs))
+        };
+        let mut fresh = fresh.iter_mut().flat_map(|v| v.drain(..));
+        let mut size_refs = size_refs.iter_mut().flat_map(|v| v.drain(..));
+        let mut slots: LPooled<Vec<Option<Slot>>> =
+            self.children.drain(..).map(|(_, s)| Some(s)).collect();
+        self.children.extend(
+            tuis.drain(..).zip(kept.drain(..)).zip(children.iter()).map(
+                |((v, at), c)| {
+                    let mut slot = match at {
+                        Some(i) => slots[i].take().expect("each kept item is used once"),
+                        None => Slot {
+                            size: SizeReport::none(),
+                            constraint: Constraint::Min(0),
+                            child: fresh.next().expect("each fresh item has a result"),
+                        },
+                    };
+                    slot.constraint = c.constraint.0;
+                    if slot.size.bid() != c.size {
+                        slot.size.set_ref(
+                            c.size.map(|_| {
+                                size_refs.next().expect("each new size has a ref")
+                            }),
+                        );
+                    }
+                    (v, slot)
+                },
+            ),
+        );
         self.children_ref.last = Some(v);
         Ok(())
     }
@@ -189,6 +259,60 @@ impl TuiWidget for LayoutW {
             slot.size.report(*rect)?;
             slot.child.draw(frame, *rect)?
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::DEFAULT_REGISTER;
+    use graphix_package_core::testing::Fixture;
+
+    #[tokio::test]
+    async fn set_children_preserves_existing_slots_on_error_and_recovers() -> Result<()> {
+        let (f, value) = Fixture::new(
+            r#"
+use tui::{layout::{child, layout}, text::text};
+let result = layout(&[child(#constraint: `Length(2), text(&"ok"))])
+"#,
+            DEFAULT_REGISTER,
+            |_| {},
+        )
+        .await?;
+        let (_, [inner]) = graphix_compiler::rep::variant(&value).unwrap() else {
+            unreachable!()
+        };
+        let p = Props::compile(&f.gx, inner).await?;
+        let children_ref = f.gx.compile_field(inner, "children").await?;
+        let mut w = LayoutW { gx: f.gx.clone(), p, children: vec![], children_ref };
+        let good = w.children_ref.last.clone().unwrap();
+        w.set_children(good.clone()).await?;
+        assert_eq!(w.children.len(), 1);
+        assert_eq!(w.children[0].1.constraint, Constraint::Length(2));
+
+        let bad_child = graphix_compiler::rep::structure([
+            (arcstr::literal!("child"), Value::String(arcstr::literal!("not-a-widget"))),
+            (
+                arcstr::literal!("constraint"),
+                graphix_compiler::rep::make_variant(
+                    arcstr::literal!("Length"),
+                    [Value::I64(5)],
+                ),
+            ),
+            (arcstr::literal!("size"), Value::Null),
+        ]);
+        let bad =
+            Value::Array(netidx::protocol::valarray::ValArray::from_iter([bad_child]));
+        let err = w.set_children(bad).await.unwrap_err();
+        assert!(format!("{err:#}").contains("invalid widget"), "{err:#}");
+        assert_eq!(w.children.len(), 1);
+        assert_eq!(w.children[0].1.constraint, Constraint::Length(2));
+        assert!(w.children_ref.last.is_none());
+
+        w.set_children(good).await?;
+        assert_eq!(w.children.len(), 1);
+        assert!(w.children_ref.last.is_some());
         Ok(())
     }
 }

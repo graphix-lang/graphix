@@ -6,8 +6,11 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode,
     ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
-use graphix_compiler::rt::{Callable, GXHandle, Ref};
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{Callable, GXBatch, GXHandle, Ref},
+};
 use log::{debug, error};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 use netidx_derive::IntoValue;
@@ -359,13 +362,20 @@ pub(super) struct InputHandlerW {
 }
 
 impl InputHandlerW {
-    pub(crate) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("input_handler")?;
-        let child = ChildW::compile(&gx, &v, "child").await.context("input_handler")?;
-        let handle_ref = gx.compile_field(&v, "handle").await?;
-        let mut t = Self { gx, p, handle_ref, handle: None, child, in_flight: None };
-        if let Some(v) = t.handle_ref.last.clone() {
-            t.set_handle(v).await?
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("input_handler")?;
+        let child = ChildW::compile_in(b, &v, "child").context("input_handler")?;
+        let handle_ref = b.compile_field(&v, "handle")?;
+        let mut t = Self {
+            gx: b.handle().clone(),
+            p,
+            handle_ref,
+            handle: None,
+            child,
+            in_flight: None,
+        };
+        if let Some(v) = &t.handle_ref.last {
+            b.update_callable(&mut t.handle, v)?;
         }
         Ok(TuiW::new(t))
     }

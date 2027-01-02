@@ -2,8 +2,7 @@ use super::{LineV, StyleV, TuiW, TuiWidget, into_borrowed_line, validate::Ratio}
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, widgets::LineGauge};
 
@@ -22,8 +21,8 @@ graphix_compiler::rt::props! {
 pub(super) struct LineGaugeW(Props);
 
 impl LineGaugeW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        Ok(TuiW::new(Self(Props::compile(&gx, &v).await.context("line_gauge")?)))
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        Ok(TuiW::new(Self(Props::compile_in(b, &v).context("line_gauge")?)))
     }
 }
 

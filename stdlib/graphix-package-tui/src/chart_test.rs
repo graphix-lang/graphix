@@ -80,7 +80,7 @@ async fn line_series() -> Result<(graphix_package_core::testing::Fixture, Datase
         |_| {},
     )
     .await?;
-    let series = DatasetW::compile(&f.gx, value).await?;
+    let series = f.gx.with_batch(move |b| DatasetW::compile_in(b, value)).await??;
     Ok((f, series))
 }
 
