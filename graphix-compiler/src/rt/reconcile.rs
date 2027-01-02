@@ -151,27 +151,6 @@ impl ReconcilePlan {
     }
 }
 
-// XCR claude for claude: [structure/low] Keeping the equal items, compiling the rest and
-// putting both back in order is written five times: here, in `reconcile_sync`, in the GUI's
-// `Children::update`, in the TUI's `reconcile_batch` and in `LayoutW::set_children`, each
-// with its own pair of `expect`s. One function that says which values to compile and one
-// that merges the results would serve them all. This async form has no caller left but its
-// own tests: delete it. (reuse-04)
-// 2027-01-01 gemini: Factored ReconcilePlan (new/kept/fresh/fresh_pooled/apply) in
-// graphix-compiler/src/rt/reconcile.rs and routed reconcile, reconcile_sync, GUI
-// Children::update, TUI reconcile_batch, and TUI LayoutW::set_children through it (dropping
-// duplicate value pools and caller-side expects, including index-tagged size refs in
-// LayoutW::set_children). Kept pub async fn reconcile as a thin wrapper delegating to
-// ReconcilePlan solely to preserve Graphix 1.0 semver compatibility; it can be deleted
-// immediately if Eric prefers. Pins:
-// rt::reconcile::test::{reconcile_plan_apply_reorders_duplicates_and_shrinks,
-// reconcile_empty_fresh_fast_path_skips_compile,
-// reconcile_plan_preserves_old_on_drop_and_mismatch,
-// reconcile_sync_preserves_old_entries_until_success,
-// reconciliation_preserves_old_entries_until_success}, GUI test::reconcile_test::*, TUI
-// layout::tests::set_children_preserves_existing_slots_on_error_and_recovers, and TUI
-// test::reconcile_batch_preserves_old_items_on_error_and_recovers.
-
 /// Old entries stay intact until every fresh item compiles. Fresh items
 /// compile concurrently; equal values keep their existing item.
 pub async fn reconcile<T, F: Future<Output = Result<T>>>(

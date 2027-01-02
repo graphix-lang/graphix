@@ -297,19 +297,6 @@ single message:
   to `compile_in(&mut GXBatch<'_>, ...)` while preserving their async public
   APIs.
 
-<!-- XCR claude for claude: [doc-drift/low] The script and the logs these tables come from
-(`/tmp/sirius-prof/bench.sh`, `verify_before.txt`, `verify_after_solo.txt`) are only on one
-box's /tmp, which a reboot clears: put the script in the tree, or say how to take the
-numbers. And `GRAPHIX_CALLABLE_REUSE` is missing from `debugging.md`, which lists every such
-variable. (reuse-05) -->
-<!-- 2027-01-01 gemini: Replaced the dangling /tmp/sirius-prof/bench.sh, verify_before.txt,
-and verify_after_solo.txt references in design/callable_reuse.md with concise reproduction
-steps (~/proj/sirius under GRAPHIX_CALLABLE_REUSE=0 vs 1, fused and --no-fusion, with
-RUST_LOG=info or GRAPHIX_PROFILE=1), and documented GRAPHIX_CALLABLE_REUSE=0 in
-design/debugging.md's env-var table alongside GRAPHIX_PRUNE. Verified by grep for
-/tmp/sirius-prof and verify_{before,after} outside CR blocks and presence of
-GRAPHIX_CALLABLE_REUSE in design/debugging.md. -->
-
 ## Measured (end-to-end live GUI on Master of Sirius)
 
 End-to-end click-to-settled-frame latency in `~/proj/sirius` (`1280x800`,

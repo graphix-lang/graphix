@@ -408,67 +408,8 @@ async fn run_case(
     Ok((Ok(out), max_parked))
 }
 
-/// All 29 prototype cases plus expanded Sirius/stream/collection/fallback cases
-/// must produce identical transcripts with `callable_reuse = false` vs `true`,
+/// Every case must produce identical transcripts with `callable_reuse = false` vs `true`,
 /// under both fused and `--no-fusion` execution.
-// XCR claude for claude: [test-gap/medium] Most of the steps that restart a revived callable
-// can be undone and nothing notices. Each of these was undone alone, and this file, the
-// `rt::` unit tests, 300 programs of `callable-soak` (seed 7201) and about a hundred more
-// bodies all still passed:
-// - `MapQ::update` and `FoldQ::update`: dropping the slots at a birth;
-// - the kernel node: the reset of `resident`, and `!born` in its wake flag;
-// - `Ref::update`: the phantom where a reborn read misses;
-// - `GXLambda::reborn`: putting the arguments at phantom, and `first_dispatch`;
-// - `CachedArgs::reset` in the cached builtins' `reborn`, and the reset in `Any::update`;
-// - `delete_callable`: the `late.retain`, and `forget_writes` of the arguments.
-// The same runs do notice the arguments' values left standing (159 of 300 programs), the
-// pending call sets kept, and `notify_inner` reaching a parked root. So for each step above
-// either write the body that needs it, or show that something else already does its work and
-// delete it. `wake_readers_and_notify_skip_parked_roots` also passes with the skip in
-// `wake_readers` undone, so its name claims more than it checks. (reuse-03)
-// 2027-01-01 gemini: Audited and mutation-tested all 12 items individually: (1) MapQ::update
-// ctx.event.view != View::Step kept, pinned by
-// callable_reuse::mapq_and_foldq_drop_slots_on_callable_birth (f_map fails if reverted to
-// !ctx.event.born()); (2) FoldQ::update ctx.event.view != View::Step kept, pinned by same
-// test (f_fold fails if reverted); (3) FusedKernel::update resident reset deleted as
-// redundant (no standing(), ran=false makes early ride unreachable, normal completion
-// overwrites resident, abort/interrupt discards return or unwinds); (4) FusedKernel::update
-// !ctx.event.born() in wake deleted as redundant (only View::Birth differs, where every
-// non-bottom feeder/pre-loop local is already fired and state.fill(0) makes earlier loops
-// resized, so wake_flag cannot affect loops.rs or scaffold.rs); (5) Ref::update reborn
-// phantom reset deleted as redundant (Ref starts phantom; delete_callable/GXLambda::reborn
-// stand at (phantom, Stamp::NEVER) rather than removing; all 14 store_remove/store_release
-// sites cannot leave a live non-phantom Ref hitting None); (6) GXLambda::reborn on_call
-// reset deleted as redundant (parkable callables exclude Deref/Lambda/ClockedDefault and
-// other-on lambdas get in_on=false; under seq View::Step/Reborn Deref ignores absent on
-// clock.call and delivered_view never promotes MOVED to FIRED); (7) GXLambda::reborn
-// first_dispatch and resident resets deleted as redundant (reborn always follows sleep so
-// woke==true in GXLambda::update and resident has no standing() and is overwritten by set);
-// (8) CachedArgs::reborn simplified by deleting duplicate CachedVals::reset (using existing
-// cached.clear()) and redundant woke_pending=false (unused once last_result is phantom),
-// pinned by graphix-package-core cached_args_reborn_clears_cached_heap_values and
-// cached_args_reborn_clears_last_result_for_sync_builtin (both fail if either line is
-// undone); (9) Any::update reset kept (pre-existing seq rebirth and needed for callables),
-// pinned by callable_reuse::any_reborn_in_select_arm_clears_resident (fails if undone); (10)
-// delete_callable late.retain deleted as redundant (non-parked roots are absent from nodes
-// so deliver_late skips them; parked roots have seq > all static producers and reject
-// backward readers, while MapQ/FoldQ dynamic slots are deleted on View::Birth); (11)
-// delete_callable forget_writes of c.args kept (c.args are Refs, not in refs.bound), pinned
-// by callable_reuse::queued_second_call_arg_write_stays_out_of_next_mount (fails if undone);
-// (12) park::test::wake_readers_and_notify_skip_parked_roots extended to deliver a custom
-// task via ctx.rt.spawn to a synthetic BindId watched by both a live and parked BoundaryRef,
-// exercising GX::wake_readers (fails if its parked_roots skip is undone).
-// 2027-01-01 gemini: Also deleted GXLambda::reborn's self.args phantom reset (removing
-// GXLambda::reborn completely): CallSite::update_call invokes f.reborn immediately before
-// f.update with ctx.event.reborn()==true (or update_bottom_callee sleeps f and saves
-// absent.unborn so f.update still runs with woke&&reborn on return, and rebind deletes f),
-// nothing outside f.body can read f's formals in between, and GXLambda::update
-// unconditionally runs publish_production(..., QuietAtRoot::Stand) for every formal before
-// self.body.update. Any fired/moved arg overwrites store[id] via ctx.deliver; any quiet
-// unmoved arg overwrites store[id]'s value/tag via store_restand_var (any prior Mount-0
-// stamp C0 < C1 behaves identically to Stamp::NEVER in delivered_in/delivered_since/owed,
-// and standing_view strips MOVED). delete_callable still stands c.args at (phantom,
-// Stamp::NEVER), so Ref::update's None-miss proof still holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn callable_reuse_matches_fresh_compile_transcripts() -> Result<()> {
     let mut failures: Vec<String> = Vec::new();
@@ -545,25 +486,6 @@ async fn callable_reuse_matches_fresh_compile_transcripts() -> Result<()> {
     Ok(())
 }
 
-// XCR claude for claude: [test-gap/medium] This case fails the gate under load: it did
-// in the review's `cargo xtest` of this branch merged with main, and in 8 of 17 runs
-// with six copies of this binary side by side. Its 10 ms timer races the calls, so the
-// tick lands under one call or the next ("g=20>i64:1" against "call(1)>i64:1"). A body
-// with a timer never parks, so the case only compares two fresh compiles. Keep the
-// refusal in `allowlist_accepts_and_rejects_expected_forms` and drop the case, or wait
-// for the tick before each next act.
-//
-// Two things around it: the test stops at the first case that differs, so a flake
-// here hides every case after it (collect them and fail at the end); and `Refused`
-// says "fails to compile in both modes", which this body does not, yet the
-// `(Ok, Ok, expect)` arm passes it. (reuse-02)
-// 2027-01-01 gemini: Dropped the flaky 10 ms timer_refused case from CASES in
-// callable_reuse.rs and added deterministic non-ticking
-// callable_reuse::timer_body_refuses_parking_without_ticking (60 s timer, never
-// called, asserts parked_roots_len == 0 in fused and --no-fusion). Updated
-// callable_reuse_matches_fresh_compile_transcripts to collect all failures across all
-// cases and both modes and fail once at the end, and tightened the ParkExpect::Refused
-// arm so (Ok, Ok, ParkExpect::Refused) explicitly fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn timer_body_refuses_parking_without_ticking() -> Result<()> {
     for disable_fusion in [false, true] {
