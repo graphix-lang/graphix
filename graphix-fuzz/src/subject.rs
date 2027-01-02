@@ -266,12 +266,20 @@ struct Started {
     exit: oneshot::Receiver<i32>,
 }
 
-/// What a session's runtime may hold: its trace's events and cycles, and
-/// its live activations where they differ from the process's budget.
-#[derive(Debug, Default, Clone, Copy)]
+/// What a session's runtime may hold: its trace's events and cycles, its
+/// live activations where they differ from the process's budget, and whether
+/// dropped callables are parked for reuse.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) trace: Option<(usize, u64)>,
     pub(crate) activations: Option<u64>,
+    pub(crate) callable_reuse: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { trace: None, activations: None, callable_reuse: true }
+    }
 }
 
 /// Runtime configuration under `mode` with `resolvers`, the fuzzer's fork
@@ -292,6 +300,7 @@ pub(crate) fn runtime_config(
             ctx.control.set_par_audit(true);
         }
         ctx.control.set_prune_mode(mode.prune());
+        ctx.control.set_callable_reuse(limits.callable_reuse);
         if let Some(n) = limits.activations {
             ctx.control.set_activation_budget(n);
         }
@@ -515,7 +524,7 @@ const MAX_EPOCH_REPLY_WAIT: Duration = Duration::from_secs(2);
 
 async fn drive_inner(
     ctx: &TestCtx,
-    rx: Option<&mut mpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>>,
+    mut rx: Option<&mut mpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>>,
     subj: &Subject,
     route: Route,
     timeout: Duration,
@@ -525,22 +534,35 @@ async fn drive_inner(
     let Subject { sched, spec, tier, .. } = subj;
     let (spec, tier) = (spec.as_ref(), *tier);
     // one wall-clock deadline for the whole drive (a backstop for a
-    // wedged evaluator) and one concurrent drain of the event channel
+    // wedged evaluator) and concurrent draining of the event channel
     let deadline_at = tokio::time::Instant::now() + timeout;
     let deadline = tokio::time::sleep_until(deadline_at);
     tokio::pin!(deadline);
     let total_epochs = 1
         + sched.epochs.len()
         + spec.map_or(0, |c| c.epochs.len())
-        + usize::from(spec.is_some() && route == Route::Dispatch);
+        + match (spec.is_some(), route) {
+            (true, Route::Dispatch) => 1,
+            (true, Route::DispatchRecycle) => 10,
+            _ => 0,
+        };
     let mut epochs_left = total_epochs;
-    let drain = async {
-        if let Some(rx) = rx {
-            while rx.recv().await.is_some() {}
-        }
-        future::pending::<()>().await
-    };
-    tokio::pin!(drain);
+    let mut tracked_answers: Vec<ExprId> = Vec::new();
+    let mut pending_answers: Vec<(usize, Value)> = Vec::new();
+    macro_rules! record_batch {
+        ($b:expr) => {{
+            if !tracked_answers.is_empty() {
+                let mut b = $b;
+                for e in b.drain(..) {
+                    if let GXEvent::Updated(id, v) = e
+                        && let Some(idx) = tracked_answers.iter().position(|a| *a == id)
+                    {
+                        pending_answers.push((idx, v));
+                    }
+                }
+            }
+        }};
+    }
     // A deadline breach is `Timeout` on every step. The interrupt stops
     // the runtime, so a step that completes after it cannot be trusted;
     // reclassifying is a race. `check()` retries one-sided timeouts at a
@@ -549,16 +571,33 @@ async fn drive_inner(
         ($fut:expr, $on_ok:pat => $ok:expr, $on_err:pat => $err:expr) => {{
             let f = $fut;
             tokio::pin!(f);
-            tokio::select! {
-                biased;
-                r = &mut f => match r { $on_ok => $ok, $on_err => $err },
-                _ = &mut drain => unreachable!(),
-                _ = &mut deadline => {
-                    let cycles = ctx.rt.control().cycles();
-                    ctx.rt.interrupt();
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(750), &mut f).await;
-                    return (Outcome::Timeout(Containment::Deadline), Some(cycles));
+            loop {
+                tokio::select! {
+                    biased;
+                    r = &mut f => {
+                        if let Some(ch) = rx.as_deref_mut() {
+                            while let Ok(b) = ch.try_recv() {
+                                record_batch!(b);
+                            }
+                        }
+                        break match r { $on_ok => $ok, $on_err => $err };
+                    }
+                    ev = async {
+                        match rx.as_deref_mut() {
+                            Some(ch) => ch.recv().await,
+                            None => future::pending().await,
+                        }
+                    } => match ev {
+                        Some(b) => record_batch!(b),
+                        None => rx = None,
+                    },
+                    _ = &mut deadline => {
+                        let cycles = ctx.rt.control().cycles();
+                        ctx.rt.interrupt();
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(750), &mut f).await;
+                        return (Outcome::Timeout(Containment::Deadline), Some(cycles));
+                    }
                 }
             }
         }};
@@ -655,8 +694,20 @@ async fn drive_inner(
     let last = compiled.exprs.last().expect("compile returned no exprs");
     let eid = last.id;
     let mut segs = Vec::with_capacity(1 + sched.epochs.len());
+    let mut seg_answers: Vec<Vec<(usize, Value)>> = Vec::new();
+    let mut cb_exprs: Vec<ExprId> = Vec::new();
     let mut dispatch_gap: Option<(usize, u64)> = None;
-    segs.push(wait_settled!());
+    macro_rules! push_settled {
+        () => {{
+            let seg = wait_settled!();
+            let stop =
+                seg.capped_cycles || seg.capped_events || ctx.rt.control().exited();
+            segs.push(seg);
+            seg_answers.push(std::mem::take(&mut pending_answers));
+            stop
+        }};
+    }
+    let mut stopped = push_settled!();
     // Every input's ref is created up front and each epoch's injections
     // go through one `set_many`: separate `set` calls can land in
     // different cycles depending on scheduler timing. On `Route::InLanguage`,
@@ -676,15 +727,17 @@ async fn drive_inner(
         );
         refs.insert(name, r);
     }
-    let inject_epochs =
-        sched.epochs.iter().chain(in_lang.into_iter().flat_map(|c| c.epochs.iter()));
-    for ep in inject_epochs {
-        let sets: Vec<(graphix_compiler::BindId, Value)> =
-            ep.iter().map(|(name, v)| (refs[name.as_str()].bid, v.value())).collect();
-        if let Err(e) = ctx.rt.set_many(sets) {
-            return (Outcome::RuntimeErr(format!("set_many: {e}")), None);
+    if !(spec.is_some() && route == Route::DispatchRecycle) {
+        let inject_epochs =
+            sched.epochs.iter().chain(in_lang.into_iter().flat_map(|c| c.epochs.iter()));
+        for ep in inject_epochs {
+            let sets: Vec<(graphix_compiler::BindId, Value)> =
+                ep.iter().map(|(name, v)| (refs[name.as_str()].bid, v.value())).collect();
+            if let Err(e) = ctx.rt.set_many(sets) {
+                return (Outcome::RuntimeErr(format!("set_many: {e}")), None);
+            }
+            push_settled!();
         }
-        segs.push(wait_settled!());
     }
     // Both routes append one traced epoch per dispatch after the
     // schedule's own, so the routes' traces align epoch-for-epoch.
@@ -741,14 +794,270 @@ async fn drive_inner(
                     return (Outcome::RuntimeErr(format!("dispatch: {e}")), None);
                 }
             );
-            segs.push(wait_settled!());
+            push_settled!();
+        }
+    } else if let Some(c) = spec
+        && route == Route::DispatchRecycle
+        && !stopped
+    {
+        let scope = program_scope(&compiled.env);
+        let path = graphix_compiler::expr::ModPath::from(c.handler.split("::"));
+        let r = step_or_timeout!(
+            ctx.rt.compile_ref_by_name(&compiled.env, &scope, &path),
+            Ok(r) => r,
+            Err(e) => {
+                return (Outcome::RuntimeErr(format!("handler {}: {e}", c.handler)), None);
+            }
+        );
+        let lambda = match r.last.clone() {
+            Some(v) => v,
+            None => {
+                return (
+                    Outcome::RuntimeErr(format!("handler {} has no value", c.handler)),
+                    None,
+                );
+            }
+        };
+        let ep_args = |ep: &[(String, schedule::Lit)]| {
+            ValArray::from_iter_exact(ep.iter().map(|(_, v)| v.value()))
+        };
+        let mut sched_iter = sched.epochs.iter();
+        // Mount 0: compile, settle birth, dispatch up to 2 epochs to build state, drop.
+        let c0 = step_or_timeout!(
+            ctx.rt.compile_callable(lambda.clone()),
+            Ok(cb) => cb,
+            Err(e) => {
+                return (Outcome::RuntimeErr(format!("compile_callable: {e}")), None);
+            }
+        );
+        cb_exprs.push(c0.expr);
+        stopped = push_settled!();
+        if !stopped {
+            for ep in c.epochs.iter().take(2) {
+                step_or_timeout!(
+                    c0.call(ep_args(ep)),
+                    Ok(()) => (),
+                    Err(e) => {
+                        return (Outcome::RuntimeErr(format!("dispatch: {e}")), None);
+                    }
+                );
+                stopped = push_settled!();
+                if stopped {
+                    break;
+                }
+            }
+        }
+        drop(c0);
+        if !stopped {
+            stopped = push_settled!();
+        }
+        // Mutate standing captures while parked.
+        if !stopped && let Some(ep) = sched_iter.next() {
+            let sets: Vec<(graphix_compiler::BindId, Value)> =
+                ep.iter().map(|(name, v)| (refs[name.as_str()].bid, v.value())).collect();
+            if let Err(e) = ctx.rt.set_many(sets) {
+                return (Outcome::RuntimeErr(format!("set_many: {e}")), None);
+            }
+            stopped = push_settled!();
+        }
+        // Mount 1: revive, settle birth, run all epochs with optional live capture update.
+        let mut c1_opt = None;
+        if !stopped {
+            let c1 = step_or_timeout!(
+                ctx.rt.compile_callable(lambda.clone()),
+                Ok(cb) => cb,
+                Err(e) => {
+                    return (
+                        Outcome::RuntimeErr(format!("compile_callable revive: {e}")),
+                        None,
+                    );
+                }
+            );
+            cb_exprs.push(c1.expr);
+            stopped = push_settled!();
+            if !stopped {
+                for (i, ep) in c.epochs.iter().enumerate() {
+                    step_or_timeout!(
+                        c1.call(ep_args(ep)),
+                        Ok(()) => (),
+                        Err(e) => {
+                            return (Outcome::RuntimeErr(format!("dispatch: {e}")), None);
+                        }
+                    );
+                    stopped = push_settled!();
+                    if stopped {
+                        break;
+                    }
+                    if i == 0
+                        && let Some(sep) = sched_iter.next()
+                    {
+                        let sets: Vec<(graphix_compiler::BindId, Value)> = sep
+                            .iter()
+                            .map(|(name, v)| (refs[name.as_str()].bid, v.value()))
+                            .collect();
+                        if let Err(e) = ctx.rt.set_many(sets) {
+                            return (Outcome::RuntimeErr(format!("set_many: {e}")), None);
+                        }
+                        stopped = push_settled!();
+                        if stopped {
+                            break;
+                        }
+                    }
+                }
+            }
+            c1_opt = Some(c1);
+        }
+        // Mount 2: deterministic same-batch mid-flight answered-call drop + recompile
+        // under debugger pause so no cycle can run between call, drop, and compile.
+        if let Some(c1) = c1_opt {
+            if !stopped {
+                let (c1_expr, c1_ans) = (c1.expr, c1.answer);
+                tracked_answers.push(c1_ans);
+                let paused = step_or_timeout!(
+                    watched::PausedWatcher::connect(&ctx.rt),
+                    Ok(p) => p,
+                    Err(e) => {
+                        drop(c1);
+                        return (
+                            Outcome::RuntimeErr(format!("recycle pause c1: {e:#}")),
+                            None,
+                        );
+                    }
+                );
+                if let Err(e) = c1.call_answered(ep_args(&c.epochs[0])) {
+                    drop(c1);
+                    let _ = paused.resume().await;
+                    return (Outcome::RuntimeErr(format!("call_answered: {e}")), None);
+                }
+                drop(c1);
+                let c2 = step_or_timeout!(
+                    ctx.rt.compile_callable(lambda.clone()),
+                    Ok(cb) => cb,
+                    Err(e) => {
+                        let _ = paused.resume().await;
+                        return (
+                            Outcome::RuntimeErr(format!("same-batch compile: {e}")),
+                            None,
+                        );
+                    }
+                );
+                if c2.expr == c1_expr || c2.answer == c1_ans {
+                    let _ = paused.resume().await;
+                    return (
+                        Outcome::RuntimeErr(
+                            "revived callable reused dropped mount ExprId or answer id"
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                }
+                cb_exprs.push(c2.expr);
+                tracked_answers.push(c2.answer);
+                let resumed = step_or_timeout!(
+                    async { Ok::<bool, ()>(paused.resume().await) },
+                    Ok(ok) => ok,
+                    Err(_) => false
+                );
+                if !resumed {
+                    return (
+                        Outcome::RuntimeErr("recycle resume c1 failed".into()),
+                        None,
+                    );
+                }
+                stopped = push_settled!();
+                if !stopped {
+                    let next_ep = c.epochs.get(1).unwrap_or(&c.epochs[0]);
+                    if let Err(e) = c2.call_answered(ep_args(next_ep)) {
+                        return (
+                            Outcome::RuntimeErr(format!("call_answered c2: {e}")),
+                            None,
+                        );
+                    }
+                    stopped = push_settled!();
+                }
+                drop(c2);
+                if !stopped {
+                    stopped = push_settled!();
+                }
+            } else {
+                drop(c1);
+            }
+        }
+        // Mount 3: deterministic same-batch compile + call under debugger pause.
+        if !stopped {
+            let paused = step_or_timeout!(
+                watched::PausedWatcher::connect(&ctx.rt),
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        Outcome::RuntimeErr(format!("recycle pause: {e:#}")),
+                        None,
+                    );
+                }
+            );
+            let c3 = step_or_timeout!(
+                ctx.rt.compile_callable(lambda.clone()),
+                Ok(cb) => cb,
+                Err(e) => {
+                    let _ = paused.resume().await;
+                    return (
+                        Outcome::RuntimeErr(format!("paused compile_callable: {e}")),
+                        None,
+                    );
+                }
+            );
+            cb_exprs.push(c3.expr);
+            tracked_answers.push(c3.answer);
+            let last_ep = c.epochs.last().unwrap_or(&c.epochs[0]);
+            if let Err(e) = c3.call_answered(ep_args(last_ep)) {
+                let _ = paused.resume().await;
+                return (Outcome::RuntimeErr(format!("paused call_answered: {e}")), None);
+            }
+            let resumed = step_or_timeout!(
+                async { Ok::<bool, ()>(paused.resume().await) },
+                Ok(ok) => ok,
+                Err(_) => false
+            );
+            if !resumed {
+                return (Outcome::RuntimeErr("recycle resume failed".into()), None);
+            }
+            stopped = push_settled!();
+            drop(c3);
+            if !stopped {
+                stopped = push_settled!();
+            }
+        }
+        // Drain any remaining schedule epochs while parked.
+        if !stopped {
+            for ep in sched_iter {
+                let sets: Vec<(graphix_compiler::BindId, Value)> = ep
+                    .iter()
+                    .map(|(name, v)| (refs[name.as_str()].bid, v.value()))
+                    .collect();
+                if let Err(e) = ctx.rt.set_many(sets) {
+                    return (Outcome::RuntimeErr(format!("set_many: {e}")), None);
+                }
+                if push_settled!() {
+                    break;
+                }
+            }
         }
     }
     if let Some(err) = check_traced_types(&segs, eid, &last.typ, &compiled.env) {
         return (Outcome::TypeViolation(err), None);
     }
     let mut run_ids = trace::RunIds::default();
-    let mut trace = trace::Trace::from_segments_with_ids(&segs, eid, &mut run_ids);
+    let mut trace = if route == Route::DispatchRecycle && spec.is_some() {
+        trace::Trace::from_recycle_segments(
+            &segs,
+            eid,
+            &cb_exprs,
+            &seg_answers,
+            &mut run_ids,
+        )
+    } else {
+        trace::Trace::from_segments_with_ids(&segs, eid, &mut run_ids)
+    };
     // Every tier that compares (FinalValues as a per-epoch set). The
     // runtime runs on past a capped trace, so the capture stops at the last
     // segment's cycle.
@@ -947,7 +1256,7 @@ pub(crate) async fn run_subject(
     timeout: Duration,
     opts: RunOpts,
 ) -> SubjectRun {
-    let RunOpts { stats, activations, watch_progress, watched } = opts;
+    let RunOpts { stats, activations, watch_progress, watched, callable_reuse } = opts;
     let subj = match Subject::parse(code, "test") {
         Ok(s) => s,
         Err(e) => return SubjectRun::failed(Outcome::CompileErr(e.into())),
@@ -964,6 +1273,7 @@ pub(crate) async fn run_subject(
     let limits = Limits {
         trace: Some((subj.sched.max_events, subj.sched.max_cycles)),
         activations,
+        callable_reuse,
     };
     let Started { ctx, mut rx, sink, mut exit } = match start_session(
         &subj,
@@ -1050,7 +1360,7 @@ pub(crate) async fn run_subject(
 }
 
 /// What a [`run_subject`] measures besides its outcome.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RunOpts {
     /// Ask the runtime for the program's fusion stats.
     pub(crate) stats: bool,
@@ -1063,6 +1373,20 @@ pub(crate) struct RunOpts {
     /// Attach a debugger session that watches every binding the program
     /// wrote ([`Session::Watched`]).
     pub(crate) watched: bool,
+    /// Whether dropped callables are parked for reuse (`Control::set_callable_reuse`).
+    pub(crate) callable_reuse: bool,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            stats: false,
+            activations: None,
+            watch_progress: false,
+            watched: false,
+            callable_reuse: true,
+        }
+    }
 }
 
 /// [`run_subject`] for the image axis: the outcome and the image a
@@ -1123,15 +1447,16 @@ pub(crate) async fn cold_warm_sessions(
     timeout: Duration,
     opts: RunOpts,
 ) -> Vec<(Run, Outcome)> {
-    let c = Run { mode, route, session: Session::Cold };
+    let c = Run { mode, route, session: Session::Cold, callable_reuse: true };
     log_run("RUN", c);
     let (cold, image) =
         run_session(code, mode, route, SessionImage::Write, timeout, opts).await;
     log_run("DONE", c);
     let no_jit = matches!(image, Err(NoImage::NoJit));
     let restorable = restorable(&cold, image);
-    let w = Run { mode, route, session: Session::Warm };
-    let pw = Run { mode: Mode::JitPar, route, session: Session::Warm };
+    let w = Run { mode, route, session: Session::Warm, callable_reuse: true };
+    let pw =
+        Run { mode: Mode::JitPar, route, session: Session::Warm, callable_reuse: true };
     let run_warm = |r: Run, img: SessionImage| async move {
         log_run("RUN", r);
         let o = run_session(code, r.mode, r.route, img, timeout, opts).await.0;

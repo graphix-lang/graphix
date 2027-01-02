@@ -1218,11 +1218,39 @@ fn run_reference_covers_every_tested_run() {
         Some(plain(Mode::Interp, Route::InLanguage))
     );
     assert_eq!(plain(Mode::Unpruned, Route::InLanguage).reference(), None);
-    let cold =
-        Run { mode: Mode::Interp, route: Route::InLanguage, session: Session::Cold };
+    let cold = Run {
+        mode: Mode::Interp,
+        route: Route::InLanguage,
+        session: Session::Cold,
+        callable_reuse: true,
+    };
     let warm = Run { session: Session::Warm, ..cold };
     assert_eq!(cold.reference(), Some(plain(Mode::Interp, Route::InLanguage)));
     assert_eq!(warm.reference(), Some(cold));
+    let recycle_fresh = Run::no_reuse(Mode::Interp, Route::DispatchRecycle);
+    let recycle_reuse = Run::plain(Mode::Interp, Route::DispatchRecycle);
+    assert_eq!(recycle_reuse.reference(), Some(recycle_fresh));
+    assert_eq!(
+        Run::plain(Mode::Jit, Route::DispatchRecycle).reference(),
+        Some(Run::no_reuse(Mode::Jit, Route::DispatchRecycle))
+    );
+    assert_eq!(Run::parse(&recycle_fresh.token()), Some(recycle_fresh));
+    assert_eq!(Run::parse(&recycle_reuse.token()), Some(recycle_reuse));
+    assert_eq!(
+        Pair::CallableReuse(Mode::Interp).labels(),
+        ("interp/recycle/fresh".into(), "interp/recycle/reuse".into())
+    );
+    assert_eq!(
+        Pair::CallableReuse(Mode::Jit).labels(),
+        ("jit/recycle/fresh".into(), "jit/recycle/reuse".into())
+    );
+    let callable_pairs =
+        comparisons("// callable-v1: handler=m0::h; cx0=i64:1\n{ 0 }", false);
+    assert!(callable_pairs.contains(&Pair::CallableReuse(Mode::Interp)));
+    assert!(callable_pairs.contains(&Pair::CallableReuse(Mode::Jit)));
+    let plain_pairs = comparisons("i64:1", false);
+    assert!(!plain_pairs.contains(&Pair::CallableReuse(Mode::Interp)));
+    assert!(!plain_pairs.contains(&Pair::CallableReuse(Mode::Jit)));
 }
 
 #[test]
@@ -2297,6 +2325,92 @@ async fn scheduled_seed_sweep() {
             );
         }
     }
+}
+
+/// Every `callable-v1` hand seed agrees across all routes and callable reuse
+/// (both interp and jit at exact strength).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callable_reuse_seed_sweep() {
+    let t = Duration::from_secs(30);
+    let mut count = 0usize;
+    for seed in corpus::SEEDS {
+        if !crate::callable::has_header(seed) {
+            continue;
+        }
+        count += 1;
+        if let Some(d) = check(seed, t).await {
+            panic!(
+                "callable seed diverges ({:?}):\n{seed}\n  ref={:?}\n  tested={:?}",
+                d.pair, d.reference, d.tested
+            );
+        }
+    }
+    assert!(count >= 7, "expected at least 7 callable-v1 hand seeds, got {count}");
+}
+
+/// Long-running opt-in soak over `Pair::CallableReuse(Interp | Jit)` and all
+/// callable oracle routes (`cargo test -p graphix-fuzz -- --ignored callable_reuse_soak --nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn callable_reuse_soak() {
+    let n: usize = std::env::var("GRAPHIX_CALLABLE_SOAK_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let seed: u64 = std::env::var("GRAPHIX_CALLABLE_SOAK_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut rng = mutate::Rng::new(seed);
+    let progs: Vec<String> =
+        (0..n).map(|_| generate::reactive::gen_callable_program(&mut rng)).collect();
+    let par =
+        std::thread::available_parallelism().map(|p| p.get().clamp(2, 8)).unwrap_or(4);
+    let timeout = Duration::from_secs(30);
+    let (mut ran, mut refused, mut other, mut harness, mut diverged) = (0, 0, 0, 0, 0);
+    let mut first_div: Option<String> = None;
+    let job = |i: usize| {
+        let p = progs[i].clone();
+        async move { crate::check_outcome(&p, timeout).await }
+    };
+    crate::windowed(n, par, job, |i, res| match res.expect("soak task panicked") {
+        CheckOutcome::Agree(r) => match r.verdict {
+            Verdict::Ran => ran += 1,
+            Verdict::Rejected => refused += 1,
+            Verdict::Contained | Verdict::Excluded | Verdict::Unsure => other += 1,
+        },
+        CheckOutcome::Harness(e) => {
+            harness += 1;
+            eprintln!("HARNESS #{i}: {e}");
+        }
+        CheckOutcome::Diverge(d) => {
+            diverged += 1;
+            if first_div.is_none() {
+                let (la, lb) = d.pair.labels();
+                first_div = Some(format!(
+                    "#{i} ({:?}) — {}\n  {la}: {}\n  {lb}: {}\nprogram:\n{}",
+                    d.pair,
+                    d.bisect(),
+                    render(&d.reference),
+                    render(&d.tested),
+                    progs[i]
+                ));
+            }
+        }
+    })
+    .await;
+    println!(
+        "callable_reuse_soak: seed={seed} total={n} ran={ran} refused={refused} \
+         other={other} harness={harness} diverged={diverged}"
+    );
+    assert_eq!(harness, 0, "soak hit {harness} harness errors");
+    assert_eq!(
+        diverged,
+        0,
+        "soak found {diverged} divergences; first:\n{}",
+        first_div.unwrap_or_default()
+    );
+    assert!(ran > 0, "soak ran 0 trace-producing programs");
 }
 
 /// `regress` and `fusecheck` route `// repl-v1:` pins through the REPL

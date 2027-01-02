@@ -148,7 +148,7 @@ impl PersistentRt {
         let (exit_req, exit) = graphix_package_core::ExitRequest::new();
         let seeded = sink.clone();
         let registration = registration_image_source().await;
-        let limits = Limits { trace: None, activations };
+        let limits = Limits { trace: None, activations, callable_reuse: true };
         let cfg = runtime_config(vec![], mode, registration, limits, tx, move |ctx| {
             ctx.libstate.set(seeded);
             ctx.libstate.set(exit_req);
@@ -605,23 +605,25 @@ impl PersistentPool {
     /// absent), returning `(outcome, leaked)`.
     async fn run_one_persistent(
         &mut self,
+        code: &str,
         subj: &Subject,
         r: Run,
         timeout: Duration,
+        opts: RunOpts,
     ) -> (Outcome, bool) {
         let watched = r.session == Session::Watched;
+        if r.route == Route::DispatchRecycle || !r.callable_reuse {
+            let opts = RunOpts { watched, callable_reuse: r.callable_reuse, ..opts };
+            let o = run_subject(code, r.mode, r.route, SessionImage::None, timeout, opts)
+                .await
+                .outcome;
+            return (o, false);
+        }
         let Some(idx) = slot_idx(r.mode, watched) else {
-            let opts = RunOpts { watched, ..RunOpts::default() };
-            let o = run_subject(
-                &subj.compile_text(),
-                r.mode,
-                r.route,
-                SessionImage::None,
-                timeout,
-                opts,
-            )
-            .await
-            .outcome;
+            let opts = RunOpts { watched, callable_reuse: r.callable_reuse, ..opts };
+            let o = run_subject(code, r.mode, r.route, SessionImage::None, timeout, opts)
+                .await
+                .outcome;
             return (o, false);
         };
         let mut rt = match self.slots[idx].take() {
@@ -657,7 +659,8 @@ impl PersistentPool {
             for j in jobs {
                 match j {
                     Job::Plain(r) => {
-                        let (o, l) = self.run_one_persistent(subj, r, timeout).await;
+                        let (o, l) =
+                            self.run_one_persistent(code, subj, r, timeout, opts).await;
                         leaked |= l;
                         out.push((r, o));
                     }
@@ -676,6 +679,11 @@ impl PersistentPool {
         let mut used = [false; 7];
         for j in jobs {
             match j {
+                Job::Plain(r)
+                    if r.route == Route::DispatchRecycle || !r.callable_reuse =>
+                {
+                    session_jobs.push(Job::Plain(r));
+                }
                 Job::Plain(r) => {
                     let watched = r.session == Session::Watched;
                     match slot_idx(r.mode, watched) {
@@ -727,7 +735,7 @@ impl PersistentPool {
         }
         out.extend(s_done.into_iter().flatten());
         for r in overflow_plain {
-            let (o, l) = self.run_one_persistent(subj, r, timeout).await;
+            let (o, l) = self.run_one_persistent(code, subj, r, timeout, opts).await;
             leaked |= l;
             out.push((r, o));
         }
@@ -795,7 +803,7 @@ pub(crate) async fn check_contamination(
     strength: Strength,
     timeout: Duration,
 ) -> Option<String> {
-    if recent.is_empty() {
+    if recent.is_empty() || matches!(pair, Pair::CallableReuse(_)) {
         return None;
     }
     let (ra, rb) = pair.runs()?;

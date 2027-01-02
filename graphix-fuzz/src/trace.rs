@@ -14,7 +14,7 @@ use graphix_compiler::rt::{TraceEvent, TraceSegment};
 use graphix_compiler::{
     BindId, abstract_value, expr::ExprId, node::lambda::LambdaDef, reference, rep,
 };
-use netidx_value::Value;
+use netidx_value::{ValArray, Value};
 use std::fmt;
 
 /// Default trace budgets (see [`graphix_compiler::rt::GXHandle::trace_start`]):
@@ -480,6 +480,59 @@ impl Trace {
             stdout: Vec::new(),
             exit: None,
         }
+    }
+
+    /// Project recycle-route segments onto `eid`, every mounted callable's
+    /// public `ExprId`, and captured answered-call replies, normalizing run
+    /// identities through `ids`.
+    pub(crate) fn from_recycle_segments(
+        segs: &[TraceSegment],
+        eid: ExprId,
+        cb_exprs: &[ExprId],
+        answers: &[Vec<(usize, Value)>],
+        ids: &mut RunIds,
+    ) -> Self {
+        let epochs = segs
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                let anchor = Epoch::anchor(seg).unwrap_or(0);
+                let mut events = Vec::new();
+                for e in seg.events.iter() {
+                    let TraceEvent::Updated { cycle, id, value } = e else {
+                        continue;
+                    };
+                    if *id == eid {
+                        events.push(((*cycle - anchor) as u32, normalize(value, ids)));
+                    } else if let Some(k) = cb_exprs.iter().position(|x| x == id) {
+                        let tagged = Value::Array(ValArray::from_iter_exact(
+                            [
+                                Value::String(literal!("cb")),
+                                Value::I64(k as i64),
+                                normalize(value, ids),
+                            ]
+                            .into_iter(),
+                        ));
+                        events.push(((*cycle - anchor) as u32, tagged));
+                    }
+                }
+                if let Some(ans) = answers.get(idx) {
+                    for (k, v) in ans {
+                        let tagged = Value::Array(ValArray::from_iter_exact(
+                            [
+                                Value::String(literal!("ans")),
+                                Value::I64(*k as i64),
+                                normalize(v, ids),
+                            ]
+                            .into_iter(),
+                        ));
+                        events.push((u32::MAX, tagged));
+                    }
+                }
+                Epoch { events, capped: seg.capped_cycles || seg.capped_events }
+            })
+            .collect();
+        Trace { epochs, stdout: Vec::new(), exit: None }
     }
 
     /// Equality as a program could tell: every epoch's cap, offsets and

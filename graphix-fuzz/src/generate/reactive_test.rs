@@ -195,3 +195,57 @@ async fn wave4_reactive_shapes_present_and_clean() {
         }
     }
 }
+
+/// Generated `callable-v1` handlers cover all target constructs and agree
+/// across `Pair::CallableReuse(Interp)` and `Pair::CallableReuse(Jit)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callable_handler_generator_covers_shapes_and_agrees() {
+    use crate::{callable, check, check_only};
+    use std::time::Duration;
+
+    let mut rng = Rng::new(0xca11ab1e);
+    let markers = [
+        "on c {",
+        "select c",
+        "let mut ",
+        "any(c, g)",
+        "count(",
+        "uniq(",
+        "once(",
+        "take(",
+        "skip(",
+        "hold(",
+        "array::map(",
+        "array::find(",
+        "array::fold(",
+        "*out_ref <-",
+        "catch(e)",
+        "schedule-v1:",
+    ];
+    let mut seen = vec![false; markers.len()];
+    let mut samples = Vec::new();
+    for _ in 0..300 {
+        let p = gen_callable_handler(&mut rng);
+        assert!(callable::has_header(&p), "missing callable-v1 header:\n{p}");
+        for (idx, m) in markers.iter().enumerate() {
+            if !seen[idx] && p.contains(m) {
+                seen[idx] = true;
+                if samples.len() < 24 {
+                    samples.push(p.clone());
+                }
+            }
+        }
+    }
+    for (m, hit) in markers.iter().zip(&seen) {
+        assert!(*hit, "gen_callable_handler never emitted `{m}` across 300 seeds");
+    }
+    let timeout = Duration::from_secs(60);
+    for (i, p) in samples.iter().enumerate() {
+        if let Err(e) = check_only(p, timeout).await {
+            panic!("callable sample {i} check_only failed: {e}\n{p}");
+        }
+        if let Some(d) = check(p, timeout).await {
+            panic!("callable sample {i} diverged ({:?}): {d:?}\n{p}", d.pair);
+        }
+    }
+}
