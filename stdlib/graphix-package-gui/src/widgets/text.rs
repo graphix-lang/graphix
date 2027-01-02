@@ -2,8 +2,7 @@ use super::{GuiW, IcedElement};
 use crate::types::{ColorV, FontV, HAlignV, LengthV, TextSizeV, VAlignV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -39,8 +38,8 @@ impl TextW {
         self.0.content.t.as_deref()
     }
 
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        Ok(GuiW::new(Self(Props::compile(&gx, &source).await.context("text")?)))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        Ok(GuiW::new(Self(Props::compile_in(b, &source).context("text")?)))
     }
 }
 

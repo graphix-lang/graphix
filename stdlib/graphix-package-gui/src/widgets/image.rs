@@ -1,9 +1,10 @@
 use super::{GuiW, GuiWidget, IcedElement};
 use crate::types::{ContentFitV, ImageSourceV, LengthV};
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, TRef};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, TRef},
+};
 use iced_core::{image, svg};
 use iced_widget as widget;
 use netidx::publisher::Value;
@@ -47,10 +48,9 @@ pub(crate) struct ImageW {
 }
 
 impl ImageW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, src) =
-            try_join!(Props::compile(&gx, &source), gx.compile_field(&source, "source"),)
-                .context("image")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("image")?;
+        let src = b.compile_field(&source, "source").context("image")?;
         let source = TRef::new(src).context("image source")?;
         let handle = source.t.as_ref().map(ImageHandle::of);
         Ok(GuiW::new(Self { p, source, handle }))

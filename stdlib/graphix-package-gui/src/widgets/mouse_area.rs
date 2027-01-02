@@ -1,9 +1,11 @@
 use super::{Child, GuiW, GuiWidget, Handler, IcedElement, Message};
 use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
-use futures::try_join;
-use graphix_compiler::rt::{CallableId, GXHandle};
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{CallableId, GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -23,18 +25,16 @@ pub(crate) struct MouseAreaW {
 }
 
 impl MouseAreaW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (child, on_press, on_release, on_enter, on_exit, on_move) = try_join!(
-            Child::field(&gx, &source, "child"),
-            Handler::field(&gx, &source, "on_press"),
-            Handler::field(&gx, &source, "on_release"),
-            Handler::field(&gx, &source, "on_enter"),
-            Handler::field(&gx, &source, "on_exit"),
-            Handler::field(&gx, &source, "on_move"),
-        )
-        .context("mouse_area")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let child = Child::field_in(b, &source, "child").context("mouse_area")?;
+        let on_press = Handler::field_in(b, &source, "on_press").context("mouse_area")?;
+        let on_release =
+            Handler::field_in(b, &source, "on_release").context("mouse_area")?;
+        let on_enter = Handler::field_in(b, &source, "on_enter").context("mouse_area")?;
+        let on_exit = Handler::field_in(b, &source, "on_exit").context("mouse_area")?;
+        let on_move = Handler::field_in(b, &source, "on_move").context("mouse_area")?;
         Ok(GuiW::new(Self {
-            gx,
+            gx: b.handle().clone(),
             child,
             on_press,
             on_release,

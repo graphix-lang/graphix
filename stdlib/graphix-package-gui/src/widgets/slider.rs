@@ -1,9 +1,10 @@
 use super::{GuiW, GuiWidget, Handler, IcedElement, Message, Renderer};
 use crate::{theme::GraphixTheme, types::LengthV};
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{CallableId, GXHandle};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{CallableId, GXBatch, GXHandle},
+};
 use iced_core::{
     Clipboard, Element, Event, Length, Rectangle, Shell, Size, Vector, Widget,
     keyboard::{self, Key, Modifiers, key::Named},
@@ -62,14 +63,13 @@ macro_rules! slider_widget {
         }
 
         impl $name {
-            pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-                let (p, on_change, on_release) = try_join!(
-                    $props::compile(&gx, &source),
-                    Handler::field(&gx, &source, "on_change"),
-                    Handler::field(&gx, &source, "on_release"),
-                )
-                .context($label)?;
-                Ok(GuiW::new(Self { gx, p, on_change, on_release }))
+            pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+                let p = $props::compile_in(b, &source).context($label)?;
+                let on_change =
+                    Handler::field_in(b, &source, "on_change").context($label)?;
+                let on_release =
+                    Handler::field_in(b, &source, "on_release").context($label)?;
+                Ok(GuiW::new(Self { gx: b.handle().clone(), p, on_change, on_release }))
             }
         }
 

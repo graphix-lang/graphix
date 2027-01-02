@@ -5,14 +5,14 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, Ref, TRef};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXHandle, Ref, TRef},
+};
 use iced_core::{mouse, touch};
 use iced_runtime::user_interface::Cache;
 use netidx::publisher::Value;
 use std::{sync::Arc, time::Instant};
-
-use futures::try_join;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 /// What an update changed of a window's own properties.
@@ -39,14 +39,16 @@ pub struct ResolvedWindow {
 impl ResolvedWindow {
     /// Compile a window struct value into resolved refs without creating an OS window.
     pub async fn compile(gx: GXHandle, source: Value) -> Result<Self> {
-        let (content, icon, size, theme, title) = try_join!(
-            Child::field(&gx, &source, "content"),
-            gx.compile_field(&source, "icon"),
-            gx.compile_field(&source, "size"),
-            gx.compile_field(&source, "theme"),
-            gx.compile_field(&source, "title"),
-        )
-        .context("window")?;
+        let (content, icon, size, theme, title) = gx
+            .with_batch(move |b| -> Result<_> {
+                let content = Child::field_in(b, &source, "content").context("window")?;
+                let icon = b.compile_field(&source, "icon").context("window")?;
+                let size = b.compile_field(&source, "size").context("window")?;
+                let theme = b.compile_field(&source, "theme").context("window")?;
+                let title = b.compile_field(&source, "title").context("window")?;
+                Ok((content, icon, size, theme, title))
+            })
+            .await??;
         let icon = TRef::new(icon).context("window tref icon")?;
         let decoded_icon = window_icon(&icon);
         Ok(Self {

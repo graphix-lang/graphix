@@ -2,9 +2,10 @@ use super::{GuiW, Handler, IcedElement, Message};
 use crate::types::{LengthV, TextSizeV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -25,14 +26,11 @@ pub(crate) struct MarkdownW {
 }
 
 impl MarkdownW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, on_link) = try_join!(
-            Props::compile(&gx, &source),
-            Handler::field(&gx, &source, "on_link"),
-        )
-        .context("markdown")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("markdown")?;
+        let on_link = Handler::field_in(b, &source, "on_link").context("markdown")?;
         let items = Self::parse(&p);
-        Ok(GuiW::new(Self { gx, p, on_link, items }))
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, on_link, items }))
     }
 }
 

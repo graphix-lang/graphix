@@ -1,8 +1,7 @@
 use super::{GuiW, IcedElement};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use iced_widget as widget;
 use log::error;
 use netidx::publisher::Value;
@@ -20,8 +19,8 @@ pub(crate) struct QrCodeW {
 }
 
 impl QrCodeW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let p = Props::compile(&gx, &source).await.context("qr_code")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("qr_code")?;
         let qr_data = Self::encode(&p);
         Ok(GuiW::new(Self { p, qr_data }))
     }

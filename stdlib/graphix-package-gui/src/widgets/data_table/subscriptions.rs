@@ -18,8 +18,10 @@ use ahash::{AHashMap, AHashSet};
 
 use arcstr::ArcStr;
 use futures::channel::mpsc;
-use graphix_compiler::BindId;
-use graphix_compiler::rt::{CallableId, GXHandle};
+use graphix_compiler::{
+    BindId,
+    rt::{Callable, CallableId, GXBatch, GXHandle, Ref},
+};
 use log::warn;
 use netidx::{
     path::Path,
@@ -31,13 +33,16 @@ use netidx_derive::FromValue;
 use netidx_value::Num;
 use nohash::IntMap;
 use parking_lot::Mutex;
-use poolshark::{global::GPooled, local::LPooled};
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use smallvec::SmallVec;
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::VecDeque,
     sync::{
-        Arc, Weak,
+        Arc, LazyLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -537,63 +542,151 @@ impl DataTableW {
         self.cells.dirty.store(false, Ordering::Relaxed);
         pending
     }
+}
 
-    /// Compile every column returned by `apply_table_sync`. Callers skip it
-    /// when `pending` is empty: their `Handle::block_on` panics inside a
-    /// runtime context (a test's runtime), whatever the future.
-    pub(super) async fn compile_pending_columns(
-        &mut self,
-        pending: LPooled<Vec<ArcStr>>,
-    ) {
-        for name in pending.iter() {
-            self.compile_column_refs(name).await;
+struct PendingColumn {
+    name: ArcStr,
+    callback: Option<Value>,
+    source: Option<BindId>,
+    width: Option<BindId>,
+    on_resize: Option<BindId>,
+}
+
+struct CompiledColumnRefs {
+    name: ArcStr,
+    callback: Option<Callable>,
+    source: Option<SourceEntry>,
+    width: Option<(Ref, Option<f32>)>,
+    on_resize: Option<Handler>,
+}
+
+static PENDING_COLS: LazyLock<Pool<Vec<PendingColumn>>> =
+    LazyLock::new(|| Pool::new(8, 256));
+static COMPILED_COLS: LazyLock<Pool<Vec<CompiledColumnRefs>>> =
+    LazyLock::new(|| Pool::new(8, 256));
+
+/// Compile a column's uncompiled refs and callables inside a batch. A part
+/// that fails is logged and left out: the column shows without it.
+fn compile_column_refs(b: &mut GXBatch<'_>, col: PendingColumn) -> CompiledColumnRefs {
+    let PendingColumn { name, callback, source, width, on_resize } = col;
+    let fail = |what: &str, e: anyhow::Error| {
+        warn!("data_table column {name}: {what}: {e:#}");
+    };
+    let callback = callback.and_then(|v| match b.compile_callable(v) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            fail("callback", e);
+            None
+        }
+    });
+    let source = source.and_then(|bid| match b.compile_ref(bid) {
+        Ok(r) => Some(SourceEntry::new(r)),
+        Err(e) => {
+            fail("source", e);
+            None
+        }
+    });
+    let width = width.and_then(|bid| match b.compile_ref(bid) {
+        Ok(r) => {
+            let w = r.last.as_ref().and_then(parse_ref_width);
+            Some((r, w))
+        }
+        Err(e) => {
+            fail("width", e);
+            None
+        }
+    });
+    let on_resize = on_resize.and_then(|bid| match b.compile_ref(bid) {
+        Ok(r) => match Handler::compile_in(b, r) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                fail("on_resize", e);
+                None
+            }
+        },
+        Err(e) => {
+            fail("on_resize", e);
+            None
+        }
+    });
+    CompiledColumnRefs { name, callback, source, width, on_resize }
+}
+
+impl DataTableW {
+    fn pending_column(&self, name: &ArcStr) -> Option<PendingColumn> {
+        let c = self.columns.get(name)?;
+        let spec = &c.spec;
+        let bid = |missing: bool, bid: Option<BindId>| bid.filter(|_| missing);
+        Some(PendingColumn {
+            name: name.clone(),
+            callback: spec.callback_value.clone().filter(|_| c.callback.is_none()),
+            source: bid(c.source.is_none(), spec.source_bid),
+            width: bid(c.width_ref.is_none(), spec.width_bid),
+            on_resize: bid(c.on_resize.is_none(), spec.on_resize_bid),
+        })
+    }
+
+    fn apply_compiled_column(&mut self, compiled: CompiledColumnRefs) {
+        let Some(c) = self.columns.get_mut(&compiled.name) else { return };
+        if let Some(f) = compiled.callback {
+            c.callback = Some(f);
+        }
+        if let Some(s) = compiled.source {
+            c.source = Some(s);
+        }
+        if let Some((r, w)) = compiled.width {
+            c.ref_width = w;
+            c.width_ref = Some(r);
+        }
+        if let Some(h) = compiled.on_resize {
+            c.on_resize = Some(h);
         }
     }
 
-    /// Compile the column's refs and callables not compiled yet. A part
-    /// that fails is logged and left out: the column shows without it.
-    async fn compile_column_refs(&mut self, name: &ArcStr) {
-        let Some(c) = self.columns.get(name) else { return };
-        let spec = &c.spec;
-        let callback = spec.callback_value.clone().filter(|_| c.callback.is_none());
-        let bid = |missing: bool, bid: Option<BindId>| bid.filter(|_| missing);
-        let source = bid(c.source.is_none(), spec.source_bid);
-        let width = bid(c.width_ref.is_none(), spec.width_bid);
-        let on_resize = bid(c.on_resize.is_none(), spec.on_resize_bid);
+    /// Compile every column returned by `apply_table_sync` inside an active
+    /// runtime batch.
+    pub(super) fn compile_pending_columns_in(
+        &mut self,
+        b: &mut GXBatch<'_>,
+        pending: LPooled<Vec<ArcStr>>,
+    ) {
+        for name in pending.iter() {
+            if let Some(spec) = self.pending_column(name) {
+                let compiled = compile_column_refs(b, spec);
+                self.apply_compiled_column(compiled);
+            }
+        }
+    }
+
+    /// Compile every column returned by `apply_table_sync` in a single
+    /// runtime batch. Callers skip it when `pending` is empty: their
+    /// `Handle::block_on` panics inside a runtime context (a test's
+    /// runtime), whatever the future.
+    pub(super) fn compile_pending_columns(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        pending: LPooled<Vec<ArcStr>>,
+    ) {
+        let mut specs = PENDING_COLS.take();
+        specs.extend(pending.iter().filter_map(|name| self.pending_column(name)));
+        if specs.is_empty() {
+            return;
+        }
         let gx = self.gx.clone();
-        let fail = |what: &str, e: anyhow::Error| {
-            warn!("data_table column {name}: {what}: {e:#}");
-        };
-        if let Some(v) = callback {
-            match gx.compile_callable(v).await {
-                Ok(f) => self.columns[name].callback = Some(f),
-                Err(e) => fail("callback", e),
+        match rt.block_on(gx.with_batch(move |b| {
+            let mut out = COMPILED_COLS.take();
+            out.reserve(specs.len());
+            for spec in specs.drain(..) {
+                out.push(compile_column_refs(b, spec));
             }
-        }
-        if let Some(bid) = source {
-            match gx.compile_ref(bid).await {
-                Ok(r) => self.columns[name].source = Some(SourceEntry::new(r)),
-                Err(e) => fail("source", e),
-            }
-        }
-        if let Some(bid) = width {
-            match gx.compile_ref(bid).await {
-                Ok(r) => {
-                    let c = &mut self.columns[name];
-                    c.ref_width = r.last.as_ref().and_then(parse_ref_width);
-                    c.width_ref = Some(r);
+            out
+        })) {
+            Ok(mut compiled) => {
+                for c in compiled.drain(..) {
+                    self.apply_compiled_column(c);
                 }
-                Err(e) => fail("width", e),
             }
-        }
-        if let Some(bid) = on_resize {
-            match gx.compile_ref(bid).await {
-                Ok(r) => match Handler::compile(&gx, r).await {
-                    Ok(h) => self.columns[name].on_resize = Some(h),
-                    Err(e) => fail("on_resize", e),
-                },
-                Err(e) => fail("on_resize", e),
-            }
+            Err(e) => warn!("data_table columns: {e:#}"),
         }
     }
 

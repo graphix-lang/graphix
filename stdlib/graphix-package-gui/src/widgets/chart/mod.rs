@@ -12,9 +12,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, Ref};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref},
+};
 use iced_widget::canvas as iced_canvas;
 use interact::ViewState;
 use log::error;
@@ -70,19 +71,16 @@ pub(crate) struct ChartW {
 }
 
 impl ChartW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (datasets_ref, drawn, size) = try_join!(
-            gx.compile_field(&source, "datasets"),
-            Drawn::compile(&gx, &source),
-            Size::compile(&gx, &source),
-        )
-        .context("chart")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let datasets_ref = b.compile_field(&source, "datasets").context("chart")?;
+        let drawn = Drawn::compile_in(b, &source).context("chart")?;
+        let size = Size::compile_in(b, &source).context("chart")?;
         let entries = match datasets_ref.last.as_ref() {
-            Some(v) => compile_datasets(&gx, v.clone()).await?,
+            Some(v) => compile_datasets_in(b, v.clone())?,
             None => LPooled::take(),
         };
         let mut chart = Self {
-            gx: gx.clone(),
+            gx: b.handle().clone(),
             datasets_ref,
             datasets: entries,
             bars: BarSlots::default(),

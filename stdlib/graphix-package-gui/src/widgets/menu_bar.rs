@@ -5,9 +5,10 @@ use super::{
 use crate::types::{LengthV, ShortcutV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, TRef};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, TRef},
+};
 use iced_core::Length;
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
@@ -26,7 +27,7 @@ pub(crate) enum MenuItemKind {
 }
 
 impl Item for MenuItemKind {
-    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         enum Repr {
@@ -36,11 +37,9 @@ impl Item for MenuItemKind {
         match v.cast_to::<Repr>().context("menu item")? {
             Repr::Divider => Ok(Self::Divider),
             Repr::Action(v) => {
-                let (p, on_click) = try_join!(
-                    ActionProps::compile(gx, &v),
-                    Handler::field(gx, &v, "on_click"),
-                )
-                .context("menu action")?;
+                let p = ActionProps::compile_in(b, &v).context("menu action")?;
+                let on_click =
+                    Handler::field_in(b, &v, "on_click").context("menu action")?;
                 Ok(Self::Action { p, on_click })
             }
         }
@@ -91,13 +90,12 @@ struct CompiledMenuGroup {
 }
 
 impl Item for CompiledMenuGroup {
-    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
-        let (items, label) =
-            try_join!(gx.compile_field(&v, "items"), gx.compile_field(&v, "label"))
-                .context("menu group")?;
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self> {
+        let items = b.compile_field(&v, "items").context("menu group")?;
+        let label = b.compile_field(&v, "label").context("menu group")?;
         Ok(Self {
             label: TRef::new(label).context("menu group tref label")?,
-            items: MenuItems::compile(gx, items).await.context("menu group items")?,
+            items: MenuItems::compile_in(b, items).context("menu group items")?,
         })
     }
 
@@ -120,14 +118,11 @@ pub(crate) struct MenuBarW {
 }
 
 impl MenuBarW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (menus, width) = try_join!(
-            Children::field(&gx, &source, "menus"),
-            gx.compile_field(&source, "width"),
-        )
-        .context("menu_bar")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let menus = Children::field_in(b, &source, "menus").context("menu_bar")?;
+        let width = b.compile_field(&source, "width").context("menu_bar")?;
         Ok(GuiW::new(Self {
-            gx: gx.clone(),
+            gx: b.handle().clone(),
             menus,
             width: TRef::new(width).context("menu_bar tref width")?,
         }))

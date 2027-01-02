@@ -1,9 +1,10 @@
 use super::{Child, GuiW, GuiWidget, Handler, IcedElement, Message};
 use crate::types::{LengthV, PaddingV};
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -24,14 +25,11 @@ pub(crate) struct ButtonW {
 }
 
 impl ButtonW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, on_press, child) = try_join!(
-            Props::compile(&gx, &source),
-            Handler::field(&gx, &source, "on_press"),
-            Child::field(&gx, &source, "child"),
-        )
-        .context("button")?;
-        Ok(GuiW::new(Self { gx, p, on_press, child }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("button")?;
+        let on_press = Handler::field_in(b, &source, "on_press").context("button")?;
+        let child = Child::field_in(b, &source, "child").context("button")?;
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, on_press, child }))
     }
 }
 

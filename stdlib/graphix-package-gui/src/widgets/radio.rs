@@ -2,9 +2,10 @@ use super::{GuiW, GuiWidget, Handler, IcedElement, Message};
 use crate::types::{LengthV, TextSizeV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -27,13 +28,10 @@ pub(crate) struct RadioW {
 }
 
 impl RadioW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, on_select) = try_join!(
-            Props::compile(&gx, &source),
-            Handler::field(&gx, &source, "on_select"),
-        )
-        .context("radio")?;
-        Ok(GuiW::new(Self { gx, p, on_select }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("radio")?;
+        let on_select = Handler::field_in(b, &source, "on_select").context("radio")?;
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, on_select }))
     }
 }
 

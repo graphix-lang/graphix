@@ -2,8 +2,10 @@ use super::types::*;
 use ahash::AHashMap;
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use graphix_compiler::BindId;
-use graphix_compiler::rt::{GXHandle, TRef};
+use graphix_compiler::{
+    BindId,
+    rt::{GXBatch, GXHandle, TRef},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -82,17 +84,17 @@ enum DatasetMeta {
     Surface { data: BindId, style: SurfaceStyleV },
 }
 
-/// Compile dataset metadata into live entries with data refs.
-pub async fn compile_datasets(
-    gx: &GXHandle,
+/// Compile dataset metadata into live entries with data refs inside a batch.
+pub(crate) fn compile_datasets_in(
+    b: &mut GXBatch<'_>,
     v: Value,
 ) -> Result<LPooled<Vec<DatasetEntry>>> {
-    async fn data<T: FromValue>(
-        gx: &GXHandle,
+    fn data<T: FromValue>(
+        b: &mut GXBatch<'_>,
         id: BindId,
         what: &'static str,
     ) -> Result<TRef<T>> {
-        TRef::new(gx.compile_ref(id).await?).context(what)
+        TRef::new(b.compile_ref(id)?).context(what)
     }
     let mut metas = v.cast_to::<LPooled<Vec<DatasetMeta>>>()?;
     let mut entries: LPooled<Vec<DatasetEntry>> = LPooled::take();
@@ -100,48 +102,50 @@ pub async fn compile_datasets(
         let xy = |kind, data, style| DatasetEntry::XY { kind, data, style };
         entries.push(match meta {
             DatasetMeta::Line { data: d, style } => {
-                xy(XYKind::Line, data(gx, d, "chart line data").await?, style)
+                xy(XYKind::Line, data(b, d, "chart line data")?, style)
             }
             DatasetMeta::Scatter { data: d, style } => {
-                xy(XYKind::Scatter, data(gx, d, "chart scatter data").await?, style)
+                xy(XYKind::Scatter, data(b, d, "chart scatter data")?, style)
             }
             DatasetMeta::Area { data: d, style } => {
-                xy(XYKind::Area, data(gx, d, "chart area data").await?, style)
+                xy(XYKind::Area, data(b, d, "chart area data")?, style)
             }
-            DatasetMeta::DashedLine { data: d, dash, gap, style } => xy(
-                XYKind::Dashed { dash, gap },
-                data(gx, d, "chart dashed data").await?,
-                style,
-            ),
+            DatasetMeta::DashedLine { data: d, dash, gap, style } => {
+                xy(XYKind::Dashed { dash, gap }, data(b, d, "chart dashed data")?, style)
+            }
             DatasetMeta::Bar { data: d, style } => {
-                DatasetEntry::Bar { data: data(gx, d, "chart bar data").await?, style }
+                DatasetEntry::Bar { data: data(b, d, "chart bar data")?, style }
             }
-            DatasetMeta::Candlestick { data: d, style } => DatasetEntry::Candlestick {
-                data: data(gx, d, "chart ohlc data").await?,
-                style,
-            },
-            DatasetMeta::ErrorBar { data: d, style } => DatasetEntry::ErrorBar {
-                data: data(gx, d, "chart errorbar data").await?,
-                style,
-            },
+            DatasetMeta::Candlestick { data: d, style } => {
+                DatasetEntry::Candlestick { data: data(b, d, "chart ohlc data")?, style }
+            }
+            DatasetMeta::ErrorBar { data: d, style } => {
+                DatasetEntry::ErrorBar { data: data(b, d, "chart errorbar data")?, style }
+            }
             DatasetMeta::Pie { data: d, style } => {
-                DatasetEntry::Pie { data: data(gx, d, "chart pie data").await?, style }
+                DatasetEntry::Pie { data: data(b, d, "chart pie data")?, style }
             }
             DatasetMeta::Scatter3D { data: d, style } => DatasetEntry::Scatter3D {
-                data: data(gx, d, "chart scatter3d data").await?,
+                data: data(b, d, "chart scatter3d data")?,
                 style,
             },
-            DatasetMeta::Line3D { data: d, style } => DatasetEntry::Line3D {
-                data: data(gx, d, "chart line3d data").await?,
-                style,
-            },
-            DatasetMeta::Surface { data: d, style } => DatasetEntry::Surface {
-                data: data(gx, d, "chart surface data").await?,
-                style,
-            },
+            DatasetMeta::Line3D { data: d, style } => {
+                DatasetEntry::Line3D { data: data(b, d, "chart line3d data")?, style }
+            }
+            DatasetMeta::Surface { data: d, style } => {
+                DatasetEntry::Surface { data: data(b, d, "chart surface data")?, style }
+            }
         });
     }
     Ok(entries)
+}
+
+/// Compile dataset metadata into live entries with data refs.
+pub async fn compile_datasets(
+    gx: &GXHandle,
+    v: Value,
+) -> Result<LPooled<Vec<DatasetEntry>>> {
+    gx.with_batch(move |b| compile_datasets_in(b, v)).await?
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

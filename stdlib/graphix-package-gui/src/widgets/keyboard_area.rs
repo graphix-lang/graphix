@@ -5,9 +5,11 @@ use super::{
 use anyhow::{Context, Result};
 use arcstr::literal;
 use compact_str::format_compact;
-use futures::try_join;
-use graphix_compiler::rt::GXHandle;
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{GXBatch, GXHandle},
+};
 use iced_core::keyboard;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -19,14 +21,18 @@ pub(crate) struct KeyboardAreaW {
 }
 
 impl KeyboardAreaW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (child, on_key_press, on_key_release) = try_join!(
-            Child::field(&gx, &source, "child"),
-            Handler::field(&gx, &source, "on_key_press"),
-            Handler::field(&gx, &source, "on_key_release"),
-        )
-        .context("keyboard_area")?;
-        Ok(GuiW::new(Self { gx, child, on_key_press, on_key_release }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let child = Child::field_in(b, &source, "child").context("keyboard_area")?;
+        let on_key_press =
+            Handler::field_in(b, &source, "on_key_press").context("keyboard_area")?;
+        let on_key_release =
+            Handler::field_in(b, &source, "on_key_release").context("keyboard_area")?;
+        Ok(GuiW::new(Self {
+            gx: b.handle().clone(),
+            child,
+            on_key_press,
+            on_key_release,
+        }))
     }
 }
 

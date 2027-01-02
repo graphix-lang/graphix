@@ -1,17 +1,24 @@
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
 use compact_str::CompactString;
-use graphix_compiler::rt::{Callable, CallableId, GXHandle, Ref, reconcile};
-use graphix_compiler::{expr::ExprId, rep};
-use graphix_types::stack::{StackGuarded, ensure_sufficient};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{Callable, CallableId, GXBatch, GXHandle, Ref, keep_equal, reconcile_sync},
+};
+use graphix_types::stack::ensure_sufficient;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
-use poolshark::local::LPooled;
+use poolshark::{
+    global::{GPooled, Pool},
+    local::LPooled,
+};
 use serde_derive::{Deserialize, Serialize};
 use std::{
     future::Future,
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     pin::Pin,
+    sync::LazyLock,
 };
 
 use crate::types::{HAlignV, LengthV, PaddingV, VAlignV};
@@ -286,17 +293,22 @@ pub struct Child {
 
 impl Child {
     /// The child the widget value `v`'s field `name` refers to.
-    pub(crate) async fn field(gx: &GXHandle, v: &Value, name: &str) -> Result<Self> {
-        let r = gx.compile_field(v, name).await?;
-        Self::compile(gx, r).await.with_context(|| format!("child {name}"))
+    pub(crate) fn field_in(b: &mut GXBatch<'_>, v: &Value, name: &str) -> Result<Self> {
+        let r = b.compile_field(v, name)?;
+        Self::compile_in(b, r).with_context(|| format!("child {name}"))
     }
 
-    pub(crate) async fn compile(gx: &GXHandle, r: Ref) -> Result<Self> {
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, r: Ref) -> Result<Self> {
         let w = match r.last.as_ref() {
             None => GuiW::new(EmptyW),
-            Some(v) => compile(gx.clone(), v.clone()).await?,
+            Some(v) => compile_in(b, v.clone())?,
         };
         Ok(Self { r, w })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn compile(gx: &GXHandle, r: Ref) -> Result<Self> {
+        gx.with_batch(move |b| Self::compile_in(b, r)).await?
     }
 
     /// Take an update for the ref, recompiling only a changed value, or for
@@ -310,7 +322,8 @@ impl Child {
     ) -> Result<bool> {
         let mut changed = false;
         if id == self.r.id && self.r.last.as_ref() != Some(v) {
-            self.w = rt.block_on(compile(gx.clone(), v.clone()))?;
+            let next = v.clone();
+            self.w = rt.block_on(gx.with_batch(move |b| compile_in(b, next)))??;
             self.r.last = Some(v.clone());
             changed = true;
         }
@@ -320,8 +333,8 @@ impl Child {
 
 /// What a `Children` list holds: compiled from an element of the list's
 /// value, and taking each update for what it compiled.
-pub(crate) trait Item: Sized + Send {
-    fn compile(gx: &GXHandle, v: Value) -> impl Future<Output = Result<Self>> + Send;
+pub(crate) trait Item: Sized + Send + 'static {
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self>;
 
     /// Take an update for this item or its descendants. Returns whether
     /// the window should redraw.
@@ -335,8 +348,8 @@ pub(crate) trait Item: Sized + Send {
 }
 
 impl Item for GuiW {
-    fn compile(gx: &GXHandle, v: Value) -> impl Future<Output = Result<Self>> + Send {
-        compile(gx.clone(), v)
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self> {
+        compile_in(b, v)
     }
 
     fn update(
@@ -352,7 +365,7 @@ impl Item for GuiW {
 
 /// How a list property's value lays out its items, and what of that
 /// layout a `Children` keeps beside them.
-pub(crate) trait Shape: Default + Send + Sized {
+pub(crate) trait Shape: Default + Send + Sized + 'static {
     /// The items `v` holds, in order, and its layout.
     fn items(v: Value) -> Result<(LPooled<Vec<Value>>, Self)>;
 }
@@ -367,6 +380,9 @@ impl Shape for Flat {
     }
 }
 
+/// Pooled fresh child values passed to `with_batch` on `Children::update`.
+static FRESH_VALS: LazyLock<Pool<Vec<Value>>> = LazyLock::new(|| Pool::new(64, 4096));
+
 /// A list property: its ref, and each item beside the value it compiled
 /// from, so a new list keeps the items it still holds.
 pub(crate) struct Children<T = GuiW, S = Flat> {
@@ -377,30 +393,24 @@ pub(crate) struct Children<T = GuiW, S = Flat> {
 
 impl<T: Item, S: Shape> Children<T, S> {
     /// The list the widget value `v`'s field `name` refers to.
-    pub(crate) fn field(
-        gx: &GXHandle,
-        v: &Value,
-        name: &str,
-    ) -> impl Future<Output = Result<Self>> + Send {
-        async move {
-            let r = gx.compile_field(v, name).await?;
-            Self::compile(gx, r).await.with_context(|| format!("children {name}"))
-        }
+    pub(crate) fn field_in(b: &mut GXBatch<'_>, v: &Value, name: &str) -> Result<Self> {
+        let r = b.compile_field(v, name)?;
+        Self::compile_in(b, r).with_context(|| format!("children {name}"))
     }
 
-    pub(crate) fn compile(
-        gx: &GXHandle,
-        r: Ref,
-    ) -> impl Future<Output = Result<Self>> + Send {
-        async move {
-            let (vals, shape) = match r.last.as_ref() {
-                None => (LPooled::take(), S::default()),
-                Some(v) => S::items(v.clone())?,
-            };
-            let mut ws = Vec::new();
-            reconcile(&mut ws, vals, |v| T::compile(gx, v)).await?;
-            Ok(Self { r, ws, shape })
-        }
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, r: Ref) -> Result<Self> {
+        let (vals, shape) = match r.last.as_ref() {
+            None => (LPooled::take(), S::default()),
+            Some(v) => S::items(v.clone())?,
+        };
+        let mut ws = Vec::new();
+        reconcile_sync(&mut ws, vals, |v| T::compile_in(b, v))?;
+        Ok(Self { r, ws, shape })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn compile(gx: &GXHandle, r: Ref) -> Result<Self> {
+        gx.with_batch(move |b| Self::compile_in(b, r)).await?
     }
 
     /// Take an update for the ref or for an item. A new list keeps every
@@ -416,8 +426,42 @@ impl<T: Item, S: Shape> Children<T, S> {
     ) -> Result<bool> {
         let mut changed = false;
         if id == self.r.id && self.r.last.as_ref() != Some(v) {
-            let (vals, shape) = S::items(v.clone())?;
-            rt.block_on(reconcile(&mut self.ws, vals, |v| T::compile(gx, v)))?;
+            let (mut vals, shape) = S::items(v.clone())?;
+            let mut kept = keep_equal(
+                self.ws.iter().enumerate().map(|(i, (v, _))| (v.clone(), i)),
+                &vals,
+            );
+            let mut fresh_vals = FRESH_VALS.take();
+            for (val, at) in vals.iter().zip(kept.iter()) {
+                if at.is_none() {
+                    fresh_vals.push(val.clone());
+                }
+            }
+            let mut fresh: Option<GPooled<Vec<T>>> = if fresh_vals.is_empty() {
+                None
+            } else {
+                Some(rt.block_on(gx.with_batch(move |b| {
+                    let mut out: GPooled<Vec<T>> = GPooled::take();
+                    out.reserve(fresh_vals.len());
+                    for val in fresh_vals.drain(..) {
+                        out.push(T::compile_in(b, val)?);
+                    }
+                    Ok::<_, anyhow::Error>(out)
+                }))??)
+            };
+            let mut fresh = fresh.as_mut().map(|v| v.drain(..));
+            let mut slots: LPooled<Vec<Option<T>>> =
+                self.ws.drain(..).map(|(_, t)| Some(t)).collect();
+            self.ws.extend(vals.drain(..).zip(kept.drain(..)).map(|(val, at)| {
+                let t = match at {
+                    Some(i) => slots[i].take().expect("each kept item is used once"),
+                    None => fresh
+                        .as_mut()
+                        .and_then(|it| it.next())
+                        .expect("each fresh item has a result"),
+                };
+                (val, t)
+            }));
             self.shape = shape;
             self.r.last = Some(v.clone());
             changed = true;
@@ -644,15 +688,15 @@ pub(crate) struct Handler {
 
 impl Handler {
     /// The handler the widget value `v`'s field `name` refers to.
-    pub(crate) async fn field(gx: &GXHandle, v: &Value, name: &str) -> Result<Self> {
-        let r = gx.compile_field(v, name).await?;
-        Self::compile(gx, r).await.with_context(|| format!("handler {name}"))
+    pub(crate) fn field_in(b: &mut GXBatch<'_>, v: &Value, name: &str) -> Result<Self> {
+        let r = b.compile_field(v, name)?;
+        Self::compile_in(b, r).with_context(|| format!("handler {name}"))
     }
 
-    pub(crate) async fn compile(gx: &GXHandle, r: Ref) -> Result<Self> {
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, r: Ref) -> Result<Self> {
         let mut f = None;
         if let Some(v) = r.last.as_ref() {
-            gx.update_callable(&mut f, v).await?;
+            b.update_callable(&mut f, v)?;
         }
         Ok(Self { r, f })
     }
@@ -735,13 +779,11 @@ macro_rules! flex_widget {
         }
 
         impl $name {
-            pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-                let (p, children) = futures::try_join!(
-                    $props::compile(&gx, &source),
-                    Children::field(&gx, &source, "children"),
-                )
-                .context($label)?;
-                Ok(GuiW::new(Self { gx, p, children }))
+            pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+                let p = $props::compile_in(b, &source).context($label)?;
+                let children =
+                    Children::field_in(b, &source, "children").context($label)?;
+                Ok(GuiW::new(Self { gx: b.handle().clone(), p, children }))
             }
         }
 
@@ -794,54 +836,59 @@ flex_widget!(RowW, RowProps, "row", VAlignV, valign, Row, align_y);
 
 flex_widget!(ColumnW, ColumnProps, "column", HAlignV, halign, Column, align_x);
 
-/// Compile a widget value into a GuiW. Returns a boxed future to
-/// avoid infinite-size futures from recursive async calls.
-pub fn compile(gx: GXHandle, source: Value) -> CompileFut {
-    Box::pin(StackGuarded(async move {
+/// Compile a widget value synchronously inside a runtime batch, with
+/// stack growth for deep widget trees.
+pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+    ensure_sufficient(|| {
         let Some((s, [v])) = rep::variant(&source) else {
             bail!("invalid gui widget {source}")
         };
         let v = v.clone();
         match s.as_str() {
-            "Text" => text::TextW::compile(gx, v).await,
-            "Column" => ColumnW::compile(gx, v).await,
-            "Row" => RowW::compile(gx, v).await,
-            "Container" => container::ContainerW::compile(gx, v).await,
-            "Grid" => grid::GridW::compile(gx, v).await,
-            "Button" => button::ButtonW::compile(gx, v).await,
-            "Space" => space::SpaceW::compile(gx, v).await,
-            "TextInput" => text_input::TextInputW::compile(gx, v).await,
-            "Checkbox" => toggle::CheckboxW::compile(gx, v).await,
-            "Toggler" => toggle::TogglerW::compile(gx, v).await,
-            "Slider" => slider::SliderW::compile(gx, v).await,
-            "ProgressBar" => progress_bar::ProgressBarW::compile(gx, v).await,
-            "Scrollable" => scrollable::ScrollableW::compile(gx, v).await,
-            "HorizontalRule" => rule::HorizontalRuleW::compile(gx, v).await,
-            "VerticalRule" => rule::VerticalRuleW::compile(gx, v).await,
-            "Tooltip" => tooltip::TooltipW::compile(gx, v).await,
-            "PickList" => pick_list::PickListW::compile(gx, v).await,
-            "Stack" => stack::StackW::compile(gx, v).await,
-            "Radio" => radio::RadioW::compile(gx, v).await,
-            "VerticalSlider" => slider::VerticalSliderW::compile(gx, v).await,
-            "ComboBox" => combo_box::ComboBoxW::compile(gx, v).await,
-            "TextEditor" => text_editor::TextEditorW::compile(gx, v).await,
-            "KeyboardArea" => keyboard_area::KeyboardAreaW::compile(gx, v).await,
-            "MouseArea" => mouse_area::MouseAreaW::compile(gx, v).await,
-            "Image" => image::ImageW::compile(gx, v).await,
-            "Canvas" => canvas::CanvasW::compile(gx, v).await,
-            "ContextMenu" => context_menu::ContextMenuW::compile(gx, v).await,
-            "Chart" => chart::ChartW::compile(gx, v).await,
-            "Markdown" => markdown::MarkdownW::compile(gx, v).await,
-            "MenuBar" => menu_bar::MenuBarW::compile(gx, v).await,
-            "QrCode" => qr_code::QrCodeW::compile(gx, v).await,
-            "Table" => table::TableW::compile(gx, v).await,
-            "DataTable" => data_table::DataTableW::compile(gx, v).await,
+            "Text" => text::TextW::compile_in(b, v),
+            "Column" => ColumnW::compile_in(b, v),
+            "Row" => RowW::compile_in(b, v),
+            "Container" => container::ContainerW::compile_in(b, v),
+            "Grid" => grid::GridW::compile_in(b, v),
+            "Button" => button::ButtonW::compile_in(b, v),
+            "Space" => space::SpaceW::compile_in(b, v),
+            "TextInput" => text_input::TextInputW::compile_in(b, v),
+            "Checkbox" => toggle::CheckboxW::compile_in(b, v),
+            "Toggler" => toggle::TogglerW::compile_in(b, v),
+            "Slider" => slider::SliderW::compile_in(b, v),
+            "ProgressBar" => progress_bar::ProgressBarW::compile_in(b, v),
+            "Scrollable" => scrollable::ScrollableW::compile_in(b, v),
+            "HorizontalRule" => rule::HorizontalRuleW::compile_in(b, v),
+            "VerticalRule" => rule::VerticalRuleW::compile_in(b, v),
+            "Tooltip" => tooltip::TooltipW::compile_in(b, v),
+            "PickList" => pick_list::PickListW::compile_in(b, v),
+            "Stack" => stack::StackW::compile_in(b, v),
+            "Radio" => radio::RadioW::compile_in(b, v),
+            "VerticalSlider" => slider::VerticalSliderW::compile_in(b, v),
+            "ComboBox" => combo_box::ComboBoxW::compile_in(b, v),
+            "TextEditor" => text_editor::TextEditorW::compile_in(b, v),
+            "KeyboardArea" => keyboard_area::KeyboardAreaW::compile_in(b, v),
+            "MouseArea" => mouse_area::MouseAreaW::compile_in(b, v),
+            "Image" => image::ImageW::compile_in(b, v),
+            "Canvas" => canvas::CanvasW::compile_in(b, v),
+            "ContextMenu" => context_menu::ContextMenuW::compile_in(b, v),
+            "Chart" => chart::ChartW::compile_in(b, v),
+            "Markdown" => markdown::MarkdownW::compile_in(b, v),
+            "MenuBar" => menu_bar::MenuBarW::compile_in(b, v),
+            "QrCode" => qr_code::QrCodeW::compile_in(b, v),
+            "Table" => table::TableW::compile_in(b, v),
+            "DataTable" => data_table::DataTableW::compile_in(b, v),
             _ => bail!(
                 "invalid gui widget type `{s}({})",
                 graphix_compiler::typ::Naked(&v)
             ),
         }
-    }))
+    })
+}
+
+/// Compile a widget value into a GuiW in a single runtime batch.
+pub fn compile(gx: GXHandle, source: Value) -> CompileFut {
+    Box::pin(async move { gx.with_batch(move |b| compile_in(b, source)).await? })
 }
 
 #[cfg(test)]

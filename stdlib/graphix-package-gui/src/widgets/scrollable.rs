@@ -1,9 +1,11 @@
 use super::{Child, GuiW, GuiWidget, Handler, IcedElement, Message};
 use crate::types::{LengthV, ScrollDirectionV};
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::rt::GXHandle;
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -23,14 +25,12 @@ pub(crate) struct ScrollableW {
 }
 
 impl ScrollableW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, child, on_scroll) = try_join!(
-            Props::compile(&gx, &source),
-            Child::field(&gx, &source, "child"),
-            Handler::field(&gx, &source, "on_scroll"),
-        )
-        .context("scrollable")?;
-        Ok(GuiW::new(Self { gx, p, child, on_scroll }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("scrollable")?;
+        let child = Child::field_in(b, &source, "child").context("scrollable")?;
+        let on_scroll =
+            Handler::field_in(b, &source, "on_scroll").context("scrollable")?;
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, child, on_scroll }))
     }
 }
 
