@@ -806,10 +806,10 @@ impl<'a> GXBatch<'a> {
             v => Ok(current.replace(self.compile_callable(v.clone())?)),
         }
     }
-}
 
-impl Drop for GXBatch<'_> {
-    fn drop(&mut self) {
+    /// Count the batch in [`crate::Control::rebuilds`]. Runs before the reply
+    /// is sent, so whoever has the reply reads the new count.
+    fn finish(&mut self) {
         if self.compiled_refs {
             self.gx.mark_rebuilt();
         }
@@ -869,7 +869,9 @@ impl GXHandle {
             .send(ToGX::WithBatch {
                 rt: self.clone(),
                 f: Box::new(move |batch| {
-                    let _ = tx.send(f(batch));
+                    let r = f(batch);
+                    batch.finish();
+                    let _ = tx.send(r);
                 }),
             })
             .map_err(|_| self.stopped("runtime is shut down"))?;
