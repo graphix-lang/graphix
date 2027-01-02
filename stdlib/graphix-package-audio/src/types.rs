@@ -251,14 +251,24 @@ impl<T> CreateGate<T> {
     }
 
     /// What a bus gives while its request waits for an effect or send level: a
-    /// failed request's error stands; else bottom, since nothing controls
-    /// whatever `out` last held.
+    /// failed request's error stands (restored if `out` was bottom); else
+    /// bottom, since nothing controls whatever `out` last held.
     pub(crate) fn waiting<'a>(
         &self,
         out: &'a mut TagValue,
+        last_err: Option<&Value>,
         all_tag: Tag,
     ) -> &'a TagValue {
-        if self.is_failed() { out.ride() } else { out.set_bottom_as(all_tag) }
+        if self.is_failed() {
+            if out.tag().is_bottom()
+                && let Some(err_v) = last_err
+            {
+                return out.set(TagValue::tagged(err_v.clone(), all_tag.firing()));
+            }
+            out.ride()
+        } else {
+            out.set_bottom_as(all_tag)
+        }
     }
 
     pub(crate) fn should_try(&self, out_is_bottom: bool, input_changed: bool) -> bool {

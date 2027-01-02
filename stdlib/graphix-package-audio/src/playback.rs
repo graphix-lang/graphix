@@ -529,6 +529,7 @@ impl Player {
         self.pending_poll = None;
         self.pending_seek = None;
         self.poll_due = false;
+        self.has_emitted = false;
     }
 
     fn cancel_open(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -1137,6 +1138,7 @@ impl Apply for Player {
                 self.stop_voice(ctx, ZERO_TWEEN);
                 self.clear_level_dirty();
                 self.last_err = None;
+                self.has_emitted = true;
                 return self.out.set(TagValue::fired(Value::from(status)));
             }
             self.arm_poll(ctx);

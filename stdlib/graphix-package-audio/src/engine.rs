@@ -693,15 +693,11 @@ impl Apply for Open {
                 }
             }
             if self.create.is_failed() || self.engine.is_none() {
-                if self.create.is_failed()
-                    && self.out.tag().is_bottom()
-                    && let Some(err_v) = &self.last_err
-                {
-                    return self
-                        .out
-                        .set(TagValue::tagged(err_v.clone(), all_tag.firing()));
-                }
-                return self.create.waiting(&mut self.out, all_tag);
+                return self.create.waiting(
+                    &mut self.out,
+                    self.last_err.as_ref(),
+                    all_tag,
+                );
             }
         }
 
@@ -1072,7 +1068,11 @@ impl Apply for TrackNode {
                 return self.out.ride();
             };
             if !fx_ready || !sends_ready {
-                return self.create.waiting(&mut self.out, all_tag);
+                return self.create.waiting(
+                    &mut self.out,
+                    self.last_err.as_ref(),
+                    all_tag,
+                );
             }
             self.clear_dirty();
             self.parent = Some(parent.clone());
@@ -1403,7 +1403,11 @@ impl Apply for SendNode {
                 return self.out.ride();
             };
             if !fx_ready {
-                return self.create.waiting(&mut self.out, all_tag);
+                return self.create.waiting(
+                    &mut self.out,
+                    self.last_err.as_ref(),
+                    all_tag,
+                );
             }
             self.clear_dirty();
             self.engine = Some(eng.clone());

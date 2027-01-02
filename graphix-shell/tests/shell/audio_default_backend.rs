@@ -956,6 +956,71 @@ seq {{
         );
     }
 
+    /// A playing player that switches to a streaming pipe, then supersedes the
+    /// in-flight open with a source waiting on a bottom argument and sleeps,
+    /// stays bottom at the wake rather than fabricating `Stopped`.
+    #[test]
+    fn player_sleep_dropping_source_after_superseded_stream_stays_bottom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pipe = dir.path().join("stream.wav");
+        let c_pipe = CString::new(pipe.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `c_pipe` is a valid C string for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0, "mkfifo");
+        let prog = format!(
+            r#"
+let eng = audio::open(#backend: `Mock(u32:8000), #fade: duration:0.s, null)$;
+let dc = audio::from_pcm(#sample_rate: u32:8000, array::init(32000, |_| 1.0))$;
+let mut on_ = true;
+let mut nopan = false;
+let none: f64 = never();
+let pan = select nopan {{ false => 0.0, true => none }};
+let mut src: [audio::Source, null] = dc;
+let st = select on_ {{
+    true => audio::player(#pan, #fade: duration:0.s, eng, src),
+    false => never()
+}};
+let show = |r| select r {{ error as _ => "err", s => "[s.state]" }};
+let streaming = |s: [audio::Source, null]| select s {{ `File(_) => true, _ => false }};
+let mut asked: string = never();
+println("[asked]:[show(asked ~! st)]");
+seq {{
+    until show(live(st)) == "`Playing";
+    asked <- "playing";
+    until live(asked) == "playing";
+    src <- `File("{pipe}");
+    until streaming(live(src));
+    {{ nopan <- true; src <- dc }};
+    until live(nopan) == true;
+    on_ <- false;
+    until live(on_) == false;
+    {{ on_ <- true; nopan <- false }};
+    until live(on_) == true;
+    asked <- "awake";
+    until live(asked) == "awake";
+    src <- dc;
+    until show(live(st)) == "`Playing";
+    asked <- "restarted";
+    sys::time::timer(duration:50.ms, false);
+    sys::exit(0)
+}}
+"#,
+            pipe = escape(&pipe)
+        );
+        let ran = graphix(dir.path(), &prog, &["--no-cache"], &[]);
+        assert!(
+            ran.status.success(),
+            "graphix failed: stdout={}\nstderr={}",
+            ran.stdout,
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stdout.lines().collect::<Vec<_>>(),
+            vec!["playing:`Playing", "restarted:`Playing"],
+            "stderr={}",
+            ran.stderr
+        );
+    }
+
     /// Re-triggering an open `Default` engine, then superseding that in-flight
     /// open with a second trigger waiting on a bottom effect `&` ref, lets go of
     /// the engine: the output is bottom while the request waits, and after a
