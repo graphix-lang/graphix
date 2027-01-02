@@ -2,10 +2,9 @@ use super::{Echoes, GuiW, GuiWidget, Handler, IcedElement, Message, MessageShell
 use crate::types::{FontV, LengthV, PaddingV, TextSizeV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
 use graphix_compiler::{
     expr::ExprId,
-    rt::{GXHandle, TRef},
+    rt::{GXBatch, GXHandle, TRef},
 };
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
@@ -33,16 +32,21 @@ pub(crate) struct TextInputW {
 }
 
 impl TextInputW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, value, on_input, on_submit) = try_join!(
-            Props::compile(&gx, &source),
-            gx.compile_field(&source, "value"),
-            Handler::field(&gx, &source, "on_input"),
-            Handler::field(&gx, &source, "on_submit"),
-        )
-        .context("text_input")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("text_input")?;
+        let value = b.compile_field(&source, "value").context("text_input")?;
+        let on_input = Handler::field_in(b, &source, "on_input").context("text_input")?;
+        let on_submit =
+            Handler::field_in(b, &source, "on_submit").context("text_input")?;
         let value = TRef::new(value).context("text_input value")?;
-        Ok(GuiW::new(Self { gx, p, value, on_input, on_submit, echoes: Echoes::new() }))
+        Ok(GuiW::new(Self {
+            gx: b.handle().clone(),
+            p,
+            value,
+            on_input,
+            on_submit,
+            echoes: Echoes::new(),
+        }))
     }
 }
 

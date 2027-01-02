@@ -1,8 +1,10 @@
 use super::{StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, Ref};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, Ref},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -76,9 +78,9 @@ pub(super) struct CalendarW {
 }
 
 impl CalendarW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("calendar")?;
-        let events_ref = gx.compile_field(&v, "events").await?;
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("calendar")?;
+        let events_ref = b.compile_field(&v, "events")?;
         let mut t = Self {
             p,
             events_ref,

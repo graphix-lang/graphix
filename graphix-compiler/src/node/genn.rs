@@ -57,6 +57,12 @@ pub fn reference(ctx: &mut CompileCtx, id: BindId, typ: Type, top_id: ExprId) ->
     Ref::new(ctx, id, typ, top_id, NOP.clone())
 }
 
+/// Generate a reference node whose runtime reader is registered directly by
+/// the caller rather than deferred through `pending_refs`.
+pub(crate) fn reference_unrecorded(id: BindId, typ: Type, top_id: ExprId) -> Node {
+    Ref::new_unrecorded(id, typ, top_id, NOP.clone())
+}
+
 /// A constant `v` of the Graphix type `typ`.
 pub fn constant(v: Value, typ: Type) -> Node {
     Constant::new(v, typ, NOP.clone())

@@ -127,14 +127,236 @@ pub const STEP_KINDS: [StepKind; 12] = [
 /// default profile. A slice of the lane is metamorphic twin programs.
 pub fn gen_reactive_program(rng: &mut Rng) -> String {
     match rng.below(100) {
-        0..13 => super::twin::gen_twin_program(rng),
-        13..22 => gen_callable_ceremony(rng),
-        22..29 => super::twin::gen_queue_twin(rng),
-        29..36 => super::on_twin::gen_on_twin(rng),
-        36..43 => super::await_twin::gen_await_twin(rng),
-        43..55 => super::dyn_twin::gen_dyn_twin(rng),
+        0..11 => super::twin::gen_twin_program(rng),
+        11..19 => gen_callable_ceremony(rng),
+        19..33 => gen_callable_handler(rng),
+        33..39 => super::twin::gen_queue_twin(rng),
+        39..45 => super::on_twin::gen_on_twin(rng),
+        45..51 => super::await_twin::gen_await_twin(rng),
+        51..61 => super::dyn_twin::gen_dyn_twin(rng),
         _ => gen_reactive_stats(&GenCfg::default(), rng).0,
     }
+}
+
+/// Generate a `callable-v1` program across handler, ceremony, and twin shapes.
+pub fn gen_callable_program(rng: &mut Rng) -> String {
+    match rng.below(10) {
+        0 => gen_callable_ceremony(rng),
+        1 => {
+            let shape = super::twin::gen_twin_shape(rng);
+            super::twin::render_callable_form(&shape)
+        }
+        _ => gen_callable_handler(rng),
+    }
+}
+
+/// A callable-form program whose handler exercises embedder callback shapes
+/// (both parkable and non-parkable): `on`, `select`, `let mut`, `any`,
+/// `count`/`uniq`/`once`/`take`/`skip`/`hold`/`filter_err`,
+/// `array::map`/`find`/`fold`, `*ref <-`, standing captures with optional
+/// `schedule-v1` capture mutations, `catch`, and fallback forms.
+pub fn gen_callable_handler(rng: &mut Rng) -> String {
+    use crate::callable::CallSpec;
+
+    let mut ctx = GenCtx::new();
+    let flag = chance(rng, 0.25);
+    let mutate_captures = chance(rng, 0.6);
+    let mut m = String::from(
+        "let mut g: i64 = i64:10;\n\
+         let g_ref: &mut i64 = &mut g;\n\
+         let mut late: i64 = never();\n\
+         let late_ref: &mut i64 = &mut late;\n\
+         let mut out: i64 = i64:0;\n\
+         let out_ref: &mut i64 = &mut out;\n\
+         let dyn_cb: [fn(null) -> i64, null] = |u: null| on u { *out_ref <- out + g; out + g };\n\
+         let dyn_bot: [fn(null) -> i64, null] = |_: null| never();\n",
+    );
+    ctx.push("c".into(), I64);
+    ctx.push("g".into(), I64);
+    if flag {
+        ctx.push("b".into(), GenType::Bool);
+    }
+    ctx.no_catch = true;
+    let rand_i64 = exprs::gen_typed(&ctx, rng, &I64, 1);
+    let body = match rng.below(19) {
+        // `on` block writing outer state
+        0 => format!("on c {{ out <- out + c + g; out + ({rand_i64}) }}"),
+        // `*ref <-` (`ConnectDeref` Sirius pattern)
+        1 => format!("on c {{ *out_ref <- c + g; ({rand_i64}) + c }}"),
+        // `on` + `select` + `*ref <-`
+        2 => String::from(
+            "on c { select c % i64:3 { \
+               i64:0 => { *out_ref <- g; i64:10 }, \
+               i64:1 => { out <- out + c; i64:20 }, \
+               _ => { *out_ref <- c - g; i64:30 } \
+             } }",
+        ),
+        // `let mut` local counter (or multi-write queue)
+        3 => {
+            if chance(rng, 0.5) {
+                String::from(
+                    "{ let mut n = i64:0; on c { n <- n + i64:1 }; out <- c ~ (n + g); n }",
+                )
+            } else {
+                String::from(
+                    "{ let mut n = i64:0; n <- c; n <- c + i64:1; n <- c + i64:2; n }",
+                )
+            }
+        }
+        // `let mut` initialized to `never()`
+        4 => String::from("{ let mut m: i64 = never(); m <- c; out <- c ~ (m + g); m }"),
+        // `let mut` initialized from standing capture `g`
+        5 => String::from(
+            "{ let mut acc = g; on c { acc <- acc + c }; out <- c ~ acc; acc }",
+        ),
+        // `select` with arm state and guard reading standing capture
+        6 => String::from(
+            "select c { \
+               t@ i64:1 => count(t), \
+               n if n + g > i64:15 => count(n) + i64:100, \
+               n => { let mut k = i64:0; on n { k <- k + n }; k } \
+             }",
+        ),
+        // `any` + standing capture level
+        7 => match rng.below(3) {
+            0 => String::from("any(c, g)"),
+            1 => String::from("g + i64:1"),
+            _ => String::from("{ let v = any(c, g); out <- c ~ v; v }"),
+        },
+        // `count` / `uniq` / `once` / `take` / `skip` / `hold`
+        8 => match rng.below(6) {
+            0 => String::from("{ let n = count(c); out <- c ~ n; n }"),
+            1 => String::from("{ let u = uniq(c / i64:3); out <- u ~ u; u }"),
+            2 => String::from("{ let o = once(c); out <- o ~ o; o }"),
+            3 => String::from("{ let t = take(#n: i64:2, c); out <- t ~ t; t }"),
+            4 => String::from("{ let s = skip(#n: i64:2, c); out <- s ~ s; s }"),
+            _ => {
+                String::from("hold(#clock: c, select c { i64:1 => i64:1, _ => never() })")
+            }
+        },
+        // Combined stream pipeline
+        9 => String::from(
+            "{ let a = count(c); let b = uniq(c / i64:2); let o = once(c); \
+               let t = take(#n: i64:2, c); let s = skip(#n: i64:1, c); \
+               out <- c ~ (a + g); (a, b, o, t, s) }",
+        ),
+        // `array::map` static and growing slots
+        10 => {
+            if chance(rng, 0.5) {
+                String::from("array::map([i64:1, i64:2, i64:3], |x| count(c ~ x) + g)")
+            } else {
+                String::from(
+                    "array::map(\
+                       array::init(select c > i64:0 { true => c % i64:4 + i64:1, false => i64:1 }, |i| i), \
+                       |x| count(c ~ x)\
+                     )",
+                )
+            }
+        }
+        // `array::fold`
+        11 => String::from(
+            "array::fold([i64:1, i64:2, i64:3], i64:0, |acc, x| acc + x + count(c))",
+        ),
+        // `array::find` + `*ref <-` (Sirius pattern)
+        12 => String::from(
+            "on c { \
+               let f = opt::or_default(array::find([i64:1, i64:3, i64:7], |x| x >= c), i64:-1); \
+               *out_ref <- f + g; \
+               f \
+             }",
+        ),
+        // banking & strict sample over late capture
+        13 => {
+            if chance(rng, 0.5) {
+                String::from("c ~ late")
+            } else {
+                String::from("c ~! late")
+            }
+        }
+        // `filter_err` + `$` unwrap
+        14 => {
+            if chance(rng, 0.5) {
+                String::from(
+                    "filter_err(select c == i64:1 { true => error(`Bad), false => c })",
+                )
+            } else {
+                String::from("select c > i64:0 { true => c + g, false => null }$")
+            }
+        }
+        // `catch` (excluded by allowlist — tests non-parkable fallback)
+        15 => String::from("{ catch(e) out <- e ~ i64:-1; error(c ~ `X)? }"),
+        // Non-parkable fallback forms (`fresh`, `let rec`, `ByRef`+`Deref`, inner `Lambda`, `queue`)
+        16 => match rng.below(5) {
+            0 => String::from("fresh c { count(c) + g }"),
+            1 => String::from(
+                "{ let rec f = |n: i64| -> i64 select n { i64:0 => count(c), m => f(m - i64:1) }; f(i64:2) }",
+            ),
+            2 => String::from("{ let mut loc = c + g; let r = &mut loc; *r }"),
+            3 => String::from(
+                "{ let f = |x: i64| { let mut s = i64:0; on x { s <- s + x }; s }; f(c) }",
+            ),
+            _ => String::from("{ let mut done = i64:0; queue(#clock: done, c) }"),
+        },
+        // `press_cb`-style closure capturing dynamic `f` in a `select` arm
+        17 => match rng.below(3) {
+            0 => String::from("on c { select c { i64:99 => dyn_cb$(null), _ => g } }"),
+            1 => String::from("on c { select c { i64:1 => dyn_cb$(null), _ => g } }"),
+            _ => String::from(
+                "on c { select c { i64:1 => any(i64:1, dyn_bot$(null)), _ => g } }",
+            ),
+        },
+        // Pure expression / fast builtins over standing capture
+        _ => {
+            if flag {
+                format!(
+                    "on c {{ *out_ref <- select b {{ true => c + g, false => c - g }}; ({rand_i64}) }}"
+                )
+            } else {
+                format!(
+                    "{{ let s = \"[c]:[g]\"; out <- c ~ (str::len(s) + ({rand_i64})); (str::len(s), ({rand_i64})) }}"
+                )
+            }
+        }
+    };
+    let params = if flag { "c: i64, b: bool" } else { "c: i64" };
+    m.push_str(&format!("let handler = |{params}| {body};\n"));
+    m.push_str("let observe = (out, g)\n");
+    let pool_vals = [1i64, 2, 1, 12, 0, -3, 9, 4, 7];
+    let n_epochs = 2 + rng.below(3);
+    let epochs = (0..n_epochs)
+        .map(|i| {
+            let v = if i < 2 && chance(rng, 0.5) {
+                pool_vals[rng.below(pool_vals.len())]
+            } else {
+                rng.below(21) as i64 - 5
+            };
+            let mut args = vec![("cx0".to_string(), Lit::I64(v))];
+            if flag {
+                args.push(("cx1".to_string(), Lit::Bool(chance(rng, 0.5))));
+            }
+            args
+        })
+        .collect();
+    let spec = CallSpec { handler: "m0::handler".into(), epochs };
+    let root_body = if mutate_captures {
+        let sched_epochs = (0..1 + rng.below(3))
+            .map(|_| {
+                vec![
+                    ("in0".to_string(), Lit::I64(15 + rng.below(40) as i64)),
+                    ("in1".to_string(), Lit::I64(1 + rng.below(15) as i64)),
+                ]
+            })
+            .collect();
+        let sched = Schedule { epochs: sched_epochs, ..Schedule::default() };
+        let inner = format!(
+            "{{ *m0::g_ref <- skip(#n: i64:1, in0); *m0::late_ref <- skip(#n: i64:1, in1); m0::observe }}\n\
+             // file-v1: m0.gx\n{m}"
+        );
+        return sched.render(&spec.render(&inner));
+    } else {
+        format!("{{ let o = m0::observe; o }}\n// file-v1: m0.gx\n{m}")
+    };
+    spec.render(&root_body)
 }
 
 /// A callable-form program whose handler is a `seq` or `seqq` machine

@@ -1229,6 +1229,10 @@ impl Bind {
 }
 
 impl Bind {
+    pub(crate) fn is_machine_state(&self) -> bool {
+        self.machine_state
+    }
+
     pub(crate) fn image_decode(
         ctx: &mut ExecCtx<'_>,
         buf: &mut &[u8],
@@ -1606,6 +1610,24 @@ impl Ref {
         spec: impl Into<Arc<Expr>>,
     ) -> Node {
         Self::with_signature(ctx, id, typ, Signature::Binding, top_id, spec)
+    }
+
+    /// A reference to `id` whose reader the caller already registered directly
+    /// with the runtime (bypassing `pending_refs`). `delete` still unregisters it.
+    pub(crate) fn new_unrecorded(
+        id: BindId,
+        typ: Type,
+        top_id: ExprId,
+        spec: impl Into<Arc<Expr>>,
+    ) -> Node {
+        Node::new(Self {
+            spec: spec.into(),
+            typ,
+            id,
+            top_id,
+            resident: TagValue::phantom(),
+            signature: Signature::Binding,
+        })
     }
 
     fn with_signature(

@@ -58,6 +58,9 @@ pub enum Route {
     /// `GXHandle::compile_callable` + `Callable::call` — the embedder
     /// path every GUI/TUI handler dispatch takes.
     Dispatch,
+    /// Embedder dispatch with drop, capture mutation, revival, same-batch
+    /// compile+call, and mid-flight answered-call drop.
+    DispatchRecycle,
 }
 
 /// The result of running one program under one mode.

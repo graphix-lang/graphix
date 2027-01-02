@@ -1,9 +1,10 @@
 use super::{Child, GuiW, GuiWidget, IcedElement};
 use crate::types::{HAlignV, LengthV, PaddingV, VAlignV};
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -24,11 +25,10 @@ pub(crate) struct ContainerW {
 }
 
 impl ContainerW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, child) =
-            try_join!(Props::compile(&gx, &source), Child::field(&gx, &source, "child"),)
-                .context("container")?;
-        Ok(GuiW::new(Self { gx, p, child }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("container")?;
+        let child = Child::field_in(b, &source, "child").context("container")?;
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, child }))
     }
 }
 

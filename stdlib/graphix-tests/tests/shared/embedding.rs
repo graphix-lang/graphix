@@ -38,7 +38,10 @@ let sy = 0;
 let result = 0
 "#;
 
-async fn runtime(tx: mpsc::Sender<GPooled<Vec<GXEvent>>>) -> Result<TestCtx> {
+async fn runtime_with_reuse(
+    tx: mpsc::Sender<GPooled<Vec<GXEvent>>>,
+    callable_reuse: bool,
+) -> Result<TestCtx> {
     let tbl = AHashMap::from_iter([(
         Path::from("/test.gx"),
         VfsEntry::from(ArcStr::from(PROG)),
@@ -47,9 +50,13 @@ async fn runtime(tx: mpsc::Sender<GPooled<Vec<GXEvent>>>) -> Result<TestCtx> {
         tx,
         TEST_REGISTER,
         vec![VfsResolver::new(tbl)],
-        |_| {},
+        move |ctx| ctx.control.set_callable_reuse(callable_reuse),
     )?)
     .await
+}
+
+async fn runtime(tx: mpsc::Sender<GPooled<Vec<GXEvent>>>) -> Result<TestCtx> {
+    runtime_with_reuse(tx, true).await
 }
 
 async fn compiles(gx: &GXHandle, text: &'static str) -> Result<()> {
@@ -111,12 +118,14 @@ async fn a_callable_leaves_its_definitions_signature_alone() -> Result<()> {
     Ok(())
 }
 
-/// A dropped callable takes its arguments' stored values with it, called
-/// or not, and dropped before its call landed or after.
+/// A dropped callable frees its arguments immediately when reuse is off,
+/// and holds a single O(1) parked instance when reuse is on (freed when its
+/// defining module drops).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_callable_frees_its_arguments() -> Result<()> {
+    // Reuse off: every dropped callable frees its argument entries immediately.
     let (tx, mut rx) = mpsc::channel(1000);
-    let ctx = runtime(tx).await?;
+    let ctx = runtime_with_reuse(tx, false).await?;
     let gx = ctx.rt.clone();
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let m = gx.compile(literal!("mod test")).await?;
@@ -139,13 +148,95 @@ async fn a_dropped_callable_frees_its_arguments() -> Result<()> {
         let s1 = gx.env_stats().await?.store_len;
         if s1 != s0 {
             bail!(
-                "20 dropped callables (called: {call}, waited: {wait}) left {} store entries",
+                "reuse=false: 20 dropped callables (called: {call}, waited: {wait}) \
+                 left {} store entries",
                 s1 - s0
             );
+        }
+        let parked = gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?;
+        if parked != 0 {
+            bail!("reuse=false: expected 0 parked roots, got {parked}");
         }
     }
     drop(r);
     drop(m);
+    ctx.shutdown().await;
+    drain.abort();
+
+    // Reuse on: 20 sequential mount/drop cycles hold O(1) parked store entries
+    // (after_20 == after_1), and dropping `m` returns store_len to s0.
+    let (tx, mut rx) = mpsc::channel(1000);
+    let ctx = runtime_with_reuse(tx, true).await?;
+    let gx = ctx.rt.clone();
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    for (call, wait) in [(false, true), (true, true), (true, false)] {
+        gx.wait_idle().await?;
+        let s0 = gx.env_stats().await?.store_len;
+        let m = gx.compile(literal!("mod test")).await?;
+        let r = gx.compile_ref(find_bind_id(&m.env, "test::i")?).await?;
+        let lambda = r.last.clone().context("i has no value")?;
+        let mut after_1 = 0;
+        let mut after_2 = 0;
+        for i in 0..20 {
+            let c = gx.compile_callable(lambda.clone()).await?;
+            if call {
+                c.call(ValArray::from_iter_exact([Value::I64(i)].into_iter())).await?;
+            }
+            if wait {
+                gx.wait_idle().await?;
+            }
+            drop(c);
+            if i == 0 || i == 1 {
+                gx.wait_idle().await?;
+                let len = gx.env_stats().await?.store_len;
+                if i == 0 {
+                    after_1 = len;
+                } else {
+                    after_2 = len;
+                }
+                let parked = gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?;
+                if parked != 1 {
+                    bail!(
+                        "reuse=true: expected 1 parked root after drop {i} \
+                         (called: {call}, waited: {wait}), got {parked}"
+                    );
+                }
+            }
+        }
+        gx.wait_idle().await?;
+        let after_20 = gx.env_stats().await?.store_len;
+        if call && wait {
+            if after_20 != after_1 {
+                bail!(
+                    "reuse=true: 20 dropped callables (called: {call}, waited: {wait}) \
+                     grew store from {after_1} to {after_20}"
+                );
+            }
+        } else if after_20 != after_2 || after_2 > after_1 + 1 {
+            bail!(
+                "reuse=true: 20 dropped callables (called: {call}, waited: {wait}) \
+                 grew store across {after_1} -> {after_2} -> {after_20}"
+            );
+        }
+        let parked = gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?;
+        if parked != 1 {
+            bail!(
+                "reuse=true: expected 1 parked root after 20 drops \
+                 (called: {call}, waited: {wait}), got {parked}"
+            );
+        }
+        drop(r);
+        drop(m);
+        gx.wait_idle().await?;
+        let after_drop = gx.env_stats().await?.store_len;
+        let parked_after = gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?;
+        if after_drop != s0 || parked_after != 0 {
+            bail!(
+                "reuse=true: drop(m) (called: {call}, waited: {wait}) left \
+                 store_len={after_drop} (expected {s0}) and parked={parked_after}"
+            );
+        }
+    }
     ctx.shutdown().await;
     drain.abort();
     Ok(())

@@ -19,7 +19,6 @@ use crossterm::{
 };
 use futures::{SinkExt, StreamExt, channel::mpsc};
 use gauge::GaugeW;
-use graphix_compiler::rt::{CompExp, GXHandle, TRef, reconcile};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Scope, TagValue,
     effects::Effect,
@@ -28,6 +27,7 @@ use graphix_compiler::{
     expr::{ExprId, ModPath},
     image::{self, ImageBuf},
     rep,
+    rt::{CompExp, GXBatch, GXHandle, ReconcilePlan, Ref, TRef},
     typ::FnType,
 };
 use graphix_package::{CustomDisplay, Ended, Stop};
@@ -45,6 +45,7 @@ use netidx_core::pack::{Pack, PackError};
 use netidx_derive::{FromValue, IntoValue};
 use paragraph::ParagraphW;
 use parking_lot::Mutex;
+use poolshark::{global::GPooled, local::LPooled};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Alignment, Direction, Flex, Rect},
@@ -507,35 +508,81 @@ impl TuiW {
     }
 }
 
-type CompRes = Pin<Box<dyn Future<Output = Result<TuiW>> + Send + Sync + 'static>>;
+fn compile_list_in<T>(
+    b: &mut GXBatch<'_>,
+    v: Value,
+    out: &mut Vec<(Value, T)>,
+    mut compile: impl FnMut(&mut GXBatch<'_>, Value) -> Result<T>,
+) -> Result<()> {
+    let mut items: LPooled<Vec<Value>> = v.cast_to()?;
+    out.reserve(items.len());
+    for item in items.drain(..) {
+        let compiled = compile(b, item.clone())?;
+        out.push((item, compiled));
+    }
+    Ok(())
+}
 
-fn compile(gx: GXHandle, source: Value) -> CompRes {
-    Box::pin(StackGuarded(async move {
+async fn reconcile_batch<T, F>(
+    gx: &GXHandle,
+    old: &mut Vec<(Value, T)>,
+    items: LPooled<Vec<Value>>,
+    mut compile: F,
+) -> Result<()>
+where
+    T: Send + 'static,
+    F: FnMut(&mut GXBatch<'_>, Value) -> Result<T> + Send + 'static,
+{
+    let plan = ReconcilePlan::new(old, items);
+    if let Some(mut to_compile) = plan.fresh_pooled() {
+        let mut fresh = gx
+            .with_batch(move |b| {
+                let mut out: GPooled<Vec<T>> = GPooled::take();
+                out.reserve(to_compile.len());
+                for v in to_compile.drain(..) {
+                    out.push(compile(b, v)?);
+                }
+                Ok::<_, anyhow::Error>(out)
+            })
+            .await??;
+        plan.apply(old, fresh.drain(..));
+    } else {
+        plan.apply(old, []);
+    }
+    Ok(())
+}
+
+fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<TuiW> {
+    ensure_sufficient(|| {
         let Some((s, [v])) = rep::variant(&source) else {
             bail!("invalid widget {source}")
         };
         let v = v.clone();
         match s.as_str() {
-            "Text" => TextW::compile(gx, v).await,
-            "Paragraph" => ParagraphW::compile(gx, v).await,
-            "Block" => BlockW::compile(gx, v).await,
-            "Scrollbar" => ScrollbarW::compile(gx, v).await,
-            "Layout" => LayoutW::compile(gx, v).await,
-            "BarChart" => BarChartW::compile(gx, v).await,
-            "Chart" => ChartW::compile(gx, v).await,
-            "Sparkline" => SparklineW::compile(gx, v).await,
-            "LineGauge" => LineGaugeW::compile(gx, v).await,
-            "Calendar" => CalendarW::compile(gx, v).await,
-            "Table" => table::TableW::compile(gx, v).await,
-            "Gauge" => GaugeW::compile(gx, v).await,
-            "List" => ListW::compile(gx, v).await,
-            "Tabs" => tabs::TabsW::compile(gx, v).await,
-            "Canvas" => canvas::CanvasW::compile(gx, v).await,
-            "Overlay" => overlay::OverlayW::compile(gx, v).await,
-            "InputHandler" => InputHandlerW::compile(gx, v).await,
+            "Text" => TextW::compile_in(b, v),
+            "Paragraph" => ParagraphW::compile_in(b, v),
+            "Block" => BlockW::compile_in(b, v),
+            "Scrollbar" => ScrollbarW::compile_in(b, v),
+            "Layout" => LayoutW::compile_in(b, v),
+            "BarChart" => BarChartW::compile_in(b, v),
+            "Chart" => ChartW::compile_in(b, v),
+            "Sparkline" => SparklineW::compile_in(b, v),
+            "LineGauge" => LineGaugeW::compile_in(b, v),
+            "Calendar" => CalendarW::compile_in(b, v),
+            "Table" => table::TableW::compile_in(b, v),
+            "Gauge" => GaugeW::compile_in(b, v),
+            "List" => ListW::compile_in(b, v),
+            "Tabs" => tabs::TabsW::compile_in(b, v),
+            "Canvas" => canvas::CanvasW::compile_in(b, v),
+            "Overlay" => overlay::OverlayW::compile_in(b, v),
+            "InputHandler" => InputHandlerW::compile_in(b, v),
             s => bail!("invalid widget type `{s}({})", graphix_compiler::typ::Naked(&v)),
         }
-    }))
+    })
+}
+
+async fn compile(gx: GXHandle, source: Value) -> Result<TuiW> {
+    gx.with_batch(move |b| compile_in(b, source)).await?
 }
 
 struct EmptyW;
@@ -558,15 +605,15 @@ impl TuiWidget for EmptyW {
 /// A widget the struct field `name` refers to, rebuilt when the
 /// reference changes.
 struct ChildW {
-    r: graphix_compiler::rt::Ref,
+    r: Ref,
     w: TuiW,
 }
 
 impl ChildW {
-    async fn compile(gx: &GXHandle, v: &Value, name: &str) -> Result<Self> {
-        let r = gx.compile_field(v, name).await?;
+    fn compile_in(b: &mut GXBatch<'_>, v: &Value, name: &str) -> Result<Self> {
+        let r = b.compile_field(v, name)?;
         let w = match r.last.clone() {
-            Some(v) => compile(gx.clone(), v).await.context("child")?,
+            Some(v) => compile_in(b, v).context("child")?,
             None => TuiW::new(EmptyW),
         };
         Ok(Self { r, w })
@@ -596,12 +643,12 @@ impl ChildW {
 /// Where a widget tells the program the size its content draws in: the
 /// struct field `size`, written when the size changes.
 struct SizeReport {
-    r: Option<graphix_compiler::rt::Ref>,
+    r: Option<Ref>,
     last: Option<SizeV>,
 }
 
 impl SizeReport {
-    async fn compile(gx: &GXHandle, v: &Value) -> Result<Self> {
+    fn compile_in(b: &mut GXBatch<'_>, v: &Value) -> Result<Self> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
@@ -609,7 +656,7 @@ impl SizeReport {
         }
         let Fields { size } = v.clone().cast_to().context("size output")?;
         let mut report = Self::none();
-        report.retarget(gx, size).await?;
+        report.retarget_in(b, size)?;
         Ok(report)
     }
 
@@ -617,16 +664,25 @@ impl SizeReport {
         Self { r: None, last: None }
     }
 
+    fn bid(&self) -> Option<BindId> {
+        self.r.as_ref().map(|r| r.bid)
+    }
+
     /// Report to `size` from now on.
-    async fn retarget(&mut self, gx: &GXHandle, size: Option<BindId>) -> Result<()> {
-        if self.r.as_ref().map(|r| r.bid) != size {
+    fn retarget_in(&mut self, b: &mut GXBatch<'_>, size: Option<BindId>) -> Result<()> {
+        if self.bid() != size {
             self.r = match size {
-                Some(id) => Some(gx.compile_ref(id).await?),
+                Some(id) => Some(b.compile_ref(id)?),
                 None => None,
             };
             self.last = None;
         }
         Ok(())
+    }
+
+    fn set_ref(&mut self, r: Option<Ref>) {
+        self.r = r;
+        self.last = None;
     }
 
     fn report(&mut self, rect: Rect) -> Result<()> {
@@ -1406,12 +1462,17 @@ async fn display(
     suspend_rx: &mut mpsc::UnboundedReceiver<Suspend>,
 ) -> Result<oneshot::Sender<()>> {
     let mut screen = Screen::new(gx.clone(), &env, root_exp.id)?;
-    let mut mouse_ref: TRef<BindId> =
-        TRef::new(gx.compile_ref(get_id(&env, &["tui", "mouse"].into())?).await?)?;
-    let mut mouse: Option<TRef<bool>> = match mouse_ref.t {
-        Some(id) => Some(TRef::new(gx.compile_ref(id).await?)?),
-        None => None,
-    };
+    let mouse_id = get_id(&env, &["tui", "mouse"].into())?;
+    let (mut mouse_ref, mut mouse) = gx
+        .with_batch(move |b| {
+            let mouse_ref: TRef<BindId> = TRef::new(b.compile_ref(mouse_id)?)?;
+            let mouse: Option<TRef<bool>> = match mouse_ref.t {
+                Some(id) => Some(TRef::new(b.compile_ref(id)?)?),
+                None => None,
+            };
+            Ok::<_, anyhow::Error>((mouse_ref, mouse))
+        })
+        .await??;
     let mouse_on = |m: &Option<TRef<bool>>| m.as_ref().is_some_and(|m| m.t == Some(true));
     let mut term = Term::Live(Live::take(mouse_on(&mouse))?);
     screen.resize(SizeV::from_terminal()?)?;

@@ -1,12 +1,15 @@
 use super::{
     AlignmentV, BoundsV, LineV, MarkerV, PointV, StyleV, TuiW, TuiWidget,
-    clip::clip_line, into_borrowed_line_within, layout::ConstraintV, reconcile,
-    tag_newtype,
+    clip::clip_line, compile_list_in, into_borrowed_line_within, layout::ConstraintV,
+    reconcile_batch, tag_newtype,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use graphix_compiler::rt::{GXHandle, Ref};
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{GXBatch, GXHandle, Ref},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use poolshark::local::LPooled;
@@ -211,11 +214,11 @@ struct DatasetW {
 }
 
 impl DatasetW {
-    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
-        let p = DatasetProps::compile(gx, &v).await.context("dataset")?;
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self> {
+        let p = DatasetProps::compile_in(b, &v).context("dataset")?;
         let mut t = Self {
             p,
-            data_ref: gx.compile_field(&v, "data").await?,
+            data_ref: b.compile_field(&v, "data")?,
             data: vec![],
             line: LineData::default(),
         };
@@ -299,21 +302,24 @@ pub(super) struct ChartW {
 }
 
 impl ChartW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("chart")?;
-        let datasets_ref = gx.compile_field(&v, "datasets").await?;
-        let mut t = Self { gx, p, datasets_ref, datasets: vec![] };
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("chart")?;
+        let datasets_ref = b.compile_field(&v, "datasets")?;
+        let mut t = Self { gx: b.handle().clone(), p, datasets_ref, datasets: vec![] };
         if let Some(v) = t.datasets_ref.last.clone() {
-            t.set_datasets(v).await?;
+            compile_list_in(b, v, &mut t.datasets, DatasetW::compile_in)?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_datasets(&mut self, v: Value) -> Result<()> {
         self.datasets_ref.last = None;
-        reconcile(&mut self.datasets, v.clone().cast_to()?, |d| {
-            DatasetW::compile(&self.gx, d)
-        })
+        reconcile_batch(
+            &self.gx,
+            &mut self.datasets,
+            v.clone().cast_to()?,
+            DatasetW::compile_in,
+        )
         .await?;
         self.datasets_ref.last = Some(v);
         Ok(())

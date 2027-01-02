@@ -1843,6 +1843,17 @@ impl<'a> ExecCtx<'a> {
         r
     }
 
+    /// Enter a freshly created body that has never run or slept: preserve an
+    /// enclosing birth (`View::Birth` / `View::Step`) and downgrade
+    /// `View::Reborn` to `View::Wake`.
+    pub fn enter_fresh_body<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.event.view;
+        self.event.view = if prev.born() { prev } else { View::Wake };
+        let r = f(self);
+        self.event.view = prev;
+        r
+    }
+
     /// What the reference `cell` names: its registered place (a root and
     /// a path), else the binding at the end of its byref chain, else the
     /// cell itself; the path is empty but for a place.

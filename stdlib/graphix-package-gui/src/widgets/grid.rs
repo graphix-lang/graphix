@@ -1,9 +1,10 @@
 use super::{Children, GuiW, GuiWidget, IcedElement};
 use crate::types::{GridColumnsV, GridSizingV};
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -23,13 +24,10 @@ pub(crate) struct GridW {
 }
 
 impl GridW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, children) = try_join!(
-            Props::compile(&gx, &source),
-            Children::field(&gx, &source, "children"),
-        )
-        .context("grid")?;
-        Ok(GuiW::new(Self { gx, p, children }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("grid")?;
+        let children = Children::field_in(b, &source, "children").context("grid")?;
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, children }))
     }
 }
 

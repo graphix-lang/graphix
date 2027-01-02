@@ -1,7 +1,6 @@
 use super::{GuiW, GuiWidget, IcedElement};
 use anyhow::{Context, Result};
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use iced_widget::rule;
 use netidx::publisher::Value;
 
@@ -14,9 +13,8 @@ graphix_compiler::rt::props! {
 pub(crate) struct HorizontalRuleW(HorizontalProps);
 
 impl HorizontalRuleW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let p =
-            HorizontalProps::compile(&gx, &source).await.context("horizontal_rule")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = HorizontalProps::compile_in(b, &source).context("horizontal_rule")?;
         Ok(GuiW::new(Self(p)))
     }
 }
@@ -45,8 +43,8 @@ graphix_compiler::rt::props! {
 pub(crate) struct VerticalRuleW(VerticalProps);
 
 impl VerticalRuleW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let p = VerticalProps::compile(&gx, &source).await.context("vertical_rule")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = VerticalProps::compile_in(b, &source).context("vertical_rule")?;
         Ok(GuiW::new(Self(p)))
     }
 }

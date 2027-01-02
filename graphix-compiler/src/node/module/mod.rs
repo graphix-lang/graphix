@@ -1083,6 +1083,9 @@ impl Module {
                 ctx.part_deleted_pair(inner, outer)
             }
         }
+        if !matches!(kind, Retire::Rollback) {
+            ctx.control.note_module_retired();
+        }
         ctx.sync_var_aliases()
     }
 

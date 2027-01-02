@@ -273,6 +273,12 @@ pub trait Apply: Debug + Send + Sync + Any {
     /// run left, as a new one would hold nothing.
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {}
 
+    /// Whether a callable containing this application may be parked across
+    /// embedder drops and revived in place via `sleep` + `reborn`.
+    fn can_park(&self) -> bool {
+        false
+    }
+
     /// Emit this call site into the open JIT kernel as CLIF.
     /// `Ok(Some(cv))`: emitted. `Ok(None)`: shape not handled, and no
     /// instructions may have been emitted. `Err`: abort the kernel

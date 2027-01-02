@@ -5,9 +5,10 @@ use super::{
 use crate::types::{LengthV, StringVec};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget::{self as widget, combo_box};
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -32,15 +33,13 @@ pub(crate) struct ComboBoxW {
 }
 
 impl ComboBoxW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, on_select) = try_join!(
-            Props::compile(&gx, &source),
-            Handler::field(&gx, &source, "on_select"),
-        )
-        .context("combo_box")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("combo_box")?;
+        let on_select =
+            Handler::field_in(b, &source, "on_select").context("combo_box")?;
         let typed = String::new();
         let state = Self::state(&p, &typed);
-        Ok(GuiW::new(Self { gx, p, on_select, state, typed }))
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, on_select, state, typed }))
     }
 }
 

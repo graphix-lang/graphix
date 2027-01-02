@@ -2,9 +2,10 @@ use super::{Echoes, GuiW, GuiWidget, Handler, IcedElement, Message, MessageShell
 use crate::types::{LengthV, TextSizeV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, TRef};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, TRef},
+};
 use iced_widget as widget;
 use netidx::{protocol::valarray::ValArray, publisher::Value};
 
@@ -33,19 +34,24 @@ macro_rules! toggle_widget {
         }
 
         impl $name {
-            pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-                let (p, $state, on_toggle) = try_join!(
-                    Props::compile(&gx, &source),
-                    gx.compile_field(&source, stringify!($state)),
-                    Handler::field(&gx, &source, "on_toggle"),
-                )
-                .context($label)?;
+            pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+                let p = Props::compile_in(b, &source).context($label)?;
+                let $state =
+                    b.compile_field(&source, stringify!($state)).context($label)?;
+                let on_toggle =
+                    Handler::field_in(b, &source, "on_toggle").context($label)?;
                 let $state = TRef::new($state).context(concat!(
                     $label,
                     " ",
                     stringify!($state)
                 ))?;
-                Ok(GuiW::new(Self { gx, p, $state, on_toggle, echoes: Echoes::new() }))
+                Ok(GuiW::new(Self {
+                    gx: b.handle().clone(),
+                    p,
+                    $state,
+                    on_toggle,
+                    echoes: Echoes::new(),
+                }))
             }
         }
 

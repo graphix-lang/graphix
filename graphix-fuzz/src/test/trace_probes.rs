@@ -513,7 +513,12 @@ async fn a_cold_reference_that_loops_in_a_cycle_stalls() {
     // the loop never ends: any budget past the cold compile shows the stall
     let budget = Duration::from_secs(4);
     let o = Oracle::new(code, OracleTier::Exact, budget, None);
-    let cold = Run { mode: Mode::Jit, route: Route::InLanguage, session: Session::Cold };
+    let cold = Run {
+        mode: Mode::Jit,
+        route: Route::InLanguage,
+        session: Session::Cold,
+        callable_reuse: true,
+    };
     let stalled = o.stalled(cold, budget).await;
     assert!(
         matches!(stalled, Some(Outcome::Timeout(Containment::Deadline))),

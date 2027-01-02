@@ -1,9 +1,10 @@
 use super::{Child, GuiW, GuiWidget, IcedElement};
 use crate::types::TooltipPositionV;
 use anyhow::{Context, Result};
-use futures::try_join;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use iced_widget as widget;
 use netidx::publisher::Value;
 
@@ -22,14 +23,11 @@ pub(crate) struct TooltipW {
 }
 
 impl TooltipW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, child, tip) = try_join!(
-            Props::compile(&gx, &source),
-            Child::field(&gx, &source, "child"),
-            Child::field(&gx, &source, "tip"),
-        )
-        .context("tooltip")?;
-        Ok(GuiW::new(Self { gx, p, child, tip }))
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("tooltip")?;
+        let child = Child::field_in(b, &source, "child").context("tooltip")?;
+        let tip = Child::field_in(b, &source, "tip").context("tooltip")?;
+        Ok(GuiW::new(Self { gx: b.handle().clone(), p, child, tip }))
     }
 }
 

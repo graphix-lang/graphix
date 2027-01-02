@@ -509,6 +509,8 @@ pub trait EvalCached: Debug + Default + Send + Sync + ImageState + 'static {
     const EQ_ARG: Option<usize> = None;
     /// See `graphix_compiler::BuiltIn::BUILT`.
     const BUILT: Option<Built> = None;
+    /// See `graphix_compiler::Apply::can_park`.
+    const CAN_PARK: bool = false;
 
     fn init(
         _ctx: &mut CompileCtx,
@@ -714,7 +716,12 @@ impl<T: EvalCached> Apply for CachedArgs<T> {
     }
 
     fn reborn(&mut self, _ctx: &mut ExecCtx<'_>) {
-        self.cached.evaluated = Evaluated(false);
+        self.cached.clear();
+        self.last_result = TagValue::phantom();
+    }
+
+    fn can_park(&self) -> bool {
+        T::CAN_PARK
     }
 }
 
@@ -723,6 +730,8 @@ pub trait EvalCachedAsync: Debug + Default + Send + Sync + ImageState + 'static 
 
     /// See `graphix_compiler::BuiltIn::BUILT`.
     const BUILT: Option<Built> = None;
+    /// See `graphix_compiler::Apply::can_park`.
+    const CAN_PARK: bool = false;
 
     const CALLS: Calls = Calls::Fifo;
 

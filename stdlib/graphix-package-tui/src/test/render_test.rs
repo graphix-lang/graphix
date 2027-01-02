@@ -562,3 +562,224 @@ let result = paragraph(#wrap: &true, #trim: &trim, #scroll: &{x: 0, y}, &lines)
     h.drain().await?;
     h.assert_lines(&[])
 }
+
+#[tokio::test]
+async fn nested_tree_compiles_in_a_single_batch() -> Result<()> {
+    use crate::testing::DEFAULT_REGISTER;
+    use graphix_package_core::testing::Fixture;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (f, value) = Fixture::new(
+        r#"
+use tui::{
+  Size, line,
+  barchart::{bar, bar_chart, bar_group},
+  block::block,
+  calendar::{calendar, date},
+  canvas::canvas,
+  chart::{axis, chart, dataset},
+  gauge::gauge,
+  layout::{child, layout},
+  line_gauge::line_gauge,
+  list::list,
+  overlay::{layer, overlay},
+  paragraph::paragraph,
+  scrollbar::scrollbar,
+  sparkline::sparkline,
+  table::{cell, row, table},
+  tabs::tabs,
+  text::text,
+};
+let mut s1: Size = never();
+let mut s2: Size = never();
+let mut s3: Size = never();
+let mut s4: Size = never();
+let mut s5: Size = never();
+let r1 = row([cell(line("r1"))]);
+let r2 = row([cell(line("r2"))]);
+let shape = `Line({color: `Red, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0});
+let body = tabs(#size: &mut s4, &[
+  (line("A"), table(&[&r1, &r2])),
+  (line("B"), bar_chart(&[bar_group([bar(&1), bar(&2)])])),
+  (line("C"), chart(
+    #x_axis: &axis({min: 0.0, max: 1.0}),
+    #y_axis: &axis({min: 0.0, max: 1.0}),
+    &[dataset(&[(0.0, 0.0), (1.0, 1.0)])]
+  )),
+  (line("D"), canvas(
+    #x_bounds: &{min: 0.0, max: 1.0},
+    #y_bounds: &{min: 0.0, max: 1.0},
+    &[&shape]
+  )),
+  (line("E"), list(&[line("l1"), line("l2")])),
+  (line("F"), paragraph(&"para")),
+  (line("G"), gauge(&0.5)),
+  (line("H"), line_gauge(&0.5)),
+  (line("I"), sparkline(&[1.0, 2.0])),
+  (line("J"), calendar(&date(2024, 5, 15))),
+]);
+let base = layout(&[
+  child(#constraint: `Length(1), #size: &mut s1, text(&"hdr")),
+  child(#constraint: `Fill(1), block(#size: &mut s2, &scrollbar(#size: &mut s3, &body))),
+]);
+let result = overlay(#layers: &[layer(#size: &mut s5, text(&"pop"))], base)
+"#,
+        DEFAULT_REGISTER,
+        |_| {},
+    )
+    .await?;
+
+    let before = f.gx.control().rebuilds();
+    let mut w = crate::compile(f.gx.clone(), value).await?;
+    let after = f.gx.control().rebuilds();
+    assert_eq!(after - before, 1, "whole widget tree must compile in one batch");
+
+    let mut term = Terminal::new(TestBackend::new(40, 12))?;
+    let mut draw_err = None;
+    term.draw(|frame| {
+        if let Err(e) = w.draw(frame, frame.area()) {
+            draw_err = Some(e);
+        }
+    })?;
+    if let Some(e) = draw_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn layout_reconcile_batches_retargets() -> Result<()> {
+    use crate::testing::DEFAULT_REGISTER;
+    use graphix_package_core::testing::Fixture;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (mut f, value) = Fixture::new(
+        r#"
+use tui::{Size, layout::{child, layout}, text::text};
+let mut s1: Size = never();
+let mut s2: Size = never();
+let mut s3: Size = never();
+let mut s4: Size = never();
+let r1 = &mut s1;
+let r2 = &mut s2;
+let r3 = &mut s3;
+let r4 = &mut s4;
+let a = text(&"A");
+let b = text(&"B");
+let c = text(&"C");
+let mut mode = 0;
+let set_mode = |m: i64| { mode <- m; null };
+let c0 = [
+  child(#constraint: `Length(2), #size: r1, a),
+  child(#constraint: `Fill(1), #size: r2, b),
+];
+let c1 = [
+  child(#constraint: `Length(3), #size: r1, a),
+  child(#constraint: `Fill(1), #size: r2, b),
+];
+let c2 = [
+  child(#constraint: `Length(2), #size: r3, a),
+  child(#constraint: `Length(2), b),
+  child(#constraint: `Fill(1), #size: r4, c),
+];
+let children = select mode { 0 => c0, 1 => c1, _ => c2 };
+let result = layout(#direction: &`Vertical, &children)
+"#,
+        DEFAULT_REGISTER,
+        |_| {},
+    )
+    .await?;
+
+    let mut screen = crate::Screen::new(f.gx.clone(), &f.compiled.env, f.result_id())?;
+    screen.update(f.result_id(), value).await?;
+    f.watch("test::s1").await?;
+    f.watch("test::s2").await?;
+    f.watch("test::s3").await?;
+    f.watch("test::s4").await?;
+    let set_mode = f.compile_named_callable("test::set_mode").await?;
+
+    let mut term = Terminal::new(TestBackend::new(10, 8))?;
+    let draw =
+        |term: &mut Terminal<TestBackend>, screen: &mut crate::Screen| -> Result<()> {
+            let mut draw_err = None;
+            term.draw(|frame| {
+                if let Err(e) = screen.draw(frame) {
+                    draw_err = Some(e);
+                }
+            })?;
+            match draw_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+    async fn drain(f: &mut Fixture, screen: &mut crate::Screen) -> Result<()> {
+        let Fixture { gx, rx, watches, .. } = f;
+        graphix_package_core::testing::drain_idle(gx, rx, async |id, v| {
+            watches.note(id, &v);
+            screen.update(id, v).await?;
+            Ok(true)
+        })
+        .await?;
+        Ok(())
+    }
+
+    draw(&mut term, &mut screen)?;
+    drain(&mut f, &mut screen).await?;
+    assert_eq!(f.watches.get("test::s1"), Some(&crate::SizeV::new(10, 2).into()));
+    assert_eq!(f.watches.get("test::s2"), Some(&crate::SizeV::new(10, 6).into()));
+
+    let before = f.gx.control().rebuilds();
+    f.gx.call(set_mode, ValArray::from_iter([Value::I64(1)]))?;
+    drain(&mut f, &mut screen).await?;
+    assert_eq!(f.gx.control().rebuilds() - before, 0);
+    draw(&mut term, &mut screen)?;
+    drain(&mut f, &mut screen).await?;
+    assert_eq!(f.watches.get("test::s1"), Some(&crate::SizeV::new(10, 3).into()));
+    assert_eq!(f.watches.get("test::s2"), Some(&crate::SizeV::new(10, 5).into()));
+
+    let before = f.gx.control().rebuilds();
+    f.gx.call(set_mode, ValArray::from_iter([Value::I64(2)]))?;
+    drain(&mut f, &mut screen).await?;
+    assert_eq!(f.gx.control().rebuilds() - before, 1);
+    draw(&mut term, &mut screen)?;
+    drain(&mut f, &mut screen).await?;
+    assert_eq!(f.watches.get("test::s3"), Some(&crate::SizeV::new(10, 2).into()));
+    assert_eq!(f.watches.get("test::s4"), Some(&crate::SizeV::new(10, 4).into()));
+    assert_eq!(f.watches.get("test::s2"), Some(&crate::SizeV::new(10, 5).into()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconcile_batch_preserves_old_items_on_error_and_recovers() -> Result<()> {
+    use crate::testing::DEFAULT_REGISTER;
+    use graphix_package_core::testing::Fixture;
+
+    let (f, _) = Fixture::new(
+        r#"use tui::text::text; let result = text(&"ok")"#,
+        DEFAULT_REGISTER,
+        |_| {},
+    )
+    .await?;
+
+    let mut items = vec![(Value::I64(1), 10usize), (Value::I64(2), 20usize)];
+    let bad: poolshark::local::LPooled<Vec<Value>> =
+        [Value::I64(1), Value::I64(99)].into_iter().collect();
+    let err = crate::reconcile_batch(&f.gx, &mut items, bad, |_b, v| match v {
+        Value::I64(99) => anyhow::bail!("boom"),
+        Value::I64(n) => Ok(n as usize * 10),
+        _ => unreachable!(),
+    })
+    .await;
+    assert!(err.is_err());
+    assert_eq!(items, vec![(Value::I64(1), 10), (Value::I64(2), 20)]);
+
+    let good: poolshark::local::LPooled<Vec<Value>> =
+        [Value::I64(2), Value::I64(3)].into_iter().collect();
+    crate::reconcile_batch(&f.gx, &mut items, good, |_b, v| match v {
+        Value::I64(n) => Ok(n as usize * 10),
+        _ => unreachable!(),
+    })
+    .await?;
+    assert_eq!(items, vec![(Value::I64(2), 20), (Value::I64(3), 30)]);
+    Ok(())
+}

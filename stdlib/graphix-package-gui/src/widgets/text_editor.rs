@@ -2,10 +2,9 @@ use super::{Echoes, GuiW, GuiWidget, Handler, IcedElement, Message, MessageShell
 use crate::types::{FontV, PaddingV, TextSizeV};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
-use futures::try_join;
 use graphix_compiler::{
     expr::ExprId,
-    rt::{GXHandle, TRef},
+    rt::{GXBatch, GXHandle, TRef},
 };
 use iced_core::text::editor::{Cursor, Position};
 use iced_widget::{self as widget, text_editor};
@@ -36,17 +35,14 @@ pub(crate) struct TextEditorW {
 }
 
 impl TextEditorW {
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
-        let (p, content, on_edit) = try_join!(
-            Props::compile(&gx, &source),
-            gx.compile_field(&source, "content"),
-            Handler::field(&gx, &source, "on_edit"),
-        )
-        .context("text_editor")?;
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
+        let p = Props::compile_in(b, &source).context("text_editor")?;
+        let content = b.compile_field(&source, "content").context("text_editor")?;
+        let on_edit = Handler::field_in(b, &source, "on_edit").context("text_editor")?;
         let content = TRef::new(content).context("text_editor content")?;
         let editor = text_editor::Content::with_text(content.t.as_deref().unwrap_or(""));
         Ok(GuiW::new(Self {
-            gx,
+            gx: b.handle().clone(),
             p,
             content,
             on_edit,

@@ -5,8 +5,11 @@ use super::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use graphix_compiler::rt::GXHandle;
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{
+    expr::ExprId,
+    rep,
+    rt::{GXBatch, GXHandle},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -105,11 +108,11 @@ pub(super) struct BlockW {
 }
 
 impl BlockW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("block")?;
-        let child = ChildW::compile(&gx, &v, "child").await.context("block")?;
-        let size = SizeReport::compile(&gx, &v).await?;
-        Ok(TuiW::new(Self { gx, p, child, size }))
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("block")?;
+        let child = ChildW::compile_in(b, &v, "child").context("block")?;
+        let size = SizeReport::compile_in(b, &v)?;
+        Ok(TuiW::new(Self { gx: b.handle().clone(), p, child, size }))
     }
 }
 

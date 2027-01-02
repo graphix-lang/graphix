@@ -1214,6 +1214,10 @@ impl Apply for BuiltInLambda {
     fn reborn(&mut self, ctx: &mut ExecCtx<'_>) {
         self.apply.reborn(ctx);
     }
+
+    fn can_park(&self) -> bool {
+        self.apply.can_park()
+    }
 }
 
 /// Do `a` and `b` list the same parameters, kind for kind?

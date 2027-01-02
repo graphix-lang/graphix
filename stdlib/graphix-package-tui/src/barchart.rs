@@ -1,13 +1,15 @@
 use super::{
-    DirectionV, LineV, StyleV, TuiW, TuiWidget, into_borrowed_line,
-    into_borrowed_line_within, reconcile,
+    DirectionV, LineV, StyleV, TuiW, TuiWidget, compile_list_in, into_borrowed_line,
+    into_borrowed_line_within, reconcile_batch,
     validate::{Dim, Index},
 };
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::{GXHandle, Ref};
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -55,7 +57,7 @@ struct BarGroupW {
 }
 
 impl BarGroupW {
-    async fn compile(gx: &GXHandle, v: Value) -> Result<Self> {
+    fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<Self> {
         #[derive(FromValue)]
         #[value(shape = "graphix_compiler::rep::GraphixShape")]
         struct Fields {
@@ -64,10 +66,7 @@ impl BarGroupW {
         }
         let Fields { bars: bars_v, label } = v.cast_to().context("bargroup fields")?;
         let mut bars = Vec::new();
-        reconcile(&mut bars, bars_v.cast_to()?, |b| async move {
-            BarProps::compile(gx, &b).await
-        })
-        .await?;
+        compile_list_in(b, bars_v, &mut bars, |b, bar| BarProps::compile_in(b, &bar))?;
         Ok(Self { label, bars })
     }
 }
@@ -111,21 +110,24 @@ pub(super) struct BarChartW {
 }
 
 impl BarChartW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("bar_chart")?;
-        let data_ref = gx.compile_field(&v, "data").await?;
-        let mut t = Self { gx, p, data_ref, data: vec![] };
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("bar_chart")?;
+        let data_ref = b.compile_field(&v, "data")?;
+        let mut t = Self { gx: b.handle().clone(), p, data_ref, data: vec![] };
         if let Some(v) = t.data_ref.last.clone() {
-            t.set_data(v).await?;
+            compile_list_in(b, v, &mut t.data, BarGroupW::compile_in)?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_data(&mut self, v: Value) -> Result<()> {
         self.data_ref.last = None;
-        reconcile(&mut self.data, v.clone().cast_to()?, |g| {
-            BarGroupW::compile(&self.gx, g)
-        })
+        reconcile_batch(
+            &self.gx,
+            &mut self.data,
+            v.clone().cast_to()?,
+            BarGroupW::compile_in,
+        )
         .await?;
         self.data_ref.last = Some(v);
         Ok(())

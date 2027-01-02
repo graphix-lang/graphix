@@ -873,6 +873,7 @@ async fn run_repl(
             Some((trace::MAX_EVENTS, trace::MAX_CYCLES))
         },
         activations: Some(ACTIVATION_BUDGET),
+        ..Limits::default()
     };
     let flags = if check_only {
         mode.flags() | CFlag::ReplaceImports | CFlag::CheckOnly
@@ -1170,7 +1171,8 @@ fn compare_pair(
 pub async fn count_fused(sess: &ReplSession, timeout: Duration) -> Result<u64, String> {
     let (tx, mut rx) = mpsc::channel(64);
     let registration = registration_image_source().await;
-    let limits = Limits { trace: None, activations: Some(ACTIVATION_BUDGET) };
+    let limits =
+        Limits { trace: None, activations: Some(ACTIVATION_BUDGET), ..Limits::default() };
     let flags = Mode::Jit.flags() | CFlag::ReplaceImports;
     let cfg = runtime_config(vec![], Mode::Jit, registration, limits, tx, |_| {})
         .map_err(|e| format!("repl fusecheck config: {e:#}"))?

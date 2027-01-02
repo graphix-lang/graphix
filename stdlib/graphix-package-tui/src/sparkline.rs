@@ -3,8 +3,7 @@ use super::{StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
-use graphix_compiler::rt::GXHandle;
-use graphix_compiler::{expr::ExprId, rep};
+use graphix_compiler::{expr::ExprId, rep, rt::GXBatch};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -78,8 +77,8 @@ graphix_compiler::rt::props! {
 pub(super) struct SparklineW(Props);
 
 impl SparklineW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        Ok(TuiW::new(Self(Props::compile(&gx, &v).await.context("sparkline")?)))
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        Ok(TuiW::new(Self(Props::compile_in(b, &v).context("sparkline")?)))
     }
 }
 

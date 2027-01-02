@@ -1,5 +1,6 @@
 use crate::eval_pool::{EvalPool, WorkerStart};
 use enumflags2::bitflags;
+use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use std::{
     cell::Cell,
@@ -452,6 +453,18 @@ pub struct Control {
     lives: triomphe::Arc<crate::reference::Lives>,
     /// Live `Saved` rollback snapshots holding cloned compiler registries.
     saved_snapshots: AtomicUsize,
+    /// Whether dropped embedder callables are parked for reuse.
+    callable_reuse: AtomicBool,
+    /// Whether any parked callables are currently held by the runtime.
+    has_parked: AtomicBool,
+    /// Set when a module retires while callables are parked.
+    module_retired: AtomicBool,
+    /// Set when `dead_lambdas` is non-empty, avoiding mutex acquisition on the
+    /// hot path when nothing died.
+    dead_lambdas_pending: AtomicBool,
+    /// Definitions deleted while callables are parked, drained by the runtime
+    /// to evict parked callables referencing them.
+    dead_lambdas: Mutex<Vec<crate::LambdaId>>,
 }
 
 /// How a runtime forks the independent subtrees of a cycle
@@ -517,6 +530,25 @@ impl PruneMode {
     }
 }
 
+/// `GRAPHIX_CALLABLE_REUSE` (`0`/`off`/`false` or `1`/`on`/`true`), else `true`.
+fn default_callable_reuse() -> bool {
+    static REUSE: LazyLock<bool> = LazyLock::new(|| {
+        env_mode(
+            "GRAPHIX_CALLABLE_REUSE",
+            &[
+                ("0", false),
+                ("off", false),
+                ("false", false),
+                ("1", true),
+                ("on", true),
+                ("true", true),
+            ],
+            true,
+        )
+    });
+    *REUSE
+}
+
 impl Default for Control {
     fn default() -> Self {
         Self::new()
@@ -553,6 +585,11 @@ impl Control {
             live_parts: AtomicUsize::new(0),
             lives: triomphe::Arc::default(),
             saved_snapshots: AtomicUsize::new(0),
+            callable_reuse: AtomicBool::new(default_callable_reuse()),
+            has_parked: AtomicBool::new(false),
+            module_retired: AtomicBool::new(false),
+            dead_lambdas_pending: AtomicBool::new(false),
+            dead_lambdas: Mutex::new(Vec::new()),
         }
     }
 
@@ -650,6 +687,48 @@ impl Control {
 
     pub fn set_prune_mode(&self, mode: PruneMode) {
         self.prune.store(mode as u8, Ordering::Relaxed)
+    }
+
+    pub fn callable_reuse(&self) -> bool {
+        self.callable_reuse.load(Ordering::Relaxed)
+    }
+
+    pub fn set_callable_reuse(&self, on: bool) {
+        self.callable_reuse.store(on, Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn set_has_parked(&self, on: bool) {
+        self.has_parked.store(on, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn note_dead_lambda(&self, id: crate::LambdaId) {
+        if self.has_parked.load(Ordering::Relaxed) {
+            self.dead_lambdas.lock().push(id);
+            self.dead_lambdas_pending.store(true, Ordering::Release);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn note_module_retired(&self) {
+        if self.has_parked.load(Ordering::Relaxed) {
+            self.module_retired.store(true, Ordering::Release);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn take_dead_lambdas(&self, out: &mut Vec<crate::LambdaId>) {
+        if self.dead_lambdas_pending.load(Ordering::Acquire) {
+            let mut g = self.dead_lambdas.lock();
+            self.dead_lambdas_pending.store(false, Ordering::Relaxed);
+            out.append(&mut *g);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn take_module_retired(&self) -> bool {
+        self.module_retired.swap(false, Ordering::Acquire)
     }
 
     /// Count a boundary walked, or skipped.

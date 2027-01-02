@@ -298,6 +298,7 @@ fn runs_subjects_in_process(cmd: &str) -> bool {
             | "repl-check"
             | "gen-check"
             | "reactive-check"
+            | "callable-soak"
             | "regress"
             | "fusecheck"
             | "check"
@@ -618,6 +619,52 @@ async fn cmd_reactive_check(args: &[String]) {
     for (count, msg) in buckets.iter().take(15) {
         println!("  {count:>4}  {msg}");
     }
+}
+
+async fn cmd_callable_soak(args: &[String]) -> ExitCode {
+    let (n, seed) = parse_count_seed_flags(args, 600, 1);
+    let progs: Vec<String> = {
+        let mut rng = graphix_fuzz::mutate::Rng::new(seed);
+        (0..n)
+            .map(|_| graphix_fuzz::generate::reactive::gen_callable_program(&mut rng))
+            .collect()
+    };
+    let par =
+        std::thread::available_parallelism().map(|p| (p.get()).clamp(2, 8)).unwrap_or(4);
+    let (mut ran, mut refused, mut other, mut harness, mut diverged) = (0, 0, 0, 0, 0);
+    let per = timeout();
+    let job = |i: usize| {
+        let p = progs[i].clone();
+        async move { graphix_fuzz::check_outcome(&p, per).await }
+    };
+    graphix_fuzz::windowed(n, par, job, |i, res| {
+        let out = res.expect("worker panicked under abort-on-panic hook");
+        match out {
+            graphix_fuzz::CheckOutcome::Agree(r) => match r.verdict {
+                Verdict::Ran => ran += 1,
+                Verdict::Rejected => refused += 1,
+                Verdict::Contained | Verdict::Excluded | Verdict::Unsure => other += 1,
+            },
+            graphix_fuzz::CheckOutcome::Harness(e) => {
+                harness += 1;
+                eprintln!("HARNESS #{i}: {e}");
+            }
+            graphix_fuzz::CheckOutcome::Diverge(d) => {
+                diverged += 1;
+                let (la, lb) = d.pair.labels();
+                println!("DIVERGENCE #{i} ({:?}) — {}", d.pair, d.bisect());
+                println!("  {la}: {}", render(&d.reference));
+                println!("  {lb}: {}", render(&d.tested));
+                println!("  program:\n{}", progs[i]);
+            }
+        }
+    })
+    .await;
+    println!(
+        "callable-soak: seed={seed} total={n} ran={ran} refused={refused} \
+         other={other} harness={harness} diverged={diverged}"
+    );
+    if diverged > 0 || harness > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 async fn cmd_selfcheck(args: &[String]) -> ExitCode {
@@ -1017,6 +1064,7 @@ async fn main() -> Result<ExitCode> {
             cmd_reactive_check(&args).await;
             Ok(ExitCode::SUCCESS)
         }
+        Some("callable-soak") => Ok(cmd_callable_soak(&args).await),
         Some("selfcheck") => Ok(cmd_selfcheck(&args).await),
         // Hidden workers. The verdict rides a file the parent names,
         // never stdout or the exit status: the program under test can
@@ -1126,7 +1174,7 @@ async fn main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some("run-one") => {
-            let run = args.get(4..7).map(|a| a.join(" ")).unwrap_or_default();
+            let run = args.get(4..).map(|a| a.join(" ")).unwrap_or_default();
             let code = read_stdin()?;
             let budget = parent_budget(&args, campaign_timeout);
             let o = graphix_fuzz::run_named(code.trim(), &run, budget).await?;
@@ -1208,6 +1256,7 @@ async fn main() -> Result<ExitCode> {
              graphix-fuzz <fuzz|generate> [iters] [seed] [--reactive]  |  \
              graphix-fuzz <gen|gen-check> [n] [seed] [--reactive]  |  \
              graphix-fuzz reactive-check [n] [seed]  |  \
+             graphix-fuzz callable-soak [n] [seed]  |  \
              graphix-fuzz typemorph-scan [n] [seed]  |  \
              graphix-fuzz repl-check [n] [seed]  |  \
              graphix-fuzz image-fuzz [--iterations N] [--seed S]  |  \

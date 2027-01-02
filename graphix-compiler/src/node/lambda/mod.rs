@@ -510,12 +510,14 @@ impl Update for Lambda {
             };
             if !held {
                 ctx.lambda_defs.remove(&def.id);
+                ctx.control.note_dead_lambda(def.id);
             }
             let mut released: SmallVec<[LambdaId; 4]> = SmallVec::new();
             if !nested {
                 let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
                 BodyShared::release_held(share, &mut seen, &mut |id| {
                     ctx.lambda_defs.remove(&id);
+                    ctx.control.note_dead_lambda(id);
                     released.push(id);
                 });
             }

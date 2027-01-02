@@ -1,10 +1,14 @@
 use super::{
-    BoundsV, ColorV, LineV, MarkerV, PointV, TuiW, TuiWidget, clip::clip_line, reconcile,
+    BoundsV, ColorV, LineV, MarkerV, PointV, TuiW, TuiWidget, clip::clip_line,
+    compile_list_in, reconcile_batch,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use graphix_compiler::rt::{GXHandle, Ref, TRef};
-use graphix_compiler::{BindId, expr::ExprId};
+use graphix_compiler::{
+    BindId,
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref, TRef},
+};
 use netidx::publisher::{FromValue, Value};
 use netidx_derive::FromValue;
 use ratatui::{
@@ -177,22 +181,28 @@ pub(super) struct CanvasW {
 }
 
 impl CanvasW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("canvas")?;
-        let shapes_ref = gx.compile_field(&v, "shapes").await?;
-        let mut t = Self { gx, p, shapes_ref, shapes: Vec::new() };
+    fn compile_shape(b: &mut GXBatch<'_>, id: Value) -> Result<TRef<ShapeV>> {
+        TRef::new(b.compile_ref(id.cast_to::<BindId>()?)?)
+    }
+
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("canvas")?;
+        let shapes_ref = b.compile_field(&v, "shapes")?;
+        let mut t = Self { gx: b.handle().clone(), p, shapes_ref, shapes: Vec::new() };
         if let Some(v) = t.shapes_ref.last.clone() {
-            t.set_shapes(v).await?;
+            compile_list_in(b, v, &mut t.shapes, Self::compile_shape)?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_shapes(&mut self, v: Value) -> Result<()> {
         self.shapes_ref.last = None;
-        reconcile(&mut self.shapes, v.clone().cast_to()?, |id| {
-            let gx = self.gx.clone();
-            async move { TRef::new(gx.compile_ref(id.cast_to::<BindId>()?).await?) }
-        })
+        reconcile_batch(
+            &self.gx,
+            &mut self.shapes,
+            v.clone().cast_to()?,
+            Self::compile_shape,
+        )
         .await?;
         self.shapes_ref.last = Some(v);
         Ok(())

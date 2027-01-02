@@ -5,8 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -35,8 +34,8 @@ pub(super) struct ListW {
 }
 
 impl ListW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("list")?;
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("list")?;
         Ok(TuiW::new(Self { p, state: ListState::default() }))
     }
 }

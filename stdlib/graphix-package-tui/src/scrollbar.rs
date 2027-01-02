@@ -3,8 +3,10 @@ use super::{ChildW, SizeReport, StyleV, TuiW, TuiWidget, validate::ScrollCount};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{
+    expr::ExprId,
+    rt::{GXBatch, GXHandle},
+};
 use netidx::publisher::Value;
 use ratatui::{
     Frame,
@@ -45,11 +47,11 @@ pub(super) struct ScrollbarW {
 }
 
 impl ScrollbarW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("scrollbar")?;
-        let child = ChildW::compile(&gx, &v, "child").await.context("scrollbar")?;
-        let size = SizeReport::compile(&gx, &v).await?;
-        Ok(TuiW::new(Self { gx, p, child, size }))
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("scrollbar")?;
+        let child = ChildW::compile_in(b, &v, "child").context("scrollbar")?;
+        let size = SizeReport::compile_in(b, &v)?;
+        Ok(TuiW::new(Self { gx: b.handle().clone(), p, child, size }))
     }
 }
 

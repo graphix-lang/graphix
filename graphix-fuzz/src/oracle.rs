@@ -8,8 +8,8 @@ use crate::{
     persistent::{PersistentPool, check_contamination, cleanup_check},
     subject::{
         CheckOnly, NoImage, RunOpts, Session, SessionImage, Subject, check_only,
-        check_only_with, cold_warm, cold_warm_sessions, restorable, run_program_routed,
-        run_session, run_subject, sessions_enabled, sessions_sampled,
+        check_only_with, cold_warm, cold_warm_sessions, restorable, run_session,
+        run_subject, sessions_enabled, sessions_sampled,
     },
     tm::tm_error_head,
     worker::{ACTIVATION_BUDGET, self_cpu},
@@ -104,6 +104,9 @@ pub enum Pair {
     /// Deleting a loaded program left compiler/runtime state growing
     /// monotonically across repeated load → run → delete cycles under `Mode`.
     Cleanup(Mode),
+    /// Embedder callable recycle with reuse off (`reference`) vs on (`tested`)
+    /// under `Mode`.
+    CallableReuse(Mode),
     /// A multi-input REPL session (`// repl-v1:`) diverged across check,
     /// interp, jit, or forced-par.
     Repl,
@@ -114,6 +117,7 @@ fn session_label(mode: Mode, route: Route, session: Session) -> CompactString {
     let route = match route {
         Route::InLanguage => "",
         Route::Dispatch => "/dispatch",
+        Route::DispatchRecycle => "/recycle",
     };
     format_compact!("{}{route}/{}", mode_label(mode), session.name())
 }
@@ -221,6 +225,12 @@ impl Divergence {
             }
             (Pair::Warm(Mode::Jit | Mode::JitPar, _), _) => {
                 "image bug: the restored program differs from the cold one (jit)"
+            }
+            (Pair::CallableReuse(Mode::Interp | Mode::Par | Mode::Unpruned), _) => {
+                "callable reuse bug (revived callable != freshly compiled callable, interp)"
+            }
+            (Pair::CallableReuse(Mode::Jit | Mode::JitPar), _) => {
+                "callable reuse bug (revived callable != freshly compiled callable, jit)"
             }
             (Pair::Repl, _) => {
                 "REPL session bug (multi-input check/interp/jit/par divergence)"
@@ -480,12 +490,17 @@ pub struct Run {
     pub(crate) mode: Mode,
     pub(crate) route: Route,
     pub(crate) session: Session,
+    pub(crate) callable_reuse: bool,
 }
 
 impl Run {
-    /// `mode route session`, as [`Self::parse`] reads it.
+    /// `mode route session [no-reuse]`, as [`Self::parse`] reads it.
     pub(crate) fn token(self) -> String {
-        format!("{:?} {:?} {:?}", self.mode, self.route, self.session)
+        if self.callable_reuse {
+            format!("{:?} {:?} {:?}", self.mode, self.route, self.session)
+        } else {
+            format!("{:?} {:?} {:?} no-reuse", self.mode, self.route, self.session)
+        }
     }
 
     pub(crate) fn parse(s: &str) -> Option<Self> {
@@ -501,6 +516,7 @@ impl Run {
         let route = match w.next()? {
             "InLanguage" => Route::InLanguage,
             "Dispatch" => Route::Dispatch,
+            "DispatchRecycle" => Route::DispatchRecycle,
             _ => return None,
         };
         let session = match w.next()? {
@@ -510,7 +526,12 @@ impl Run {
             "Watched" => Session::Watched,
             _ => return None,
         };
-        Some(Run { mode, route, session })
+        let callable_reuse = match w.next() {
+            None => true,
+            Some("no-reuse") if w.next().is_none() => false,
+            Some(_) => return None,
+        };
+        Some(Run { mode, route, session, callable_reuse })
     }
 
     /// The node-walk's run of the same path.
@@ -532,23 +553,36 @@ impl Run {
             }
             Session::Warm => Run { session: Session::Cold, ..self },
             Session::Cold | Session::Watched => Run { session: Session::NoCache, ..self },
-            Session::NoCache => match (self.mode, self.route) {
-                (Mode::Jit | Mode::Par | Mode::JitPar, route) => {
-                    Run::plain(Mode::Interp, route)
+            Session::NoCache => match (self.mode, self.route, self.callable_reuse) {
+                (_, Route::DispatchRecycle, true) => {
+                    Run { callable_reuse: false, ..self }
                 }
-                (Mode::Interp, Route::Dispatch) => {
+                (Mode::Jit | Mode::Par | Mode::JitPar, Route::DispatchRecycle, false) => {
+                    Run::no_reuse(Mode::Interp, Route::DispatchRecycle)
+                }
+                (Mode::Interp, Route::DispatchRecycle, false) => {
                     Run::plain(Mode::Interp, Route::InLanguage)
                 }
-                (Mode::Interp, Route::InLanguage) => {
+                (Mode::Jit | Mode::Par | Mode::JitPar, route, _) => {
+                    Run::plain(Mode::Interp, route)
+                }
+                (Mode::Interp, Route::Dispatch, _) => {
+                    Run::plain(Mode::Interp, Route::InLanguage)
+                }
+                (Mode::Interp, Route::InLanguage, _) => {
                     Run::plain(Mode::Unpruned, Route::InLanguage)
                 }
-                (Mode::Unpruned, _) => return None,
+                (Mode::Unpruned, _, _) => return None,
             },
         })
     }
 
     pub(crate) const fn plain(mode: Mode, route: Route) -> Self {
-        Run { mode, route, session: Session::NoCache }
+        Run { mode, route, session: Session::NoCache, callable_reuse: true }
+    }
+
+    pub(crate) const fn no_reuse(mode: Mode, route: Route) -> Self {
+        Run { mode, route, session: Session::NoCache, callable_reuse: false }
     }
 }
 
@@ -594,6 +628,12 @@ impl Pair {
                     session_label(m, r, Session::Warm),
                 );
             }
+            Pair::CallableReuse(m) => {
+                return (
+                    format_compact!("{}/recycle/fresh", mode_label(m)),
+                    format_compact!("{}/recycle/reuse", mode_label(m)),
+                );
+            }
         };
         (reference.into(), tested.into())
     }
@@ -602,13 +642,18 @@ impl Pair {
     /// findings that are not one.
     pub(crate) fn runs(self) -> Option<(Run, Run)> {
         let (i, j) = (Route::InLanguage, Route::Dispatch);
-        let session = |mode, route, session| Run { mode, route, session };
+        let session =
+            |mode, route, session| Run { mode, route, session, callable_reuse: true };
         Some(match self {
             Pair::Engine => (Run::plain(Mode::Interp, i), Run::plain(Mode::Jit, i)),
             Pair::EngineDispatch => {
                 (Run::plain(Mode::Interp, j), Run::plain(Mode::Jit, j))
             }
             Pair::Route => (Run::plain(Mode::Interp, i), Run::plain(Mode::Interp, j)),
+            Pair::CallableReuse(m) => (
+                Run::no_reuse(m, Route::DispatchRecycle),
+                Run::plain(m, Route::DispatchRecycle),
+            ),
             Pair::Par(m) => (Run::plain(Mode::Interp, i), Run::plain(m, i)),
             Pair::JitPar => (Run::plain(Mode::Jit, i), Run::plain(Mode::JitPar, i)),
             Pair::Prune => (Run::plain(Mode::Unpruned, i), Run::plain(Mode::Interp, i)),
@@ -642,22 +687,28 @@ impl Pair {
             Pair::Cold(_, Route::Dispatch) | Pair::Warm(_, Route::Dispatch) => 2,
             Pair::Par(_) | Pair::JitPar => 3,
             Pair::Watched(_) => 4,
+            Pair::CallableReuse(_) => 5,
             _ => 0,
         }
     }
 }
 
 /// Every comparison a subject owes, in the order they are judged: the
-/// engines, then (a callable) the dispatch route's engines and the route
-/// pair, then each engine's image sessions (the forked JIT's included),
-/// then the forked runs, the unpruned walk and each engine's watched
-/// run. A program whose values are not comparable owes them all at kind
-/// strength.
+/// engines, then (a callable) the dispatch route's engines, the route pair
+/// and callable reuse on both engines, then each engine's image sessions
+/// (the forked JIT's included), then the forked runs, the unpruned walk
+/// and each engine's watched run. A program whose values are not comparable
+/// owes them all at kind strength.
 pub(crate) fn comparisons(code: &str, sessions: bool) -> Vec<Pair> {
     // an Excluded program still owes every comparison of outcome kinds
     let mut out = vec![Pair::Engine];
     if callable::has_header(code) {
-        out.extend([Pair::EngineDispatch, Pair::Route]);
+        out.extend([
+            Pair::EngineDispatch,
+            Pair::Route,
+            Pair::CallableReuse(Mode::Interp),
+            Pair::CallableReuse(Mode::Jit),
+        ]);
     }
     if sessions {
         // the forked JIT too: a warm start under forked evaluation is the
@@ -698,7 +749,11 @@ pub(crate) async fn do_job(
     match job {
         Job::Plain(r) => {
             log_run("RUN", r);
-            let opts = RunOpts { watched: r.session == Session::Watched, ..opts };
+            let opts = RunOpts {
+                watched: r.session == Session::Watched,
+                callable_reuse: r.callable_reuse,
+                ..opts
+            };
             let o = run_subject(code, r.mode, r.route, SessionImage::None, timeout, opts)
                 .await
                 .outcome;
@@ -759,9 +814,19 @@ pub(crate) async fn run_one(code: &str, run: Run, budget: Duration) -> Outcome {
 
 pub(crate) async fn run_one_inner(code: &str, run: Run, budget: Duration) -> Outcome {
     match run.session {
-        Session::NoCache => run_program_routed(code, run.mode, run.route, budget).await,
+        Session::NoCache => {
+            let opts =
+                RunOpts { callable_reuse: run.callable_reuse, ..RunOpts::default() };
+            run_subject(code, run.mode, run.route, SessionImage::None, budget, opts)
+                .await
+                .outcome
+        }
         Session::Watched => {
-            let opts = RunOpts { watched: true, ..RunOpts::default() };
+            let opts = RunOpts {
+                watched: true,
+                callable_reuse: run.callable_reuse,
+                ..RunOpts::default()
+            };
             run_subject(code, run.mode, run.route, SessionImage::None, budget, opts)
                 .await
                 .outcome
@@ -932,7 +997,12 @@ impl<'a> Oracle<'a> {
             }
         };
         let watched = run.session == Session::Watched;
-        let opts = RunOpts { watch_progress: true, watched, ..self.opts() };
+        let opts = RunOpts {
+            watch_progress: true,
+            watched,
+            callable_reuse: run.callable_reuse,
+            ..self.opts()
+        };
         let probe =
             run_subject(self.code, run.mode, run.route, image, budget, opts).await;
         probe.stalled.then_some(probe.outcome)
@@ -1011,8 +1081,12 @@ impl<'a> Oracle<'a> {
                 {
                     let cold_mode =
                         if r.mode == Mode::JitPar { Mode::Jit } else { r.mode };
-                    let cold =
-                        Run { mode: cold_mode, route: r.route, session: Session::Cold };
+                    let cold = Run {
+                        mode: cold_mode,
+                        route: r.route,
+                        session: Session::Cold,
+                        callable_reuse: true,
+                    };
                     !self
                         .runs
                         .iter()
@@ -1318,6 +1392,7 @@ impl<'a> Oracle<'a> {
             };
             let roomy = async |run: Run| {
                 let image = SessionImage::None;
+                let opts = RunOpts { callable_reuse: run.callable_reuse, ..opts };
                 log_run("RUN", run);
                 let o = run_subject(self.code, run.mode, run.route, image, budget, opts)
                     .await

@@ -216,6 +216,177 @@ mod order_check_test {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn cached_args_reborn_clears_cached_heap_values() -> Result<()> {
+        use crate::CachedArgs;
+        use graphix_compiler::{
+            BuiltIn, Scope, View, effects::Effect, expr::ExprId, node::genn,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct Counter(Arc<AtomicUsize>);
+        impl Drop for Counter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[derive(Debug, Clone)]
+        struct Probe {
+            inner: Arc<Counter>,
+        }
+        crate::impl_abstract_arc!(Probe, static REBORN_PROBE = "test::RebornProbe");
+
+        #[derive(Debug, Default)]
+        struct IdEv;
+        crate::unit_image_state!(IdEv);
+        impl EvalCached for IdEv {
+            const EFFECT: Effect = Effect::Stateless(None);
+            const NAME: &str = "test_reborn_id";
+            const CAN_PARK: bool = true;
+
+            fn eval(
+                &mut self,
+                _ctx: &mut graphix_compiler::ExecCtx<'_>,
+                from: &CachedVals,
+            ) -> Option<Value> {
+                from.value(0).cloned()
+            }
+        }
+
+        let mut state = GXRt::new_state()?;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let val = REBORN_PROBE.wrap(Probe { inner: Arc::new(Counter(drops.clone())) });
+        let arg_id = BindId::new();
+        let top = ExprId::new();
+        let mut from = vec![genn::reference(&mut state.cx, arg_id, Type::Any, top)];
+        let typ = parse_fn_type("fn(x: Any) -> Any")?;
+        let mut app = CachedArgs::<IdEv>::init(
+            &mut state.cx,
+            &typ,
+            None,
+            &Scope::root(),
+            &from,
+            top,
+        )?;
+        state.event.view = View::Birth;
+        state.rt.store_insert(
+            state.rt.var_of(arg_id),
+            graphix_compiler::TagValue::fired(val),
+        );
+        {
+            let mut view = state.view();
+            let tv = app.update(&mut view, &mut from);
+            assert!(!tv.tag().is_bottom());
+        }
+        // Release the store's reference so only CachedArgs holds the Probe.
+        state.rt.store_remove(state.rt.var_of(arg_id));
+        from.clear();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        {
+            let mut view = state.view();
+            app.sleep(&mut view);
+            app.reborn(&mut view);
+        }
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "CachedArgs::reborn must drop cached heap values"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_args_reborn_clears_last_result_for_sync_builtin() -> Result<()> {
+        use crate::CachedArgs;
+        use graphix_compiler::{
+            BuiltIn, Scope, View, effects::Effect, expr::ExprId, node::genn,
+        };
+
+        #[derive(Debug, Default)]
+        struct SyncCounterEv(i64);
+        impl crate::ImageState for SyncCounterEv {
+            fn image_encode(
+                &self,
+                _buf: &mut graphix_compiler::image::ImageBuf,
+            ) -> std::result::Result<(), netidx_core::pack::PackError> {
+                Ok(())
+            }
+
+            fn image_decode(
+                _ctx: &mut graphix_compiler::ExecCtx<'_>,
+                _buf: &mut &[u8],
+            ) -> std::result::Result<Self, netidx_core::pack::PackError> {
+                Ok(Self::default())
+            }
+        }
+        impl EvalCached for SyncCounterEv {
+            const EFFECT: Effect = Effect::Sync;
+            const NAME: &str = "test_reborn_sync_counter";
+
+            fn eval(
+                &mut self,
+                _ctx: &mut graphix_compiler::ExecCtx<'_>,
+                from: &CachedVals,
+            ) -> Option<Value> {
+                let _ = from.value(0)?;
+                self.0 += 1;
+                Some(Value::I64(self.0))
+            }
+        }
+
+        let mut state = GXRt::new_state()?;
+        let arg_id = BindId::new();
+        let top = ExprId::new();
+        let mut from = vec![genn::reference(&mut state.cx, arg_id, Type::Any, top)];
+        let typ = parse_fn_type("fn(x: Any) -> i64")?;
+        let mut app = CachedArgs::<SyncCounterEv>::init(
+            &mut state.cx,
+            &typ,
+            None,
+            &Scope::root(),
+            &from,
+            top,
+        )?;
+        state.rt.store_insert(
+            state.rt.var_of(arg_id),
+            graphix_compiler::TagValue::fired(Value::I64(10)),
+        );
+        state.event.view = View::Birth;
+        {
+            let mut view = state.view();
+            let tv = app.update(&mut view, &mut from);
+            assert_eq!(tv.value_cloned(), Value::I64(1));
+        }
+        // Stand arg_id with Stamp::NEVER so it reads quiet standing under View::Reborn.
+        state.rt.store_put(
+            state.rt.var_of(arg_id),
+            Some((
+                graphix_compiler::TagValue::tagged(
+                    Value::I64(10),
+                    graphix_compiler::Tag::STALE,
+                ),
+                graphix_compiler::branch::Stamp::NEVER,
+            )),
+        );
+        state.event.view = View::Reborn;
+        {
+            let mut view = state.view();
+            app.sleep(&mut view);
+            app.reborn(&mut view);
+            let tv = app.update(&mut view, &mut from);
+            assert_eq!(
+                tv.value_cloned(),
+                Value::I64(2),
+                "CachedArgs::reborn must clear last_result so Effect::Sync re-evaluates quietly on rebirth"
+            );
+        }
+        Ok(())
+    }
+
     crate::run!(
         all_abstract_ref_in_lambda_agrees_across_modes,
         r#"{
@@ -402,6 +573,130 @@ mod order_check_test {
         relay_rt.delete(&mut view);
         relay_compile.delete(&mut view);
         assert_eq!(lexical_count(&state), before);
+        Ok(())
+    }
+}
+
+mod callable_park_core_test {
+    use anyhow::{Context, Result};
+    use arcstr::ArcStr;
+    use enumflags2::BitFlags;
+    use graphix_compiler::{
+        CFlag, Scope,
+        expr::ModPath,
+        rt::{GXEvent, GXHandle},
+    };
+    use netidx_value::{ValArray, Value};
+    use std::time::Duration;
+    use tokio::{sync::mpsc as tmpsc, time::timeout};
+
+    async fn start_core(
+        disable_fusion: bool,
+        reuse: bool,
+    ) -> Result<(GXHandle, tmpsc::Receiver<poolshark::global::GPooled<Vec<GXEvent>>>)>
+    {
+        let (tx, rx) = tmpsc::channel(256);
+        let mut flags = BitFlags::from(CFlag::BindBuiltins);
+        if disable_fusion {
+            flags |= CFlag::FusionDisabled;
+        }
+        let cfg = crate::testing::config(tx, &[&crate::P], vec![], |ctx| {
+            ctx.control.set_callable_reuse(reuse);
+        })?
+        .flags(flags);
+        let ctx = crate::testing::TestCtx::start(cfg).await?;
+        Ok((ctx.rt, rx))
+    }
+
+    async fn lookup(gx: &GXHandle, name: &str) -> Result<Value> {
+        let env = gx.get_env().await?;
+        let r =
+            gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from([name])).await?;
+        r.last.clone().with_context(|| format!("{name} has no value"))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn core_builtins_opt_in_and_rebirth_match_fresh() -> Result<()> {
+        async fn run_case(
+            src: &str,
+            args: &[i64],
+            reuse: bool,
+            no_fuse: bool,
+        ) -> Result<(Vec<Value>, usize)> {
+            let (gx, mut rx) = start_core(no_fuse, reuse).await?;
+            let _m = gx.compile(ArcStr::from(src)).await?;
+            gx.wait_idle().await?;
+            let fv = lookup(&gx, "f").await?;
+            let mut out = Vec::new();
+            let mut parked_between = 0usize;
+            for round in 0..2 {
+                let c = gx.compile_callable(fv.clone()).await?;
+                let ans = c.answer;
+                gx.wait_idle().await?;
+                while rx.try_recv().is_ok() {}
+                for &a in args {
+                    c.call_answered(ValArray::from_iter_exact(
+                        [Value::I64(a)].into_iter(),
+                    ))?;
+                    let v = timeout(Duration::from_secs(5), async {
+                        while let Some(mut b) = rx.recv().await {
+                            for e in b.drain(..) {
+                                if let GXEvent::Updated(id, v) = e
+                                    && id == ans
+                                {
+                                    return Some(v);
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .await?
+                    .context("callable did not answer")?;
+                    out.push(v);
+                }
+                drop(c);
+                gx.wait_idle().await?;
+                if round == 0 {
+                    parked_between = gx.with_ctx(|ctx| ctx.rt.parked_roots_len()).await?;
+                }
+            }
+            gx.shutdown().await;
+            Ok((out, parked_between))
+        }
+
+        let cases = [
+            ("count", "let f = |c: i64| count(c);", true),
+            ("uniq", "let f = |c: i64| uniq(c / 10);", true),
+            ("once", "let f = |c: i64| once(c);", true),
+            ("take", "let f = |c: i64| take(#n: 2, c);", true),
+            ("skip", "let f = |c: i64| skip(#n: 2, c);", true),
+            (
+                "hold",
+                "let f = |c: i64| hold(#clock: c, select c { 1 => 10, _ => never() });",
+                true,
+            ),
+            ("math_floor", "let f = |c: i64| math::floor(cast<f64>(c)$ + 0.5);", true),
+            ("filter_no_park", "let f = |c: i64| filter(c, |x| x > 1);", false),
+            ("seq_no_park", "let f = |c: i64| seq c { c + 1 };", false),
+        ];
+        for no_fuse in [false, true] {
+            for (name, src, expect_park) in cases {
+                let (fresh, parked_off) =
+                    run_case(src, &[1, 2, 12, 15], false, no_fuse).await?;
+                let (reused, parked_on) =
+                    run_case(src, &[1, 2, 12, 15], true, no_fuse).await?;
+                assert_eq!(parked_off, 0, "{name} parked with reuse off");
+                assert_eq!(
+                    parked_on,
+                    usize::from(expect_park),
+                    "{name} parking mismatch (no_fuse={no_fuse})"
+                );
+                assert_eq!(
+                    fresh, reused,
+                    "{name} revived answer diverged from fresh (no_fuse={no_fuse})"
+                );
+            }
+        }
         Ok(())
     }
 }

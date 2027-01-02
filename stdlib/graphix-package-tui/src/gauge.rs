@@ -1,8 +1,7 @@
 use super::{SpanV, StyleV, TuiW, TuiWidget, validate::Ratio};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, widgets::Gauge};
 
@@ -19,8 +18,8 @@ graphix_compiler::rt::props! {
 pub(super) struct GaugeW(Props);
 
 impl GaugeW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        Ok(TuiW::new(Self(Props::compile(&gx, &v).await.context("gauge")?)))
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        Ok(TuiW::new(Self(Props::compile_in(b, &v).context("gauge")?)))
     }
 }
 

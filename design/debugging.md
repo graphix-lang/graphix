@@ -57,6 +57,7 @@ compile, so unscoped prints are gigabytes.
 | `GRAPHIX_PAR_AUDIT=1` | a panic at a join where a forked branch read a variable that a sibling on either side published and it did not publish itself (`branch::audit_in_order`) |
 | `GRAPHIX_QUIET=<any>` | a panic where a reader in an ordinary cycle reads a quiet value, which no wake stood again (`Tag::moved`), that differs from its last production: a value changed under a reader nothing told to recompute (`design/bind_driven_bodies.md`, the moved mark; a seq machine's own names are exempt). Read as a `dbg_flag!`, so any value enables it. The fixtures of `lib_tests::bottom` that deliver a changed value stale by hand trip it |
 | `GRAPHIX_PRUNE=audit` | walk pruning walks every boundary and panics where a skip would have changed a production or published (`off` walks everything) |
+| `GRAPHIX_CALLABLE_REUSE=0` | disables parking and reviving dropped callables so every mount compiles fresh (`0`/`off`/`false` vs `1`/`on`/`true`, default on; A/B for `design/callable_reuse.md`) |
 | `GRAPHIX_PAR_T=<ticks>` | the base wake threshold fixed in place of calibration; `Auto` still accounts for measured branch overhead and unprofitable forks |
 | `GRAPHIX_DBG_PAR=1` | the fork threshold's calibration and each kernel loop forked |
 | `GRAPHIX_NO_OUTLINE=1` | kernel loops emitted inline, never as chunks (A/B for the outlining) |

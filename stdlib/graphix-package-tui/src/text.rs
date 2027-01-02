@@ -1,8 +1,7 @@
 use super::{AlignmentV, LinesV, StyleV, TuiW, TuiWidget};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use graphix_compiler::expr::ExprId;
-use graphix_compiler::rt::GXHandle;
+use graphix_compiler::{expr::ExprId, rt::GXBatch};
 use netidx::publisher::Value;
 use ratatui::{Frame, layout::Rect, style::Style, text::Text};
 use std::mem;
@@ -21,8 +20,8 @@ pub(super) struct TextW {
 }
 
 impl TextW {
-    pub(super) async fn compile(gx: GXHandle, source: Value) -> Result<TuiW> {
-        let mut p = Props::compile(&gx, &source).await.context("text")?;
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<TuiW> {
+        let mut p = Props::compile_in(b, &source).context("text")?;
         let text = Text {
             alignment: p.alignment.t.and_then(|a| a.map(|a| a.0)),
             style: p.style.t.map_or(Style::new(), |s| s.0),

@@ -13,8 +13,11 @@ use anyhow::{Context, Result};
 use arcstr::{ArcStr, literal};
 use compact_str::CompactString;
 use futures::channel::mpsc;
-use graphix_compiler::rt::{GXHandle, Ref, TRef};
-use graphix_compiler::{BindId, expr::ExprId};
+use graphix_compiler::{
+    BindId,
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref, TRef},
+};
 use indexmap::IndexMap;
 use log::warn;
 use netidx::{
@@ -158,7 +161,7 @@ impl DataTableW {
         self.update_subscriptions();
     }
 
-    pub(crate) async fn compile(gx: GXHandle, source: Value) -> Result<GuiW> {
+    pub(crate) fn compile_in(b: &mut GXBatch<'_>, source: Value) -> Result<GuiW> {
         // Fields alphabetical: on_activate, on_header_click, on_select,
         // on_update, selection, show_row_name, sort_by, table
         #[derive(FromValue)]
@@ -183,41 +186,29 @@ impl DataTableW {
             sort_by: sort_by_id,
             table: table_id,
         } = source.cast_to().context("data_table flds")?;
-        let (
-            on_activate_ref,
-            on_header_click_ref,
-            on_select_ref,
-            on_update_ref,
-            selection_ref,
-            show_row_name_ref,
-            sort_by_ref,
-            table_ref,
-        ) = tokio::try_join!(
-            gx.compile_ref(on_activate_id),
-            gx.compile_ref(on_header_click_id),
-            gx.compile_ref(on_select_id),
-            gx.compile_ref(on_update_id),
-            gx.compile_ref(selection_id),
-            gx.compile_ref(show_row_name_id),
-            gx.compile_ref(sort_by_id),
-            gx.compile_ref(table_id),
-        )?;
-        let on_activate = Handler::compile(&gx, on_activate_ref).await?;
-        let on_select = Handler::compile(&gx, on_select_ref).await?;
-        let on_header_click = Handler::compile(&gx, on_header_click_ref).await?;
-        let on_update = Handler::compile(&gx, on_update_ref).await?;
+        let on_activate_ref = b.compile_ref(on_activate_id)?;
+        let on_header_click_ref = b.compile_ref(on_header_click_id)?;
+        let on_select_ref = b.compile_ref(on_select_id)?;
+        let on_update_ref = b.compile_ref(on_update_id)?;
+        let selection_ref = b.compile_ref(selection_id)?;
+        let show_row_name_ref = b.compile_ref(show_row_name_id)?;
+        let sort_by_ref = b.compile_ref(sort_by_id)?;
+        let table_ref = b.compile_ref(table_id)?;
+        let on_activate = Handler::compile_in(b, on_activate_ref)?;
+        let on_select = Handler::compile_in(b, on_select_ref)?;
+        let on_header_click = Handler::compile_in(b, on_header_click_ref)?;
+        let on_update = Handler::compile_in(b, on_update_ref)?;
         let sort_by = sort_by_ref.last.as_ref().map(parse_sort_by).unwrap_or_default();
         let selection =
             selection_ref.last.as_ref().map(parse_selection).unwrap_or_default();
-        let subscriber = gx
-            .with_ctx(|ctx| {
-                let ctx = &mut ctx.view();
-                graphix_package_sys::netstate::NetState::get(ctx).subscriber(ctx)
-            })
-            .await??;
+        let subscriber = {
+            let ctx = &mut b.ctx().view();
+            graphix_package_sys::netstate::NetState::get(ctx).subscriber(ctx)?
+        };
         let rt = tokio::runtime::Handle::current();
         let show_row_name =
             TRef::new(show_row_name_ref).context("data_table tref show_row_name")?;
+        let gx = b.handle().clone();
         let cells = Arc::new(SharedCells::new(gx.clone()));
         cells.inner.lock().on_update = on_update.id();
         let (update_tx, update_rx) = mpsc::channel(SUB_CHANNEL_SLACK);
@@ -262,7 +253,7 @@ impl DataTableW {
         };
         let pending = w.apply_table_sync();
         if !pending.is_empty() {
-            w.compile_pending_columns(pending).await;
+            w.compile_pending_columns_in(b, pending);
         }
         w.push_defaults_to_sparklines(None);
         w.reconcile();
@@ -380,7 +371,7 @@ impl GuiWidget for DataTableW {
         if needs_resolve {
             let pending = self.apply_table_sync();
             if !pending.is_empty() {
-                rt.block_on(self.compile_pending_columns(pending));
+                self.compile_pending_columns(rt, pending);
             }
             reconcile = true;
         }

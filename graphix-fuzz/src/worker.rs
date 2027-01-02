@@ -742,6 +742,7 @@ pub async fn selfcheck_one(prog: &str, timeout: Duration) -> Vec<&'static str> {
         let (pair, label) = match route {
             Route::InLanguage => (Pair::Engine, labels[0]),
             Route::Dispatch => (Pair::EngineDispatch, labels[1]),
+            Route::DispatchRecycle => (Pair::CallableReuse(mode), labels[1]),
         };
         let strength = Strength::of(pair, tier);
         let (a, b) = tokio::join!(

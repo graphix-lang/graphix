@@ -1,14 +1,18 @@
 use super::{
-    FlexV, HighlightSpacingV, LineV, StyleV, TRef, TuiW, TuiWidget, into_borrowed_line,
+    FlexV, HighlightSpacingV, LineV, StyleV, TRef, TuiW, TuiWidget, compile_list_in,
+    into_borrowed_line,
     layout::ConstraintV,
-    reconcile,
+    reconcile_batch,
     validate::{Dim, Index},
 };
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
 use async_trait::async_trait;
-use graphix_compiler::rt::{GXHandle, Ref};
-use graphix_compiler::{BindId, expr::ExprId};
+use graphix_compiler::{
+    BindId,
+    expr::ExprId,
+    rt::{GXBatch, GXHandle, Ref},
+};
 use netidx::publisher::Value;
 use netidx_derive::FromValue;
 use ratatui::{
@@ -158,12 +162,16 @@ pub(super) struct TableW {
 }
 
 impl TableW {
-    pub(super) async fn compile(gx: GXHandle, v: Value) -> Result<TuiW> {
-        let p = Props::compile(&gx, &v).await.context("table")?;
-        let sel = Selection::compile(&gx, &v).await.context("table")?;
-        let rows_ref = gx.compile_field(&v, "rows").await?;
+    fn compile_row(b: &mut GXBatch<'_>, id: Value) -> Result<TRef<RowV>> {
+        TRef::new(b.compile_ref(id.cast_to::<BindId>()?)?)
+    }
+
+    pub(super) fn compile_in(b: &mut GXBatch<'_>, v: Value) -> Result<TuiW> {
+        let p = Props::compile_in(b, &v).context("table")?;
+        let sel = Selection::compile_in(b, &v).context("table")?;
+        let rows_ref = b.compile_field(&v, "rows")?;
         let mut t = Self {
-            gx,
+            gx: b.handle().clone(),
             p,
             sel,
             row: None,
@@ -179,17 +187,19 @@ impl TableW {
             (t.row, t.column) = (Some(c.y.0), Some(c.x.0));
         }
         if let Some(v) = t.rows_ref.last.clone() {
-            t.set_rows(v).await?;
+            compile_list_in(b, v, &mut t.rows, Self::compile_row).context("rows")?;
         }
         Ok(TuiW::new(t))
     }
 
     async fn set_rows(&mut self, v: Value) -> Result<()> {
         self.rows_ref.last = None;
-        reconcile(&mut self.rows, v.clone().cast_to()?, |id| {
-            let gx = self.gx.clone();
-            async move { TRef::new(gx.compile_ref(id.cast_to::<BindId>()?).await?) }
-        })
+        reconcile_batch(
+            &self.gx,
+            &mut self.rows,
+            v.clone().cast_to()?,
+            Self::compile_row,
+        )
         .await
         .context("rows")?;
         self.rows_ref.last = Some(v);
