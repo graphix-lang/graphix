@@ -495,3 +495,120 @@ async fn revived_callable_resets_state_identically_to_fresh_compile() -> Result<
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_unbound_parks_only_when_virgin_and_matches_fresh() -> Result<()> {
+    for disable_fusion in [false, true] {
+        // 1. Virgin `DynamicUnbound` inside an untaken select arm (`press_cb` pattern):
+        //    parks when unclicked, revives cleanly, executes dynamically when clicked,
+        //    and falls back to non-parked (`DynamicBound`) when dropped after clicking.
+        async fn run_press(
+            disable_fusion: bool,
+            reuse: bool,
+        ) -> Result<(Vec<Value>, usize, usize)> {
+            let (gx, mut rx) = start_rt(disable_fusion, reuse).await?;
+            let m = gx
+                .compile(literal!(
+                    "let mut g: i64 = 10;\n\
+                     let mut out: i64 = 0;\n\
+                     let on_press: [fn(null) -> i64, null] = |u: null| on u { out <- out + g; out + g };\n\
+                     let press_cb = select on_press {\n\
+                         null as _ => null,\n\
+                         f => |btn: i64| on btn {\n\
+                             select btn { 1 => f(null), _ => 0 }\n\
+                         }\n\
+                     };\n\
+                     let mut bot_f: fn(i64) -> i64 = never();\n\
+                     let top_unbound = |c: i64| bot_f(c);"
+                ))
+                .await?;
+            gx.wait_idle().await?;
+            let env = gx.get_env().await?;
+            let g_id =
+                env.lookup_bind(&ModPath::root(), &ModPath::from(["g"]))?.unwrap().1.id;
+            let press_fv = lookup_val(&gx, "press_cb").await?;
+            let top_fv = lookup_val(&gx, "top_unbound").await?;
+
+            // Mount 0: click non-f arm (btn = 2), drop -> `f(null)` stayed virgin DynamicUnbound.
+            let c0 = gx.compile_callable(press_fv.clone()).await?;
+            gx.wait_idle().await?;
+            c0.call(ValArray::from_iter_exact([Value::I64(2)].into_iter())).await?;
+            gx.wait_idle().await?;
+            drop(c0);
+            gx.wait_idle().await?;
+            let parked_after_unclicked = parked_count(&gx).await?;
+
+            // Mutate standing capture while parked.
+            gx.set(g_id, Value::I64(25))?;
+            gx.wait_idle().await?;
+
+            // Mount 1: revive, now click btn = 1 (dynamically binds `f(null)`) and btn = 1 again.
+            let c1 = gx.compile_callable(press_fv).await?;
+            let c1_expr = c1.expr;
+            gx.wait_idle().await?;
+            while rx.try_recv().is_ok() {}
+            let mut out = Vec::new();
+            for btn in [1i64, 2, 1] {
+                c1.call(ValArray::from_iter_exact([Value::I64(btn)].into_iter())).await?;
+                let v = timeout(Duration::from_secs(5), async {
+                    while let Some(mut b) = rx.recv().await {
+                        for e in b.drain(..) {
+                            if let GXEvent::Updated(id, v) = e
+                                && id == c1_expr
+                            {
+                                return Some(v);
+                            }
+                        }
+                    }
+                    None
+                })
+                .await?
+                .context("press_cb did not emit")?;
+                out.push(v);
+            }
+            // Drop after clicking: now `DynamicBound`, so must NOT park.
+            drop(c1);
+            gx.wait_idle().await?;
+            let parked_after_clicked = parked_count(&gx).await?;
+
+            // Top-level `DynamicUnbound` whose `f` stayed bottom after a fired arg
+            // stores an arg value / non-phantom resident and must NOT park.
+            let t0 = gx.compile_callable(top_fv).await?;
+            gx.wait_idle().await?;
+            t0.call(ValArray::from_iter_exact([Value::I64(42)].into_iter())).await?;
+            gx.wait_idle().await?;
+            drop(t0);
+            gx.wait_idle().await?;
+            assert_eq!(
+                parked_count(&gx).await?,
+                0,
+                "DynamicUnbound with stored arg must not park (fusion_disabled={disable_fusion})"
+            );
+
+            drop(m);
+            gx.wait_idle().await?;
+            assert_eq!(parked_count(&gx).await?, 0);
+            gx.shutdown().await;
+            Ok((out, parked_after_unclicked, parked_after_clicked))
+        }
+
+        let (fresh_out, fresh_p0, fresh_p1) = run_press(disable_fusion, false).await?;
+        let (reused_out, reused_p0, reused_p1) = run_press(disable_fusion, true).await?;
+        assert_eq!(fresh_p0, 0);
+        assert_eq!(fresh_p1, 0);
+        assert_eq!(
+            reused_p0, 1,
+            "unclicked press_cb with virgin DynamicUnbound must park (fusion_disabled={disable_fusion})"
+        );
+        assert_eq!(
+            reused_p1, 0,
+            "clicked press_cb (DynamicBound) must not park (fusion_disabled={disable_fusion})"
+        );
+        assert_eq!(
+            fresh_out, reused_out,
+            "revived press_cb diverged from fresh compile (fusion_disabled={disable_fusion})"
+        );
+        assert_eq!(reused_out, vec![Value::I64(25), Value::I64(0), Value::I64(50)]);
+    }
+    Ok(())
+}

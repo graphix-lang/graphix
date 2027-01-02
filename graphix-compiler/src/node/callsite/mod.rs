@@ -576,6 +576,18 @@ impl CallSite {
         self.load_watch.is_some()
     }
 
+    pub(crate) fn resolved_callees_empty(&self) -> bool {
+        self.resolved_callees.is_empty()
+    }
+
+    pub(crate) fn resident_is_phantom(&self) -> bool {
+        self.resident.tag() == crate::Tag::STALE_BOTTOM
+    }
+
+    pub(crate) fn has_kept_view(&self) -> bool {
+        self.kept.is_some()
+    }
+
     fn note_kept_view(&mut self, ctx: &CompileCtx) {
         if self.kept.is_none() {
             self.kept = ctx.env.kept_view().map(Box::new)

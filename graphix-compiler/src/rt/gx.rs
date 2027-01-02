@@ -2044,7 +2044,7 @@ impl GX {
                         .get(&lid)
                         .and_then(|v| v.downcast_ref::<LambdaDef>())
                         .is_some_and(|lb| !lb.env.load.is_retired())
-                        && park::can_park_callable(node, &ctx.cx)
+                        && park::can_park_callable(node, &ctx.cx, &ctx.rt)
                 },
                 |c, n| to_evict.push((c, n)),
             );
@@ -2305,7 +2305,7 @@ impl GX {
                     .get(&c.lambda)
                     .and_then(|v| v.downcast_ref::<LambdaDef>())
                     .is_some_and(|lb| !lb.env.load.is_retired())
-                && park::can_park_callable(&n, &self.ctx.cx);
+                && park::can_park_callable(&n, &self.ctx.cx, &self.ctx.rt);
             if can_park {
                 n.sleep(&mut self.ctx.view());
                 for a in c.args.iter() {

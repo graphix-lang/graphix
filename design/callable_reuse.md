@@ -10,7 +10,8 @@ Pins:
   `wake_readers_and_notify_skip_parked_roots`,
   `per_lambda_cap_evicts_excess_in_runtime`,
   `lambda_delete_and_module_retirement_evict_parked_callables`,
-  `revived_callable_resets_state_identically_to_fresh_compile`
+  `revived_callable_resets_state_identically_to_fresh_compile`,
+  `dynamic_unbound_parks_only_when_virgin_and_matches_fresh`
 - `graphix-compiler/src/rt/gx_test.rs`:
   `with_batch_compile_refs_props_and_reconcile_sync`,
   `with_batch_partial_failure_keeps_earlier_refs_and_cleans_up`,
@@ -26,7 +27,8 @@ Pins:
   `list_and_array_shrink_evicts_parked_callables`,
   `dynamic_module_reload_evicts_parked_callables`,
   `same_batch_drop_and_recompile_with_pending_answered_call`,
-  `standing_capture_updates_while_parked`
+  `standing_capture_updates_while_parked`,
+  `press_cb_dynamic_unbound_parks_until_clicked_and_matches_fresh`
 - `graphix-fuzz`:
   `Route::DispatchRecycle`, `Pair::CallableReuse(Mode)` (`Mode::Interp` and
   `Mode::Jit`), `generate::reactive::gen_callable_handler`,
@@ -142,6 +144,13 @@ Under `View::Birth`:
     `View::Birth`.
   - `FusedKernel::update` clears `resident` on rebirth and sets
     `wake = ctx.event.wake() || (woke && !ctx.event.born())`.
+  - `CallSite::update_call` releases stored argument values, resets `resident`
+    to `TagValue::phantom()`, and keeps `QuietAtRoot::Skip` on rebirth of a
+    `Callee::DynamicUnbound` site; freshly bound bodies and compiled defaults
+    enter via `ExecCtx::enter_fresh_body` (downgrading `View::Reborn` to
+    `View::Wake` while preserving `View::Birth`/`View::Step`), and `force_fresh`
+    suppresses bottom promotion only under `ctx.event.born()` so a genuine
+    event under `View::Reborn` matches `View::Wake`.
 - **`Catch` stays excluded from parking.** Clearing `self.bind_id` is not
   enough: `Catch` has no `WakeBit`, `Catch::sleep` omits `forget_writes`, and
   `own_handler` holds `polled`/`late_pollers`. Excluding `Catch` in the
@@ -150,11 +159,12 @@ Under `View::Birth`:
 
 ## Exhaustive allowlist (`NodeView` + `Apply::can_park`)
 
-`can_park_callable(&n, &self.ctx.cx)` in `graphix-compiler/src/rt/park.rs`
-runs in `delete_callable` with an `IntSet<LambdaInstanceId>` cycle guard and
-matches exhaustively over all 65 `NodeView` variants with no `_ =>` wildcard,
-so any new node kind must opt in explicitly. A gap in the list costs a
-recompile, never a wrong answer.
+`can_park_callable(&n, &self.ctx.cx, &self.ctx.rt)` in
+`graphix-compiler/src/rt/park.rs` runs in `delete_callable` (and
+`drain_evictions` on module retirement) with an `IntSet<LambdaInstanceId>`
+cycle guard and matches exhaustively over all 65 `NodeView` variants with no
+`_ =>` wildcard, so any new node kind must opt in explicitly. A gap in the
+list costs a recompile, never a wrong answer.
 
 **Allowed `NodeView` variants (54/65):**
 - **43 stateless / self-resetting** (recurse `for_each_child`): `Constant`,
@@ -176,9 +186,16 @@ recompile, never a wrong answer.
   - `FusedKernel`: `!facts.io && !facts.raises` and all `feeders()` pass.
   - `CallSite`: not `fresh`/`await`/recursive/retired/absent/`step_due`/
     `load_watch`; every arg has `!clocked_default && stage != ArgStage::Compiled`;
-    `fnode` passes; `callee` is strictly `Callee::Static` whose apply is
-    either a live static `ApplyView::Lambda` (cycle-guarded body walk) or an
-    `Apply` returning `apply.can_park() == true`.
+    `fnode` passes; `callee` is either:
+    - `Callee::Static` whose apply is a live static `ApplyView::Lambda`
+      (cycle-guarded body walk) or an `Apply` returning `apply.can_park() == true`; or
+    - a virgin `Callee::DynamicUnbound` (`!is_capped()`, `static_target.is_none()`,
+      `resolved_callees` and `arg_refs` empty, `resident` still `Tag::STALE_BOTTOM`,
+      `share.is_none()`, `!has_kept_view()`, non-`Constant` `fnode`, and every
+      argument in `Given`/`Placeholder` with no `GXRt::store` entry — e.g.
+      callback wrappers like `press_cb` calling a captured `f(null)` inside an
+      untaken `select` arm). Once a site binds (`Callee::DynamicBound`), it falls
+      back to recompiling fresh on drop.
   - `MapQ`, `FoldQ`: `prototype` has a live `static_target` in `lambda_defs`
     and all child subgraphs pass.
 
@@ -275,46 +292,50 @@ Wayland/wgpu via `/tmp/sirius-prof/bench.sh`), comparing:
 
 ### Fused
 
-| Warm transition | Pre-`callable-perf` | `55f4b153b` | `GXBatch` (`REUSE=0`) | `GXBatch` + Reuse (`REUSE=1`) | Callables compiled (`off -> on`) | `tc+fu` (`off -> on`) |
-|---|---|---|---|---|---|---|
-| `warm_screen_3_to_4_designer` | 1462 ms | 168 ms | 58 / 52 ms | 45 / 54 ms | 130 -> 37 (72% revived) | 18.1 -> 13.8 ms |
-| `warm_screen_4_to_5_research` | 779 ms | 121 ms | 41 / 49 ms | 33 / 39 ms | 57 -> 14 (75% revived) | 10.0 -> 5.9 ms |
-| `warm_screen_1_to_2_colony` | 529 ms | 124 ms | 40 / 39 ms | 31 / 30 ms | 41 -> 9 (78% revived) | 11.1 -> 4.3 ms |
-| `warm_screen_7_to_1_map` | 531 ms | 107 ms | 34 / 31 ms | 27 / 30 ms | 40 -> 9 (78% revived) | 5.9 -> 3.4 ms |
-| `warm2_screen_7_to_1_map` | 488 ms | 104 ms | 33 / 39 ms | 25 / 32 ms | 40 -> 9 (78% revived) | 6.7 -> 3.3 ms |
-| `warm_screen_6_to_7_planets` | 365 ms | 70 ms | 19 / 25 ms | 17 / 22 ms | 21 -> 7 (67% revived) | 5.3 -> 3.8 ms |
-| `warm_screen_2_to_3_fleets` | 175 ms | 79 ms | 20 / 19 ms | 25 / 21 ms | 12 -> 4 (67% revived) | 3.3 -> 2.7 ms |
-| `warm_screen_5_to_6_diplo` | 43 ms | 56 ms | 21 / 17 ms | 16 / 23 ms | 0 -> 0 | 0.0 -> 0.0 ms |
-| `warm2..4_fleet_to_owned` (mean) | 385 ms | 94 ms | 29 ms | 25 ms | 31 -> 7 (77% revived) | 4.8 -> 2.8 ms |
-| `warm2..4_unexp_to_fleet` (mean) | 265 ms | 72 ms | 23 ms | 21 ms | 21 -> 7 (67% revived) | 4.8 -> 3.8 ms |
+| Warm transition | Pre-`callable-perf` | `55f4b153b` | `GXBatch` (`REUSE=0`) | `GXBatch` + Reuse (`REUSE=1`) | Callables compiled (`off -> on`) | `tc+fu` (`off -> on`) | `jit` (`off -> on`) |
+|---|---|---|---|---|---|---|---|
+| `warm_screen_3_to_4_designer` | 1462 ms | 168 ms | 59 / 57 ms | 26 / 26 ms | 130 -> 0 (100% revived) | 18.6 -> 0.0 ms | 74 -> 0 |
+| `warm_screen_4_to_5_research` | 779 ms | 121 ms | 39 / 46 ms | 25 / 24 ms | 57 -> 0 (100% revived) | 8.8 -> 0.0 ms | 28 -> 0 |
+| `warm_screen_1_to_2_colony` | 529 ms | 124 ms | 43 / 39 ms | 27 / 25 ms | 41 -> 0 (100% revived) | 11.2 -> 0.0 ms | 29 -> 0 |
+| `warm_screen_7_to_1_map` | 531 ms | 107 ms | 33 / 39 ms | 25 / 26 ms | 40 -> 1 (97.5% revived) | 5.8 -> 0.8 ms | 18 -> 2 |
+| `warm2_screen_7_to_1_map` | 488 ms | 104 ms | 33 / 36 ms | 27 / 20 ms | 40 -> 0 (100% revived) | 5.8 -> 0.0 ms | 18 -> 0 |
+| `warm_screen_6_to_7_planets` | 365 ms | 70 ms | 20 / 20 ms | 17 / 18 ms | 21 -> 0 (100% revived) | 4.8 -> 0.0 ms | 14 -> 0 |
+| `warm_screen_2_to_3_fleets` | 175 ms | 79 ms | 29 / 26 ms | 18 / 15 ms | 12 -> 0 (100% revived) | 3.2 -> 0.0 ms | 8 -> 0 |
+| `warm_screen_5_to_6_diplo` | 43 ms | 56 ms | 22 / 22 ms | 16 / 16 ms | 0 -> 0 | 0.0 -> 0.0 ms | 0 -> 0 |
+| `warm2..4_fleet_to_owned` (mean) | 385 ms | 94 ms | 29 ms | 25 ms | 31 -> 0 (100% revived) | 4.6 -> 0.0 ms | 14 -> 0 |
+| `warm2..4_unexp_to_fleet` (mean) | 265 ms | 72 ms | 23 ms | 17 ms | 21 -> 0 (100% revived) | 4.7 -> 0.0 ms | 14 -> 0 |
 
 ### `--no-fusion`
 
 | Warm transition | Pre-`callable-perf` | `55f4b153b` | `GXBatch` (`REUSE=0`) | `GXBatch` + Reuse (`REUSE=1`) | Callables compiled (`off -> on`) | `tc` (`off -> on`) |
 |---|---|---|---|---|---|---|
-| `warm_screen_3_to_4_designer` | 5467 ms | 141 ms | 44 / 44 ms | 42 / 38 ms | 130 -> 37 (72% revived) | 5.7 -> 2.7 ms |
-| `warm_screen_4_to_5_research` | 2523 ms | 126 ms | 40 / 44 ms | 35 / 34 ms | 57 -> 14 (75% revived) | 3.5 -> 1.1 ms |
-| `warm_screen_1_to_2_colony` | 1791 ms | 186 ms | 55 / 54 ms | 50 / 57 ms | 41 -> 12 (71% revived) | 2.9 -> 1.7 ms |
-| `warm_screen_7_to_1_map` | 1761 ms | 95 ms | 40 / 45 ms | 41 / 38 ms | 40 -> 9 (78% revived) | 2.4 -> 0.9 ms |
-| `warm2_screen_7_to_1_map` | 1772 ms | 137 ms | 40 / 42 ms | 55 / 36 ms | 40 -> 9 (78% revived) | 2.5 -> 1.0 ms |
-| `warm_screen_6_to_7_planets` | 1028 ms | 54 ms | 20 / 18 ms | 18 / 16 ms | 21 -> 7 (67% revived) | 1.3 -> 0.8 ms |
-| `warm_screen_2_to_3_fleets` | 544 ms | 79 ms | 26 / 27 ms | 26 / 26 ms | 12 -> 4 (67% revived) | 0.8 -> 0.5 ms |
-| `warm_screen_5_to_6_diplo` | 48 ms | 69 ms | 20 / 27 ms | 17 / 17 ms | 0 -> 0 | 0.0 -> 0.0 ms |
-| `warm2..4_fleet_to_owned` (mean) | 1294 ms | 144 ms | 40 ms | 40 ms | 31 -> 7 (77% revived) | 2.1 -> 0.8 ms |
-| `warm2..4_unexp_to_fleet` (mean) | 882 ms | 94 ms | 29 ms | 29 ms | 21 -> 7 (67% revived) | 1.2 -> 0.8 ms |
+| `warm_screen_3_to_4_designer` | 5467 ms | 141 ms | 44 / 45 ms | 35 / 45 ms | 130 -> 0 (100% revived) | 5.7 -> 0.0 ms |
+| `warm_screen_4_to_5_research` | 2523 ms | 126 ms | 47 / 39 ms | 34 / 38 ms | 57 -> 0 (100% revived) | 3.1 -> 0.0 ms |
+| `warm_screen_1_to_2_colony` | 1791 ms | 186 ms | 52 / 54 ms | 51 / 50 ms | 41 -> 3 (92.7% revived) | 3.0 -> 0.9 ms |
+| `warm_screen_7_to_1_map` | 1761 ms | 95 ms | 43 / 50 ms | 42 / 43 ms | 40 -> 1 (97.5% revived) | 2.5 -> 0.2 ms |
+| `warm2_screen_7_to_1_map` | 1772 ms | 137 ms | 46 / 42 ms | 36 / 43 ms | 40 -> 0 (100% revived) | 3.1 -> 0.0 ms |
+| `warm_screen_6_to_7_planets` | 1028 ms | 54 ms | 15 / 19 ms | 15 / 17 ms | 21 -> 0 (100% revived) | 1.3 -> 0.0 ms |
+| `warm_screen_2_to_3_fleets` | 544 ms | 79 ms | 26 / 27 ms | 24 / 24 ms | 12 -> 0 (100% revived) | 0.8 -> 0.0 ms |
+| `warm_screen_5_to_6_diplo` | 48 ms | 69 ms | 20 / 22 ms | 24 / 19 ms | 0 -> 0 | 0.0 -> 0.0 ms |
+| `warm2..4_fleet_to_owned` (mean) | 1294 ms | 144 ms | 39 ms | 40 ms | 31 -> 0 (100% revived) | 1.9 -> 0.0 ms |
+| `warm2..4_unexp_to_fleet` (mean) | 882 ms | 94 ms | 28 ms | 29 ms | 21 -> 0 (100% revived) | 1.2 -> 0.0 ms |
 
 Takeaways:
 - `GXBatch` removes per-ref channel round trips across every screen transition
-  (cold and warm alike, including 0-callable Diplomacy: 56 ms -> 16-23 ms fused,
-  69 ms -> 17 ms `--no-fusion`), cutting `55f4b153b` warm latencies by 2.5x-4x.
-- Callable reuse revives 67%-78% of warm-screen callables from the parked pool,
-  cutting callable typecheck+fusion time by a further 24%-61% (fused) and
-  38%-69% (`--no-fusion`), bringing every warm screen switch down to 16-54 ms
-  end-to-end (including iced layout, wgpu rendering, and compositor frame
-  delivery).
+  (cold and warm alike, including 0-callable Diplomacy: 56 ms -> 16-22 ms fused,
+  69 ms -> 19-24 ms `--no-fusion`), cutting `55f4b153b` warm latencies by 2.5x-4x.
+- Callable reuse (including virgin `Callee::DynamicUnbound` for unclicked
+  `press_cb` wrappers) revives **100%** of warm-screen callables across every
+  unclicked fused transition (97.5% on `warm_screen_7_to_1_map` where 1 button
+  was clicked and bound `Callee::DynamicBound`, and 92.7% on unfused Colony due
+  to 3 unfused inline `Lambda` callbacks), driving warm callable typecheck,
+  fusion, and JIT compile time to **0.0 ms / 0 JITs** and cutting fused warm
+  Ship Designer latency more than 2x below `GXBatch` alone (59/57 ms -> 26/26 ms).
 - End-to-end from pre-`callable-perf` to `GXBatch` + callable reuse, warm Ship
-  Designer dropped from 1462 ms -> 45-54 ms (~29x fused) and 5467 ms ->
-  38-42 ms (~137x `--no-fusion`).
+  Designer dropped from 1462 ms -> 26 ms (~56x fused) and 5467 ms -> 35-45 ms
+  (~137x `--no-fusion`), bringing every warm fused screen switch down to
+  15-27 ms end-to-end (including iced layout, wgpu rendering, and compositor
+  frame delivery).
 
 ## What it does not help
 

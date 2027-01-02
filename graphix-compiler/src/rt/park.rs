@@ -1,5 +1,6 @@
 //! Callable parking allowlist and bounded LRU pool (`design/callable_reuse.md`).
 
+use super::GXRt;
 use crate::{
     ApplyView, CompileCtx, LambdaId, LambdaInstanceId, Node, NodeView,
     node::{
@@ -18,19 +19,20 @@ pub(super) const MAX_PARKED_GLOBAL: usize = 1024;
 /// in place under `View::Birth` without observable difference from a fresh
 /// compile. Matches exhaustively over every [`NodeView`] variant so any new
 /// node kind must explicitly opt in.
-pub(crate) fn can_park_callable(node: &Node, ctx: &CompileCtx) -> bool {
+pub(crate) fn can_park_callable(node: &Node, ctx: &CompileCtx, rt: &GXRt) -> bool {
     let mut visited: LPooled<IntSet<LambdaInstanceId>> = LPooled::take();
-    can_park_node(node, ctx, &mut visited)
+    can_park_node(node, ctx, rt, &mut visited)
 }
 
 fn walk_children(
     node: &Node,
     ctx: &CompileCtx,
+    rt: &GXRt,
     visited: &mut IntSet<LambdaInstanceId>,
 ) -> bool {
     let mut ok = true;
     node.for_each_child(&mut |child| {
-        if ok && !can_park_node(child, ctx, visited) {
+        if ok && !can_park_node(child, ctx, rt, visited) {
             ok = false;
         }
     });
@@ -51,6 +53,7 @@ fn prototype_static_live(prototype: &Node, ctx: &CompileCtx) -> bool {
 fn can_park_node(
     node: &Node,
     ctx: &CompileCtx,
+    rt: &GXRt,
     visited: &mut IntSet<LambdaInstanceId>,
 ) -> bool {
     crate::stack::ensure_sufficient(|| match node.view() {
@@ -96,34 +99,37 @@ fn can_park_node(
         | NodeView::Connect(_)
         | NodeView::ConnectDeref(_)
         | NodeView::Any(_)
-        | NodeView::ForkControl(_) => walk_children(node, ctx, visited),
+        | NodeView::ForkControl(_) => walk_children(node, ctx, rt, visited),
 
         NodeView::Eq(o) => {
             !compared_refs(&ctx.env, o.lhs.typ(), o.rhs.typ())
-                && walk_children(node, ctx, visited)
+                && walk_children(node, ctx, rt, visited)
         }
         NodeView::Ne(o) => {
             !compared_refs(&ctx.env, o.lhs.typ(), o.rhs.typ())
-                && walk_children(node, ctx, visited)
+                && walk_children(node, ctx, rt, visited)
         }
         NodeView::Block(b) => {
             !b.module
                 && b.catches.is_empty()
-                && b.children.iter().all(|c| can_park_node(c, ctx, visited))
+                && b.children.iter().all(|c| can_park_node(c, ctx, rt, visited))
         }
         NodeView::Bind(b) => {
-            !b.is_machine_state() && can_park_node(&b.node, ctx, visited)
+            !b.is_machine_state() && can_park_node(&b.node, ctx, rt, visited)
         }
-        NodeView::Sample(s) => s.is_pass_through() && walk_children(node, ctx, visited),
+        NodeView::Sample(s) => {
+            s.is_pass_through() && walk_children(node, ctx, rt, visited)
+        }
         NodeView::Qop(q) => {
-            (!q.raises() || q.handler().is_none()) && walk_children(node, ctx, visited)
+            (!q.raises() || q.handler().is_none())
+                && walk_children(node, ctx, rt, visited)
         }
-        NodeView::Select(s) => !s.is_seq_world() && walk_children(node, ctx, visited),
+        NodeView::Select(s) => !s.is_seq_world() && walk_children(node, ctx, rt, visited),
         NodeView::FusedKernel(k) => {
             let facts = k.facts();
             !facts.io
                 && !facts.raises
-                && k.feeders().iter().all(|f| can_park_node(f, ctx, visited))
+                && k.feeders().iter().all(|f| can_park_node(f, ctx, rt, visited))
         }
         NodeView::CallSite(cs) => {
             if cs.is_fresh()
@@ -142,12 +148,12 @@ fn can_park_node(
                     return false;
                 }
                 if let Some(n) = &arg.node
-                    && !can_park_node(n, ctx, visited)
+                    && !can_park_node(n, ctx, rt, visited)
                 {
                     return false;
                 }
             }
-            if !can_park_node(&cs.fnode, ctx, visited) {
+            if !can_park_node(&cs.fnode, ctx, rt, visited) {
                 return false;
             }
             match &cs.callee {
@@ -155,12 +161,25 @@ fn can_park_node(
                     ApplyView::Lambda(g) => {
                         ctx.lambda_defs.contains_key(&g.id())
                             && (!visited.insert(g.instance_id())
-                                || can_park_node(g.body(), ctx, visited))
+                                || can_park_node(g.body(), ctx, rt, visited))
                     }
                     ApplyView::BuiltIn(_) | ApplyView::Opaque => apply.can_park(),
                 },
-                Callee::DynamicUnbound
-                | Callee::DynamicBound { .. }
+                Callee::DynamicUnbound => {
+                    !cs.is_capped()
+                        && cs.static_target.is_none()
+                        && cs.resolved_callees_empty()
+                        && cs.arg_refs.is_empty()
+                        && cs.resident_is_phantom()
+                        && cs.share.is_none()
+                        && !cs.has_kept_view()
+                        && !matches!(cs.fnode.view(), NodeView::Constant(_))
+                        && cs.args.values().all(|a| {
+                            matches!(a.stage, ArgStage::Given | ArgStage::Placeholder)
+                                && rt.store_get(rt.var_of(a.id)).is_none()
+                        })
+                }
+                Callee::DynamicBound { .. }
                 | Callee::Prebound { .. }
                 | Callee::Failed(_)
                 | Callee::Imaged { .. } => false,
@@ -168,14 +187,14 @@ fn can_park_node(
         }
         NodeView::MapQ(m) => {
             prototype_static_live(&m.prototype, ctx)
-                && can_park_node(&m.source, ctx, visited)
-                && can_park_node(&m.prototype, ctx, visited)
+                && can_park_node(&m.source, ctx, rt, visited)
+                && can_park_node(&m.prototype, ctx, rt, visited)
         }
         NodeView::FoldQ(f) => {
             prototype_static_live(&f.prototype, ctx)
-                && can_park_node(&f.source, ctx, visited)
-                && can_park_node(&f.init, ctx, visited)
-                && can_park_node(&f.prototype, ctx, visited)
+                && can_park_node(&f.source, ctx, rt, visited)
+                && can_park_node(&f.init, ctx, rt, visited)
+                && can_park_node(&f.prototype, ctx, rt, visited)
         }
 
         NodeView::Catch(_)

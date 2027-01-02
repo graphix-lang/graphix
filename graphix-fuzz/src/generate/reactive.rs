@@ -167,7 +167,9 @@ pub fn gen_callable_handler(rng: &mut Rng) -> String {
          let mut late: i64 = never();\n\
          let late_ref: &mut i64 = &mut late;\n\
          let mut out: i64 = i64:0;\n\
-         let out_ref: &mut i64 = &mut out;\n",
+         let out_ref: &mut i64 = &mut out;\n\
+         let dyn_cb: [fn(null) -> i64, null] = |u: null| on u { *out_ref <- out + g; out + g };\n\
+         let dyn_bot: [fn(null) -> i64, null] = |_: null| never();\n",
     );
     ctx.push("c".into(), I64);
     ctx.push("g".into(), I64);
@@ -176,7 +178,7 @@ pub fn gen_callable_handler(rng: &mut Rng) -> String {
     }
     ctx.no_catch = true;
     let rand_i64 = exprs::gen_typed(&ctx, rng, &I64, 1);
-    let body = match rng.below(18) {
+    let body = match rng.below(19) {
         // `on` block writing outer state
         0 => format!("on c {{ out <- out + c + g; out + ({rand_i64}) }}"),
         // `*ref <-` (`ConnectDeref` Sirius pattern)
@@ -286,6 +288,14 @@ pub fn gen_callable_handler(rng: &mut Rng) -> String {
                 "{ let f = |x: i64| { let mut s = i64:0; on x { s <- s + x }; s }; f(c) }",
             ),
             _ => String::from("{ let mut done = i64:0; queue(#clock: done, c) }"),
+        },
+        // `press_cb`-style closure capturing dynamic `f` in a `select` arm
+        17 => match rng.below(3) {
+            0 => String::from("on c { select c { i64:99 => dyn_cb$(null), _ => g } }"),
+            1 => String::from("on c { select c { i64:1 => dyn_cb$(null), _ => g } }"),
+            _ => String::from(
+                "on c { select c { i64:1 => any(i64:1, dyn_bot$(null)), _ => g } }",
+            ),
         },
         // Pure expression / fast builtins over standing capture
         _ => {

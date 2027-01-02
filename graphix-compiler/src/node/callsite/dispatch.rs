@@ -528,7 +528,7 @@ impl CallSite {
         if birth {
             ctx.under(View::Birth, run);
         } else {
-            ctx.enter_body(run);
+            ctx.enter_fresh_body(run);
         }
     }
 
@@ -630,6 +630,11 @@ impl CallSite {
             self.set_callee(Callee::DynamicUnbound);
         } else if reborn && let Some(f) = self.callee.apply_mut() {
             f.reborn(ctx)
+        } else if reborn && matches!(self.callee, Callee::DynamicUnbound) {
+            for arg in self.args.values() {
+                ctx.rt.store_release(&arg.id);
+            }
+            self.resident = TagValue::phantom();
         }
         if matches!(self.callee, Callee::Imaged { .. })
             && let Err(e) = self.materialize(ctx).map(|()| self.decoded = true)
@@ -653,7 +658,11 @@ impl CallSite {
             Callee::DynamicBound { .. } => Keep::Stored,
             _ => Keep::Every,
         };
-        let root = if woke { QuietAtRoot::Stand } else { QuietAtRoot::Skip };
+        let root = if woke && !(reborn && matches!(self.callee, Callee::DynamicUnbound)) {
+            QuietAtRoot::Stand
+        } else {
+            QuietAtRoot::Skip
+        };
         let pass = Pass { keep, root, latch: self.is_fresh() };
         // Written arguments run before `fnode`; omitted defaults live in the
         // callee's captured scope and run after `fnode` so writes inside
@@ -923,8 +932,8 @@ impl CallSite {
                         (false, false) => {
                             let owed =
                                 crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
-                            let tv =
-                                ctx.enter_body(|ctx| f.update(ctx, arg_refs).clone());
+                            let tv = ctx
+                                .enter_fresh_body(|ctx| f.update(ctx, arg_refs).clone());
                             TrackedFires::restore(ctx.event, owed);
                             tv
                         }
@@ -1047,7 +1056,7 @@ impl CallSite {
         }
         match res {
             Some(mut tv)
-                if force_fresh && !(tv.tag().is_bottom() && ctx.event.reborn()) =>
+                if force_fresh && !(tv.tag().is_bottom() && ctx.event.born()) =>
             {
                 // a function that stood says nothing of what its body computed
                 if !(tv.tag().triggers() && fnode_tag.is_caught_up()) {

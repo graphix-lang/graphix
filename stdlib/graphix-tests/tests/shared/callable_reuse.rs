@@ -170,6 +170,17 @@ const CASES: &[Case] = &[
         ParkExpect::Never,
     ),
     case("filter_fallback", "|c: i64| filter(c, |x| x > 1)", ParkExpect::Never),
+    case(
+        "press_cb_unclicked",
+        "select dyn_cb { null as _ => null, f => |c: i64| on c { select c { 99 => f(null), _ => null } } }",
+        ParkExpect::Both,
+    ),
+    case(
+        "press_cb_clicked",
+        "select dyn_cb { null as _ => null, f => |c: i64| on c { select c { 1 => f(null), _ => null } } }",
+        ParkExpect::Never,
+    ),
+    case("dynamic_unbound_arg_ran", "|c: i64| bot_fn(c)", ParkExpect::Never),
     Case {
         name: "timer_once",
         src: "|c: i64| count(sys::time::timer(c ~ duration:5.ms, false)$)",
@@ -309,13 +320,19 @@ async fn run_case(
     let oref = gx.compile(literal!("let out_ref: &mut i64 = &mut out")).await?;
     let bump = gx.compile(literal!("let bump = |x: i64| x + 1")).await?;
     let add2 = gx.compile(literal!("let add2 = |acc: i64, x: i64| acc + x")).await?;
+    let dyn_cb = gx
+        .compile(literal!(
+            "let dyn_cb: [fn(null) -> null, null] = |u: null| on u { *out_ref <- out + g; null }"
+        ))
+        .await?;
+    let bot_fn = gx.compile(literal!("let mut bot_fn: fn(i64) -> i64 = never()")).await?;
     let outr = gx.compile(literal!("out")).await?;
     let out_id = outr.exprs.last().context("no out expr")?.id;
     let compiled_fn = gx.compile(ArcStr::from(c.src)).await;
     let f = match compiled_fn {
         Ok(f) => f,
         Err(e) => {
-            drop((g, l, o, oref, bump, add2, outr));
+            drop((g, l, o, oref, bump, add2, dyn_cb, bot_fn, outr));
             ctx.shutdown().await;
             drain.abort();
             return Ok((Err(e), 0));
@@ -333,7 +350,7 @@ async fn run_case(
         .context("no callback value")?;
     let mut transcript: LPooled<String> = LPooled::take();
     let mut max_parked = 0usize;
-    let mut keep = vec![g, l, o, oref, bump, add2, outr, f];
+    let mut keep = vec![g, l, o, oref, bump, add2, dyn_cb, bot_fn, outr, f];
     for round in 0..3 {
         seen.lock().clear();
         let callable: Callable = match gx.compile_callable(cb.clone()).await {
@@ -779,6 +796,120 @@ async fn standing_capture_updates_while_parked() -> Result<()> {
         assert_eq!(
             reused,
             vec![Value::I64(30), Value::I64(31), Value::I64(0), Value::I64(34)]
+        );
+    }
+    Ok(())
+}
+
+/// Sirius `press_cb`-style closures capturing a dynamic `f` called only in an
+/// untaken `select` arm park when unclicked (virgin `Callee::DynamicUnbound`),
+/// revive identically to a fresh compile even when the revived mount clicks
+/// into `f(null)` (including bottom-returning `f` and stateful/ref-using `f`),
+/// and cleanly fall back to non-parked (`Callee::DynamicBound`) once clicked.
+#[tokio::test(flavor = "multi_thread")]
+async fn press_cb_dynamic_unbound_parks_until_clicked_and_matches_fresh() -> Result<()> {
+    async fn run_one(disable_fusion: bool, callable_reuse: bool) -> Result<Vec<Value>> {
+        let (ctx, mut rx) = start_rt(disable_fusion, callable_reuse).await?;
+        let gx = ctx.rt.clone();
+        drain_events(&gx, &mut rx, false).await?;
+        let base_store = gx.env_stats().await?.store_len;
+        let m = gx
+            .compile(literal!(
+                "let mut g: i64 = 10;\n\
+                 let mut out: i64 = 0;\n\
+                 let out_ref: &mut i64 = &mut out;\n\
+                 let on_press_val: [fn(null) -> i64, null] = |u: null| on u {\n\
+                     let mut loc = g;\n\
+                     let r = &mut loc;\n\
+                     *out_ref <- out + *r;\n\
+                     *r + out\n\
+                 };\n\
+                 let on_press_bot: [fn(null) -> i64, null] = |_: null| never();\n\
+                 let press_val = select on_press_val {\n\
+                     null as _ => null,\n\
+                     f => |btn: i64| on btn {\n\
+                         select btn { 1 => f(null), _ => 0 }\n\
+                     }\n\
+                 };\n\
+                 let press_bot = select on_press_bot {\n\
+                     null as _ => null,\n\
+                     f => |btn: i64| on btn {\n\
+                         select btn { 1 => any(1, f(null)), _ => 0 }\n\
+                     }\n\
+                 };"
+            ))
+            .await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let g_id = lookup_bind(&gx, "g").await?;
+        let out_id = lookup_bind(&gx, "out").await?;
+        let fv_val = lookup_val(&gx, "press_val").await?;
+        let fv_bot = lookup_val(&gx, "press_bot").await?;
+
+        // Mount 0: click only the non-f arm (`btn = 2`), then drop -> both park.
+        let v0 = gx.compile_callable(fv_val.clone()).await?;
+        let b0 = gx.compile_callable(fv_bot.clone()).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        let two = ValArray::from_iter_exact([Value::I64(2)].into_iter());
+        v0.call(two.clone()).await?;
+        b0.call(two).await?;
+        drain_events(&gx, &mut rx, false).await?;
+        drop((v0, b0));
+        drain_events(&gx, &mut rx, false).await?;
+        assert_eq!(
+            parked_count(&gx).await?,
+            if callable_reuse { 2 } else { 0 },
+            "unclicked press_cb closures must park (fusion_disabled={disable_fusion})"
+        );
+
+        // Mutate standing capture while parked.
+        gx.set(g_id, Value::I64(25))?;
+        drain_events(&gx, &mut rx, false).await?;
+
+        // Mount 1: revive both, now click `btn = 1` so `f(null)` dynamically binds and runs.
+        let v1 = gx.compile_callable(fv_val).await?;
+        let b1 = gx.compile_callable(fv_bot).await?;
+        assert_eq!(parked_count(&gx).await?, 0);
+        drain_events(&gx, &mut rx, false).await?;
+        let mut transcript = Vec::new();
+        for btn in [1i64, 2, 1] {
+            let arg = ValArray::from_iter_exact([Value::I64(btn)].into_iter());
+            v1.call(arg.clone()).await?;
+            b1.call(arg).await?;
+            let evs = drain_events(&gx, &mut rx, false).await?;
+            for (id, v) in evs.iter() {
+                if *id == v1.expr || *id == b1.expr {
+                    transcript.push(v.clone());
+                }
+            }
+        }
+        transcript.push(
+            gx.with_ctx(move |c| c.rt.store_value(c.rt.var_of(out_id)))
+                .await?
+                .unwrap_or(Value::Null),
+        );
+
+        // Drop after clicking: both are now `DynamicBound` and must not park.
+        drop((v1, b1));
+        drain_events(&gx, &mut rx, false).await?;
+        assert_eq!(
+            parked_count(&gx).await?,
+            0,
+            "clicked press_cb closures (`DynamicBound`) must not park"
+        );
+
+        drop(m);
+        drain_events(&gx, &mut rx, false).await?;
+        assert_eq!(gx.env_stats().await?.store_len, base_store);
+        ctx.shutdown().await;
+        Ok(transcript)
+    }
+
+    for disable_fusion in [false, true] {
+        let fresh = run_one(disable_fusion, false).await?;
+        let reused = run_one(disable_fusion, true).await?;
+        assert_eq!(
+            fresh, reused,
+            "press_cb revival diverged from fresh compile (fusion_disabled={disable_fusion})"
         );
     }
     Ok(())
