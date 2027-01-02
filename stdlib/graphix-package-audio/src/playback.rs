@@ -1409,7 +1409,6 @@ impl Apply for Player {
         self.poll_var.release(ctx);
         self.create.clear();
         self.last_err = None;
-        self.has_emitted = false;
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
@@ -1430,7 +1429,6 @@ impl Apply for Player {
                 self.out = TagValue::phantom();
                 if !self.create.is_pending() {
                     self.last_err = None;
-                    self.has_emitted = false;
                 }
             } else if dropped_source {
                 // the error was of an earlier source
@@ -1455,7 +1453,6 @@ impl Apply for Player {
         self.slept = WakeBit::default();
         self.create.clear();
         self.last_err = None;
-        self.has_emitted = false;
         self.reset_levels();
         self.out = TagValue::phantom();
     }

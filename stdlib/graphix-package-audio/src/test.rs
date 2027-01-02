@@ -2379,6 +2379,43 @@ run!(audio_failed_bus_waiting_on_effect_ref_restores_error_after_bottom, r#"{
     }
 }"#, prints(r#"[["born:err", "back:err", "ok:ok"], ["born:err", "back:err", "ok:ok"]]"#); FuseExpect::Jit);
 
+// The same for an engine.
+run!(audio_failed_open_waiting_on_effect_ref_restores_error_after_bottom, r#"{
+    let mut vol = math::nan;
+    let mut have = true;
+    let none: duration = never();
+    let fade = select have { true => duration:0.s, false => none };
+    let x = 0.0;
+    let mut y: f64 = never();
+    let mut use_y = false;
+    let fx = select use_y {
+        false => [audio::effect::panning(#pan: &x)],
+        true => [audio::effect::panning(#pan: &y)]
+    };
+    let eng = audio::open(#backend: `Mock(u32:1000), #volume: vol, #fade, #effects: fx, null);
+    let show = |r| select r { error as _ => "err", _ => "ok" };
+    let mut asked: string = never();
+    let mut log = [];
+    let line = "[asked]:[show(asked ~! eng)]";
+    log <- line ~ array::push(log, line);
+    seq {
+        until show(live(eng)) == "err";
+        asked <- "born";
+        until live(asked) == "born";
+        { use_y <- true; have <- false };
+        until live(have) == false;
+        have <- true;
+        until live(have) == true;
+        asked <- "back";
+        until live(asked) == "back";
+        { vol <- 0.0; y <- 0.0 };
+        until show(live(eng)) == "ok";
+        asked <- "ok";
+        until array::len(live(log)) >= 3;
+        live(log)
+    }
+}"#, prints(r#"["born:err", "back:err", "ok:ok"]"#); FuseExpect::Jit);
+
 // A playing player whose switch to a new source fails validation, and whose
 // next source waits on a bottom argument when the arm sleeps, stays bottom at
 // the wake rather than fabricating `Stopped`.

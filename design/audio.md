@@ -86,9 +86,11 @@ Three threads participate in a running audio graph:
     effect or send level and nothing is live (a first creation, a bus that
     changed parent, an open cancelled by another trigger), the output is
     bottom (`CreateGate::waiting`), since nothing controls the handle it last
-    held; a failed request keeps its error. A `Player` whose untried source is
-    dropped by a sleep keeps its status and forgets the error of the source
-    before.
+    held; a failed request keeps its error, and gives it again after a bottom.
+    A `Player` whose untried source is dropped by a sleep forgets the error of
+    the source before; it has a `Stopped` to keep only if its last sound ended
+    or its source is null, since a sound stopped for a source that then failed
+    or was superseded leaves no status (`stop_voice` clears `has_emitted`).
   - Standing errors are stored in `last_err: Option<Value>` on each bus,
     clock, and player node, so if another argument goes bottom and returns
     while the error still stands, the error is restored with
